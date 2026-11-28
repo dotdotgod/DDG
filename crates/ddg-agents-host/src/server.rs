@@ -16,7 +16,7 @@ use ddg_agents_proto::host::{
     RelayAttachResult, RoomCreateParams, RoomRenameParams, RoomSetLayoutParams, TabAttachParams,
     TabAttachResult, TabClaimControlParams, TabCloseParams, TabCreateParams, TabMarkSeenParams,
     TabMoveParams, TabMsgSendParams, TabReleaseControlParams, TabRestartParams, TabScreenParams,
-    TabSplitParams, TabWriteParams,
+    TabRenameParams, TabSplitParams, TabWriteParams,
 };
 use ddg_agents_proto::openrpc::agents_host_openrpc;
 use ddg_agents_proto::rpc::{ErrorKind, Request, Response, RpcError};
@@ -516,6 +516,14 @@ async fn dispatch_rpc(
             Ok(p) => host.room_rename(p).map(|r| json!(r)),
             Err(e) => Err(e),
         },
+        "host.tab_rename" => {
+            if session.token_seen.load(Ordering::Acquire) || session.closed.load(Ordering::Acquire) {
+                Err(RpcError::permission_denied("tab rename requires an operator connection"))
+            } else {
+                parse_params::<TabRenameParams>(req.params)
+                    .and_then(|p| host.tab_rename(p).map(|r| json!(r)))
+            }
+        }
         "host.room_set_layout" => parse_params::<RoomSetLayoutParams>(req.params)
             .and_then(|p| host.room_set_layout(p).map(|r| json!(r))),
         "host.tab_split" => match parse_params::<TabSplitParams>(req.params) {
@@ -971,6 +979,35 @@ async fn ut_host_02_token_seen_cancels_an_inflight_detection() {
         }
     );
     assert_eq!(reply.0.result.unwrap()["items"][0]["status"], "found");
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn tab_rename_dispatch_is_operator_only() {
+    use crate::host_service::tests::{Fixture, fixture_catalog};
+
+    let catalog = fixture_catalog();
+    let tab_id = catalog.rooms[0].tabs[0].id.clone();
+    let f = Fixture::new(catalog).await;
+    let client = Arc::new(ClientSession::new(1, mpsc::unbounded_channel().0));
+    let send = |method: &str, params| {
+        let raw = serde_json::to_vec(&Request::new(1, method, params)).unwrap();
+        let req = client.parse_request(&f.host, &raw);
+        dispatch_rpc(&f.host, &client, req, true)
+    };
+    assert_eq!(
+        send("host.tab_rename", json!({"tab_id": tab_id, "name": "alias"}))
+            .await.0.result.unwrap()["tab"]["name"],
+        "alias"
+    );
+    let response = send("host.session_call", json!({
+        "method": "host.tab_rename", "params": {"tab_id": tab_id, "name": "forbidden"},
+        "session_token": "token",
+    })).await.0;
+    assert!(response.error.is_some());
+    let response = send("host.tab_rename", json!({"tab_id": tab_id, "name": "forbidden"})).await.0;
+    assert_eq!(response.error.unwrap().data.kind, ErrorKind::PermissionDenied);
+    assert_eq!(f.host.lookup_tab_any(&tab_id).unwrap().name.as_deref(), Some("alias"));
 }
 
 #[cfg(all(test, unix))]

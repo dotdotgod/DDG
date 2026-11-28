@@ -72,6 +72,7 @@ pub fn agents_host_openrpc() -> Value {
             method::<host::HostAgentPresetsDetectParams, host::HostAgentPresetsDetectResult>("host.agent_presets_detect", "Check availability of the fixed built-in agent presets as the operator."),
             method::<host::RoomCreateParams, host::RoomCreateResult>("host.room_create", "Create a new room with its first tab."),
             method::<host::RoomRenameParams, host::RoomRenameResult>("host.room_rename", "Rename a room (null reverts to auto folder name)."),
+            method::<host::TabRenameParams, host::TabRenameResult>("host.tab_rename", "Rename a tab (null reverts to the automatic tab name)."),
             method::<host::RoomSetLayoutParams, host::RoomSetLayoutResult>("host.room_set_layout", "Replace or reset a visible room's persisted pane layout as the operator."),
             method::<host::TabSplitParams, host::TabSplitResult>("host.tab_split", "Create a session alongside an anchor tab in a visible room as the operator."),
             method::<host::TabCreateParams, host::TabCreateResult>("host.tab_create", "Create a tab in the chosen room, or in the hidden background room when room_id is omitted."),

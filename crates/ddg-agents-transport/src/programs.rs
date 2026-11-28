@@ -1,7 +1,7 @@
 //! Shared, read-only program icon mappings. Invalid files never replace built-ins.
 
 use crate::profile::{HostsConfig, unsafe_text_char};
-use ddg_agents_proto::id::sanitize_display_text;
+use ddg_agents_proto::{id::sanitize_display_text, process_name::strip_update_backup_suffix};
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::{self, Read};
@@ -55,7 +55,7 @@ impl Default for ProgramsConfig {
 
 pub fn normalize_process_name(raw: &str) -> Option<String> {
     let name = raw.rsplit(['/', '\\']).next()?;
-    let name = name.strip_prefix('-').unwrap_or(name);
+    let name = strip_update_backup_suffix(name.strip_prefix('-').unwrap_or(name));
     let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
     let name = if ext.eq_ignore_ascii_case("exe") {
         stem
@@ -231,6 +231,12 @@ mod tests {
         }
         for (raw, expected) in [
             ("/bin/agy", "agy"),
+            ("/Users/dotdot/.local/bin/agy.1795852973143363000.old", "agy"),
+            (r"C:\bin\agy.ExE.1795852973143.OLD.EXE", "agy"),
+            ("python3.11", "python3.11"),
+            ("tool.2", "tool.2"),
+            ("app.old", "app.old"),
+            ("app.2024.old", "app.2024.old"),
             ("-zsh", "zsh"),
             (r"C:\bin\codex.ExE", "codex"),
             ("  a\u{202e}gy ", "agy"),
@@ -247,6 +253,8 @@ mod tests {
         ] {
             assert_eq!(strip_script_extension(raw), expected);
         }
+        let name = normalize_process_name("agy.1795852973143363000.old").unwrap();
+        assert_eq!(defaults.find_by_token(&name, |m| &m.comms).unwrap().id, "antigravity");
         assert!(is_interpreter_name("NodeJS"));
         assert!(!is_interpreter_name("zsh"));
     }

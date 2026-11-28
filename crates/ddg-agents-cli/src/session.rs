@@ -6,8 +6,12 @@ use crate::{
     partial_errors, room_name, selected, snapshots, visible,
 };
 use ddg_agents_proto::{
-    host::{SessionMoveTarget, SplitAxis, TabCreateParams, TabRuntimeState, TabSplitParams},
+    host::{
+        SessionMoveTarget, SplitAxis, TabCreateParams, TabCreateResult, TabRuntimeState,
+        TabSplitParams,
+    },
     id::encode_base64,
+    process_name::{strip_bare_backup_title, strip_update_backup_suffix},
     terminal::{AgentState, BlockedKind, ForegroundHint},
 };
 use ddg_agents_transport::HostsConfig;
@@ -25,6 +29,7 @@ pub struct SessionRow<'a> {
     room_id: &'a str,
     room_name: &'a str,
     title: &'a str,
+    name: Option<&'a str>,
     state: &'static str,
     pid: Option<u32>,
     run_generation: u64,
@@ -33,7 +38,7 @@ pub struct SessionRow<'a> {
     agent_state: Option<AgentState>,
     blocked_kind: Option<BlockedKind>,
     unseen: bool,
-    foreground: Option<&'a ForegroundHint>,
+    foreground: Option<ForegroundHint>,
 }
 
 pub fn rows<'a>(
@@ -72,6 +77,7 @@ pub fn rows<'a>(
                     room_id: &room.id,
                     room_name: room_name(room),
                     title: &tab.title,
+                    name: tab.name.as_deref(),
                     state,
                     pid,
                     run_generation: tab.run_generation,
@@ -80,7 +86,11 @@ pub fn rows<'a>(
                     agent_state: status.map(|s| s.state),
                     blocked_kind: status.and_then(|s| s.kind),
                     unseen: activity.is_some_and(|a| a.activity_seq > a.seen_seq),
-                    foreground: activity.and_then(|a| a.foreground.as_ref()),
+                    foreground: activity.and_then(|a| a.foreground.as_ref()).map(|fg| ForegroundHint {
+                        pid: fg.pid,
+                        comm: strip_update_backup_suffix(&fg.comm).to_owned(),
+                        script_hint: fg.script_hint.as_deref().map(strip_update_backup_suffix).map(str::to_owned),
+                    }),
                 }
             })
         })
@@ -111,7 +121,7 @@ pub fn render(rows: &[SessionRow<'_>]) -> String {
                 s.session_id.into(),
                 s.room_id.into(),
                 s.room_name.into(),
-                s.title.into(),
+                s.name.unwrap_or_else(|| strip_bare_backup_title(s.title)).into(),
                 s.state.into(),
                 s.pid.map_or_else(|| "-".into(), |pid| pid.to_string()),
                 s.run_generation.to_string(),
@@ -120,7 +130,7 @@ pub fn render(rows: &[SessionRow<'_>]) -> String {
                 json!(s.agent_state).as_str().unwrap_or("-").into(),
                 json!(s.blocked_kind).as_str().unwrap_or("-").into(),
                 s.unseen.to_string(),
-                s.foreground
+                s.foreground.as_ref()
                     .map_or("-", |fg| fg.script_hint.as_deref().unwrap_or(&fg.comm))
                     .into(),
             ]
@@ -173,26 +183,52 @@ pub async fn run(mut args: Args<'_>, config: &HostsConfig, out: Output) -> Resul
             let launch = agent::for_create(&mut args, host)?;
             let (client, _events) = connect(host).await?;
             let room = args.string("room");
-            let result = client
-                .tab_create_with_agent(TabCreateParams {
-                    agent_profile: launch.agent_profile,
-                    request_id: None,
-                    room_id: room.clone(),
-                    background: false,
-                    space_cwd: launch.cwd,
-                    title: args.string("title"),
-                    executor: launch.executor,
-                    cols,
-                    rows,
-                })
-                .await?;
-            out.show(&result, || {
+            let params = TabCreateParams {
+                agent_profile: launch.agent_profile,
+                request_id: None,
+                room_id: room.clone(),
+                background: false,
+                space_cwd: launch.cwd,
+                title: args.string("title"),
+                executor: launch.executor,
+                cols,
+                rows,
+            };
+            let plain = |id: &str| {
                 format!(
                     "{}\t{}\n",
-                    cell(&result.tab.id),
+                    cell(id),
                     room.as_deref().map_or_else(|| "background".into(), cell)
                 )
-            })
+            };
+            if let Some(session) = crate::run::create_with_parent(&client, &params).await? {
+                if !args.json {
+                    return out.show(&(), || plain(&session.session_id));
+                }
+                let subscription = client.catalog_subscribe().await?;
+                if let Some(channel) = subscription.channel {
+                    client.detach_channel(channel);
+                }
+                let tab = subscription
+                    .catalog
+                    .rooms
+                    .into_iter()
+                    .flat_map(|room| room.tabs)
+                    .find(|tab| tab.id == session.session_id)
+                    .ok_or_else(|| {
+                        Error::new(
+                            "session_not_found",
+                            format!(
+                                "created session {} is no longer in the catalog",
+                                cell(&session.session_id)
+                            ),
+                        )
+                    })?;
+                out.show(&TabCreateResult { tab }, String::new)
+            } else {
+                let result = client.tab_create_with_agent(params).await?;
+                out.show(&result, || plain(&result.tab.id))
+            }
         }
         SessionSplit => {
             let (cols, rows) = dimensions(&args)?;
@@ -315,13 +351,13 @@ mod tests {
             catalog: serde_json::from_value(json!({
                 "schema_version": 2, "host_id": "host", "rooms": [{
                     "id": "rm_one", "kind": "standard", "visibility": "visible", "auto_name": "One",
-                    "tabs": [{"id": "ses_pi", "run_generation": 3, "agent_profile": "pi", "runtime": {"state": "running", "pty_id": 1, "pid": 5}}]
+                    "tabs": [{"id": "ses_pi", "run_generation": 3, "agent_profile": "pi", "title": "agy.1795852973143363000.old", "name": "My tab", "runtime": {"state": "running", "pty_id": 1, "pid": 5}}]
                 }]
             })).unwrap(),
             activities: serde_json::from_value(json!([{
                 "tab_id": "ses_pi", "run_generation": 3, "activity_seq": 2, "seen_seq": 1,
                 "agent_status": {"state": "blocked", "kind": "permission", "records": [], "status_ms": 0},
-                "foreground": {"pid": 5, "comm": "node", "script_hint": "pi"}
+                "foreground": {"pid": 5, "comm": "node.1795852973143363000.old", "script_hint": "pi.exe.1795852973143.OLD"}
             }])).unwrap(),
         };
         let sessions = rows(&snapshot, false, None);
@@ -330,16 +366,32 @@ mod tests {
         assert_eq!(json["agent_state"], "blocked");
         assert_eq!(json["blocked_kind"], "permission");
         assert_eq!(json["unseen"], true);
+        assert_eq!(json["name"], "My tab");
+        assert_eq!(json["title"], "agy.1795852973143363000.old");
+        assert_eq!(json["foreground"]["pid"], 5);
+        assert_eq!(json["foreground"]["comm"], "node");
         assert_eq!(json["foreground"]["script_hint"], "pi");
-        assert!(render(&sessions).contains("\tpi\tblocked\tpermission\ttrue\tpi\n"));
+        let table = render(&sessions);
+        assert!(table.contains("\tMy tab\trunning"));
+        assert!(table.contains("\tpi\tblocked\tpermission\ttrue\tpi\n"));
 
         let mut snapshot = snapshot;
+        snapshot.catalog.rooms[0].tabs[0].name = None;
+        snapshot.activities[0].foreground.as_mut().unwrap().script_hint = None;
+        let cleared = rows(&snapshot, false, None);
+        assert!(render(&cleared).contains("\tagy\trunning"));
+        assert!(render(&cleared).ends_with("\ttrue\tnode\n"));
+        let row = serde_json::to_value(&cleared[0]).unwrap();
+        assert!(row.get("name").unwrap().is_null());
+        assert!(row["foreground"].get("script_hint").is_none());
+
         snapshot.activities[0].run_generation = 2;
         let stale = rows(&snapshot, false, None);
         assert_eq!(stale[0].agent_profile, Some("pi"));
         assert_eq!(stale[0].agent_state, None);
         assert!(!stale[0].unseen);
         assert!(stale[0].foreground.is_none());
+        assert!(serde_json::to_value(&stale[0]).unwrap()["foreground"].is_null());
     }
 
     #[test]

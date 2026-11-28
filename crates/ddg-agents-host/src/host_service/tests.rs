@@ -241,6 +241,7 @@ fn running_tab(id: &str, pty_id: u32, parent: Option<String>) -> TabRecord {
         parent_host_id: None,
         space_cwd: None,
         last_cwd: None,
+        name: None,
         title: String::new(),
         executor: ExecutorSpec::DefaultShell,
     }
@@ -553,6 +554,53 @@ async fn terminal_titles_are_sanitized_and_stale_generations_are_ignored() {
 }
 
 #[tokio::test]
+async fn tab_rename_persists_sanitizes_and_preserves_live_title() {
+    let f = Fixture::new(fixture_catalog()).await;
+    let rename = |tab_id: &str, name| f.host.tab_rename(TabRenameParams { tab_id: tab_id.into(), name });
+    assert_eq!(rename("missing", None).unwrap_err().data.kind, ErrorKind::NotFound);
+    assert_eq!(rename(CHILD, Some("hidden".into())).unwrap_err().data.kind, ErrorKind::PermissionDenied);
+
+    let (tx, mut deltas) = mpsc::unbounded_channel();
+    f.host.catalog_subscribe(1, 1, tx);
+    let alias = format!("한{}", "x".repeat(77));
+    let result = rename(PARENT, Some(format!(" \n\u{202e}{alias} overflow"))).unwrap();
+    assert_eq!(result.tab.name.as_deref(), Some(alias.as_str()));
+    let notice: Notification = serde_json::from_slice(&deltas.try_recv().unwrap()).unwrap();
+    assert_eq!(notice.method, "host.catalog_changed");
+    let file = &f.host.paths.catalog_file;
+    let (saved, _) = load_catalog(file, "test").unwrap();
+    assert_eq!(saved.rooms[0].tabs[0].name.as_deref(), Some(alias.as_str()));
+    let token = f.host.lock().tokens.issue(PARENT, 1).unwrap();
+    assert!(!crate::hub::allowed("host.tab_rename"));
+    assert!(f.host.session_rpc("host.tab_rename", json!({
+        "session_token": token, "tab_id": PARENT, "name": "denied"
+    })).await.is_err());
+    let listed = f.host.session_rpc("host.session_list", json!({"session_token": token})).await.unwrap();
+    assert_eq!(listed["sessions"][0]["name"], alias);
+    f.event(PtyEvent::TitleChanged {
+        pty_id: 10,
+        session_id: PARENT.into(),
+        run_generation: 1,
+        title: "OSC live title".into(),
+    }).await;
+    let tab = f.host.lookup_tab_any(PARENT).unwrap();
+    assert_eq!(tab.name.as_deref(), Some(alias.as_str()));
+    assert_eq!(tab.title, "OSC live title");
+
+    std::fs::remove_file(file).unwrap();
+    std::fs::create_dir(file).unwrap();
+    assert!(rename(PARENT, Some("not committed".into())).is_err());
+    assert_eq!(f.host.lookup_tab_any(PARENT).unwrap().name, tab.name);
+    std::fs::remove_dir(file).unwrap();
+
+    let cleared = rename(PARENT, Some(" \t\n\u{2066} ".into())).unwrap();
+    assert_eq!(cleared.tab.name, None);
+    assert_eq!(cleared.tab.title, tab.title);
+    let (saved, _) = load_catalog(file, "test").unwrap();
+    assert_eq!(saved.rooms[0].tabs[0].name, None);
+}
+
+#[tokio::test]
 async fn metadata_saves_only_changes_and_retries_failed_publish() {
     use std::os::unix::fs::MetadataExt;
 
@@ -815,6 +863,7 @@ async fn activity_and_seen_rebuilds_from_pty_info() {
 async fn lifecycle_and_security_promote_restart_exit_and_close() {
     let mut catalog = fixture_catalog();
     catalog.rooms[1].tabs[0].agent_profile = Some("pi".into());
+    catalog.rooms[1].tabs[0].name = Some("Background alias".into());
     let mut f = Fixture::new(catalog).await;
     let (tx, mut deltas) = mpsc::unbounded_channel();
     f.host.catalog_subscribe(1, 1, tx);
@@ -862,6 +911,12 @@ async fn lifecycle_and_security_promote_restart_exit_and_close() {
     assert_eq!(promoted.method, "host.tab_activity_changed");
     assert_eq!(promoted.params["room_id"], VISIBLE);
     assert_eq!(f.host.lock().activities[CHILD], previous);
+    assert_eq!(f.host.lookup_tab_any(CHILD).unwrap().name.as_deref(), Some("Background alias"));
+    let (persisted, _) = load_catalog(&f.host.paths.catalog_file, "test").unwrap();
+    let visible = persisted.rooms.iter().find(|room| room.id == VISIBLE).unwrap();
+    assert_eq!(visible.visibility, RoomVisibility::Visible);
+    let moved = visible.tabs.iter().find(|tab| tab.id == CHILD).unwrap();
+    assert_eq!(moved.name.as_deref(), Some("Background alias"));
     assert_eq!(
         f.host
             .lookup_tab_any(CHILD)
@@ -888,6 +943,10 @@ async fn lifecycle_and_security_promote_restart_exit_and_close() {
         assert_eq!(exit.params["activity_seq"], if id == CHILD { 2 } else { 1 });
     }
 
+    f.host.tab_rename(TabRenameParams {
+        tab_id: CHILD.into(), name: Some("before restart".into()),
+    }).unwrap();
+    assert_eq!(delta().method, "host.catalog_changed");
     let host = f.host.clone();
     let restart = tokio::spawn(async move {
         host.tab_restart_with_visibility(
@@ -903,10 +962,15 @@ async fn lifecycle_and_security_promote_restart_exit_and_close() {
     });
     let spawn = f.expect("pty.spawn").await;
     assert_eq!(spawn.params["run_generation"], 2);
+    f.host.tab_rename(TabRenameParams {
+        tab_id: CHILD.into(), name: Some("during restart".into()),
+    }).unwrap();
+    assert_eq!(delta().method, "host.catalog_changed");
     f.reply(spawn, json!({"pty_id": 13, "pid": 113})).await;
     let restarted = restart.await.unwrap().tab;
     assert_eq!(restarted.run_generation, 2);
     assert_eq!(restarted.agent_profile.as_deref(), Some("pi"));
+    assert_eq!(restarted.name.as_deref(), Some("during restart"));
     assert_eq!(delta().method, "host.catalog_changed");
     let reset = delta();
     assert_eq!(reset.params["run_generation"], 2);
@@ -914,6 +978,9 @@ async fn lifecycle_and_security_promote_restart_exit_and_close() {
     assert_eq!((activity.activity_seq, activity.seen_seq), (0, 0));
     assert!(activity.agent_status.is_none() && activity.foreground.is_none());
 
+    f.host.tab_rename(TabRenameParams {
+        tab_id: PARENT.into(), name: Some("not inherited".into()),
+    }).unwrap();
     f.host
         .tab_close_with_visibility(
             TabCloseParams {
@@ -925,6 +992,55 @@ async fn lifecycle_and_security_promote_restart_exit_and_close() {
         .await
         .unwrap();
     assert!(!f.host.lock().activities.contains_key(PARENT));
+    assert!(f.host.lookup_tab_any(PARENT).is_err());
+    let host = f.host.clone();
+    let created = tokio::spawn(async move { host.tab_create(tab_create("new tab")).await.unwrap() });
+    let spawn = f.expect("pty.spawn").await;
+    f.reply(spawn, json!({"pty_id": 14, "pid": 114})).await;
+    let new_tab = created.await.unwrap().tab;
+    assert_ne!(new_tab.id, PARENT);
+    assert_eq!(new_tab.name, None);
+}
+
+#[tokio::test]
+async fn authenticated_create_passes_dimensions_and_rejects_invalid_token() {
+    let mut f = Fixture::new(fixture_catalog()).await;
+    let error = f
+        .host
+        .session_rpc(
+            "host.session_create",
+            json!({"session_token": "invalid-test-token"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.data.code.as_deref(), Some("token_invalid"));
+
+    let host = f.host.clone();
+    let parent = tokio::spawn(async move { host.tab_create(tab_create("dimension-parent")).await });
+    let spawn = f.expect("pty.spawn").await;
+    let token = spawn.params["env"]["DDG_SESSION_TOKEN"].clone();
+    f.reply(spawn, json!({"pty_id": 21, "pid": 121})).await;
+    let parent = parent.await.unwrap().unwrap().tab.id;
+
+    let host = f.host.clone();
+    let create = tokio::spawn(async move {
+        host.session_rpc(
+            "host.session_create",
+            json!({
+                "session_token": token, "cols": 112, "rows": 35,
+            }),
+        )
+        .await
+        .unwrap()
+    });
+    let spawn = f.expect("pty.spawn").await;
+    assert_eq!(spawn.params["cols"], 112);
+    assert_eq!(spawn.params["rows"], 35);
+    f.reply(spawn, json!({"pty_id": 22, "pid": 122})).await;
+    assert_eq!(
+        create.await.unwrap()["session"]["parent_session_id"],
+        parent
+    );
 }
 
 #[tokio::test]
@@ -947,6 +1063,8 @@ async fn lifecycle_and_security_derives_remote_parent_and_never_notifies_local_c
         .unwrap()
     });
     let spawn = f.expect("pty.spawn").await;
+    assert_eq!(spawn.params["cols"], 80);
+    assert_eq!(spawn.params["rows"], 24);
     f.reply(spawn, json!({"pty_id": 12, "pid": 112})).await;
     let result = create.await.unwrap();
     let id = result["session"]["session_id"].as_str().unwrap();

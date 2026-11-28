@@ -715,6 +715,55 @@ fn visible_wait_observes_catalog_exit_and_reports_already_exited() {
 }
 
 #[test]
+fn in_session_creates_use_same_host_lineage_and_invalid_token_fallback() {
+    let sb = Sandbox::start();
+    sb.json(&["agent", "add", "worker", "--", "/bin/sleep", "30"]);
+    let caller = sb.background(
+        r#"set -e
+           "$1" run worker --bg --json > "$2/run.json"
+           "$1" session create --json -- /bin/sleep 30 > "$2/child.json"
+           DDG_HOST_ID=unrelated-host "$1" session create --json -- /bin/sleep 30 > "$2/foreign.json"
+           DDG_SESSION_TOKEN=invalid-test-token "$1" session create --json -- /bin/sleep 30 > "$2/fallback.json"
+           printf 'LINEAGE_CHECK_READY\n'
+           read stop"#,
+        &[DDG, sb.root.to_str().unwrap()],
+    );
+    let caller = caller["tab"]["id"].as_str().unwrap();
+    let ready = sb.json(&[
+        "session",
+        "wait",
+        caller,
+        "--output",
+        "LINEAGE_CHECK_READY",
+        "--timeout",
+        "5",
+    ]);
+    assert_eq!(ready["reason"], "output");
+
+    let result = |name: &str| -> Value {
+        serde_json::from_slice(&fs::read(sb.root.join(format!("{name}.json"))).unwrap()).unwrap()
+    };
+    let run = result("run");
+    assert_eq!(run["background"], true);
+    let catalog: Value =
+        serde_json::from_slice(&fs::read(sb.root.join("state/catalog.json")).unwrap()).unwrap();
+    let tab = catalog["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|room| room["tabs"].as_array().unwrap())
+        .find(|tab| tab["id"] == run["session_id"])
+        .unwrap();
+    assert_eq!(tab["parent_session_id"], caller);
+    assert_eq!(result("child")["tab"]["parent_session_id"], caller);
+    for name in ["foreign", "fallback"] {
+        let created = result(name);
+        assert!(created["tab"]["id"].is_string());
+        assert!(created["tab"]["parent_session_id"].is_null());
+    }
+}
+
+#[test]
 fn session_sender_wait_message_and_inbox_subscription() {
     let sb = Sandbox::start();
     let target = sb.background("read line", &[]);

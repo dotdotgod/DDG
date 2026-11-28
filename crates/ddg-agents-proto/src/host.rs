@@ -71,6 +71,8 @@ pub struct TabRecord {
     pub space_cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -577,6 +579,20 @@ pub struct RoomRenameResult {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct TabRenameParams {
+    pub tab_id: TabId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TabRenameResult {
+    pub tab: TabRecord,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RoomSetLayoutParams {
     pub room_id: RoomId,
     #[serde(default)]
@@ -786,6 +802,10 @@ pub struct SessionCreateParams {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
     /// Required for session authentication; missing credentials are rejected by the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_token: Option<String>,
@@ -800,6 +820,8 @@ pub struct SessionSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
     pub host_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub title: String,
     #[schemars(range(min = 1))]
     pub run_generation: u64,
@@ -1179,7 +1201,7 @@ mod tests {
         }]});
         let load = |wire: &Value| Catalog::from_json_bytes(wire.to_string().as_bytes());
         let legacy = json!(load(&wire).unwrap().rooms[0].tabs[0]);
-        for field in ["agent_profile", "parent_host_id"] {
+        for field in ["agent_profile", "parent_host_id", "name"] {
             assert!(legacy.get(field).is_none());
         }
 
@@ -1350,11 +1372,24 @@ mod tests {
             agent_profile: None,
             space_cwd: None,
             last_cwd: None,
+            name: None,
             title: String::new(),
             executor: ExecutorSpec::DefaultShell,
             pty_id: None,
             runtime: TabRuntimeState::StoppedAfterReboot,
         }
+    }
+
+    #[test]
+    fn tab_name_is_optional_in_v2_catalog_records() {
+        let mut tab = sample_tab(1);
+        let legacy = serde_json::to_value(&tab).unwrap();
+        assert!(legacy.get("name").is_none());
+        assert_eq!(serde_json::from_value::<TabRecord>(legacy).unwrap(), tab);
+        tab.name = Some("한글 alias".into());
+        let named = serde_json::to_value(&tab).unwrap();
+        assert_eq!(named["name"], "한글 alias");
+        assert_eq!(serde_json::from_value::<TabRecord>(named).unwrap(), tab);
     }
 
     #[test]
