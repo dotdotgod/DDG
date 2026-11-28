@@ -57,6 +57,7 @@ pub struct AgentSettingsModal {
     pub error: Option<String>,
     pub conflict: bool,
     pub blocked: bool,
+    pub saved_hint: bool,
 }
 
 pub fn argv_text(args: &[String]) -> String {
@@ -113,6 +114,7 @@ impl AgentSettingsModal {
             error,
             conflict: false,
             blocked,
+            saved_hint: false,
         };
         modal.select(0);
         modal
@@ -180,6 +182,7 @@ impl AgentSettingsModal {
     }
 
     pub fn select(&mut self, index: usize) {
+        self.saved_hint = false;
         self.selected = index;
         self.command = self
             .profile()
@@ -204,6 +207,7 @@ impl AgentSettingsModal {
         self.config.agents.get(self.selected)
     }
     pub fn profile_mut(&mut self) -> Option<&mut AgentProfile> {
+        self.saved_hint = false;
         self.config.agents.get_mut(self.selected)
     }
 
@@ -235,6 +239,7 @@ impl AgentSettingsModal {
     }
 
     pub fn update_value(&mut self, backspace: bool, text: Option<&str>) {
+        self.saved_hint = false;
         let old_id = self.profile().map(|p| p.id.clone());
         if let Some(value) = self.field_mut() {
             if backspace {
@@ -327,6 +332,7 @@ impl AgentSettingsModal {
     }
 
     pub fn save(&mut self, overwrite: bool) -> Option<AgentsConfig> {
+        self.saved_hint = false;
         if self.blocked || !self.commit_fields() {
             return None;
         }
@@ -334,6 +340,9 @@ impl AgentSettingsModal {
             Ok(stamp) => {
                 self.stamp = stamp;
                 self.presets_at_risk = registered_preset_ids(&self.config);
+                self.conflict = false;
+                self.error = None;
+                self.saved_hint = true;
                 Some(self.config.clone())
             }
             Err(AgentConfigError::Conflict) => {

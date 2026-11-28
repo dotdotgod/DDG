@@ -1,0 +1,453 @@
+use super::*;
+
+pub const SETTINGS_MODAL_WIDTH: f32 = 680.;
+pub const SETTINGS_MODAL_HEIGHT: f32 = 520.;
+pub const SETTINGS_RAIL_WIDTH: f32 = 140.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsTab {
+    Agents,
+    Machines,
+    Version,
+}
+
+pub struct SettingsModal {
+    pub tab: SettingsTab,
+    pub agent: Option<AgentSettingsModal>,
+    pub machine_form: Option<MachineModal>,
+    pub version: UpdateModal,
+}
+
+impl SettingsModal {
+    pub fn new(tab: SettingsTab) -> Self {
+        Self {
+            tab,
+            agent: None,
+            machine_form: None,
+            version: UpdateModal::default(),
+        }
+    }
+}
+
+impl Desktop {
+    pub(crate) fn open_settings_modal(
+        &mut self,
+        tab: SettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self
+            .any_machine_modal()
+            .is_some_and(MachineModal::is_installing)
+        {
+            return false;
+        }
+        if self.settings_modal().is_some() {
+            self.switch_settings_tab(tab);
+        } else {
+            self.active_overlay = Some(ActiveOverlay::SettingsModal(Box::new(SettingsModal::new(
+                tab,
+            ))));
+            if tab == SettingsTab::Agents {
+                self.ensure_agent_settings_loaded();
+            }
+        }
+        self.focus.focus(window);
+        cx.notify();
+        true
+    }
+
+    pub(super) fn switch_settings_tab(&mut self, next: SettingsTab) {
+        if self
+            .any_machine_modal()
+            .is_some_and(MachineModal::is_installing)
+        {
+            return;
+        }
+        let Some(settings) = self.settings_modal_mut().filter(|s| s.tab != next) else {
+            return;
+        };
+        if let Some(agent) = &mut settings.agent {
+            agent.confirm = None;
+        }
+        settings.version.cancel_confirmation();
+        settings.tab = next;
+        self.preset_control = None;
+        if next == SettingsTab::Agents {
+            self.ensure_agent_settings_loaded();
+        }
+    }
+
+    fn ensure_agent_settings_loaded(&mut self) {
+        if self.settings_modal().is_none_or(|s| s.agent.is_some()) {
+            return;
+        }
+        #[cfg(not(test))]
+        let path = AgentsConfig::default_path().ok();
+        #[cfg(test)]
+        let path = self.test_agents_path.clone();
+        if let Some(path) = path {
+            self.settings_modal_mut().unwrap().agent = Some(AgentSettingsModal::load(path));
+            self.request_preset_detection(self.active_host_id.clone());
+        } else {
+            self.notice = Some("Could not open the agents.json settings path".into());
+        }
+    }
+
+    pub(crate) fn close_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_modal().is_none()
+            || self
+                .any_machine_modal()
+                .is_some_and(MachineModal::is_installing)
+        {
+            return;
+        }
+        self.active_overlay = None;
+        self.preset_control = None;
+        self.preset_connection = None;
+        self.focus.focus(window);
+        cx.notify();
+    }
+
+    pub(crate) fn update_status_dot(&self, id: &'static str) -> Option<Stateful<Div>> {
+        let width = self.ui_scale.px(120.);
+        self.update_badge_status().map(|(label, color)| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .flex_none()
+                .size(px(self.ui_scale.px(5.)))
+                .rounded_full()
+                .bg(rgb(color))
+                .tooltip(move |_, cx| cx.new(|_| AgentTooltip(label.into(), width)).into())
+        })
+    }
+
+    pub(crate) fn settings_modal_view(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let settings = self.settings_modal()?;
+        let scale = self.ui_scale;
+        let can_navigate = !self
+            .any_machine_modal()
+            .is_some_and(MachineModal::is_installing);
+        let rail = div()
+            .id("settings-side-rail")
+            .overflow_y_scroll()
+            .debug_selector(|| "settings-side-rail".into())
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(scale.px(SETTINGS_RAIL_WIDTH)))
+            .max_w(relative(0.45))
+            .min_h_0()
+            .bg(rgb(0x1b1e23))
+            .border_r_1()
+            .border_color(rgb(0x323740))
+            .p_1()
+            .gap_1()
+            .children(
+                [
+                    (
+                        SettingsTab::Agents,
+                        "settings-tab-agents",
+                        Icon::Terminal,
+                        "Agent Settings",
+                    ),
+                    (
+                        SettingsTab::Machines,
+                        "settings-tab-machines",
+                        Icon::Server,
+                        "Machine Settings",
+                    ),
+                    (
+                        SettingsTab::Version,
+                        "settings-tab-version",
+                        Icon::Settings,
+                        "Version Info",
+                    ),
+                ]
+                .map(|(tab, id, glyph, label)| {
+                    Self::action_button_with_style(
+                        cx,
+                        id,
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(icon(glyph, scale.px(11.), rgb(0xdddddd)))
+                            .child(div().min_w_0().child(label))
+                            .children(
+                                (tab == SettingsTab::Version)
+                                    .then(|| self.update_status_dot("settings-version-update-dot"))
+                                    .flatten(),
+                            ),
+                        can_navigate,
+                        |button| {
+                            button
+                                .debug_selector(move || id.into())
+                                .when(can_navigate, |b| b.hover(|s| s.bg(rgb(0x394354))))
+                                .when(settings.tab == tab, |b| {
+                                    b.bg(rgb(0x30456b))
+                                        .text_color(rgb(0xdef0ff))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                })
+                        },
+                        move |this, _, _| this.switch_settings_tab(tab),
+                    )
+                }),
+            )
+            .child(
+                div()
+                    .mt_auto()
+                    .px_1()
+                    .text_color(rgb(0xb6bbc1))
+                    .child(format!("v{}", self.update.current_version)),
+            );
+        let pane = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2();
+        let pane = match settings.tab {
+            SettingsTab::Agents => pane.child(match self.active_agent_modal() {
+                Some(agent) => self.agent_settings_body(agent, cx),
+                None => div()
+                    .child("Could not open the agents.json settings path")
+                    .child(Self::action_button(
+                        cx,
+                        "settings-agent-retry",
+                        "Retry",
+                        |this, _, _| {
+                            this.ensure_agent_settings_loaded();
+                        },
+                    )),
+            }),
+            SettingsTab::Machines => pane.child(self.settings_machines_body(cx)),
+            SettingsTab::Version => {
+                let (body, confirmation) = self.version_info_body(&settings.version, cx);
+                pane.child(body).children(confirmation)
+            }
+        };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgba(0x00000088))
+                .p_1p5()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .debug_selector(|| "settings-modal-panel".into())
+                        .w(px(scale.px(SETTINGS_MODAL_WIDTH)))
+                        .h(px(scale.px(SETTINGS_MODAL_HEIGHT)))
+                        .max_w_full()
+                        .max_h_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(0x424851))
+                        .bg(rgb(0x202328))
+                        .text_sm()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_2()
+                                .p_2()
+                                .border_b_1()
+                                .border_color(rgb(0x323740))
+                                .child(icon(Icon::Settings, scale.px(13.), rgb(0xdddddd)))
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child("Settings"))
+                                .when(can_navigate, |header| {
+                                    header.child(Self::action_button_with_style(
+                                        cx,
+                                        "settings-close",
+                                        "Close ×",
+                                        true,
+                                        |button| {
+                                            button
+                                                .ml_auto()
+                                                .debug_selector(|| "settings-close".into())
+                                                .hover(|s| s.bg(rgb(0x394354)))
+                                        },
+                                        |this, window, cx| this.close_settings_modal(window, cx),
+                                    ))
+                                }),
+                        )
+                        .child(div().flex().flex_1().min_h_0().child(rail).child(pane)),
+                ),
+        )
+    }
+
+    fn settings_machines_body(&self, cx: &mut Context<Self>) -> Div {
+        let layout = div().flex_1().min_h_0().flex().flex_col().gap_2();
+        let title = |label| div().font_weight(FontWeight::SEMIBOLD).child(label);
+        let header = div().flex().flex_none().items_center().flex_wrap().gap_2();
+        if let Some(form) = self.active_machine_modal() {
+            return layout
+                .child(
+                    header
+                        .when(!form.is_installing(), |h| {
+                            h.child(Self::action_button_with_style(
+                                cx,
+                                "settings-machine-back",
+                                "← Machines",
+                                true,
+                                |b| {
+                                    b.debug_selector(|| "settings-machine-back".into())
+                                        .hover(|s| s.bg(rgb(0x394354)))
+                                },
+                                |this, _, cx| this.dismiss_machine_modal(cx),
+                            ))
+                        })
+                        .child(title(if form.editing_id.is_some() {
+                            "Edit Machine"
+                        } else {
+                            "Add Machine"
+                        })),
+                )
+                .child(
+                    div()
+                        .id("settings-machine-scroll")
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(self.machine_form_body(form, true, cx)),
+                );
+        }
+        layout
+            .child(
+                header
+                    .child(title("Machine Settings"))
+                    .child(Self::action_button_with_style(
+                        cx,
+                        "settings-add-machine",
+                        "+ Add Machine",
+                        true,
+                        |b| {
+                            b.ml_auto()
+                                .debug_selector(|| "settings-add-machine".into())
+                                .hover(|s| s.bg(rgb(0x394354)))
+                        },
+                        |this, window, _| {
+                            this.open_machine_form(MachineModal::new_add(), true, window)
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .id("settings-machine-list")
+                    .debug_selector(|| "settings-machine-list".into())
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(self.machines.iter().map(|m| {
+                        let id = m.profile.id.clone();
+                        let edit_id = id.clone();
+                        let transport = match &m.profile.transport {
+                            HostTransport::Local { .. } => "Local · Read-only".into(),
+                            HostTransport::Ssh { target, .. } => format!("SSH · {target}"),
+                            HostTransport::DockerExec { container, .. } => {
+                                format!("Docker · {container}")
+                            }
+                            HostTransport::ContainerSsh {
+                                host, user, port, ..
+                            } => format!("Container SSH · {user}@{host}:{port}"),
+                        };
+                        let status = match &m.conn_state {
+                            ConnectionState::Connected { .. } => "Connected",
+                            ConnectionState::Connecting => "Connecting",
+                            ConnectionState::Reconnecting { .. } => "Reconnecting",
+                            ConnectionState::HostNotInstalled(_) => "Not installed",
+                            ConnectionState::ProtocolIncompatible { .. } => "Incompatible protocol",
+                            ConnectionState::HostKeyMismatch(_) => "Host key mismatch",
+                            ConnectionState::AuthRequired(_) => "Authentication required",
+                            ConnectionState::Disconnected(_) => "Disconnected",
+                        };
+                        let local = matches!(m.profile.transport, HostTransport::Local { .. });
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_2()
+                            .p_1()
+                            .rounded_sm()
+                            .bg(rgb(0x272c33))
+                            .debug_selector({
+                                let id = id.clone();
+                                move || format!("settings-machine-{id}")
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap_1()
+                                            .child(div().truncate().child(sanitize_display_text(
+                                                &m.profile.label,
+                                                128,
+                                            )))
+                                            .when(m.profile.id == self.default_host_id, |d| {
+                                                d.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(0x8db7ff))
+                                                        .child("Default"),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .truncate()
+                                            .child(sanitize_display_text(&transport, 128)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .size(px(self.ui_scale.px(5.)))
+                                                    .flex_none()
+                                                    .rounded_full()
+                                                    .bg(rgb(m.status_dot_color())),
+                                            )
+                                            .child(status),
+                                    ),
+                            )
+                            .when(!local, |row| {
+                                row.child(Self::action_button_with_style(
+                                    cx,
+                                    stable_elem_id("settings-edit-machine", &[&id]),
+                                    "Edit",
+                                    m.install_req_id.is_none() && m.remote_update.req_id.is_none(),
+                                    |b| {
+                                        b.debug_selector(move || {
+                                            format!("settings-edit-machine-{edit_id}")
+                                        })
+                                        .hover(|s| s.bg(rgb(0x394354)))
+                                    },
+                                    move |this, window, _| {
+                                        this.open_machine_editor(&id, true, window)
+                                    },
+                                ))
+                            })
+                    })),
+            )
+    }
+}

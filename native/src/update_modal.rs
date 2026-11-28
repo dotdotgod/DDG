@@ -1,4 +1,4 @@
-use super::{Desktop, MachineView};
+use super::{Desktop, MachineModal, MachineView, SettingsTab};
 use crate::update_controller::{
     Banner, Change, ErrorCard, UpdatePhase, UpdateResult, card, container_update_command,
     display_error, hold_quit, open_url,
@@ -127,28 +127,24 @@ impl Desktop {
         guide: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        if self
-            .machine_modal()
-            .is_some_and(|modal| modal.is_installing())
-        {
-            return;
+    ) -> bool {
+        if !self.open_settings_modal(SettingsTab::Version, window, cx) {
+            return false;
         }
-        self.active_overlay = None;
-        let modal = self.update_modal.get_or_insert_with(UpdateModal::default);
-        modal.container_guide_expanded |= guide;
-        self.focus.focus(window);
-        cx.notify();
+        if let Some(modal) = self.active_update_modal_mut() {
+            modal.container_guide_expanded |= guide;
+        }
+        true
     }
 
     pub(crate) fn close_update_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.update_modal = None;
-        self.focus.focus(window);
-        cx.notify();
+        self.close_settings_modal(window, cx);
     }
 
     pub(crate) fn check_updates(&mut self, background: bool) {
-        if !self.update.can_check(background) {
+        if self.any_machine_modal().is_some_and(MachineModal::is_installing)
+            || !self.update.can_check(background)
+        {
             return;
         }
         let paths = match self.update.paths.clone() {
@@ -189,7 +185,7 @@ impl Desktop {
                 let source_changed = self.update.config.channel != config.channel
                     || self.update.config.repo != config.repo;
                 self.update.config = config;
-                if let Some(modal) = &mut self.update_modal {
+                if let Some(modal) = self.any_update_modal_mut() {
                     modal.cancel_confirmation();
                 }
                 if check {
@@ -218,7 +214,7 @@ impl Desktop {
     }
 
     fn confirm_change(&mut self, confirmation: Confirmation) {
-        if let Some(modal) = &mut self.update_modal {
+        if let Some(modal) = self.active_update_modal_mut() {
             modal.inline_confirm = Some(confirmation);
         }
     }
@@ -275,7 +271,7 @@ impl Desktop {
                 return;
             }
         };
-        if let Some(modal) = &mut self.update_modal {
+        if let Some(modal) = self.any_update_modal_mut() {
             modal.cancel_confirmation();
         }
         let label = match &change {
@@ -428,59 +424,24 @@ impl Desktop {
         }
     }
 
-    pub(crate) fn update_sidebar_row(&self, sidebar: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(crate) fn update_badge_status(&self) -> Option<(&'static str, u32)> {
         let remote = self.active_machine().map(|m| &m.remote_update.phase);
         let rolled_back = |phase: &UpdatePhase| {
             matches!(phase, UpdatePhase::AutoRolledBack(_))
                 || matches!(phase, UpdatePhase::Error(error) if error.code == Code::DaemonSwapFailedRolledBack)
         };
         let applying = |phase: &UpdatePhase| matches!(phase, UpdatePhase::Applying(_));
-        let status = if rolled_back(&self.update.phase) || remote.is_some_and(rolled_back) {
+        if rolled_back(&self.update.phase) || remote.is_some_and(rolled_back) {
             Some(("Rolled back", AMBER))
         } else if applying(&self.update.phase) || remote.is_some_and(applying) {
             Some(("Applying", AMBER))
-        } else if matches!(
-            self.update.phase,
-            UpdatePhase::UpdateAvailable(_) | UpdatePhase::PendingHolderRestart(_)
-        ) {
-            Some(("Update", BLUE))
         } else {
-            None
-        };
-        div()
-            .id("update-version")
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .px_1()
-            .py_0p5()
-            .cursor_pointer()
-            .rounded_sm()
-            .hover(|d| d.bg(rgb(0x262626)))
-            .text_xs()
-            .text_color(rgb(0xb8b8b8))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(format!("v{}", self.update.current_version)),
-            )
-            .when_some(status, |el, (text, color)| {
-                el.child(
-                    div()
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .text_color(rgb(color))
-                        .child(if sidebar >= self.ui_scale.px(170.) {
-                            format!("● {text}")
-                        } else {
-                            "●".into()
-                        }),
-                )
-            })
-            .on_click(cx.listener(|this, _, window, cx| this.open_update_modal(false, window, cx)))
+            let available = |phase: &UpdatePhase| {
+                matches!(phase, UpdatePhase::UpdateAvailable(_) | UpdatePhase::PendingHolderRestart(_))
+            };
+            (available(&self.update.phase) || remote.is_some_and(available))
+                .then_some(("Update", BLUE))
+        }
     }
 
     pub(crate) fn update_banner_view(&self, blocked: bool, cx: &mut Context<Self>) -> Option<Div> {
@@ -560,7 +521,7 @@ impl Desktop {
                     cx,
                     "update-banner-details",
                     action,
-                    move |this, window, cx| this.open_update_modal(guide, window, cx),
+                    move |this, window, cx| { this.open_update_modal(guide, window, cx); },
                 ))
                 .when(
                     slot == Banner::Available || (slot == Banner::Remote && !progress),
@@ -634,7 +595,7 @@ impl Desktop {
                     "Copy Command",
                     move |this, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(hint.into()));
-                        if let Some(modal) = &mut this.update_modal {
+                        if let Some(modal) = this.active_update_modal_mut() {
                             modal.copied_hint = true;
                         }
                     },
@@ -660,8 +621,11 @@ impl Desktop {
             })
     }
 
-    pub(crate) fn update_modal_view(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let modal = self.update_modal.as_ref()?;
+    pub(crate) fn version_info_body(
+        &self,
+        modal: &UpdateModal,
+        cx: &mut Context<Self>,
+    ) -> (Stateful<Div>, Option<Div>) {
         let busy = self.update.active_req_id.is_some();
         let config = &self.update.config;
         let section = || {
@@ -681,6 +645,7 @@ impl Desktop {
         };
         let mut body = div()
             .id("update-modal-scroll")
+            .debug_selector(|| "settings-version-body".into())
             .min_h_0()
             .overflow_y_scroll()
             .flex()
@@ -877,10 +842,12 @@ impl Desktop {
                     .when_some(
                         self.update.rollback_version.as_ref(),
                         |el, version| {
-                            el.child(Self::action_button(
+                            el.child(Self::action_button_with_style(
                                 cx,
                                 "update-rollback",
                                 format!("Roll Back to v{}", display_error(version)),
+                                true,
+                                |b| b.debug_selector(|| "settings-update-rollback".into()).hover(|s| s.bg(rgb(0x394354))),
                                 |this, _, _| this.request_rollback(None),
                             ))
                         },
@@ -984,6 +951,11 @@ impl Desktop {
                     );
                     body = body.child(
                         section()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
+                                "Container · {} · {}",
+                                display_error(&machine.profile.label),
+                                display_error(remote.version.app_version.as_deref().unwrap_or("Unknown"))
+                            )))
                             .child("Update the container image, then recreate the container.")
                             .child(Self::action_button(
                                 cx,
@@ -994,7 +966,7 @@ impl Desktop {
                                     "▾ View Guide"
                                 },
                                 |this, _, _| {
-                                    if let Some(modal) = &mut this.update_modal {
+                                    if let Some(modal) = this.active_update_modal_mut() {
                                         modal.container_guide_expanded =
                                             !modal.container_guide_expanded;
                                     }
@@ -1019,7 +991,7 @@ impl Desktop {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             command.clone(),
                                         ));
-                                        if let Some(modal) = &mut this.update_modal {
+                                        if let Some(modal) = this.active_update_modal_mut() {
                                             modal.copied_hint = true;
                                         }
                                     },
@@ -1032,6 +1004,7 @@ impl Desktop {
         }
         let confirmation = modal.inline_confirm.clone().map(|confirm| {
             div()
+                .debug_selector(|| "settings-update-confirmation".into())
                 .flex()
                 .flex_none()
                 .flex_col()
@@ -1048,7 +1021,7 @@ impl Desktop {
                             "update-cancel",
                             "Cancel (Esc)",
                             |this, _, _| {
-                                if let Some(modal) = &mut this.update_modal {
+                                if let Some(modal) = this.active_update_modal_mut() {
                                     modal.cancel_confirmation();
                                 }
                             },
@@ -1059,8 +1032,7 @@ impl Desktop {
                             confirm.label,
                             move |this, _, _| {
                                 if this
-                                    .update_modal
-                                    .as_ref()
+                                    .active_update_modal()
                                     .is_some_and(UpdateModal::has_confirmation)
                                 {
                                     this.run_change(
@@ -1077,49 +1049,7 @@ impl Desktop {
         if modal.copied_hint {
             body = body.child(div().text_xs().child("Copied to clipboard."));
         }
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_1p5()
-                .bg(rgba(0x00000088))
-                .child(
-                    div()
-                        .w(px(self.ui_scale.px(442.)))
-                        .debug_selector(|| "update-modal-panel".into())
-                        .max_w_full()
-                        .max_h_full()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .p_1p5()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(0x424851))
-                        .bg(rgb(0x202328))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .justify_between()
-                                .child(div().font_weight(FontWeight::SEMIBOLD).child("Update"))
-                                .child(Self::action_button(
-                                    cx,
-                                    "update-close",
-                                    "Close ×",
-                                    |this, window, cx| this.close_update_modal(window, cx),
-                                )),
-                        )
-                        .child(body)
-                        .children(confirmation),
-                ),
-        )
+        (body, confirmation)
     }
 }
 

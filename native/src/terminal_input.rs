@@ -26,7 +26,7 @@ impl Desktop {
     }
 
     pub(super) fn file_drop_blocked(&self) -> bool {
-        self.peek.is_some() || self.active_overlay.is_some() || self.update_modal.is_some()
+        self.peek.is_some() || self.active_overlay.is_some()
     }
 
     pub(super) fn drop_target(&self, tab_id: &str) -> Option<InputTarget> {

@@ -1,4 +1,4 @@
-use super::{perf, perf_enabled, terminal_input::TerminalInput};
+use super::{perf, perf_enabled, terminal_input::TerminalInput, terminal_interaction::Viewport};
 use ddg_agents_vt::{
     Vt,
     terminal::{RenderDirty, RenderSnapshot, RowId, Scrollbar},
@@ -104,6 +104,26 @@ fn shape(
         &[run],
         fixed_ascii.then_some(px(grid.width)),
     )
+}
+
+#[cfg(test)]
+impl PaneCache {
+    pub(super) fn visible_text(
+        &self,
+        bounds: Bounds<Pixels>,
+        local: u16,
+    ) -> Vec<(Bounds<Pixels>, String)> {
+        let frame = &self.frame;
+        frame
+            .visible_rows(frame.viewport(bounds, local))
+            .enumerate()
+            .map(|(row, line)| {
+                let rect = cell_rect(bounds, frame.grid, row, 0..usize::from(frame.size.0));
+                let text = line.spans.iter().map(|span| span.text.as_ref()).collect();
+                (rect, text)
+            })
+            .collect()
+    }
 }
 
 pub(super) fn prepare(
@@ -258,6 +278,7 @@ pub(super) struct BodyOptions {
     pub(super) bounds: BoundsSlot,
     pub(super) ime_bounds: BoundsSlot,
     pub(super) capture_move: Option<CaptureMove>,
+    pub(super) local_scroll_from_bottom: u16,
 }
 
 pub(super) fn body(frame: Frame, options: BodyOptions) -> impl IntoElement {
@@ -270,6 +291,7 @@ pub(super) fn body(frame: Frame, options: BodyOptions) -> impl IntoElement {
         bounds,
         ime_bounds,
         capture_move,
+        local_scroll_from_bottom,
     } = options;
     let body = TerminalBody {
         frame,
@@ -279,6 +301,7 @@ pub(super) fn body(frame: Frame, options: BodyOptions) -> impl IntoElement {
         bounds,
         ime_bounds,
         capture_move,
+        local_scroll_from_bottom,
         interaction: Interactivity::default(),
     }
     .size_full()
@@ -301,6 +324,7 @@ struct TerminalBody {
     bounds: BoundsSlot,
     ime_bounds: BoundsSlot,
     capture_move: Option<CaptureMove>,
+    local_scroll_from_bottom: u16,
     interaction: Interactivity,
 }
 
@@ -326,7 +350,7 @@ impl IntoElement for TerminalBody {
 
 impl Element for TerminalBody {
     type RequestLayoutState = ();
-    type PrepaintState = (Option<Hitbox>, Option<Bounds<Pixels>>);
+    type PrepaintState = (Option<Hitbox>, Option<Bounds<Pixels>>, Viewport);
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -361,10 +385,11 @@ impl Element for TerminalBody {
         cx: &mut App,
     ) -> Self::PrepaintState {
         self.bounds.set(Some(bounds));
+        let viewport = self.frame.viewport(bounds, self.local_scroll_from_bottom);
         let anchor = self
             .ime
             .as_ref()
-            .and_then(|_| self.frame.ime_anchor(bounds));
+            .and_then(|_| self.frame.ime_anchor(bounds, viewport));
         self.ime_bounds.set(anchor);
         let hitbox = self.interaction.prepaint(
             id,
@@ -375,7 +400,7 @@ impl Element for TerminalBody {
             cx,
             |_, _, hitbox, _, _| hitbox,
         );
-        (hitbox, anchor)
+        (hitbox, anchor, viewport)
     }
 
     fn paint(
@@ -384,7 +409,7 @@ impl Element for TerminalBody {
         inspector: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut (),
-        (hitbox, anchor): &mut Self::PrepaintState,
+        (hitbox, anchor, viewport): &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -405,7 +430,7 @@ impl Element for TerminalBody {
                     });
                 }
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    self.frame.paint(bounds, self.show_cursor, window, cx);
+                    self.frame.paint(bounds, *viewport, self.show_cursor, window, cx);
                     if let (Some((focus, input)), Some(anchor)) = (&self.ime, *anchor) {
                         window.handle_input(
                             focus,
@@ -417,7 +442,7 @@ impl Element for TerminalBody {
                             self.frame.paint_preedit(anchor, &marked, window, cx);
                         }
                     }
-                    self.frame.paint_scrollbar(bounds, window, cx);
+                    self.frame.paint_scrollbar(bounds, *viewport, window, cx);
                 });
             },
         );
@@ -441,10 +466,24 @@ fn cell_rect(
 }
 
 impl Frame {
-    fn ime_anchor(&self, bounds: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
+    fn viewport(&self, bounds: Bounds<Pixels>, local: u16) -> Viewport {
+        Viewport::new(
+            self.size.1,
+            self.scrollbar,
+            Some(bounds),
+            self.grid.height,
+            local,
+        )
+    }
+
+    fn ime_anchor(&self, bounds: Bounds<Pixels>, viewport: Viewport) -> Option<Bounds<Pixels>> {
         // No viewport cursor in scrollback: retain input at the top-left so typing
         // can return to the live viewport, rather than unregistering the handler.
-        let (col, row) = self.input_position.unwrap_or_default();
+        let (col, row) = self
+            .input_position
+            .and_then(|(col, row)| Some((col, row.checked_sub(viewport.first_visible_row)?)))
+            .filter(|&(_, row)| row < viewport.visible_rows)
+            .unwrap_or_default();
         let col = usize::from(col);
         let rect = cell_rect(bounds, self.grid, usize::from(row), col..col + 1);
         rect.intersects(&bounds).then(|| {
@@ -452,13 +491,24 @@ impl Frame {
         })
     }
 
-    fn paint(&self, bounds: Bounds<Pixels>, show_cursor: bool, window: &mut Window, cx: &mut App) {
+    fn visible_rows(&self, viewport: Viewport) -> impl Iterator<Item = &Row> {
+        self.rows
+            .iter()
+            .skip(usize::from(viewport.first_visible_row))
+            .take(usize::from(viewport.visible_rows))
+    }
+
+    fn paint(
+        &self,
+        bounds: Bounds<Pixels>,
+        viewport: Viewport,
+        show_cursor: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         window.paint_quad(fill(bounds, rgb(self.background)));
-        for (index, row) in self.rows.iter().enumerate() {
+        for (index, row) in self.visible_rows(viewport).enumerate() {
             let rect = |cols| cell_rect(bounds, self.grid, index, cols);
-            if rect(0..usize::from(self.size.0)).top() >= bounds.bottom() {
-                break;
-            }
             for span in row.spans.iter() {
                 if let Some(bg) = span.bg {
                     window.paint_quad(fill(rect(span.columns.clone()), rgb(bg)));
@@ -478,7 +528,11 @@ impl Frame {
                 }
             }
         }
-        if show_cursor && let Some((col, row)) = self.cursor {
+        if show_cursor
+            && let Some((col, row)) = self.cursor
+            && let Some(row) = row.checked_sub(viewport.first_visible_row)
+            && row < viewport.visible_rows
+        {
             let col = usize::from(col);
             let mut rect = cell_rect(bounds, self.grid, usize::from(row), col..col + 1);
             let unit = px(self.grid.font_size / super::BASE_TERM_FONT_PX);
@@ -513,16 +567,24 @@ impl Frame {
         let _ = line.paint(anchor.origin, px(self.grid.height), window, cx);
     }
 
-    fn paint_scrollbar(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-        let scrollbar = self.scrollbar;
-        let Some(badge) = scroll_badge_bounds(bounds, scrollbar, self.grid) else {
+    fn paint_scrollbar(
+        &self,
+        bounds: Bounds<Pixels>,
+        viewport: Viewport,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let scrollbar = viewport.scrollbar;
+        let history = viewport.history();
+        let Some(badge) = scroll_badge_bounds(bounds, history, self.grid) else {
             return;
         };
         let available = bounds.size.height;
         let height = (available * (scrollbar.len as f32 / scrollbar.total as f32))
             .max(px(self.grid.height / 2.))
             .min(available);
-        let fraction = scrollbar.offset as f32 / (scrollbar.total - scrollbar.len) as f32;
+        let range = scrollbar.total.saturating_sub(scrollbar.len);
+        let fraction = scrollbar.offset.min(range) as f32 / range.max(1) as f32;
         let thumb_width = px(self.grid.width * 0.35);
         let thumb = Bounds::new(
             point(
@@ -533,7 +595,7 @@ impl Frame {
         );
         window.paint_quad(fill(thumb, rgb(0x68778a)));
         window.paint_quad(fill(badge, rgb(0x2f4f7f)));
-        let text = scroll_badge_text(history_rows(scrollbar));
+        let text = scroll_badge_text(history);
         let line = shape(window, self.grid, text.into(), 0xf2f2f2, false, false);
         window.with_content_mask(Some(ContentMask { bounds: badge }), |window| {
             let _ = line.paint(
@@ -546,12 +608,6 @@ impl Frame {
     }
 }
 
-fn history_rows(scrollbar: Scrollbar) -> u64 {
-    scrollbar
-        .total
-        .saturating_sub(scrollbar.offset.saturating_add(scrollbar.len))
-}
-
 fn scroll_badge_text(history: u64) -> String {
     if history == 1 {
         "↑ 1 line".into()
@@ -562,10 +618,9 @@ fn scroll_badge_text(history: u64) -> String {
 
 pub(super) fn scroll_badge_bounds(
     bounds: Bounds<Pixels>,
-    scrollbar: Scrollbar,
+    history: u64,
     grid: FontGrid,
 ) -> Option<Bounds<Pixels>> {
-    let history = history_rows(scrollbar);
     if history == 0 || bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
         return None;
     }
@@ -603,7 +658,7 @@ mod tests {
                 len: 10,
             };
             assert_eq!(scroll_badge_text(history), label);
-            let badge = scroll_badge_bounds(bounds, scrollbar, grid).unwrap();
+            let badge = scroll_badge_bounds(bounds, super::super::terminal_interaction::history_rows(scrollbar), grid).unwrap();
             assert_eq!(
                 badge.size.width,
                 px(grid.width * (label.chars().count() + 1) as f32)
@@ -615,7 +670,7 @@ mod tests {
         assert_eq!(actual.size, full.size);
         assert_eq!(actual.rows.len(), full.rows.len());
         assert_eq!(actual.cursor, full.cursor);
-        assert_eq!(actual.ime_anchor(bounds), full.ime_anchor(bounds));
+        assert_eq!(actual.ime_anchor(bounds, actual.viewport(bounds, 0)), full.ime_anchor(bounds, full.viewport(bounds, 0)));
         assert_eq!(actual.foreground, full.foreground);
         assert_eq!(actual.background, full.background);
         assert_eq!(actual.scrollbar, full.scrollbar);
@@ -702,7 +757,7 @@ mod tests {
                 } else if bytes.starts_with("\x1b[?25l") {
                     assert_eq!(frame.cursor, None);
                     assert_eq!(
-                        frame.ime_anchor(bounds),
+                        frame.ime_anchor(bounds, frame.viewport(bounds, 0)),
                         Some(cell_rect(bounds, grid, 0, 3..4))
                     );
                 } else if bytes.starts_with("\x1b]11") {
@@ -746,7 +801,7 @@ mod tests {
             let scrolled = prepare(&mut cache, &mut vt, zoom, window, 1);
             let full = prepare(&mut PaneCache::default(), &mut oracle, zoom, window, 2);
             compare(&scrolled, &full, bounds);
-            let badge = scroll_badge_bounds(bounds, scrolled.scrollbar, zoom).unwrap();
+            let badge = scroll_badge_bounds(bounds, scrolled.viewport(bounds, 0).history(), zoom).unwrap();
             assert_eq!(badge.top(), bounds.top());
             assert!(bounds.contains(&badge.origin));
 
@@ -785,6 +840,7 @@ mod tests {
                     bounds: self.0.clone(),
                     ime_bounds: Rc::default(),
                     capture_move: None,
+                    local_scroll_from_bottom: 0,
                 },
             )
         }

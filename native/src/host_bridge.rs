@@ -7,7 +7,7 @@ use crate::ui_scale::UiPrefs;
 use ddg_agents_proto::host::{
     Catalog, ExecutorSpec, FEATURE_AGENT_PRESETS_V1, HostHelloResult, PresetDetectStatus,
     ResetNotice, RoomCreateParams, RoomId, RoomLayout, SessionMoveTarget, SplitAxis, TabActivity,
-    TabCreateParams, TabId, TabSplitParams,
+    TabCreateParams, TabId, TabRecord, TabSplitParams,
 };
 use ddg_agents_proto::rpc::ErrorKind;
 use ddg_agents_proto::terminal::ControlMode;
@@ -172,6 +172,20 @@ pub enum BridgeMessage {
         req_id: u64,
         machine_id: Option<String>,
         result: crate::update_controller::UpdateResult,
+    },
+    TabRenamed {
+        host_id: String,
+        generation: u64,
+        connection: PresetConnection,
+        req_id: u64,
+        tab: TabRecord,
+    },
+    TabRenameFailed {
+        host_id: String,
+        generation: u64,
+        connection: PresetConnection,
+        req_id: u64,
+        message: String,
     },
     HostsConfigReloaded(HostsConfig),
     UiPrefsReloaded(UiPrefs),
@@ -444,6 +458,38 @@ pub struct HostBridge {
     inbox: Option<BridgeInbox>,
     tx: BridgeSender,
     req_seq: AtomicU64,
+    #[cfg(test)]
+    pub(crate) test_rename: Option<TestRename>,
+    #[cfg(test)]
+    pub(crate) test_terminal_requests: Option<std::cell::RefCell<Vec<TestTerminalRequest>>>,
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TestTerminalRequest {
+    Claim(String, TabId, bool),
+    Resize(String, u32, u16, u16),
+    Data(String, u32, Vec<u8>),
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestRename {
+    pub generation: u64,
+    pub requests: std::cell::RefCell<Vec<(u64, ddg_agents_proto::host::TabRenameParams)>>,
+}
+
+#[cfg(test)]
+impl TestRename {
+    pub fn connection(&self) -> PresetConnection {
+        PresetConnection {
+            host_id: "local".into(),
+            conn_id: 1,
+            boot_generation: 1,
+            epoch: self.generation,
+            supported: false,
+        }
+    }
 }
 
 impl HostBridge {
@@ -475,6 +521,10 @@ impl HostBridge {
             }),
             tx: BridgeSender(tx),
             req_seq: AtomicU64::new(1),
+            #[cfg(test)]
+            test_rename: None,
+            #[cfg(test)]
+            test_terminal_requests: None,
         };
         for profile in profiles {
             bridge.add_or_update_machine(profile.clone());
@@ -719,6 +769,15 @@ impl HostBridge {
                     && *connection == self.preset_connection(id)
             }
             BridgeMessage::Host(id, generation, _) => *generation == self.generation(id),
+            BridgeMessage::TabRenamed { host_id, generation, connection, .. }
+            | BridgeMessage::TabRenameFailed { host_id, generation, connection, .. } => {
+                #[cfg(test)]
+                if let Some(test) = &self.test_rename {
+                    return host_id == "local" && *generation == test.generation && *connection == test.connection();
+                }
+                Some(*generation) == self.generation(host_id)
+                    && Some(connection) == self.preset_connection(host_id).as_ref()
+            }
             _ => true,
         }
     }
@@ -1128,6 +1187,15 @@ impl HostBridge {
     }
 
     pub fn claim_peek(&self, host: &str, tab_id: TabId) -> Option<Arc<PeekClaim>> {
+        #[cfg(test)]
+        if let Some(requests) = &self.test_terminal_requests {
+            requests.borrow_mut().push(TestTerminalRequest::Claim(
+                host.into(),
+                tab_id,
+                true,
+            ));
+            return Some(Arc::new(PeekClaim::default()));
+        }
         let client = self.client(host)?;
         let generation = self.generation(host);
         let host = host.to_owned();
@@ -1155,7 +1223,7 @@ impl HostBridge {
                 let _ = tx.send(BridgeMessage::Host(host, generation,
                     BridgeEvent::TabControlChanged { tab_id, mode: ControlMode::Control }));
             } else {
-                let _ = tx.send(BridgeMessage::Error("Failed to request Peek control".into()));
+                let _ = tx.send(BridgeMessage::Error("Failed to take control in Peek".into()));
             }
         });
         Some(claim)
@@ -1215,6 +1283,49 @@ impl HostBridge {
                 )));
             }
         });
+    }
+
+    pub fn rename_tab(&self, host_id: &str, tab_id: TabId, name: Option<String>) -> Option<u64> {
+        #[cfg(test)]
+        if let Some(test) = &self.test_rename {
+            assert_eq!(host_id, "local");
+            let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
+            test.requests.borrow_mut().push((req_id, ddg_agents_proto::host::TabRenameParams { tab_id, name }));
+            return Some(req_id);
+        }
+        let client = self.client(host_id)?;
+        if !matches!(client.state(), ConnectionState::Connected { .. }) {
+            return None;
+        }
+        let generation = self.generation(host_id)?;
+        let connection = self.preset_connection(host_id)?;
+        let epoch = self.clients.get(host_id)?.preset_epoch.clone();
+        let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        let host_id = host_id.to_owned();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            if PresetConnection::capture(&client, &epoch).as_ref() != Some(&connection) {
+                return;
+            }
+            let message = match client.tab_rename(tab_id, name).await {
+                Ok(result) => BridgeMessage::TabRenamed {
+                    host_id,
+                    generation,
+                    connection,
+                    req_id,
+                    tab: result.tab,
+                },
+                Err(e) => BridgeMessage::TabRenameFailed {
+                    host_id,
+                    generation,
+                    connection,
+                    req_id,
+                    message: format!("Failed to rename tab: {}", e.message),
+                },
+            };
+            let _ = tx.send(message);
+        });
+        Some(req_id)
     }
 
     pub fn create_tab(&self, host_id: &str, room_id: RoomId, cols: u16, rows: u16) {
@@ -1377,6 +1488,15 @@ impl HostBridge {
     }
 
     pub fn claim_control(&self, host_id: &str, tab_id: TabId, force: bool) {
+        #[cfg(test)]
+        if let Some(requests) = &self.test_terminal_requests {
+            requests.borrow_mut().push(TestTerminalRequest::Claim(
+                host_id.into(),
+                tab_id,
+                force,
+            ));
+            return;
+        }
         let Some(client) = self.client(host_id) else {
             return;
         };
@@ -1397,7 +1517,7 @@ impl HostBridge {
                 }
                 Err(e) => {
                     let _ = tx.send(BridgeMessage::Error(format!(
-                        "Failed to request control: {}",
+                        "Failed to take control: {}",
                         e.message
                     )));
                 }
@@ -1443,11 +1563,30 @@ impl HostBridge {
     }
 
     pub fn send_input(&self, host_id: &str, channel: u32, bytes: &[u8]) -> bool {
+        #[cfg(test)]
+        if let Some(requests) = &self.test_terminal_requests {
+            requests.borrow_mut().push(TestTerminalRequest::Data(
+                host_id.into(),
+                channel,
+                bytes.to_vec(),
+            ));
+            return true;
+        }
         self.client(host_id)
             .is_some_and(|client| client.send_input(channel, bytes))
     }
 
     pub fn send_resize(&self, host_id: &str, channel: u32, cols: u16, rows: u16) {
+        #[cfg(test)]
+        if let Some(requests) = &self.test_terminal_requests {
+            requests.borrow_mut().push(TestTerminalRequest::Resize(
+                host_id.into(),
+                channel,
+                cols,
+                rows,
+            ));
+            return;
+        }
         if let Some(client) = self.client(host_id) {
             let _ = client.send_resize(channel, cols, rows);
         }

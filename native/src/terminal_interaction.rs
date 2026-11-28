@@ -2,7 +2,7 @@ use ddg_agents_proto::host::TabId;
 use ddg_agents_proto::terminal::ControlMode;
 use ddg_agents_vt::Vt;
 use ddg_agents_vt::terminal::{
-    MouseAction, MouseButton as VtButton, MouseInput, MouseModes, PasteError, SelectionKind,
+    MouseAction, MouseButton as VtButton, MouseInput, MouseModes, PasteError, Scrollbar, SelectionKind,
 };
 use gpui::{Bounds, Keystroke, Modifiers, MouseButton, NavigationDirection, Pixels, Point};
 use std::time::Duration;
@@ -44,6 +44,126 @@ impl ScrollAccumulator {
         self.remainder_px = total % cell_h;
         ((total / cell_h).trunc() as isize).saturating_neg()
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Viewport {
+    pub(super) visible_rows: u16,
+    pub(super) max_local: u16,
+    pub(super) first_visible_row: u16,
+    pub(super) vt_history: u64,
+    pub(super) effective_from_bottom: u16,
+    pub(super) scrollbar: Scrollbar,
+}
+
+impl Viewport {
+    pub(super) fn new(
+        vt_rows: u16,
+        bar: Scrollbar,
+        bounds: Option<Bounds<Pixels>>,
+        cell_h: f32,
+        local: u16,
+    ) -> Self {
+        let visible_rows = bounds
+            .map(|b| f32::from(b.size.height))
+            .filter(|h| h.is_finite() && *h > 0. && cell_h.is_finite() && cell_h > 0.)
+            .map_or(vt_rows, |h| ((h / cell_h) as u16).max(1).min(vt_rows));
+        let max_local = vt_rows - visible_rows;
+        let vt_history = history_rows(bar);
+        let effective_from_bottom = if vt_history > 0 {
+            max_local
+        } else {
+            local.min(max_local)
+        };
+        let first_visible_row = max_local - effective_from_bottom;
+        Self {
+            visible_rows,
+            max_local,
+            first_visible_row,
+            vt_history,
+            effective_from_bottom,
+            scrollbar: Scrollbar {
+                total: bar.total.max(u64::from(vt_rows)),
+                offset: bar.offset.saturating_add(u64::from(first_visible_row)),
+                len: u64::from(visible_rows),
+            },
+        }
+    }
+
+    pub(super) fn history(self) -> u64 {
+        self.vt_history.saturating_add(u64::from(self.effective_from_bottom))
+    }
+
+    pub(super) fn hit(
+        self,
+        bounds: Bounds<Pixels>,
+        position: Point<Pixels>,
+        (cell_w, cell_h): (f32, f32),
+        cols: u16,
+    ) -> Option<CellHit> {
+        let mut bounds = bounds;
+        bounds.size.height = bounds
+            .size
+            .height
+            .min(gpui::px(f32::from(self.visible_rows) * cell_h));
+        let mut hit = hit_test_cell(bounds, position, cell_w, cell_h, cols, self.visible_rows)?;
+        hit.row += self.first_visible_row;
+        Some(hit)
+    }
+
+    pub(super) fn scroll(self, vt: &mut Vt, local: &mut u16, delta: isize) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let offset = vt.scrollbar().offset;
+        let from_bottom = self.effective_from_bottom;
+        if delta < 0 {
+            let local_delta = delta.unsigned_abs().min(usize::from(self.max_local - from_bottom));
+            *local = from_bottom + local_delta as u16;
+            if !vt.alt_screen() {
+                vt.scroll(delta + local_delta as isize);
+            }
+        } else if delta > 0 {
+            if !vt.alt_screen() && self.vt_history > 0 {
+                vt.scroll((delta as u64).min(self.vt_history) as isize);
+            }
+            let consumed = vt.scrollbar().offset.saturating_sub(offset);
+            let remaining = (delta as u64).saturating_sub(consumed);
+            *local = from_bottom.saturating_sub(remaining.min(u64::from(from_bottom)) as u16);
+        }
+        vt.scrollbar().offset != offset || *local != from_bottom
+    }
+
+    pub(super) fn scroll_shortcut(
+        self,
+        vt: &mut Vt,
+        local: &mut u16,
+        shortcut: TerminalShortcut,
+    ) -> bool {
+        let page = self.visible_rows as isize;
+        match shortcut {
+            TerminalShortcut::ScrollPageUp => self.scroll(vt, local, -page),
+            TerminalShortcut::ScrollPageDown => self.scroll(vt, local, page),
+            TerminalShortcut::ScrollTop | TerminalShortcut::ScrollBottom => {
+                let top = shortcut == TerminalShortcut::ScrollTop;
+                *local = if top { self.max_local } else { 0 };
+                let offset = vt.scrollbar().offset;
+                if !vt.alt_screen() {
+                    if top {
+                        vt.scroll_to_top();
+                    } else {
+                        vt.scroll_to_bottom();
+                    }
+                }
+                *local != self.effective_from_bottom || offset != vt.scrollbar().offset
+            }
+            TerminalShortcut::Copy | TerminalShortcut::Paste => false,
+        }
+    }
+}
+
+pub(super) fn history_rows(bar: Scrollbar) -> u64 {
+    bar.total.saturating_sub(bar.offset.saturating_add(bar.len))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,11 +236,11 @@ pub(super) enum WheelRoute {
     Ignore,
 }
 
-pub(super) fn wheel_route(can_report: bool, vt: &Vt, shift: bool) -> WheelRoute {
+pub(super) fn wheel_route(can_report: bool, vt: &Vt, shift: bool, local_alt: bool) -> WheelRoute {
     let tracking = vt.mouse_tracking();
     if pointer_route(can_report, tracking, shift) == PointerRoute::App {
         WheelRoute::App
-    } else if !vt.alt_screen() {
+    } else if !vt.alt_screen() || local_alt {
         WheelRoute::Local
     } else if can_report && !tracking && !shift && vt.alt_scroll() {
         WheelRoute::Alternate
@@ -244,26 +364,31 @@ impl TerminalMouseState {
         true
     }
 
-    pub(super) fn autoscroll(&mut self, vt: &mut Vt, hit: CellHit) -> bool {
+    pub(super) fn autoscroll(
+        &mut self,
+        vt: &mut Vt,
+        hit: CellHit,
+        viewport: Viewport,
+        local: &mut u16,
+    ) -> bool {
         let Self::Selecting {
             active, last_cell, ..
         } = self
         else {
             return false;
         };
-        if hit.vertical_outside == 0 || vt.alt_screen() {
+        if !viewport.scroll(vt, local, hit.vertical_outside.signum()) {
             return false;
         }
-        let offset = vt.scrollbar().offset;
-        vt.scroll(hit.vertical_outside.signum());
-        if vt.scrollbar().offset == offset {
-            return false;
-        }
-        let (_, rows) = vt.size();
-        let row = if hit.vertical_outside < 0 {
+        let first = if history_rows(vt.scrollbar()) > 0 {
             0
         } else {
-            rows - 1
+            viewport.max_local - *local
+        };
+        let row = if hit.vertical_outside < 0 {
+            first
+        } else {
+            first + viewport.visible_rows - 1
         };
         if vt.select_update(hit.col, row) {
             *last_cell = (hit.col, row);
@@ -427,33 +552,17 @@ pub(super) fn copy_selection(vt: &Vt, write: impl FnOnce(String)) -> bool {
     true
 }
 
-pub(super) fn scroll_shortcut(vt: &mut Vt, shortcut: TerminalShortcut) -> bool {
-    if vt.alt_screen() {
-        return false;
-    }
-    let offset = vt.scrollbar().offset;
-    let page = (vt.size().1 as isize).max(1);
-    match shortcut {
-        TerminalShortcut::ScrollPageUp => vt.scroll(-page),
-        TerminalShortcut::ScrollPageDown => vt.scroll(page),
-        TerminalShortcut::ScrollTop => vt.scroll_to_top(),
-        TerminalShortcut::ScrollBottom => vt.scroll_to_bottom(),
-        TerminalShortcut::Copy | TerminalShortcut::Paste => return false,
-    }
-    vt.scrollbar().offset != offset
-}
-
-pub(super) fn return_to_bottom(vt: &mut Vt) -> bool {
+pub(super) fn return_to_bottom(vt: &mut Vt, local: &mut u16) -> bool {
     let had_selection = vt.has_selection();
     if had_selection {
         vt.clear_selection();
     }
-    let bar = vt.scrollbar();
-    let scrolled = bar.offset.saturating_add(bar.len) < bar.total;
-    if scrolled {
+    let scrolled = std::mem::take(local) > 0;
+    let history = !vt.alt_screen() && history_rows(vt.scrollbar()) > 0;
+    if !vt.alt_screen() {
         vt.scroll_to_bottom();
     }
-    had_selection || scrolled
+    had_selection || scrolled || history
 }
 
 pub(super) type InputTarget = (String, TabId, u64, u32);
@@ -588,15 +697,43 @@ mod tests {
     }
 
     #[test]
+    fn cropped_viewport_scrolls_locally_then_crosses_into_history_and_back() {
+        let mut vt = Vt::new(20, 40).unwrap();
+        vt.write("line\r\n".repeat(60).as_bytes());
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(160.), px(244.)));
+        let viewport = |vt: &Vt, local| Viewport::new(40, vt.scrollbar(), Some(bounds), 10., local);
+        let start = vt.scrollbar();
+        let mut local = 0;
+        let live = viewport(&vt, local);
+        assert_eq!((live.first_visible_row, live.visible_rows), (16, 24));
+        assert_eq!(live.scrollbar.offset, start.offset + 16);
+        assert_eq!(live.scrollbar.len, 24);
+        assert_eq!(live.scrollbar.total, start.total);
+        let hit = live.hit(bounds, point(px(1.), px(243.)), (8., 10.), 20).unwrap();
+        assert_eq!((hit.row, hit.vertical_outside), (39, 1));
+        assert_eq!(Viewport::new(40, start, Some(bounds), f32::NAN, 0).visible_rows, 40);
+
+        assert!(live.scroll(&mut vt, &mut local, -17));
+        let scrolled = viewport(&vt, local);
+        assert_eq!((local, scrolled.vt_history, scrolled.history()), (16, 1, 17));
+        assert_eq!(scrolled.first_visible_row, 0);
+        assert!(scrolled.scroll(&mut vt, &mut local, 2));
+        assert_eq!(vt.scrollbar().offset, start.offset);
+        assert_eq!((local, viewport(&vt, local).first_visible_row), (15, 1));
+        assert!(viewport(&vt, local).scroll(&mut vt, &mut local, 16));
+        assert_eq!(viewport(&vt, local).history(), 0);
+    }
+
+    #[test]
     fn routing_does_not_send_on_readonly_shift_or_disabled_alternate_scroll() {
         let mut vt = Vt::new(20, 4).unwrap();
         let position = point(px(29.), px(31.));
         let mods = Modifiers::default();
         let grid = (8.5, 10.);
-        assert_eq!(wheel_route(true, &vt, false), WheelRoute::Local);
+        assert_eq!(wheel_route(true, &vt, false, false), WheelRoute::Local);
         vt.write(b"\x1b[?1002h\x1b[?1006h");
-        assert_eq!(wheel_route(false, &vt, false), WheelRoute::Local);
-        assert_eq!(wheel_route(true, &vt, true), WheelRoute::Local);
+        assert_eq!(wheel_route(false, &vt, false, false), WheelRoute::Local);
+        assert_eq!(wheel_route(true, &vt, true, false), WheelRoute::Local);
         assert!(matches!(
             pointer_route(false, true, false),
             PointerRoute::Local
@@ -605,7 +742,7 @@ mod tests {
             pointer_route(true, true, true),
             PointerRoute::Local
         ));
-        assert_eq!(wheel_route(true, &vt, false), WheelRoute::App);
+        assert_eq!(wheel_route(true, &vt, false, false), WheelRoute::App);
         assert_eq!(
             encode_mouse(
                 &mut vt,
@@ -637,12 +774,12 @@ mod tests {
             b"\x1b[<64;3;2M\x1b[<64;3;2M"
         );
         vt.write(b"\x1b[?1002l\x1b[?1049h\x1b[?1007l");
-        assert_eq!(wheel_route(true, &vt, false), WheelRoute::Ignore);
-        assert!(!scroll_shortcut(&mut vt, TerminalShortcut::ScrollTop));
+        assert_eq!(wheel_route(true, &vt, false, false), WheelRoute::Ignore);
+        assert_eq!(wheel_route(false, &vt, false, true), WheelRoute::Local);
         vt.write(b"\x1b[?1007h\x1b[?1h");
-        assert_eq!(wheel_route(false, &vt, false), WheelRoute::Ignore);
-        assert_eq!(wheel_route(true, &vt, true), WheelRoute::Ignore);
-        assert_eq!(wheel_route(true, &vt, false), WheelRoute::Alternate);
+        assert_eq!(wheel_route(false, &vt, false, false), WheelRoute::Ignore);
+        assert_eq!(wheel_route(true, &vt, true, false), WheelRoute::Ignore);
+        assert_eq!(wheel_route(true, &vt, false, false), WheelRoute::Alternate);
         assert_eq!(
             encode_wheel(
                 &mut vt,
@@ -734,25 +871,32 @@ mod tests {
         assert!(copy_selection(&vt, |text| copied = Some(text)));
         assert_eq!(copied.as_deref(), Some("word"));
         assert!(!gesture.update_selection(&mut vt, body().origin, hit));
+        let mut local = 0;
+        let viewport = Viewport::new(vt.size().1, vt.scrollbar(), None, 10., local);
         assert!(gesture.autoscroll(
             &mut vt,
             CellHit {
                 col: 0,
                 vertical_outside: -1,
                 ..hit
-            }
+            },
+            viewport,
+            &mut local,
         ));
         assert_eq!(vt.scrollbar().offset, 0);
         assert!(vt.selected_text().unwrap().starts_with("history\n"));
+        let viewport = Viewport::new(vt.size().1, vt.scrollbar(), None, 10., local);
         assert!(!gesture.autoscroll(
             &mut vt,
             CellHit {
                 vertical_outside: -1,
                 ..hit
-            }
+            },
+            viewport,
+            &mut local,
         ));
-        assert!(return_to_bottom(&mut vt));
-        assert!(!return_to_bottom(&mut vt));
+        assert!(return_to_bottom(&mut vt, &mut local));
+        assert!(!return_to_bottom(&mut vt, &mut local));
         let mut gesture =
             TerminalMouseState::start_selection(target, &mut vt, body().origin, hit, 1);
         assert!(!vt.has_selection());
