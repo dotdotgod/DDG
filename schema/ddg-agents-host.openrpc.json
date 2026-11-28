@@ -208,6 +208,12 @@
                   "null"
                 ]
               },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "parent_host_id": {
                 "type": [
                   "string",
@@ -1826,6 +1832,12 @@
                     "null"
                   ]
                 },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "parent_host_id": {
                   "type": [
                     "string",
@@ -2350,6 +2362,12 @@
                     "null"
                   ]
                 },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "parent_host_id": {
                   "type": [
                     "string",
@@ -2705,6 +2723,12 @@
                     "null"
                   ]
                 },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "parent_host_id": {
                   "type": [
                     "string",
@@ -2822,6 +2846,228 @@
         }
       },
       "summary": "Rename a room (null reverts to auto folder name)."
+    },
+    {
+      "name": "host.tab_rename",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "tab_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "tab_id"
+            ],
+            "title": "TabRenameParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "ExecutorSpec": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "default_shell",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "argv": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "env": {
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "type": "object"
+                    },
+                    "kind": {
+                      "const": "command",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "argv"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "TabRecord": {
+              "properties": {
+                "agent_profile": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "executor": {
+                  "$ref": "#/$defs/ExecutorSpec",
+                  "default": {
+                    "kind": "default_shell"
+                  }
+                },
+                "id": {
+                  "type": "string"
+                },
+                "last_cwd": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "parent_host_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "parent_session_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pty_id": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "run_generation": {
+                  "format": "uint64",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "runtime": {
+                  "$ref": "#/$defs/TabRuntimeState"
+                },
+                "space_cwd": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "title": {
+                  "default": "",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "run_generation",
+                "runtime"
+              ],
+              "type": "object"
+            },
+            "TabRuntimeState": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "pid": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "pty_id": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "state": {
+                      "const": "running",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "pty_id",
+                    "pid"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "state": {
+                      "const": "exited",
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "status"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "state": {
+                      "const": "stopped_after_reboot",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state"
+                  ],
+                  "type": "object"
+                }
+              ]
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "tab": {
+              "$ref": "#/$defs/TabRecord"
+            }
+          },
+          "required": [
+            "tab"
+          ],
+          "title": "TabRenameResult",
+          "type": "object"
+        }
+      },
+      "summary": "Rename a tab (null reverts to the automatic tab name)."
     },
     {
       "name": "host.room_set_layout",
@@ -3144,6 +3390,12 @@
                   "type": "string"
                 },
                 "last_cwd": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
                   "type": [
                     "string",
                     "null"
@@ -3615,6 +3867,12 @@
                     "null"
                   ]
                 },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "parent_host_id": {
                   "type": [
                     "string",
@@ -3918,6 +4176,12 @@
                   "type": "string"
                 },
                 "last_cwd": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
                   "type": [
                     "string",
                     "null"
@@ -4373,6 +4637,12 @@
               "properties": {
                 "host_id": {
                   "type": "string"
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "parent_session_id": {
                   "type": [
@@ -4889,6 +5159,12 @@
                     "null"
                   ]
                 },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "parent_host_id": {
                   "type": [
                     "string",
@@ -5066,6 +5342,15 @@
                   "null"
                 ]
               },
+              "cols": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "cwd": {
                 "type": [
                   "string",
@@ -5097,6 +5382,15 @@
               "room_id": {
                 "type": [
                   "string",
+                  "null"
+                ]
+              },
+              "rows": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": [
+                  "integer",
                   "null"
                 ]
               },
@@ -5141,6 +5435,12 @@
               "properties": {
                 "host_id": {
                   "type": "string"
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "parent_session_id": {
                   "type": [
@@ -5392,6 +5692,12 @@
                 "host_id": {
                   "type": "string"
                 },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "parent_session_id": {
                   "type": [
                     "string",
@@ -5614,6 +5920,12 @@
                 "host_id": {
                   "type": "string"
                 },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "parent_session_id": {
                   "type": [
                     "string",
@@ -5832,6 +6144,12 @@
               "properties": {
                 "host_id": {
                   "type": "string"
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "parent_session_id": {
                   "type": [

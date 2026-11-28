@@ -21,8 +21,8 @@ use ddg_agents_proto::host::{
     SessionScreenParams, SessionScreenResult, SessionWriteParams, SessionWriteResult, TabActivity,
     TabAttachParams, TabAttachResult, TabCloseParams, TabCloseResult, TabCreateParams,
     TabCreateResult, TabId, TabMarkSeenParams, TabMarkSeenResult, TabMoveParams, TabMsgSendParams,
-    TabRestartParams, TabRestartResult, TabScreenParams, TabSplitParams, TabSplitResult,
-    TabWriteParams,
+    TabRenameParams, TabRenameResult, TabRestartParams, TabRestartResult, TabScreenParams,
+    TabSplitParams, TabSplitResult, TabWriteParams,
 };
 use ddg_agents_proto::host::{
     AgentPresetDetection, FEATURE_AGENT_PRESETS_V1, HostAgentPresetsDetectParams,
@@ -1129,6 +1129,15 @@ impl HostClient {
             json!(RoomRenameParams { room_id, name }),
         )
         .await
+    }
+
+    pub async fn tab_rename(
+        &self,
+        tab_id: TabId,
+        name: Option<String>,
+    ) -> Result<TabRenameResult, RpcError> {
+        self.call("host.tab_rename", json!(TabRenameParams { tab_id, name }))
+            .await
     }
 
     pub async fn room_set_layout(

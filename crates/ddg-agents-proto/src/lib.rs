@@ -8,6 +8,7 @@ pub mod host;
 pub mod id;
 pub mod openrpc;
 pub mod plugin;
+pub mod process_name;
 pub mod rpc;
 pub mod terminal;
 

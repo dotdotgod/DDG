@@ -1230,6 +1230,19 @@ impl HostService {
         Ok(RoomRenameResult { room })
     }
 
+    pub fn tab_rename(&self, params: TabRenameParams) -> Result<TabRenameResult, RpcError> {
+        let mut st = self.lock();
+        let mut catalog = st.catalog.clone();
+        let (r, index) = tab_position(&catalog, &params.tab_id)?;
+        let room = &mut catalog.rooms[r];
+        ensure_visible(room)?;
+        room.tabs[index].name = display_name(params.name);
+        let tab = room.tabs[index].clone();
+        self.commit(&mut st, catalog)?;
+        self.audit("tab_rename", &tab.id);
+        Ok(TabRenameResult { tab })
+    }
+
     pub fn room_set_layout(
         &self,
         params: RoomSetLayoutParams,
@@ -1511,6 +1524,8 @@ impl HostService {
             ensure_current_term(&st, &term)?;
             let mut catalog = st.catalog.clone();
             let (r, t) = tab_position(&catalog, id)?;
+            // The alias can be renamed while spawning the replacement PTY.
+            tab.name.clone_from(&catalog.rooms[r].tabs[t].name);
             catalog.rooms[r].tabs[t] = tab.clone();
             let room = catalog.rooms[r].clone();
             self.commit(&mut st, catalog)?;
@@ -1577,7 +1592,8 @@ impl HostService {
                 let mut tab = new_tab(params.cwd, executor, params.title, params.agent_profile)?;
                 tab.parent_session_id = Some(caller.session_id.clone());
                 tab.parent_host_id = caller.is_remote.then(|| caller.host_id.clone());
-                let room = self.create(target, tab, (80, 24), false).await?;
+                let size = (params.cols.unwrap_or(80), params.rows.unwrap_or(24));
+                let room = self.create(target, tab, size, false).await?;
                 let result = json!(SessionCreateResult {
                     session: self.summary(&room, room.tabs.last().expect("created session"))
                 });
@@ -1708,6 +1724,7 @@ impl HostService {
             visibility: room.visibility,
             parent_session_id: tab.parent_session_id.clone(),
             host_id: self.host_id.clone(),
+            name: tab.name.clone(),
             title: tab.title.clone(),
             run_generation: tab.run_generation,
             runtime: tab.runtime.clone(),
@@ -1899,6 +1916,7 @@ fn new_tab(
         parent_host_id: None,
         space_cwd: cwd.clone(),
         last_cwd: cwd,
+        name: None,
         title: sanitize_display_text(title.as_deref().unwrap_or_default(), 160),
         executor,
         pty_id: None,

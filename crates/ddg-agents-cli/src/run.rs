@@ -6,9 +6,11 @@ use crate::{
     selected,
 };
 use ddg_agents_proto::host::{
-    Catalog, RoomCreateParams, RoomVisibility, SessionMoveTarget, TabCreateParams,
+    Catalog, RoomCreateParams, RoomVisibility, SessionCreateParams, SessionMoveTarget,
+    SessionSummary, TabCreateParams,
 };
-use ddg_agents_transport::HostProfile;
+use ddg_agents_proto::rpc::error_code::TOKEN_INVALID;
+use ddg_agents_transport::{HostClient, HostProfile};
 use serde_json::json;
 use std::io::{self, IsTerminal};
 
@@ -25,6 +27,49 @@ fn caller_session(hello_host_id: &str, env: impl Fn(&str) -> Option<String>) -> 
         env("DDG_SESSION_ID").filter(|id| !id.is_empty())
     } else {
         None
+    }
+}
+
+fn caller_session_token(
+    hello_host_id: &str,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if env("DDG_HOST_ID").as_deref() == Some(hello_host_id) {
+        env("DDG_SESSION_TOKEN").filter(|token| !token.is_empty())
+    } else {
+        None
+    }
+}
+
+/// Returns None only when there is no same-host credential or the host rejected it before creation.
+pub(crate) async fn create_with_parent(
+    client: &HostClient,
+    params: &TabCreateParams,
+) -> Result<Option<SessionSummary>> {
+    let Some(token) = client
+        .hello()
+        .and_then(|hello| caller_session_token(&hello.host_id, |key| std::env::var(key).ok()))
+    else {
+        return Ok(None);
+    };
+    match client
+        .session_create(SessionCreateParams {
+            agent_profile: params.agent_profile.clone(),
+            room_id: params.room_id.clone(),
+            host_id: None,
+            cwd: params.space_cwd.clone(),
+            executor: Some(params.executor.clone()),
+            title: params.title.clone(),
+            idempotency_key: None,
+            session_token: Some(token),
+            cols: Some(params.cols),
+            rows: Some(params.rows),
+        })
+        .await
+    {
+        Ok(result) => Ok(Some(result.session)),
+        Err(error) if error.data.code.as_deref() == Some(TOKEN_INVALID) => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -67,14 +112,28 @@ pub async fn run(args: &Args<'_>, out: Output) -> Result {
     let name = args.string("name");
     let title = args.string("title");
     let in_new_room = !background && room_id.is_none();
-    let id = if in_new_room && title.is_none() {
+    let params = TabCreateParams {
+        agent_profile: launch.agent_profile,
+        request_id: None,
+        room_id,
+        background: false,
+        space_cwd: launch.cwd,
+        title,
+        executor: launch.executor,
+        cols,
+        rows,
+    };
+    let session = create_with_parent(&client, &params).await?;
+    let (id, promote) = if let Some(session) = session {
+        (session.session_id, in_new_room)
+    } else if in_new_room && params.title.is_none() {
         let room = client
             .room_create_with_agent(RoomCreateParams {
-                agent_profile: launch.agent_profile,
+                agent_profile: params.agent_profile,
                 request_id: None,
-                name,
-                space_cwd: launch.cwd,
-                executor: launch.executor,
+                name: name.clone(),
+                space_cwd: params.space_cwd,
+                executor: params.executor,
                 cols,
                 rows,
             })
@@ -85,32 +144,25 @@ pub async fn run(args: &Args<'_>, out: Output) -> Result {
             .into_iter()
             .next()
             .ok_or_else(|| Error::new("internal", "created room has no session"))?;
-        tab.id
+        (tab.id, false)
     } else {
         // shortcut: room_create cannot set the first tab's title; use atomic creation once the RPC can carry a title.
-        let result = client
-            .tab_create_with_agent(TabCreateParams {
-                agent_profile: launch.agent_profile,
-                request_id: None,
-                room_id,
-                background: false,
-                space_cwd: launch.cwd,
-                title,
-                executor: launch.executor,
-                cols,
-                rows,
-            })
-            .await?;
-        let id = result.tab.id;
-        if in_new_room {
-            client.tab_move(id.clone(), SessionMoveTarget::NewRoom { name }).await.map_err(|error| {
+        let result = client.tab_create_with_agent(params).await?;
+        (result.tab.id, in_new_room)
+    };
+    if promote {
+        client
+            .tab_move(id.clone(), SessionMoveTarget::NewRoom { name })
+            .await
+            .map_err(|error| {
                 let mut error = tab_error(error, &host.id);
-                error.message.push_str(&format!("; could not confirm promotion of {} (check ddg session ls --include-hidden)", cell(&id)));
+                error.message.push_str(&format!(
+                    "; could not confirm promotion of {} (check ddg session ls --include-hidden)",
+                    cell(&id)
+                ));
                 error
             })?;
-        }
-        id
-    };
+    }
     if background {
         return out.show(&json!({"session_id": id, "background": true}), || {
             format!("{}\tbackground\n", cell(&id))
@@ -132,6 +184,26 @@ pub async fn run(args: &Args<'_>, out: Output) -> Result {
 
 #[cfg(test)]
 mod agent_and_run_logic {
+    #[test]
+    fn foreign_host_does_not_even_read_the_session_token() {
+        let foreign = |key: &str| match key {
+            "DDG_HOST_ID" => Some("other-host".into()),
+            _ => panic!("read a credential for a foreign host"),
+        };
+        assert_eq!(super::caller_session_token("this-host", foreign), None);
+        let empty = |key: &str| {
+            Some(
+                if key == "DDG_HOST_ID" {
+                    "this-host"
+                } else {
+                    ""
+                }
+                .into(),
+            )
+        };
+        assert_eq!(super::caller_session_token("this-host", empty), None);
+    }
+
     use super::*;
     use crate::args::parse;
     use ddg_agents_proto::host::ExecutorSpec;

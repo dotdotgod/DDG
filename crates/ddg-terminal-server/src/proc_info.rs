@@ -1,7 +1,7 @@
 //! Bounded process metadata for the PTY's foreground group leader.
 
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
-use ddg_agents_proto::id::sanitize_display_text;
+use ddg_agents_proto::{id::sanitize_display_text, process_name::strip_update_backup_suffix};
 use ddg_agents_proto::terminal::ForegroundHint;
 
 #[cfg(any(test, target_os = "macos"))]
@@ -96,7 +96,7 @@ fn safe_arg_basename(arg: &str) -> Option<&str> {
 
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 fn script_basename(name: &str) -> Option<String> {
-    let text = sanitize_display_text(name, 64);
+    let text = sanitize_display_text(strip_update_backup_suffix(name), 64);
     (!matches!(text.as_str(), "" | "." | "..") && !text.starts_with('-')).then_some(text)
 }
 
@@ -104,7 +104,7 @@ fn script_basename(name: &str) -> Option<String> {
 fn normalize_comm(name: &str) -> Option<String> {
     let basename = name.rsplit(['/', '\\']).next()?;
     let basename = basename.strip_prefix('-').unwrap_or(basename);
-    let text = sanitize_display_text(basename, 64);
+    let text = sanitize_display_text(strip_update_backup_suffix(basename), 64);
     (!text.is_empty()).then_some(text)
 }
 
@@ -367,6 +367,16 @@ mod tests {
             );
         }
         assert_eq!(normalize_comm("-zsh"), Some("zsh".into()));
+        let backup = "/Users/dotdot/.local/bin/agy.1795852973143363000.old";
+        assert_eq!(normalize_comm(backup).as_deref(), Some("agy"));
+        assert_eq!(
+            classify_argv("node", [b"node".as_slice(), backup.as_bytes()]).as_deref(),
+            Some("agy")
+        );
+        for raw in ["python3.11", "tool.2", "app.old", "app.2024.old"] {
+            assert_eq!(normalize_comm(raw).as_deref(), Some(raw));
+            assert_eq!(script_basename(raw).as_deref(), Some(raw));
+        }
         assert_eq!(
             classify_argv("zsh", [b"-flag/-zsh".as_slice(), b"app.sh"]),
             None
