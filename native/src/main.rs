@@ -6,6 +6,9 @@ mod host_bridge;
 mod icons;
 mod layout;
 mod machine_modal;
+mod modal_input;
+mod settings_modal;
+mod tab_add_menu;
 mod terminal_canvas;
 mod terminal_input;
 mod terminal_interaction;
@@ -15,7 +18,10 @@ mod update_controller;
 mod update_modal;
 
 use agent_launcher::{AgentLauncher, LaunchTarget};
-use agent_list::{AgentEntry, Row, build_agent_tree, move_subtree};
+use agent_list::{
+    AgentEntry, AgentSection, Row, StatusGroup, VisibleAgentItem, build_agent_tree,
+    format_relative_age, move_subtree, visible_agent_items,
+};
 use agent_modal::{AgentSettingsModal, PresetDetectionState};
 use ddg_agents_proto::frame::MAX_PENDING;
 use ddg_agents_proto::host::{
@@ -24,6 +30,7 @@ use ddg_agents_proto::host::{
     TabRuntimeState,
 };
 use ddg_agents_proto::id::{parse_session_id, sanitize_display_text};
+use ddg_agents_proto::process_name::strip_bare_backup_title;
 use ddg_agents_proto::terminal::{AgentState, CloseReason, ControlMode};
 use ddg_agents_transport::{
     ConnectionState, DialErrorKind, HostProfile, HostTransport, HostsConfig, TabStreamHandle,
@@ -47,13 +54,17 @@ use layout::{
     pane_grid, ratio_at, ratio_bp_from_cursor, set_ratio_at,
 };
 use machine_modal::{MachineModal, MachineTab, ModalField, TestState};
+use modal_input::ModalTextInput;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tab_add_menu::{
+    TabAddMenu, TabAddMenuCommand, TabAddMenuItemId, TabAddMenuRow, compute_popover_origin, menu_rows,
+};
 use terminal_canvas::{BodyOptions, FontGrid, PaneCache};
 use terminal_interaction::{
     InputTarget, MouseTarget, PendingPaste, ScrollAccumulator, TerminalMouseState, TerminalShortcut,
@@ -61,6 +72,7 @@ use terminal_interaction::{
 use ui_scale::{AgentSortMode, BASE_REM_PX, BASE_TERM_FONT_PX, UI_SCALE_DEFAULT, UiPrefs, UiScale};
 
 use update_controller::{Change, RemoteMachineUpdateState, UpdateController, UpdatePhase};
+use settings_modal::{SettingsModal, SettingsTab};
 use update_modal::{BlockedCard, UPDATE_BANNER_HEIGHT, UpdateModal};
 
 const SIDEBAR_MIN: f32 = 136.;
@@ -150,6 +162,7 @@ struct TabView {
     argv0: Option<String>,
     activity: Option<TabActivity>,
     pending_seen_seq: u64,
+    name: Option<String>,
     title: String,
     run_generation: u64,
     runtime: TabRuntimeState,
@@ -181,6 +194,7 @@ impl TabView {
             },
             activity: None,
             pending_seen_seq: 0,
+            name: rec.name.clone(),
             title: rec.title.clone(),
             run_generation: rec.run_generation,
             runtime: rec.runtime.clone(),
@@ -196,6 +210,18 @@ impl TabView {
             closing: false,
             size: default_size,
         }
+    }
+
+    fn display_title(&self) -> Option<&str> {
+        self.name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .or_else(|| self.automatic_title())
+    }
+
+    fn automatic_title(&self) -> Option<&str> {
+        let title = strip_bare_backup_title(&self.title);
+        (!title.is_empty()).then_some(title)
     }
 
     fn unseen_sequence(&self) -> Option<u64> {
@@ -217,6 +243,7 @@ impl TabView {
             argv0: self.argv0.clone(),
             activity: self.activity.clone(),
             pending_seen_seq: 0,
+            name: self.name.clone(),
             title: self.title.clone(),
             runtime: self.runtime.clone(),
             run_generation: self.run_generation,
@@ -782,14 +809,42 @@ impl ExternalInputIndicator {
     }
 }
 
-enum ActiveOverlay {
-    MachineModal(Box<MachineModal>),
-    RenameModal(RoomKey, String),
-    AgentLauncher(AgentLauncher),
-    AgentSettingsModal(Box<AgentSettingsModal>),
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TabKey {
+    host_id: String,
+    room_id: RoomId,
+    tab_id: TabId,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RenameTarget {
+    Room(RoomKey),
+    Tab(TabKey),
+}
+
+struct RenameModalState {
+    target: RenameTarget,
+    saving: bool,
+    pending_req_id: Option<u64>,
+    error: Option<String>,
+    return_focus_zone: KeyboardFocusZone,
+}
+
+impl RenameModalState {
+    fn new(target: RenameTarget, return_focus_zone: KeyboardFocusZone) -> Self {
+        Self { target, saving: false, pending_req_id: None, error: None, return_focus_zone }
+    }
+}
+
+enum ActiveOverlay {
+    MachineModal(Box<MachineModal>),
+    RenameModal(RenameModalState),
+    TabAddMenu(TabAddMenu),
+    AgentLauncher(AgentLauncher),
+    SettingsModal(Box<SettingsModal>),
+}
+
+#[derive(Clone, Copy, Default)]
 enum KeyboardFocusZone {
     #[default]
     Terminal,
@@ -899,6 +954,8 @@ struct TerminalSurface {
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     ime_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     scroll: ScrollAccumulator,
+    local_scroll_from_bottom: u16,
+    clear_primary_reference_on_return: bool,
 }
 
 impl Default for TerminalSurface {
@@ -910,6 +967,74 @@ impl Default for TerminalSurface {
             bounds: Rc::default(),
             ime_bounds: Rc::default(),
             scroll: ScrollAccumulator::default(),
+            local_scroll_from_bottom: 0,
+            clear_primary_reference_on_return: false,
+        }
+    }
+}
+
+impl TerminalSurface {
+    fn viewport(&self, vt: &Vt, cell_h: f32) -> terminal_interaction::Viewport {
+        terminal_interaction::Viewport::new(
+            vt.size().1,
+            vt.scrollbar(),
+            self.bounds.get(),
+            cell_h,
+            self.local_scroll_from_bottom,
+        )
+    }
+
+    fn update_vt(
+        &mut self,
+        vt: &mut Vt,
+        cell_h: f32,
+        writing: bool,
+        update: impl FnOnce(&mut Vt),
+    ) {
+        if self.local_scroll_from_bottom == 0 && !self.clear_primary_reference_on_return {
+            update(vt);
+            return;
+        }
+
+        let alt = vt.alt_screen();
+        let before = self.viewport(vt, cell_h);
+        let local_only = before.vt_history == 0 && before.effective_from_bottom > 0;
+        let pin_history = writing && local_only && !alt && vt.scrollbar().offset > 0;
+        if pin_history {
+            // Use the newest history row as a reference even when scrollback evicts pages.
+            vt.scroll(-1);
+        }
+        update(vt);
+        if alt != vt.alt_screen() {
+            self.local_scroll_from_bottom = 0;
+            if pin_history {
+                // Ghostty keeps the primary viewport while the alternate screen is active.
+                self.clear_primary_reference_on_return = true;
+            } else if !vt.alt_screen()
+                && std::mem::take(&mut self.clear_primary_reference_on_return)
+            {
+                vt.scroll_to_bottom();
+            }
+        } else if local_only {
+            let reference = pin_history.then(|| {
+                let history = terminal_interaction::history_rows(vt.scrollbar());
+                vt.scroll_to_bottom();
+                history
+            });
+            self.local_scroll_from_bottom = 0;
+            let after = self.viewport(vt, cell_h);
+            let delta = if let Some(history) = reference {
+                history
+                    .saturating_add(u64::from(after.first_visible_row))
+                    .saturating_sub(u64::from(before.first_visible_row) + 1)
+            } else {
+                after.scrollbar.offset.saturating_sub(before.scrollbar.offset)
+            };
+            after.scroll(
+                vt,
+                &mut self.local_scroll_from_bottom,
+                -(delta.min(isize::MAX as u64) as isize),
+            );
         }
     }
 }
@@ -1003,7 +1128,17 @@ enum TestTabRequest {
     Detach(String, u32),
 }
 
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+enum TestLaunchRequest {
+    ShellTab(String, RoomId, (u16, u16)),
+    ShellRoom(String, (u16, u16)),
+    Agent(String, LaunchTarget, String, ddg_agents_transport::agent::ResolvedAgent),
+}
+
 struct Desktop {
+    #[cfg(test)]
+    test_launch_requests: Vec<TestLaunchRequest>,
     #[cfg(test)]
     test_input_sink: Option<TestInputSink>,
     #[cfg(test)]
@@ -1020,6 +1155,7 @@ struct Desktop {
     window_active: bool,
     focus_zone: KeyboardFocusZone,
     terminal_input: Option<Entity<terminal_input::TerminalInput>>,
+    rename_input: Option<Entity<ModalTextInput>>,
     terminal_mouse: Option<TerminalMouseState>,
     terminal_pointer: Point<Pixels>,
     terminal_autoscroll: Option<Task<()>>,
@@ -1027,7 +1163,9 @@ struct Desktop {
     swallow_paste_enter_repeat: bool,
     agent_cursor: usize,
     hovered_agent: Option<String>,
-    keyboard_group: Option<String>,
+    keyboard_group: Option<AgentSection>,
+    collapsed_agent_parents: HashSet<String>,
+    agent_age_task: Option<Task<()>>,
     agent_ui: AgentUiCache,
     spinner: Entity<SpinnerClock>,
     spinner_slots: SpinnerSlots,
@@ -1046,10 +1184,17 @@ struct Desktop {
     active_room_id: Option<RoomId>,
     pending_select: Option<(RoomKey, TabId)>,
     active_overlay: Option<ActiveOverlay>,
+    tab_add_anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
+    tab_add_agent_scroll: ScrollHandle,
+    tab_add_panel_scroll: ScrollHandle,
+    tab_add_scroll_selected: bool,
+    tab_add_repeat: HashSet<String>,
+    #[cfg(test)]
+    test_agents_path: Option<PathBuf>,
     preset_control: Option<PresetControl>,
     preset_connection: Option<PresetConnection>,
     update: UpdateController,
-    update_modal: Option<UpdateModal>,
+
     last_local_change: Option<Change>,
     hovered_room: Option<RoomKey>,
     hovered_machine: Option<String>,
@@ -1085,6 +1230,7 @@ enum KeyRoute {
     UpdateClose,
     UpdateTrap,
     Machine,
+    Settings,
     Rename,
     ResetNotice,
     Terminal,
@@ -1108,6 +1254,7 @@ enum TabAction {
     Add,
     NewRoom,
     Close,
+    Rename,
     SplitHorizontal,
     SplitVertical,
     FocusDir(NavDir),
@@ -1175,6 +1322,7 @@ fn tab_action(key: &str, m: Modifiers, mac: bool) -> Option<TabAction> {
         ("n", false) => Some(NewRoom),
         ("t", false) => Some(Add),
         ("w", false) => Some(Close),
+        ("r", true) => Some(Rename),
         ("d", shift) if shift != mac => Some(SplitHorizontal),
         ("d", true) if mac => Some(SplitVertical),
         ("e", true) if !mac => Some(SplitVertical),
@@ -1304,6 +1452,7 @@ fn sync_machine_rooms(
                         fresh.early_bytes = tab.early_bytes;
                         tab = fresh;
                     } else if rec.run_generation == tab.run_generation {
+                        tab.name.clone_from(&rec.name);
                         tab.title.clone_from(&rec.title);
                         tab.runtime.clone_from(&rec.runtime);
                         if !tab.is_running() {
@@ -1472,6 +1621,8 @@ impl Desktop {
             #[cfg(test)]
             test_input_sink: None,
             #[cfg(test)]
+            test_launch_requests: Vec::new(),
+            #[cfg(test)]
             test_tab_requests: Vec::new(),
             assets,
             agents,
@@ -1482,6 +1633,7 @@ impl Desktop {
             window_active: window.is_window_active(),
             focus_zone: KeyboardFocusZone::Terminal,
             terminal_input: None,
+            rename_input: None,
             terminal_mouse: None,
             terminal_pointer: Point::default(),
             terminal_autoscroll: None,
@@ -1490,6 +1642,8 @@ impl Desktop {
             agent_cursor: 0,
             hovered_agent: None,
             keyboard_group: None,
+            collapsed_agent_parents: HashSet::new(),
+            agent_age_task: None,
             agent_ui: AgentUiCache::default(),
             spinner,
             spinner_slots,
@@ -1514,10 +1668,17 @@ impl Desktop {
             active_room_id: None,
             pending_select: None,
             active_overlay: None,
+            tab_add_anchor: Rc::default(),
+            tab_add_agent_scroll: ScrollHandle::new(),
+            tab_add_panel_scroll: ScrollHandle::new(),
+            tab_add_scroll_selected: false,
+            tab_add_repeat: HashSet::new(),
+            #[cfg(test)]
+            test_agents_path: None,
             preset_control: None,
             preset_connection: None,
             update: UpdateController::default(),
-            update_modal: None,
+
             last_local_change: None,
             hovered_room: None,
             hovered_machine: None,
@@ -1566,9 +1727,13 @@ impl Desktop {
                     _ = frame => next_frame = None,
                     _ = executor.timer(Duration::from_millis(32)) => {},
                 }
-                if desktop
-                    .update(cx, |this, cx| this.drain(first, &mut inbox, cx))
-                    .is_err()
+                if !matches!(cx.update(|window, app| desktop.update(app, |this, cx| {
+                    let was_renaming = matches!(this.active_overlay, Some(ActiveOverlay::RenameModal(_)));
+                    this.drain(first, &mut inbox, cx);
+                    if was_renaming && this.active_overlay.is_none() {
+                        this.focus.focus(window);
+                    }
+                })), Ok(Ok(())))
                 {
                     break;
                 }
@@ -1576,18 +1741,76 @@ impl Desktop {
         })
     }
 
-    fn machine_modal(&self) -> Option<&MachineModal> {
+    fn settings_modal(&self) -> Option<&SettingsModal> {
         match &self.active_overlay {
-            Some(ActiveOverlay::MachineModal(m)) => Some(m),
+            Some(ActiveOverlay::SettingsModal(m)) => Some(m),
             _ => None,
         }
     }
 
-    fn machine_modal_mut(&mut self) -> Option<&mut MachineModal> {
+    fn settings_modal_mut(&mut self) -> Option<&mut SettingsModal> {
         match &mut self.active_overlay {
-            Some(ActiveOverlay::MachineModal(m)) => Some(m),
+            Some(ActiveOverlay::SettingsModal(m)) => Some(m),
             _ => None,
         }
+    }
+
+    fn any_machine_modal(&self) -> Option<&MachineModal> {
+        match &self.active_overlay {
+            Some(ActiveOverlay::MachineModal(m)) => Some(m),
+            Some(ActiveOverlay::SettingsModal(s)) => s.machine_form.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn any_machine_modal_mut(&mut self) -> Option<&mut MachineModal> {
+        match &mut self.active_overlay {
+            Some(ActiveOverlay::MachineModal(m)) => Some(m),
+            Some(ActiveOverlay::SettingsModal(s)) => s.machine_form.as_mut(),
+            _ => None,
+        }
+    }
+
+    fn active_machine_modal(&self) -> Option<&MachineModal> {
+        if self.settings_modal().is_some_and(|s| s.tab != SettingsTab::Machines) {
+            return None;
+        }
+        self.any_machine_modal()
+    }
+
+    fn active_machine_modal_mut(&mut self) -> Option<&mut MachineModal> {
+        if self.settings_modal().is_some_and(|s| s.tab != SettingsTab::Machines) {
+            return None;
+        }
+        self.any_machine_modal_mut()
+    }
+
+    fn any_agent_modal(&self) -> Option<&AgentSettingsModal> {
+        self.settings_modal()?.agent.as_ref()
+    }
+
+    fn any_agent_modal_mut(&mut self) -> Option<&mut AgentSettingsModal> {
+        self.settings_modal_mut()?.agent.as_mut()
+    }
+
+    fn active_agent_modal(&self) -> Option<&AgentSettingsModal> {
+        self.settings_modal().filter(|s| s.tab == SettingsTab::Agents)?.agent.as_ref()
+    }
+
+    fn active_agent_modal_mut(&mut self) -> Option<&mut AgentSettingsModal> {
+        self.settings_modal_mut().filter(|s| s.tab == SettingsTab::Agents)?.agent.as_mut()
+    }
+
+    fn active_update_modal(&self) -> Option<&UpdateModal> {
+        self.settings_modal().filter(|s| s.tab == SettingsTab::Version).map(|s| &s.version)
+    }
+
+    fn active_update_modal_mut(&mut self) -> Option<&mut UpdateModal> {
+        self.settings_modal_mut().filter(|s| s.tab == SettingsTab::Version).map(|s| &mut s.version)
+    }
+
+    fn any_update_modal_mut(&mut self) -> Option<&mut UpdateModal> {
+        self.settings_modal_mut().map(|s| &mut s.version)
     }
 
     fn apply_zoom_action(
@@ -1651,11 +1874,16 @@ impl Desktop {
         self.agent_ui.invalidate();
         changes.discard_stale(&mut self.hovered_machine, String::as_str);
         changes.discard_stale(&mut self.hovered_room, |key| &key.host_id);
-        if matches!(&self.active_overlay, Some(ActiveOverlay::RenameModal(key, _))
-            if changes.removed.contains(&key.host_id) || changes.reconnect.iter().any(|p| p.id == key.host_id))
-        {
-            self.active_overlay = None;
+        if let Some(ActiveOverlay::RenameModal(state)) = &self.active_overlay {
+            let host = match &state.target {
+                RenameTarget::Room(key) => &key.host_id,
+                RenameTarget::Tab(key) => &key.host_id,
+            };
+            if changes.removed.contains(host) || changes.reconnect.iter().any(|p| &p.id == host) {
+                self.dismiss_rename(true);
+            }
         }
+        self.dismiss_unavailable_tab_rename();
         changes.discard_stale(&mut self.pane_drag, |drag| &drag.host_id);
         changes.discard_stale(&mut self.external_input_indicator, |badge| &badge.host_id);
         if self.external_input_indicator.is_none() {
@@ -1668,7 +1896,7 @@ impl Desktop {
         }) {
             self.close_peek(false);
         }
-        let detect_host = self.agent_modal().and_then(|modal| {
+        let detect_host = self.any_agent_modal().and_then(|modal| {
             if changes.removed.contains(&modal.detect_host) {
                 Some(self.active_host_id.clone())
             } else if changes.reconnect.iter().any(|p| p.id == modal.detect_host) {
@@ -1890,6 +2118,8 @@ impl Desktop {
         let (cols, rows) = self.viewport_grid;
         self.close_peek(false);
         self.active_overlay = None;
+        #[cfg(test)]
+        self.test_launch_requests.push(TestLaunchRequest::ShellRoom(host_id.into(), (cols, rows)));
         self.bridge.create_room(host_id, cols, rows);
         self.focus.focus(window);
     }
@@ -1909,8 +2139,13 @@ impl Desktop {
             if room.tabs.len() >= MAX_TABS_PER_ROOM {
                 return;
             }
-            self.bridge.create_tab(&hid, room.id.clone(), cols, rows);
+            let room_id = room.id.clone();
+            #[cfg(test)]
+            self.test_launch_requests.push(TestLaunchRequest::ShellTab(hid.clone(), room_id.clone(), (cols, rows)));
+            self.bridge.create_tab(&hid, room_id, cols, rows);
         } else {
+            #[cfg(test)]
+            self.test_launch_requests.push(TestLaunchRequest::ShellRoom(hid.clone(), (cols, rows)));
             self.bridge.create_room(&hid, cols, rows);
         }
     }
@@ -1955,6 +2190,7 @@ impl Desktop {
         }
         self.agent_ui.invalidate();
         self.sync_terminal_interaction(Some(window), cx);
+        self.dismiss_unavailable_tab_rename();
         #[cfg(test)]
         self.test_tab_requests.push(TestTabRequest::Close(hid.clone(), tab_id.clone()));
         self.bridge.close_tab(&hid, tab_id);
@@ -2342,6 +2578,7 @@ impl Desktop {
         };
         self.active_host_id.clone_from(&target.host_id);
         self.active_room_id = Some(target.room_id);
+        self.dismiss_unavailable_tab_rename();
         self.sync_terminal_interaction(Some(window), cx);
         if self.section_collapsed("section:rooms") {
             self.toggle_section("section:rooms");
@@ -2372,6 +2609,7 @@ impl Desktop {
         machine.collapsed = false;
         self.active_host_id.clone_from(&key.host_id);
         self.active_room_id = Some(key.room_id.clone());
+        self.dismiss_unavailable_tab_rename();
         true
     }
 
@@ -2400,6 +2638,13 @@ impl Desktop {
                 (room.clone(), tab)
             })
             .collect();
+        if let Some(peek) = self.peek.as_mut().filter(|peek| peek.host == host_id)
+            && let Some(rec) = catalog.rooms.iter().flat_map(|room| &room.tabs)
+                .find(|rec| rec.id == peek.tab.id)
+        {
+            peek.tab.name.clone_from(&rec.name);
+            peek.tab.title.clone_from(&rec.title);
+        }
         let promoted = self
             .peek
             .as_ref()
@@ -2452,9 +2697,10 @@ impl Desktop {
         if self.hovered_room.as_ref().is_some_and(removed) {
             self.hovered_room = None;
         }
-        if matches!(&self.active_overlay, Some(ActiveOverlay::RenameModal(key, _)) if removed(key))
-        {
-            self.active_overlay = None;
+        if matches!(&self.active_overlay, Some(ActiveOverlay::RenameModal(RenameModalState {
+            target: RenameTarget::Room(key), ..
+        })) if removed(key)) {
+            self.dismiss_rename(false);
         }
         if promoted {
             self.close_peek(true);
@@ -2465,6 +2711,7 @@ impl Desktop {
         {
             self.pending_select = Some((key, tab_id));
         }
+        self.dismiss_unavailable_tab_rename();
         self.ensure_selected_attached();
     }
 
@@ -2483,7 +2730,7 @@ impl Desktop {
                 result,
             } => {
                 if self.bridge.preset_connection(host_id) == connection
-                    && self.agent_modal_mut().is_some_and(|modal| {
+                    && self.any_agent_modal_mut().is_some_and(|modal| {
                         modal.apply_preset_detection(host_id, request_id, result)
                     })
                 {
@@ -2530,6 +2777,7 @@ impl Desktop {
                     machine.conn_state = state;
                 }
                 if lost_conn {
+                    self.dismiss_unavailable_tab_rename();
                     if let Some(peek) = self.peek.as_mut().filter(|peek| peek.host == host_id) {
                         peek.tab.channel = None;
                         peek.tab.mode = ControlMode::Readonly;
@@ -2570,7 +2818,7 @@ impl Desktop {
                         self.bridge.start_preset_seed(host_id, ui_path.clone(), agents_path);
                     }
                 }
-                if self.agent_modal().is_some_and(|modal| modal.detect_host == host_id) {
+                if self.any_agent_modal().is_some_and(|modal| modal.detect_host == host_id) {
                     self.request_preset_detection(host_id.to_owned());
                 }
             }
@@ -2768,6 +3016,9 @@ impl Desktop {
                 if let Some(tab) = self.find_tab_mut(host_id, &tab_id) {
                     if tab.mode != mode {
                         tab.surface.scroll.reset();
+                        if mode == ControlMode::Control {
+                            tab.surface.local_scroll_from_bottom = 0;
+                        }
                     }
                     tab.mode = mode;
                 }
@@ -2833,6 +3084,7 @@ impl Desktop {
             .peek
             .as_ref()
             .is_some_and(|p| p.host == host_id && p.tab.id == tab_id);
+        let cell_h = self.font_grid.2;
         let Some(tab) = self.find_tab_mut(host_id, tab_id) else {
             return false;
         };
@@ -2847,7 +3099,7 @@ impl Desktop {
                 let Some(vt) = tab.vt.as_mut().filter(|_| !bytes.is_empty()) else {
                     return false;
                 };
-                vt.write(&bytes);
+                tab.surface.update_vt(vt, cell_h, true, |vt| vt.write(&bytes));
                 drop(bytes); // Return stream credit only after applying the payload.
                 let replies = vt.replies();
                 if !replies.is_empty() && tab.mode == ControlMode::Control && !tab.closing {
@@ -2860,7 +3112,7 @@ impl Desktop {
                 }
                 tab.size = (cols, rows);
                 if let Some(vt) = &mut tab.vt {
-                    vt.resize(cols, rows);
+                    tab.surface.update_vt(vt, cell_h, false, |vt| vt.resize(cols, rows));
                 }
             }
             TabFrame::Close(reason) => {
@@ -3002,9 +3254,10 @@ impl Desktop {
             }
             BridgeMessage::AgentsReloaded(Ok(cfg)) => {
                 if self.agents != cfg
-                    && let Some(modal) = self.agent_modal_mut().filter(|m| !m.blocked)
+                    && let Some(modal) = self.any_agent_modal_mut().filter(|m| !m.blocked)
                 {
                     modal.conflict = true;
+                    modal.saved_hint = false;
                 }
                 self.agent_ui.invalidate();
                 self.agents = cfg;
@@ -3012,8 +3265,9 @@ impl Desktop {
             }
             BridgeMessage::AgentsReloaded(Err(err)) => {
                 self.agent_error = Some(err);
-                if let Some(modal) = self.agent_modal_mut().filter(|m| !m.blocked) {
+                if let Some(modal) = self.any_agent_modal_mut().filter(|m| !m.blocked) {
                     modal.conflict = true;
+                    modal.saved_hint = false;
                 }
             }
             BridgeMessage::ProgramsReloaded(Ok(cfg)) => {
@@ -3026,6 +3280,34 @@ impl Desktop {
                     self.notice = Some(err);
                 }
             }
+            BridgeMessage::TabRenamed { host_id, req_id, tab, .. } => {
+                if !self.rename_request_matches(&host_id, req_id) {
+                    return false;
+                }
+                if let Some(machine) = self.machine_mut(&host_id) {
+                    for current in machine.rooms.iter_mut().flat_map(|room| &mut room.tabs)
+                        .chain(machine.background.iter_mut().map(|(_, tab)| tab))
+                        .filter(|current| current.id == tab.id)
+                    {
+                        current.name.clone_from(&tab.name);
+                    }
+                }
+                if let Some(peek) = self.peek.as_mut().filter(|p| p.host == host_id && p.tab.id == tab.id) {
+                    peek.tab.name = tab.name;
+                }
+                self.agent_ui.invalidate();
+                self.dismiss_rename(false);
+            }
+            BridgeMessage::TabRenameFailed { host_id, req_id, message, .. } => {
+                if !self.rename_request_matches(&host_id, req_id) {
+                    return false;
+                }
+                if let Some(ActiveOverlay::RenameModal(state)) = &mut self.active_overlay {
+                    state.saving = false;
+                    state.pending_req_id = None;
+                    state.error = Some(message);
+                }
+            }
             BridgeMessage::Host(host_id, generation, event) => {
                 self.handle_host_event(&host_id, generation, event, inbox, cx)
             }
@@ -3033,7 +3315,7 @@ impl Desktop {
                 ssh_hosts,
                 docker_containers,
             } => {
-                if let Some(modal) = self.machine_modal_mut() {
+                if let Some(modal) = self.any_machine_modal_mut() {
                     modal.ssh_candidates = ssh_hosts;
                     modal.docker_candidates = docker_containers;
                 }
@@ -3049,7 +3331,7 @@ impl Desktop {
                     {
                         machine.installing_stage = Some(stage);
                     }
-                } else if let Some(modal) = self.machine_modal_mut()
+                } else if let Some(modal) = self.any_machine_modal_mut()
                     && matches!(modal.test_state, TestState::Installing { req_id: r, .. } if r == req_id)
                 {
                     modal.test_state = TestState::Installing { req_id, stage };
@@ -3068,7 +3350,7 @@ impl Desktop {
                 machine_id: None,
                 result,
             } => {
-                if let Some(modal) = self.machine_modal_mut()
+                if let Some(modal) = self.any_machine_modal_mut()
                     && matches!(modal.test_state, TestState::Running { req_id: r } | TestState::Installing { req_id: r, .. } if r == req_id)
                 {
                     modal.test_state = match result {
@@ -3128,6 +3410,14 @@ impl Desktop {
     }
 
     fn resolve_tab_identity(&self, machine: &MachineView, tab: &TabView) -> TabIdentity {
+        let mut identity = self.automatic_tab_identity(machine, tab);
+        if let Some(alias) = tab.name.as_deref().and_then(|s| short_name(s, DISPLAY_TEXT_LIMIT)) {
+            identity.name = alias.into();
+        }
+        identity
+    }
+
+    fn automatic_tab_identity(&self, machine: &MachineView, tab: &TabView) -> TabIdentity {
         let local = matches!(machine.profile.transport, HostTransport::Local { .. });
         let programs = self.programs_for(Some(machine));
         let by_comm = |name: &str| programs.find_by_token(name, |m| &m.comms);
@@ -3156,6 +3446,7 @@ impl Desktop {
             .and_then(|a| a.agent_status.as_ref())
             .and_then(|status| status.app.as_deref())
             .and_then(|raw| {
+                let raw = strip_bare_backup_title(raw);
                 let name = short_name(raw, 64)?;
                 let program = programs.find_by_token(raw, |m| &m.osc_apps);
                 Some((name, program))
@@ -3388,22 +3679,23 @@ impl Desktop {
                 {
                     continue;
                 }
-                let parent = tab.parent.as_ref().map(|(parent_host, parent)| {
-                    let profile = parent_host
-                        .as_ref()
-                        .and_then(|id| {
-                            self.machines
-                                .iter()
-                                .find(|m| m.connected_host_id.as_deref() == Some(id))
-                                .map(|m| m.profile.id.as_str())
-                        })
-                        .unwrap_or(host);
-                    format!("{profile}:{parent}")
+                let parent = tab.parent.as_ref().and_then(|(parent_host, parent)| {
+                    let profile = match parent_host {
+                        None => host.as_str(),
+                        Some(id) => self
+                            .machines
+                            .iter()
+                            .find(|m| m.connected_host_id.as_deref() == Some(id.as_str()))?
+                            .profile
+                            .id
+                            .as_str(),
+                    };
+                    Some(format!("{profile}:{parent}"))
                 });
-                let title = status
-                    .and_then(|s| s.title.as_deref())
+                let title = tab.name.as_deref()
                     .filter(|s| !s.is_empty())
-                    .or((!tab.title.is_empty()).then_some(tab.title.as_str()))
+                    .or_else(|| status.and_then(|s| s.title.as_deref()).filter(|s| !s.is_empty()))
+                    .or_else(|| tab.automatic_title())
                     .or(tab.agent_profile.as_deref())
                     .unwrap_or(&tab.id);
                 entries.push(AgentEntry {
@@ -3418,11 +3710,16 @@ impl Desktop {
                         .and_then(|s| s.msg.as_ref())
                         .map(|s| sanitize_display_text(s, 240)),
                     background,
-                    state: if tab.is_running() {
-                        status.map_or(AgentState::Idle, |s| s.state)
-                    } else {
-                        AgentState::Idle
+                    state: match status.map(|s| s.state) {
+                        Some(state)
+                            if tab.is_running()
+                                || matches!(state, AgentState::Done | AgentState::Error) =>
+                        {
+                            state
+                        }
+                        _ => AgentState::Idle,
                     },
+                    status_ms: status.map(|s| s.status_ms),
                     unread: activity.is_some_and(|a| a.activity_seq > a.seen_seq),
                     icon_key: self.top_tab_label(machine, tab).icon.key,
                 });
@@ -3431,18 +3728,55 @@ impl Desktop {
         build_agent_tree(entries, &self.ui_prefs)
     }
 
-    fn visible_agent_rows<'a>(&self, rows: &'a [Row]) -> impl Iterator<Item = &'a Row> {
-        rows.iter().filter(|row| {
-            self.ui_prefs.agent_sort != AgentSortMode::Grouped
-                || row.pinned
-                || !self.section_collapsed(&format!("group:{}:{}", row.entry.host, row.entry.room))
-        })
+    fn visible_agent_items<'a>(&self, rows: &'a [Row]) -> Vec<VisibleAgentItem<'a>> {
+        if self.section_collapsed("section:agents") {
+            return Vec::new();
+        }
+        visible_agent_items(
+            rows,
+            &self.ui_prefs.collapsed_sections,
+            &self.collapsed_agent_parents,
+        )
+    }
+
+    fn visible_agent_rows<'a>(&self, rows: &'a [Row]) -> impl Iterator<Item = &'a Row> + use<'a> {
+        self.visible_agent_items(rows)
+            .into_iter()
+            .filter_map(|item| match item {
+                VisibleAgentItem::Agent(row) => Some(row),
+                VisibleAgentItem::GroupHeader { .. } => None,
+            })
+    }
+
+    fn agent_now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis() as u64)
+    }
+
+    fn sync_agent_age(&mut self, cx: &mut Context<Self>) {
+        let has_time = self
+            .visible_agent_rows(&self.agent_rows())
+            .any(|row| row.entry.status_ms.is_some_and(|ms| ms > 0));
+        if !has_time {
+            self.agent_age_task = None;
+        } else if self.agent_age_task.is_none() {
+            self.agent_age_task = Some(cx.spawn(async |desktop, cx| {
+                let executor = cx.background_executor().clone();
+                loop {
+                    executor.timer(Duration::from_secs(60)).await;
+                    if desktop.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
     }
 
     fn has_visible_working_spinner(&self) -> bool {
         // An opaque Desktop overlay must cover the original static icon, not a
         // sibling-layer icon. Deactivation likewise needs no animation timer.
-        if !self.window_active || self.active_overlay.is_some() || self.update_modal.is_some() {
+        if !self.window_active || self.active_overlay.is_some() {
             return false;
         }
         let working = |tab: &TabView| {
@@ -3453,25 +3787,8 @@ impl Desktop {
                     .and_then(|a| a.agent_status.as_ref())
                     .is_some_and(|s| s.state == AgentState::Working)
         };
-        (!self.section_collapsed("section:agents")
-            && self.machines.iter().filter(|m| m.is_connected()).any(|m| {
-                let visible = |room: &str, tab: &TabView| {
-                    self.ui_prefs.agent_sort != AgentSortMode::Grouped
-                        || self
-                            .ui_prefs
-                            .pinned_agents
-                            .contains(&format!("{}:{}", m.profile.id, tab.id))
-                        || !self.section_collapsed(&format!("group:{}:{room}", m.profile.id))
-                };
-                m.rooms.iter().any(|room| {
-                    room.tabs
-                        .iter()
-                        .any(|tab| working(tab) && visible(&room.id, tab))
-                }) || m
-                    .background
-                    .iter()
-                    .any(|(room, tab)| working(tab) && visible(room, tab))
-            }))
+        self.visible_agent_rows(&self.agent_rows())
+            .any(|row| row.entry.state == AgentState::Working)
             || if let Some(peek) = &self.peek {
                 self.machine(&peek.host)
                     .is_some_and(MachineView::is_connected)
@@ -3585,6 +3902,54 @@ impl Desktop {
             .hover(|s| s.bg(rgb(0x4a3b20)).text_color(rgb(0xf6dfaa)))
     }
 
+    fn agent_sidebar_status_icon(&self, state: AgentState, unread: bool) -> Div {
+        let ring = |color| {
+            div()
+                .size(px(self.ui_scale.px(8.)))
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(color))
+        };
+        div()
+            .flex()
+            .flex_none()
+            .w(px(self.ui_scale.px(13.)))
+            .items_center()
+            .justify_center()
+            .child(match state {
+                AgentState::Working => self.tab_status_badge(state, unread),
+                AgentState::Blocked => div()
+                    .text_color(rgb(0xf2ca80))
+                    .child("!")
+                    .into_any_element(),
+                AgentState::Error => ring(0xff9292)
+                    .size(px(self.ui_scale.px(12.)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(rgb(0xff9292))
+                    .child("!")
+                    .into_any_element(),
+                AgentState::Done if unread => self.tab_status_badge(state, true),
+                AgentState::Done => ring(0x5d8f73).into_any_element(),
+                AgentState::Idle => ring(0x6e737c).into_any_element(),
+            })
+    }
+
+    fn toggle_agent_group(&mut self, section: AgentSection) {
+        self.toggle_section(section.section_key());
+        self.keyboard_group = self.section_collapsed(section.section_key()).then_some(section);
+    }
+
+    fn toggle_agent_parent(&mut self, key: &str) {
+        if !self.collapsed_agent_parents.remove(key) {
+            self.collapsed_agent_parents.insert(key.to_owned());
+        }
+        self.keyboard_group = None;
+        self.focus_agent_row(key);
+    }
+
     fn agent_sidebar(&self, sidebar: f32, height: f32, cx: &mut Context<Self>) -> Div {
         let collapsed = self.section_collapsed("section:agents");
         let tooltip_width = self.ui_scale.px(306.);
@@ -3594,63 +3959,65 @@ impl Desktop {
             .flex()
             .items_center()
             .gap_1()
-            .child(Self::action_button(
-                cx,
-                "agents-section",
-                format!("Agents ({})", rows.len()),
-                |this, _, _| this.toggle_section("section:agents"),
-            ))
-            .child(Self::action_button(
-                cx,
-                "agents-sort",
-                match self.ui_prefs.agent_sort {
-                    AgentSortMode::Priority => {
-                        if compact {
-                            "Prio"
-                        } else {
-                            "Priority"
-                        }
-                    }
-                    AgentSortMode::Grouped => {
-                        if compact { "Group" } else { "Grouped" }
-                    }
-                    AgentSortMode::Manual => "Manual",
-                },
-                |this, _, _| this.cycle_agent_sort(),
-            ))
-            .child(Self::action_button(
-                cx,
-                "agents-launch",
-                icon(Icon::Plus, self.ui_scale.px(11.), rgb(0xefefef)),
-                |this, _, _| this.open_launcher(),
-            ));
+            .child(
+                Self::action_button(cx, "agents-section", "Agents", |this, _, _| {
+                    this.toggle_section("section:agents");
+                })
+                .debug_selector(|| "agents-section".into()),
+            );
         let mut list = div()
             .id("agents-scroll")
             .min_h_0()
             .overflow_y_scroll()
             .flex_1();
-        let mut group = String::new();
+        let target = self.active_terminal_target();
+        let now = Self::agent_now_ms();
+        let items = self.visible_agent_items(&rows);
+        let cursor_index = self.agent_cursor.min(
+            items
+                .iter()
+                .filter(|item| matches!(item, VisibleAgentItem::Agent(_)))
+                .count()
+                .saturating_sub(1),
+        );
         let mut visible_index = 0;
-        for row in rows.iter() {
-            let entry = row.entry.clone();
-            if !row.pinned && self.ui_prefs.agent_sort == AgentSortMode::Grouped {
-                let key = format!("group:{}:{}", entry.host, entry.room);
-                if key != group {
-                    let toggle = key.clone();
-                    list = list.child(Self::action_button(
-                        cx,
-                        SharedString::from(key.clone()),
-                        entry.location.clone(),
-                        move |this, _, _| this.toggle_section(&toggle),
-                    ));
-                    group = key;
-                }
-                if self.section_collapsed(&group) {
+        for item in items {
+            let row = match item {
+                VisibleAgentItem::Agent(row) => row,
+                VisibleAgentItem::GroupHeader { section, collapsed } => {
+                    let key = section.section_key();
+                    list = list.child(
+                        Self::action_button(
+                            cx,
+                            key,
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(icon(
+                                    if collapsed {
+                                        Icon::ChevronRight
+                                    } else {
+                                        Icon::ChevronDown
+                                    },
+                                    self.ui_scale.px(10.),
+                                    rgb(0xa0a5af),
+                                ))
+                                .child(section.label()),
+                            move |this, _, _| this.toggle_agent_group(section),
+                        )
+                        .mt_1()
+                        .text_color(rgb(0xb6bbc1))
+                        .debug_selector(|| key.into()),
+                    );
                     continue;
                 }
-            }
-            let active = matches!(self.focus_zone, KeyboardFocusZone::AgentList)
-                && self.agent_cursor == visible_index;
+            };
+            let entry = row.entry.clone();
+            let cursor = matches!(self.focus_zone, KeyboardFocusZone::AgentList)
+                && cursor_index == visible_index;
+            let active =
+                target.is_some_and(|(host, tab)| host == entry.host && tab.id == entry.tab);
             visible_index += 1;
             let icon_style = self
                 .agent_ui
@@ -3665,29 +4032,86 @@ impl Desktop {
                         &entry.icon_key,
                     )
                 });
+            let depth = row.depth.min(4);
+            let step = self.ui_scale.px(if compact { 10. } else { 14. });
+            let guide = |i: usize| step * i as f32 + self.ui_scale.px(6.5);
+            let stroke = rgb(0x3a3f47);
+            let branch = div()
+                .relative()
+                .w(px(step * depth as f32))
+                .h_full()
+                .flex_none()
+                .children(
+                    (0..depth.saturating_sub(1))
+                        .filter(|&i| row.ancestor_has_next[i + 1])
+                        .map(|i| {
+                            let selector = format!("agent-guide:{}:{i}", entry.key);
+                            div()
+                                .absolute()
+                                .left(px(guide(i)))
+                                .top_0()
+                                .bottom_0()
+                                .w(px(1.))
+                                .bg(stroke)
+                                .debug_selector(move || selector.clone())
+                        }),
+                )
+                .when(depth > 0, |d| {
+                    let offset = px(guide(depth - 1));
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(offset)
+                            .top_0()
+                            .w(px(step - self.ui_scale.px(6.5)))
+                            .h_1_2()
+                            .border_l_1()
+                            .border_b_1()
+                            .border_color(stroke)
+                            .rounded_bl(px(self.ui_scale.px(4.))),
+                    )
+                    .when(!row.is_last_sibling, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left(offset)
+                                .top_1_2()
+                                .bottom_0()
+                                .w(px(1.))
+                                .bg(stroke),
+                        )
+                    })
+                });
             let mut title = div()
                 .flex()
+                .h_full()
                 .min_w_0()
                 .items_center()
                 .gap_1()
-                .when(row.pinned && row.depth == 0, |d| {
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .h_full()
+                        .items_center()
+                        .when(depth > 0, |d| d.child(branch))
+                        .child(self.display_agent_icon(&entry.host, &icon_style, self.ui_scale.px(13.))),
+                )
+                .when(row.pinned, |d| {
                     d.child(icon(Icon::Pin, self.ui_scale.px(10.), rgb(0xe5c07b)))
                 })
-                .child(self.display_agent_icon(&entry.host, &icon_style, self.ui_scale.px(13.)))
                 .child(
                     div()
                         .min_w_0()
                         .flex_1()
                         .truncate()
+                        .text_color(rgb(if active { 0xffffff } else { 0xd4d7dd }))
                         .child(entry.title.clone()),
-                )
-                .child(self.tab_status_badge(entry.state, entry.unread));
-            if entry.background && !compact {
-                title = title.child(div().text_xs().text_color(rgb(0xb6bbc1)).child("BG"));
-            }
-            if self.hovered_agent.as_deref() == Some(&entry.key) || active {
+                );
+            if !compact && (self.hovered_agent.as_deref() == Some(&entry.key) || cursor) {
                 let pin = entry.key.clone();
-                let pinned = self.ui_prefs.pinned_agents.contains(&pin);
+                let pin_sel = pin.clone();
+                let pinned = row.pinned;
                 title = title.child(
                     Self::action_button(
                         cx,
@@ -3700,14 +4124,18 @@ impl Desktop {
                         move |this, _, _| this.toggle_agent_pin(&pin),
                     )
                     .px_0p5()
+                    .debug_selector(move || format!("agent-pin:{pin_sel}"))
                     .tooltip(move |_, cx| {
-                        cx.new(|_| AgentTooltip(if pinned { "Unpin" } else { "Pin" }.into(), tooltip_width))
-                            .into()
+                        cx.new(|_| {
+                            AgentTooltip(if pinned { "Unpin" } else { "Pin" }.into(), tooltip_width)
+                        })
+                        .into()
                     }),
                 );
                 for (down, glyph, label) in [(false, "↑", "Move Up"), (true, "↓", "Move Down")]
                 {
                     let key = entry.key.clone();
+                    let key_sel = key.clone();
                     title = title.child(
                         Self::action_button(
                             cx,
@@ -3716,21 +4144,85 @@ impl Desktop {
                             move |this, _, _| this.move_agent(&key, down),
                         )
                         .px_0p5()
-                        .tooltip(move |_, cx| cx.new(|_| AgentTooltip(label.into(), tooltip_width)).into()),
+                        .debug_selector(move || {
+                            format!("agent-move:{key_sel}:{}", if down { "down" } else { "up" })
+                        })
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| AgentTooltip(label.into(), tooltip_width)).into()
+                        }),
                     );
                 }
             }
+            if row.has_children {
+                let collapsed = self.collapsed_agent_parents.contains(&entry.key);
+                let urgent = collapsed
+                    && row
+                        .descendant_urgent
+                        .is_some_and(|g| g <= StatusGroup::Working);
+                let toggle = entry.key.clone();
+                let selector = format!("agent-tree-toggle:{toggle}");
+                title = title.child(
+                    Self::action_button(
+                        cx,
+                        SharedString::from(selector.clone()),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_0p5()
+                            .child(icon(
+                                if collapsed {
+                                    Icon::ChevronRight
+                                } else {
+                                    Icon::ChevronDown
+                                },
+                                self.ui_scale.px(10.),
+                                rgb(0xb6bbc1),
+                            ))
+                            .when(urgent, |d| {
+                                d.child(
+                                    div()
+                                        .size(px(self.ui_scale.px(4.)))
+                                        .rounded_full()
+                                        .bg(rgb(0xf2ca80)),
+                                )
+                            }),
+                        move |this, _, _| this.toggle_agent_parent(&toggle),
+                    )
+                    .flex_none()
+                    .debug_selector(move || selector.clone())
+                    .tooltip(move |_, cx| {
+                        let label = if collapsed {
+                            "Expand descendants"
+                        } else {
+                            "Collapse descendants"
+                        };
+                        cx.new(|_| AgentTooltip(label.into(), tooltip_width)).into()
+                    }),
+                );
+            }
+            let age = entry.status_ms.and_then(|ms| format_relative_age(ms, now));
+            if !compact && let Some(age) = &age {
+                title = title.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(rgb(0x7c828d))
+                        .child(age.clone()),
+                );
+            }
+            title = title.child(self.agent_sidebar_status_icon(entry.state, entry.unread));
             let key: SharedString = entry.key.clone().into();
             let hover_key = entry.key.clone();
+            let selector = format!("agent-row:{}", entry.key);
             list = list.child(
                 div()
                     .id(key)
+                    .debug_selector(move || selector.clone())
                     .cursor_pointer()
                     .relative()
-                    .px_0p5()
-                    .pl(px(self.ui_scale.px(
-                        (if compact { [1.5, 4.5, 7.5, 10.5] } else { [1.5, 6., 10.5, 15.] })[row.depth.min(3) as usize]
-                    )))
+                    .px_1()
+                    .h(px(self.ui_scale.px(24.)))
+                    .flex_none()
                     .on_hover(cx.listener(move |this, hovered, _, cx| {
                         if *hovered {
                             this.hovered_agent = Some(hover_key.clone());
@@ -3739,63 +4231,42 @@ impl Desktop {
                         }
                         cx.notify();
                     }))
-                    .py_0p5()
                     .min_w_0()
-                    .rounded_sm()
+                    .rounded_md()
                     .flex()
                     .flex_col()
+                    .justify_center()
                     .overflow_hidden()
-                    .hover(|s| s.bg(rgb(0x2d3138)))
-                    .when(active, |s| {
-                        s.bg(rgb(0x30456b)).border_1().border_color(rgb(0x92b6ff))
-                    })
+                    .border_1()
+                    .border_color(rgba(0))
+                    .when(active, |s| s.bg(rgb(0x2a2d33)))
+                    .when(cursor, |s| s.bg(rgb(0x273652)).border_color(rgb(0x92b6ff)))
+                    .when(!active && !cursor, |s| s.hover(|s| s.bg(rgb(0x24272c))))
                     .child(title)
-                    .when(compact && entry.background, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top_0p5()
-                                .bottom_0p5()
-                                .w(px(self.ui_scale.px(2.)))
-                                .flex()
-                                .flex_col()
-                                .justify_between()
-                                .children((0..3).map(|_| {
-                                    div().w_full().h(px(self.ui_scale.px(3.))).bg(rgb(0x8798ac))
-                                })),
-                        )
-                    })
-                    .when(!compact, |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(0xb6bbc1))
-                                .truncate()
-                                .child(entry.location.clone()),
-                        )
-                    })
-                    .when(!compact, |d| {
-                        d.children(entry.message.as_ref().map(|msg| {
-                            div()
-                                .text_xs()
-                                .text_color(rgb(0x8a8a8a))
-                                .truncate()
-                                .child(msg.chars().take(80).collect::<String>())
-                        }))
-                    })
                     .tooltip({
+                        let state = match entry.state {
+                            AgentState::Blocked => "Blocked",
+                            AgentState::Error => "Error",
+                            AgentState::Working => "Working",
+                            AgentState::Done if entry.unread => "Done (unread)",
+                            AgentState::Done => "Done",
+                            AgentState::Idle => "Idle",
+                        };
                         let label = format!(
-                            "{} · {}{}",
+                            "{} · {} · {state}{}{}",
                             entry.title,
                             entry.location,
+                            age.map_or_else(String::new, |age| format!(" · {age}")),
                             entry
                                 .message
                                 .as_ref()
                                 .map(|msg| format!(" · Session report: {msg}"))
                                 .unwrap_or_default()
                         );
-                        move |_, cx| cx.new(|_| AgentTooltip(label.clone(), tooltip_width)).into()
+                        move |_, cx| {
+                            cx.new(|_| AgentTooltip(label.clone(), tooltip_width))
+                                .into()
+                        }
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_agent(&entry, window);
@@ -3838,8 +4309,36 @@ impl Desktop {
             return;
         }
         self.agent_ui.invalidate();
+        let rows = self.agent_rows();
+        if let Some(row_index) = rows.iter().position(|r| r.entry.key == key) {
+            self.reveal_agent_row(&rows, row_index, false);
+        }
+        self.keyboard_group = None;
         self.save_ui_prefs();
         self.focus_agent_row(key);
+    }
+
+    fn reveal_agent_row(
+        &mut self,
+        rows: &[Row],
+        row_index: usize,
+        expand_agents_section: bool,
+    ) -> bool {
+        let row = &rows[row_index];
+        let mut changed =
+            expand_agents_section && self.ui_prefs.collapsed_sections.remove("section:agents");
+        changed |= self.ui_prefs.collapsed_sections.remove(row.section.section_key());
+        let mut depth = row.depth;
+        for ancestor in rows[..row_index].iter().rev() {
+            if depth == 0 {
+                break;
+            }
+            if ancestor.depth < depth {
+                self.collapsed_agent_parents.remove(&ancestor.entry.key);
+                depth = ancestor.depth;
+            }
+        }
+        changed
     }
 
     fn focus_agent_row(&mut self, key: &str) {
@@ -3862,11 +4361,8 @@ impl Desktop {
         self.save_ui_prefs();
     }
 
-    fn aggregate_badge<'a>(
-        &self,
-        tabs: impl Iterator<Item = &'a TabView>,
-        compact: bool,
-    ) -> Option<AnyElement> {
+    fn aggregate_badge_entries<'a>(tabs: impl Iterator<Item = &'a TabView>) -> Vec<(u32, String)> {
+        const COLORS: [u32; 4] = [0xf2ca80, 0xff9292, 0x92b6ff, 0x8ad3a6];
         let mut summary = [0u32; 4];
         for activity in tabs
             .filter(|t| t.is_running())
@@ -3884,33 +4380,36 @@ impl Desktop {
             };
             summary[index] += 1;
         }
-        let colors = [0xf2ca80, 0xff9292, 0x92b6ff, 0x8ad3a6];
-        let labels = ["Blocked", "Error", "Working", "Done"];
-        let first = summary.iter().position(|n| *n > 0)?;
+        summary
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, n)| n > 0)
+            .map(|(i, n)| (COLORS[i], n.to_string()))
+            .collect()
+    }
+
+    fn aggregate_badge<'a>(
+        &self,
+        tabs: impl Iterator<Item = &'a TabView>,
+        compact: bool,
+    ) -> Option<AnyElement> {
+        let entries = Self::aggregate_badge_entries(tabs);
+        let first_color = entries.first()?.0;
         Some(if compact {
             div()
                 .size(px(self.ui_scale.px(5.)))
                 .flex_none()
                 .rounded_full()
-                .bg(rgb(colors[first]))
+                .bg(rgb(first_color))
                 .into_any_element()
         } else {
             div()
                 .flex()
                 .flex_none()
                 .gap_1()
-                .children(
-                    summary
-                        .into_iter()
-                        .enumerate()
-                        .filter(|(_, n)| *n > 0)
-                        .map(|(i, n)| {
-                            div()
-                                .text_xs()
-                                .text_color(rgb(colors[i]))
-                                .child(format!("{} {n}", labels[i]))
-                        }),
-                )
+                .children(entries.into_iter().map(|(color, count)| {
+                    div().text_xs().text_color(rgb(color)).child(count)
+                }))
                 .into_any_element()
         })
     }
@@ -3976,12 +4475,12 @@ impl Desktop {
                                 }) else {
                                     return;
                                 };
-                                this.active_overlay = Some(ActiveOverlay::RenameModal(
-                                    key_edit.clone(),
+                                this.open_rename(
+                                    RenameTarget::Room(key_edit.clone()),
                                     room.name.clone().unwrap_or_default(),
-                                ));
-                                this.focus.focus(window);
-                                cx.notify();
+                                    window,
+                                    cx,
+                                );
                             }))
                     }),
             )
@@ -3990,7 +4489,9 @@ impl Desktop {
                 this.close_peek(false);
                 this.focus_zone = KeyboardFocusZone::Terminal;
                 this.active_room_id = Some(key_click.room_id.clone());
+                this.dismiss_rename(true);
                 this.active_overlay = None;
+                this.focus_zone = KeyboardFocusZone::Terminal;
                 this.ensure_selected_attached();
                 this.focus.focus(window);
                 cx.notify();
@@ -4005,12 +4506,12 @@ impl Desktop {
             .flex()
             .items_center()
             .justify_between()
-            .child(Self::action_button(
-                cx,
-                "rooms-section",
-                "Rooms",
-                |this, _, _| this.toggle_section("section:rooms"),
-            ))
+            .child(
+                Self::action_button(cx, "rooms-section", "Rooms", |this, _, _| {
+                    this.toggle_section("section:rooms");
+                })
+                .debug_selector(|| "rooms-section".into()),
+            )
             .when(!grouped, |el| {
                 el.child(
                     icon_box(px(scale.px(17.)))
@@ -4171,6 +4672,7 @@ impl Desktop {
                                 if machine.rooms.is_empty() {
                                     this.active_host_id.clone_from(&hid_toggle);
                                     this.active_room_id = None;
+                                    this.dismiss_rename(true);
                                     this.active_overlay = None;
                                 }
                             }
@@ -4224,29 +4726,40 @@ impl Desktop {
     }
 
     fn open_add_machine(&mut self, window: &mut Window) {
-        if self.update_modal.is_some() {
-            return;
-        }
-        self.active_overlay = Some(ActiveOverlay::MachineModal(Box::new(
-            MachineModal::new_add(),
-        )));
-        self.bridge.discover_candidates();
-        self.focus.focus(window);
+        self.open_machine_form(MachineModal::new_add(), false, window);
     }
 
     fn open_edit_machine(&mut self, host_id: &str, window: &mut Window) {
-        if self.update_modal.is_some() {
-            return;
-        }
-        let Some(machine) = self
-            .machine(host_id)
-            .filter(|m| m.install_req_id.is_none() && m.remote_update.req_id.is_none())
-        else {
+        self.open_machine_editor(host_id, false, window);
+    }
+
+    fn open_machine_editor(&mut self, host_id: &str, inline: bool, window: &mut Window) {
+        let Some(machine) = self.machine(host_id).filter(|m| {
+            !matches!(m.profile.transport, HostTransport::Local { .. })
+                && m.install_req_id.is_none()
+                && m.remote_update.req_id.is_none()
+        }) else {
             return;
         };
-        let modal = MachineModal::from_profile(&machine.profile);
-        self.active_overlay = Some(ActiveOverlay::MachineModal(Box::new(modal)));
-        self.bridge.discover_candidates();
+        self.open_machine_form(MachineModal::from_profile(&machine.profile), inline, window);
+    }
+
+    fn open_machine_form(&mut self, modal: MachineModal, inline: bool, window: &mut Window) {
+        if inline {
+            let Some(settings) = self.settings_modal_mut().filter(|s| {
+                s.tab == SettingsTab::Machines && s.machine_form.is_none()
+            }) else {
+                return;
+            };
+            settings.machine_form = Some(modal);
+        } else if self.active_overlay.is_none() {
+            self.active_overlay = Some(ActiveOverlay::MachineModal(Box::new(modal)));
+        } else {
+            return;
+        }
+        if cfg!(not(test)) {
+            self.bridge.discover_candidates();
+        }
         self.focus.focus(window);
     }
 
@@ -4257,7 +4770,7 @@ impl Desktop {
     fn run_machine_check(&mut self, install: bool, cx: &mut Context<Self>) {
         let existing_ids: Vec<String> =
             self.machines.iter().map(|m| m.profile.id.clone()).collect();
-        let Some(ActiveOverlay::MachineModal(modal)) = &mut self.active_overlay else {
+        let Some(modal) = self.active_machine_modal_mut() else {
             return;
         };
         if modal.is_busy()
@@ -4275,22 +4788,23 @@ impl Desktop {
         }
         modal.error = None;
         modal.copied_hint = false;
-        match modal.build_profile(&existing_ids) {
-            Ok(profile) if install => {
-                let req_id = self.bridge.install_remote_host(profile, None);
-                modal.test_state = TestState::Installing {
-                    req_id,
-                    stage: "Preparing installation...".into(),
-                };
-            }
-            Ok(profile) => {
-                let req_id = self.bridge.test_connection(profile);
-                modal.test_state = TestState::Running { req_id };
-            }
+        let profile = match modal.build_profile(&existing_ids) {
+            Ok(profile) => profile,
             Err(e) => {
                 modal.error = Some(e);
+                cx.notify();
+                return;
             }
-        }
+        };
+        let state = if install {
+            TestState::Installing {
+                req_id: self.bridge.install_remote_host(profile, None),
+                stage: "Preparing installation...".into(),
+            }
+        } else {
+            TestState::Running { req_id: self.bridge.test_connection(profile) }
+        };
+        self.active_machine_modal_mut().unwrap().test_state = state;
         cx.notify();
     }
 
@@ -4375,29 +4889,36 @@ impl Desktop {
     }
 
     fn dismiss_machine_modal(&mut self, cx: &mut Context<Self>) {
-        if self
-            .machine_modal()
-            .is_some_and(|modal| !matches!(modal.test_state, TestState::Installing { .. }))
-        {
-            self.active_overlay = None;
+        if self.active_machine_modal().is_some_and(|modal| !modal.is_installing()) {
+            if let Some(settings) = self.settings_modal_mut() {
+                settings.machine_form = None;
+            } else {
+                self.active_overlay = None;
+            }
             cx.notify();
         }
     }
 
     fn save_machine_modal(&mut self, cx: &mut Context<Self>) {
-        let existing_ids: Vec<String> =
-            self.machines.iter().map(|m| m.profile.id.clone()).collect();
-        let profile = {
-            let Some(modal) = self.machine_modal_mut().filter(|m| !m.is_busy()) else {
+        let Some(modal) = self.active_machine_modal().filter(|m| !m.is_busy()) else {
+            return;
+        };
+        let stale = modal.editing_id.as_deref().is_some_and(|id| {
+            self.machine(id).is_none_or(|m| matches!(m.profile.transport, HostTransport::Local { .. }))
+        });
+        let result = if stale {
+            Err("This machine was removed or is now read-only. Reopen Machine Settings to refresh.".into())
+        } else {
+            let existing_ids: Vec<String> =
+                self.machines.iter().map(|m| m.profile.id.clone()).collect();
+            modal.build_profile(&existing_ids)
+        };
+        let profile = match result {
+            Ok(profile) => profile,
+            Err(error) => {
+                self.active_machine_modal_mut().unwrap().error = Some(error);
+                cx.notify();
                 return;
-            };
-            match modal.build_profile(&existing_ids) {
-                Ok(p) => p,
-                Err(e) => {
-                    modal.error = Some(e);
-                    cx.notify();
-                    return;
-                }
             }
         };
         if let Some(existing) = self
@@ -4415,16 +4936,15 @@ impl Desktop {
         } else {
             self.machines.push(MachineView::new(profile.clone()));
         }
-        self.active_overlay = None;
+        self.dismiss_machine_modal(cx);
         self.save_hosts_config();
         self.bridge.add_or_update_machine(profile);
         cx.stop_propagation();
-        cx.notify();
     }
 
     fn remove_editing_machine(&mut self, cx: &mut Context<Self>) {
         let Some(host_id) = self
-            .machine_modal()
+            .active_machine_modal()
             .filter(|m| !m.is_busy())
             .and_then(|m| m.editing_id.clone())
         else {
@@ -4439,7 +4959,7 @@ impl Desktop {
         self.agent_ui.invalidate();
         self.machines.retain(|m| m.profile.id != host_id);
         self.bridge.remove_machine(&host_id);
-        self.active_overlay = None;
+        self.dismiss_machine_modal(cx);
         if self.hovered_machine.as_deref() == Some(host_id.as_str()) {
             self.hovered_machine = None;
         }
@@ -4454,7 +4974,6 @@ impl Desktop {
         }
         self.save_hosts_config();
         cx.stop_propagation();
-        cx.notify();
     }
 
     fn modal_text_input(
@@ -4505,7 +5024,7 @@ impl Desktop {
                     .whitespace_nowrap()
                     .cursor_text()
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(modal) = this.machine_modal_mut() {
+                        if let Some(modal) = this.active_machine_modal_mut() {
                             modal.active_field = field;
                         }
                         this.focus.focus(window);
@@ -4516,7 +5035,46 @@ impl Desktop {
     }
 
     fn machine_modal_view(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let modal = self.machine_modal()?;
+        let Some(ActiveOverlay::MachineModal(modal)) = &self.active_overlay else {
+            return None;
+        };
+        let scale = self.ui_scale;
+
+        Some(deferred(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x000000aa))
+                .occlude()
+                .p_2()
+                .child(
+                    div()
+                        .id("machine-modal-panel")
+                        .debug_selector(|| "machine-modal-panel".into())
+                        .w(px(scale.px(391.)))
+                        .max_w_full()
+                        .max_h_full()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p_2()
+                        .rounded_md()
+                        .bg(rgb(0x252525))
+                        .border_1()
+                        .border_color(rgb(0x505050))
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(self.machine_form_body(modal, false, cx)),
+                ),
+        ))
+    }
+
+    pub(crate) fn machine_form_body(&self, modal: &MachineModal, inline: bool, cx: &mut Context<Self>) -> Div {
         let scale = self.ui_scale;
         let is_edit = modal.editing_id.is_some();
         let busy = modal.is_busy();
@@ -4542,7 +5100,7 @@ impl Desktop {
                 )
                 .when(!busy, |button| {
                     button.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(m) = this.machine_modal_mut() {
+                        if let Some(m) = this.active_machine_modal_mut() {
                             m.switch_tab(tab);
                         }
                         this.focus.focus(window);
@@ -4587,7 +5145,7 @@ impl Desktop {
                                                 .hover(|s| s.bg(rgb(0x303030)).text_color(rgb(0xffffff)))
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     if let Some(m) =
-                                                        this.machine_modal_mut().filter(|m| !m.is_busy())
+                                                        this.active_machine_modal_mut().filter(|m| !m.is_busy())
                                                     {
                                                         m.select_ssh_candidate(&host);
                                                     }
@@ -4634,7 +5192,7 @@ impl Desktop {
                                                 .hover(|s| s.bg(rgb(0x303030)).text_color(rgb(0xffffff)))
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     if let Some(m) =
-                                                        this.machine_modal_mut().filter(|m| !m.is_busy())
+                                                        this.active_machine_modal_mut().filter(|m| !m.is_busy())
                                                     {
                                                         m.select_docker_candidate(&ctr);
                                                     }
@@ -4779,7 +5337,7 @@ impl Desktop {
             ))
             .child("Advanced options (port, key, known_hosts)")
             .on_click(cx.listener(|this, _, _, cx| {
-                if let Some(m) = this.machine_modal_mut() {
+                if let Some(m) = this.active_machine_modal_mut() {
                     m.show_advanced = !m.show_advanced;
                 }
                 cx.notify();
@@ -4954,7 +5512,7 @@ impl Desktop {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     cmd_copy.clone(),
                                                 ));
-                                                if let Some(m) = this.machine_modal_mut() {
+                                                if let Some(m) = this.active_machine_modal_mut() {
                                                     m.copied_hint = true;
                                                 }
                                                 cx.notify();
@@ -4972,157 +5530,132 @@ impl Desktop {
             .clone()
             .map(|e| div().text_xs().text_color(rgb(0xe06c75)).child(e));
 
-        Some(deferred(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(rgba(0x000000aa))
-                .occlude()
-                .p_2()
-                .child(
-                    div()
-                        .id("machine-modal-panel")
-                        .w(px(scale.px(391.)))
-                        .max_w_full()
-                        .max_h_full()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .p_2()
-                        .rounded_md()
-                        .bg(rgb(0x252525))
-                        .border_1()
-                        .border_color(rgb(0x505050))
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(div().text_base().child(if is_edit {
-                                    "Machine Settings"
-                                } else {
-                                    "Add Machine"
-                                }))
-                                .when(!installing, |el| {
-                                    el.child(
-                                        icon_box(px(scale.px(17.)))
-                                            .id("m-close-x")
-                                            .group(ICON_HOVER_GROUP)
-                                            .rounded_sm()
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(rgb(0x373737)))
-                                            .child(hover_icon(Icon::X, scale.px(12.), 0x9a9a9a))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.dismiss_machine_modal(cx)
-                                            })),
-                                    )
-                                }),
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when(!inline, |body| body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_base().child(if is_edit {
+                        "Machine Settings"
+                    } else {
+                        "Add Machine"
+                    }))
+                    .when(!installing, |el| {
+                        el.child(
+                            icon_box(px(scale.px(17.)))
+                                .id("m-close-x")
+                                .group(ICON_HOVER_GROUP)
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(0x373737)))
+                                .child(hover_icon(Icon::X, scale.px(12.), 0x9a9a9a))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dismiss_machine_modal(cx)
+                                })),
                         )
-                        .child(tabs)
-                        .child(fields_body)
-                        .child(advanced_toggle)
-                        .children(advanced_fields)
-                        .children(test_banner)
-                        .children(error_banner)
-                        .when(is_edit, |el| {
-                            el.child(div().text_xs().text_color(rgb(0x888888)).child(
-                                "Removing this machine does not stop sessions running on the remote machine.",
-                            ))
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .pt_0p5()
-                                .child(
+                    }),
+            ))
+            .child(tabs)
+            .child(fields_body)
+            .child(advanced_toggle)
+            .children(advanced_fields)
+            .children(test_banner)
+            .children(error_banner)
+            .when(is_edit, |el| {
+                el.child(div().text_xs().text_color(rgb(0x888888)).child(
+                    "Removing this machine does not stop sessions running on the remote machine.",
+                ))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .pt_0p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("m-test-btn")
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .text_color(rgb(if busy {
+                                        0x9a9a9a
+                                    } else {
+                                        0xf2f2f2
+                                    }))
+                                    .child("Test Connection")
+                                    .when(!busy, |el| {
+                                        el.cursor_pointer()
+                                            .hover(|s| s.bg(rgb(0x454545)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.run_machine_check(false, cx);
+                                            }))
+                                    }),
+                            )
+                            .when(is_edit && !busy, |el| {
+                                el.child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .id("m-test-btn")
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded_sm()
-                                                .text_color(rgb(if busy {
-                                                    0x9a9a9a
-                                                } else {
-                                                    0xf2f2f2
-                                                }))
-                                                .child("Test Connection")
-                                                .when(!busy, |el| {
-                                                    el.cursor_pointer()
-                                                        .hover(|s| s.bg(rgb(0x454545)))
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.run_machine_check(false, cx);
-                                                        }))
-                                                }),
-                                        )
-                                        .when(is_edit && !busy, |el| {
-                                            el.child(
-                                                div()
-                                                    .id("m-remove-btn")
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(rgb(0x4a2226)).text_color(rgb(0xffffff)))
-                                                    .text_color(rgb(0xf5c2c7))
-                                                    .child("Remove")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.remove_editing_machine(cx);
-                                                    })),
-                                            )
-                                        }),
+                                        .id("m-remove-btn")
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(0x4a2226)).text_color(rgb(0xffffff)))
+                                        .text_color(rgb(0xf5c2c7))
+                                        .child("Remove")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.remove_editing_machine(cx);
+                                        })),
                                 )
-                                .child(
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(!installing, |el| {
+                                el.child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .when(!installing, |el| {
-                                            el.child(
-                                                div()
-                                                    .id("m-cancel")
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(rgb(0x373737)))
-                                                    .child("Cancel")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.dismiss_machine_modal(cx)
-                                                    })),
-                                            )
-                                        })
-                                        .child(
-                                            Self::primary_action(
-                                                div().id("m-save").px_1p5().py_0p5().rounded_sm(),
-                                                !busy,
-                                            )
-                                            .child(if is_edit { "Save" } else { "Add" })
-                                                .when(!busy, |el| {
-                                                    el.cursor_pointer().on_click(cx.listener(
-                                                        |this, _, _, cx| {
-                                                            this.save_machine_modal(cx);
-                                                        },
-                                                    ))
-                                                }),
-                                        ),
-                                ),
-                        ),
-                ),
-        ))
+                                        .id("m-cancel")
+                                    .debug_selector(|| "m-cancel".into())
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(0x373737)))
+                                        .child("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.dismiss_machine_modal(cx)
+                                        })),
+                                )
+                            })
+                            .child(
+                                Self::primary_action(
+                                    div().id("m-save").px_1p5().py_0p5().rounded_sm(),
+                                    !busy,
+                                )
+                                .child(if is_edit { "Save" } else { "Add" })
+                                    .when(!busy, |el| {
+                                        el.cursor_pointer().on_click(cx.listener(
+                                            |this, _, _, cx| {
+                                                this.save_machine_modal(cx);
+                                            },
+                                        ))
+                                    }),
+                            ),
+                    ),
+            )
     }
 
     fn open_launcher(&mut self) {
@@ -5172,10 +5705,13 @@ impl Desktop {
         };
         let remote = !matches!(machine.profile.transport, HostTransport::Local { .. });
         let resolved = profile.resolve_executor(Some(host), &[], None, remote);
+        let profile_id = profile.id.clone();
+        #[cfg(test)]
+        self.test_launch_requests.push(TestLaunchRequest::Agent(host.into(), target.clone(), profile_id.clone(), resolved.clone()));
         self.bridge.launch_agent(
             host,
             target,
-            profile.id.clone(),
+            profile_id,
             resolved,
             self.viewport_grid,
         );
@@ -5365,45 +5901,12 @@ impl Desktop {
                 .max_h(px(self.ui_scale.px(234.)));
             for (i, profile) in matches.into_iter().enumerate() {
                 let is_default = self.agents.default_agent_id.as_deref() == Some(&profile.id);
-                let argv = profile
-                    .host_overrides
-                    .get(&launcher.host)
-                    .and_then(|o| o.argv.as_ref())
-                    .unwrap_or(&profile.argv);
-                let programs = if self
-                    .machine(&launcher.host)
-                    .is_some_and(|m| matches!(m.profile.transport, HostTransport::Local { .. }))
-                {
-                    &self.programs
-                } else {
-                    &BUILTIN_PROGRAMS
-                };
-                let fallback = programs
-                    .programs
-                    .iter()
-                    .find(|p| {
-                        p.matchers.agent_profiles.contains(&profile.id)
-                            || argv.first().is_some_and(|a| {
-                                p.matchers
-                                    .comms
-                                    .iter()
-                                    .any(|k| a.rsplit('/').next() == Some(k))
-                            })
-                    })
-                    .map(|p| p.icon.as_str())
-                    .unwrap_or_default();
+                let (profile_icon, argv) = self.launch_profile_presentation(&launcher.host, profile);
                 let label = div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(self.display_agent_icon(
-                        &launcher.host,
-                        &Self::named_program_icon(
-                            programs,
-                            profile.icon.as_deref().unwrap_or(fallback),
-                        ),
-                        self.ui_scale.px(14.),
-                    ))
+                    .child(profile_icon)
                     .child(
                         div()
                             .flex_1()
@@ -5447,55 +5950,68 @@ impl Desktop {
                 cx,
                 "launcher-settings",
                 "Agent Settings…",
-                |this, _, _| this.open_agent_settings(),
+                |this, window, cx| this.open_agent_settings(window, cx),
             )),
             cx,
         ))
     }
 
-    fn open_agent_settings(&mut self) {
-        if let Ok(path) = AgentsConfig::default_path() {
-            self.active_overlay = Some(ActiveOverlay::AgentSettingsModal(Box::new(
-                AgentSettingsModal::load(path),
-            )));
-            self.preset_control = None;
-            self.request_preset_detection(self.active_host_id.clone());
+    fn launch_profile_presentation<'a>(
+        &self,
+        host: &str,
+        profile: &'a ddg_agents_transport::agent::AgentProfile,
+    ) -> (AnyElement, &'a [String]) {
+        let argv = profile
+            .host_overrides
+            .get(host)
+            .and_then(|o| o.argv.as_ref())
+            .unwrap_or(&profile.argv);
+        let programs = if self
+            .machine(host)
+            .is_some_and(|m| matches!(m.profile.transport, HostTransport::Local { .. }))
+        {
+            &self.programs
         } else {
-            self.notice = Some("Could not open the agents.json settings path".into());
-        }
+            &BUILTIN_PROGRAMS
+        };
+        let fallback = programs
+            .programs
+            .iter()
+            .find(|p| {
+                p.matchers.agent_profiles.contains(&profile.id)
+                    || argv.first().is_some_and(|a| {
+                        p.matchers
+                            .comms
+                            .iter()
+                            .any(|k| a.rsplit('/').next() == Some(k))
+                    })
+            })
+            .map(|p| p.icon.as_str())
+            .unwrap_or_default();
+        (
+            self.display_agent_icon(
+                host,
+                &Self::named_program_icon(programs, profile.icon.as_deref().unwrap_or(fallback)),
+                self.ui_scale.px(14.),
+            ),
+            argv,
+        )
     }
 
-    fn agent_modal(&self) -> Option<&AgentSettingsModal> {
-        match &self.active_overlay {
-            Some(ActiveOverlay::AgentSettingsModal(modal)) => Some(modal),
-            _ => None,
-        }
-    }
-
-    fn agent_modal_mut(&mut self) -> Option<&mut AgentSettingsModal> {
-        match &mut self.active_overlay {
-            Some(ActiveOverlay::AgentSettingsModal(m)) => Some(m),
-            _ => None,
-        }
+    fn open_agent_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_modal(SettingsTab::Agents, window, cx);
     }
 
     fn save_agent_settings(&mut self, overwrite: bool) {
-        if let Some(config) = self.agent_modal_mut().and_then(|m| m.save(overwrite)) {
+        if let Some(config) = self.active_agent_modal_mut().and_then(|m| m.save(overwrite)) {
             self.agent_ui.invalidate();
             self.agents = config;
             self.agent_error = None;
-            self.close_agent_settings();
         }
     }
 
-    fn close_agent_settings(&mut self) {
-        self.active_overlay = None;
-        self.preset_control = None;
-        self.preset_connection = None;
-    }
-
     fn reload_agent_settings(&mut self) {
-        if let Some(m) = self.agent_modal_mut() {
+        if let Some(m) = self.active_agent_modal_mut() {
             let host = m.detect_host.clone();
             *m = AgentSettingsModal::load(m.path.clone());
             self.preset_control = None;
@@ -5505,7 +6021,7 @@ impl Desktop {
 
     fn request_preset_detection(&mut self, host: String) {
         let request = self.bridge.detect_agent_presets(&host);
-        if let Some(modal) = self.agent_modal_mut() {
+        if let Some(modal) = self.any_agent_modal_mut() {
             modal.begin_preset_detection(host, request);
             self.preset_connection = None;
             if matches!(self.preset_control, Some(PresetControl::Add(_))) {
@@ -5515,7 +6031,7 @@ impl Desktop {
     }
 
     fn select_preset_machine(&mut self, backwards: bool) {
-        let Some(modal) = self.agent_modal() else {
+        let Some(modal) = self.active_agent_modal() else {
             return;
         };
         let host = self.machines.iter().position(|m| m.profile.id == modal.detect_host);
@@ -5532,7 +6048,7 @@ impl Desktop {
     }
 
     fn activate_preset_control(&mut self, control: PresetControl, window: &mut Window) {
-        let Some(host) = self.agent_modal().map(|modal| modal.detect_host.clone()) else {
+        let Some(host) = self.active_agent_modal().map(|modal| modal.detect_host.clone()) else {
             return;
         };
         match control {
@@ -5544,7 +6060,7 @@ impl Desktop {
                 {
                     self.request_preset_detection(host);
                 } else if let Some(preset) = find_agent_preset(id)
-                    && self.agent_modal_mut().is_some_and(|modal| modal.add_preset(preset))
+                    && self.active_agent_modal_mut().is_some_and(|modal| modal.add_preset(preset))
                 {
                     self.preset_control = None;
                     self.focus.focus(window);
@@ -5552,6 +6068,7 @@ impl Desktop {
             }
         }
     }
+
 
     fn preset_controls(modal: &AgentSettingsModal) -> Vec<Option<PresetControl>> {
         let mut controls = vec![None, Some(PresetControl::Machine), Some(PresetControl::Refresh)];
@@ -5600,7 +6117,8 @@ impl Desktop {
                     .py_0p5()
                     .rounded_sm()
                     .min_w_0()
-                    .truncate()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .border_1()
                     .border_color(rgb(if active { 0x92b6ff } else { 0x424851 }))
                     .bg(rgb(0x191919))
@@ -5610,7 +6128,7 @@ impl Desktop {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.preset_control = None;
-                        if let Some(m) = this.agent_modal_mut() {
+                        if let Some(m) = this.active_agent_modal_mut() {
                             m.field = field.clone();
                         }
                         this.focus.focus(window);
@@ -5629,7 +6147,7 @@ impl Desktop {
     ) -> Stateful<Div> {
         let host = host.to_owned();
         Self::action_button(cx, id, label, move |this, window, _| {
-            if this.agent_modal().is_some_and(|modal| modal.detect_host == host) {
+            if this.active_agent_modal().is_some_and(|modal| modal.detect_host == host) {
                 this.preset_control = Some(control);
                 this.activate_preset_control(control, window);
             }
@@ -5637,6 +6155,16 @@ impl Desktop {
         .when(self.preset_control == Some(control), |button| {
             button.bg(rgb(0x30456b)).border_1().border_color(rgb(0x92b6ff))
         })
+    }
+
+    fn unadded_detected_presets(
+        found: &[String],
+        config: &AgentsConfig,
+    ) -> impl Iterator<Item = &'static ddg_agents_transport::presets::AgentPreset> {
+        found
+            .iter()
+            .filter_map(|id| find_agent_preset(id))
+            .filter(move |preset| config.find(preset.id).is_none())
     }
 
     fn detected_presets_view(&self, modal: &AgentSettingsModal, cx: &mut Context<Self>) -> Div {
@@ -5666,8 +6194,8 @@ impl Desktop {
             PresetDetectionState::Loaded { found, incomplete } if found.is_empty() && !incomplete => {
                 section.child(help("No presets found"))
             }
-            PresetDetectionState::Loaded { found, incomplete } => {
-                for preset in found.iter().filter_map(|id| find_agent_preset(id)) {
+            PresetDetectionState::Loaded { found, .. } => {
+                for preset in Self::unadded_detected_presets(found, &modal.config) {
                     let label = div().flex().items_center().gap_1()
                         .child(self.display_agent_icon(
                             host,
@@ -5675,29 +6203,22 @@ impl Desktop {
                             self.ui_scale.px(12.),
                         ))
                         .child(preset.label);
-                    section = if modal.config.find(preset.id).is_some() {
-                        section.child(div().text_xs().child(label).child(help("Added")))
-                    } else {
-                        section.child(self.preset_button(
-                            host,
-                            PresetControl::Add(preset.id),
-                            stable_elem_id("add-detected-preset", &[preset.id]),
-                            div().flex().items_center().gap_1().child("+").child(label),
-                            cx,
-                        ))
-                    };
-                }
-                if *incomplete {
-                    section = section.child(help("Some presets could not be checked"));
+                    section = section.child(self.preset_button(
+                        host,
+                        PresetControl::Add(preset.id),
+                        stable_elem_id("add-detected-preset", &[preset.id]),
+                        div().flex().items_center().gap_1().child("+").child(label),
+                        cx,
+                    ));
                 }
                 section
             }
         };
-        section.child(help("Tab to move · Enter to choose"))
+        section
     }
 
     fn handle_preset_key(&mut self, key: &Keystroke, window: &mut Window) -> bool {
-        let Some(modal) = self.agent_modal().filter(|m| !m.blocked && m.confirm.is_none()) else {
+        let Some(modal) = self.active_agent_modal().filter(|m| !m.blocked && m.confirm.is_none()) else {
             return false;
         };
         let m = key.modifiers;
@@ -5725,13 +6246,11 @@ impl Desktop {
         true
     }
 
-    fn agent_settings_view(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(crate) fn agent_settings_body(&self, modal: &AgentSettingsModal, cx: &mut Context<Self>) -> Div {
         use agent_modal::{Confirm, Field};
-        let Some(ActiveOverlay::AgentSettingsModal(modal)) = &self.active_overlay else {
-            return None;
-        };
         let mut content = div()
             .id("agent-settings-scroll")
+            .debug_selector(|| "settings-agent-body".into())
             .min_h_0()
             .overflow_y_scroll()
             .flex()
@@ -5763,7 +6282,7 @@ impl Desktop {
                     "agent-path",
                     "Copy Path",
                     |this, _, cx| {
-                        if let Some(m) = this.agent_modal_mut() {
+                        if let Some(m) = this.active_agent_modal_mut() {
                             cx.write_to_clipboard(ClipboardItem::new_string(
                                 m.path.display().to_string(),
                             ));
@@ -5785,7 +6304,7 @@ impl Desktop {
                         "Back Up and Reset"
                     },
                     |this, _, _| {
-                        if let Some(m) = this.agent_modal_mut() {
+                        if let Some(m) = this.active_agent_modal_mut() {
                             if m.confirm == Some(Confirm::Reset) {
                                 if m.reset() {
                                     this.agent_ui.invalidate();
@@ -5805,13 +6324,13 @@ impl Desktop {
                     "agent-reset-cancel",
                     "Cancel",
                     |this, _, _| {
-                        if let Some(m) = this.agent_modal_mut() {
+                        if let Some(m) = this.active_agent_modal_mut() {
                             m.confirm = None;
                         }
                     },
                 ));
             }
-            return Some(self.overlay_panel("Agent Settings", 544., content.child(actions), cx));
+            return div().min_h_0().child(content.child(actions));
         }
         if modal.conflict {
             content = content.child(
@@ -5847,6 +6366,7 @@ impl Desktop {
             .flex_col()
             .gap_1()
             .w(px(self.ui_scale.px(111.)))
+            .max_w(relative(0.42))
             .debug_selector(|| "agent-settings-selector".into())
             .flex_none()
             .child(Self::action_button(
@@ -5855,7 +6375,7 @@ impl Desktop {
                 "+ Add",
                 |this, _, _| {
                     this.preset_control = None;
-                    if let Some(m) = this.agent_modal_mut() {
+                    if let Some(m) = this.active_agent_modal_mut() {
                         m.add();
                     }
                 },
@@ -5875,7 +6395,7 @@ impl Desktop {
                     )),
                     move |this, _, _| {
                         this.preset_control = None;
-                        if let Some(m) = this.agent_modal_mut()
+                        if let Some(m) = this.active_agent_modal_mut()
                             && m.commit_fields()
                         {
                             m.select(i);
@@ -5902,13 +6422,14 @@ impl Desktop {
                         self.ui_scale.px(15.),
                     ))
                     .child(Self::action_button(cx, "profile-default", if selected_default { "Unset Default" } else { "Set as Default" }, move |this, _, _| {
-                        if let Some(m) = this.agent_modal_mut() {
+                        if let Some(m) = this.active_agent_modal_mut() {
+                            m.saved_hint = false;
                             m.config.default_agent_id = if selected_default { None } else { m.profile().map(|p| p.id.clone()) };
                         }
                     })))
                 .child(div().flex().items_center().justify_between().child("Environment Variables")
                     .child(Self::action_button(cx, "agent-reveal-env", if modal.reveal_env { "Hide Values" } else { "Show Values" }, |this, _, _| {
-                        if let Some(m) = this.agent_modal_mut() { m.reveal_env = !m.reveal_env; }
+                        if let Some(m) = this.active_agent_modal_mut() { m.reveal_env = !m.reveal_env; }
                     })))
                 .child(div().text_xs().text_color(rgb(0xe5c07b)).child("Do not enter secrets. DDG_*, LD_PRELOAD, LD_AUDIT, DYLD_INSERT_LIBRARIES, and DYLD_FORCE_FLAT_NAMESPACE are blocked. Values are stored in the host catalog."));
             let mut keys: std::collections::BTreeSet<_> = profile.env.keys().cloned().collect();
@@ -5937,7 +6458,7 @@ impl Desktop {
                             "Remove",
                             move |this, _, _| {
                                 if let Some(profile) = this
-                                    .agent_modal_mut()
+                                    .active_agent_modal_mut()
                                     .and_then(AgentSettingsModal::profile_mut)
                                 {
                                     profile.env.remove(&id);
@@ -5968,7 +6489,7 @@ impl Desktop {
                         "agent-env-add",
                         "+ Environment Variable",
                         |this, _, _| {
-                            if let Some(m) = this.agent_modal_mut()
+                            if let Some(m) = this.active_agent_modal_mut()
                                 && !m.env_key.is_empty()
                             {
                                 let key = std::mem::take(&mut m.env_key);
@@ -6009,9 +6530,10 @@ impl Desktop {
                                     )
                                 },
                                 move |this, _, _| {
-                                    if let Some(m) = this.agent_modal_mut()
+                                    if let Some(m) = this.active_agent_modal_mut()
                                         && m.commit_fields()
                                     {
+                                        m.saved_hint = false;
                                         m.host = if m.host.as_ref() == Some(&id) {
                                             None
                                         } else {
@@ -6076,7 +6598,7 @@ impl Desktop {
                                             Self::segmented_choice(button, state == i, true, 0x394354)
                                         },
                                         move |this, _, _| {
-                                            if let Some(m) = this.agent_modal_mut() {
+                                            if let Some(m) = this.active_agent_modal_mut() {
                                                 let inherited = m
                                                     .profile()
                                                     .and_then(|p| p.env.get(&key))
@@ -6130,7 +6652,7 @@ impl Desktop {
                     }
                 },
                 |this, _, _| {
-                    if let Some(m) = this.agent_modal_mut() {
+                    if let Some(m) = this.active_agent_modal_mut() {
                         if m.confirm == Some(Confirm::Delete) {
                             m.delete();
                         } else {
@@ -6146,7 +6668,7 @@ impl Desktop {
                 "agent-confirm-cancel",
                 "Cancel",
                 |this, _, _| {
-                    if let Some(m) = this.agent_modal_mut() {
+                    if let Some(m) = this.active_agent_modal_mut() {
                         m.confirm = None;
                     }
                 },
@@ -6163,46 +6685,141 @@ impl Desktop {
             )
             .ml_auto(),
         );
-        Some(
-            self.overlay_panel(
-                "Agent Settings",
-                544.,
-                content
-                    .child(div().flex().gap_3().child(selector).child(fields))
-                    .child(footer),
-                cx,
-            ),
-        )
+        div().flex().flex_col().min_h_0().gap_2()
+            .child(content.child(div().flex().gap_3().child(selector).child(fields)))
+            .child(footer.flex_none().when(modal.saved_hint, |el| {
+                el.child(div().debug_selector(|| "settings-agent-saved".into()).text_color(rgb(0x9ece6a)).child("Saved."))
+            }))
     }
 
-    fn finish_rename(&mut self, save: bool, cx: &mut Context<Self>) {
-        if let Some(ActiveOverlay::RenameModal(rk, name)) = self.active_overlay.take()
-            && save
-        {
-            let trimmed = name.trim().to_owned();
-            let opt = (!trimmed.is_empty()).then_some(trimmed);
-            if let Some(room) = self
-                .machine_mut(&rk.host_id)
-                .and_then(|m| m.rooms.iter_mut().find(|r| r.id == rk.room_id))
-            {
-                room.name = opt.clone();
-            }
-            self.bridge.rename_room(&rk.host_id, rk.room_id, opt);
+
+    fn open_rename(
+        &mut self,
+        target: RenameTarget,
+        draft: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let desktop = cx.weak_entity();
+        self.rename_input = Some(cx.new(|_| ModalTextInput::new(desktop, &draft)));
+        self.active_overlay = Some(ActiveOverlay::RenameModal(RenameModalState::new(
+            target, self.focus_zone,
+        )));
+        self.focus.focus(window);
+        self.sync_terminal_interaction(Some(window), cx);
+        cx.notify();
+    }
+
+    fn open_tab_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_active_connected() || self.active_overlay.is_some() || self.peek.is_some() {
+            return;
         }
-        cx.stop_propagation();
+        let Some((room, tab)) = self.room().and_then(|room| Some((room, room.focused_tab()?)))
+        else {
+            return;
+        };
+        if tab.closing {
+            return;
+        }
+        let key = TabKey {
+            host_id: self.active_host_id.clone(),
+            room_id: room.id.clone(),
+            tab_id: tab.id.clone(),
+        };
+        self.open_rename(RenameTarget::Tab(key), tab.name.clone().unwrap_or_default(), window, cx);
+    }
+
+    fn dismiss_rename(&mut self, target_lost: bool) {
+        if let Some(ActiveOverlay::RenameModal(state)) = &self.active_overlay {
+            self.focus_zone = state.return_focus_zone;
+            if target_lost && state.saving {
+                self.notice = Some("Stopped waiting for tab rename: tab no longer available.".into());
+            }
+            self.active_overlay = None;
+            self.rename_input = None;
+        }
+    }
+
+    fn dismiss_unavailable_tab_rename(&mut self) {
+        if matches!(&self.active_overlay, Some(ActiveOverlay::RenameModal(RenameModalState {
+            target: RenameTarget::Tab(key), ..
+        })) if key.host_id != self.active_host_id || !self.machine(&key.host_id).is_some_and(|machine| {
+            machine.is_connected() && machine.rooms.iter().any(|room| {
+                room.id == key.room_id && room.tabs.iter().any(|tab| tab.id == key.tab_id && !tab.closing)
+            })
+        })) {
+            self.dismiss_rename(true);
+        }
+    }
+
+    fn rename_request_matches(&self, host_id: &str, req_id: u64) -> bool {
+        matches!(&self.active_overlay, Some(ActiveOverlay::RenameModal(RenameModalState {
+            target: RenameTarget::Tab(key), pending_req_id: Some(pending), ..
+        })) if key.host_id == host_id && *pending == req_id)
+    }
+
+    fn finish_rename(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ActiveOverlay::RenameModal(state)) = &self.active_overlay else { return };
+        if save {
+            let Some(input) = self.rename_input.as_ref().map(|input| input.read(cx)) else { return };
+            if state.saving || input.has_marked() {
+                return;
+            }
+            let name = input.value().trim();
+            let name = (!name.is_empty()).then(|| name.to_owned());
+            match state.target.clone() {
+                RenameTarget::Room(key) => {
+                    if let Some(room) = self.machine_mut(&key.host_id)
+                        .and_then(|m| m.rooms.iter_mut().find(|r| r.id == key.room_id))
+                    {
+                        room.name = name.clone();
+                    }
+                    self.bridge.rename_room(&key.host_id, key.room_id, name);
+                }
+                RenameTarget::Tab(key) => {
+                    let req_id = self.bridge.rename_tab(&key.host_id, key.tab_id, name);
+                    if let Some(ActiveOverlay::RenameModal(state)) = &mut self.active_overlay {
+                        state.saving = req_id.is_some();
+                        state.pending_req_id = req_id;
+                        state.error = req_id.is_none().then(|| "Cannot rename tab while disconnected.".into());
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        self.dismiss_rename(false);
+        self.focus.focus(window);
         cx.notify();
     }
 
     fn rename_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let Some(ActiveOverlay::RenameModal(rk, name)) = &self.active_overlay else {
+        let Some(ActiveOverlay::RenameModal(state)) = &self.active_overlay else {
             return None;
         };
-        let current_label = self
-            .machine(&rk.host_id)?
-            .rooms
-            .iter()
-            .find(|r| r.id == rk.room_id)?
-            .label();
+        let input = self.rename_input.clone()?;
+        let draft = input.read(cx);
+        let text = draft.value().to_owned();
+        let marked = draft.marked.clone();
+        let focus = self.focus.clone();
+        let (title, current_label, helper) = match &state.target {
+            RenameTarget::Room(key) => (
+                "Rename Room",
+                self.machine(&key.host_id)?.rooms.iter().find(|r| r.id == key.room_id)?.label(),
+                "Leave the name blank to use the folder name.",
+            ),
+            RenameTarget::Tab(key) => {
+                let machine = self.machine(&key.host_id)?;
+                let tab = machine.rooms.iter().find(|r| r.id == key.room_id)?
+                    .tabs.iter().find(|t| t.id == key.tab_id)?;
+                (
+                    "Rename Tab",
+                    self.automatic_tab_identity(machine, tab).name.to_string(),
+                    "Leave the name blank to use the automatic tab name.",
+                )
+            }
+        };
+        let saving = state.saving;
         Some(deferred(
             div()
                 .absolute()
@@ -6218,6 +6835,7 @@ impl Desktop {
                 .child(
                     div()
                         .id("rename-modal-panel")
+                        .debug_selector(|| "rename-modal-panel".into())
                         .w(px(self.ui_scale.px(306.)))
                         .max_w_full()
                         .max_h_full()
@@ -6231,7 +6849,7 @@ impl Desktop {
                         .flex()
                         .flex_col()
                         .gap_3()
-                        .child(div().text_base().child("Rename Room"))
+                        .child(div().text_base().child(title))
                         .child(
                             div()
                                 .text_color(rgb(0xbcbcbc))
@@ -6240,6 +6858,7 @@ impl Desktop {
                         )
                         .child(
                             div()
+                                .relative()
                                 .px_1()
                                 .py_1()
                                 .rounded_sm()
@@ -6248,35 +6867,42 @@ impl Desktop {
                                 .bg(rgb(0x191919))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
-                                .child(format!(
-                                    "{}▏",
-                                    sanitize_display_text(name, DISPLAY_TEXT_LIMIT)
-                                )),
+                                .child(div().flex().child(text).child(div().underline().child(marked)).child("▏"))
+                                .child(canvas(|_, _, _| (), move |bounds, _, window, cx| {
+                                    window.handle_input(&focus, ElementInputHandler::new(bounds, input), cx);
+                                }).absolute().size_full().top_0().left_0()),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(rgb(0xbcbcbc))
-                                .child("Leave the name blank to use the folder name."),
+                                .child(helper),
                         )
+                        .children(state.error.as_ref().map(|error| {
+                            div().debug_selector(|| "rename-error".into()).text_color(rgb(0xe5a074)).child(error.clone())
+                        }))
                         .child(
                             div().flex().justify_end().gap_2().children(
-                                [(false, "Cancel"), (true, "Save")].into_iter().map(
+                                [(false, "Cancel"), (true, if saving { "Saving..." } else { "Save" })].into_iter().map(
                                     |(save, label)| {
                                         div()
                                             .id(("rename-action", usize::from(save)))
+                                            .debug_selector(move || if save { "rename-save".into() } else { "rename-cancel".into() })
                                             .px_1p5()
                                             .py_0p5()
                                             .rounded_sm()
-                                            .cursor_pointer()
-                                            .when(save, |button| Self::primary_action(button, true))
+                                            .when(!save || !saving, |b| b.cursor_pointer())
+                                            .when(save, |button| Self::primary_action(button, !saving))
                                             .when(!save, |button| {
                                                 button.text_color(rgb(0xf2f2f2))
                                                     .hover(|s| s.bg(rgb(0x373737)))
                                             })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.finish_rename(save, cx)
-                                            }))
+                                            .when(!save || !saving, |button| {
+                                                button.on_click(cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.finish_rename(save, window, cx);
+                                                }))
+                                            })
                                             .child(label)
                                     },
                                 ),
@@ -6286,7 +6912,7 @@ impl Desktop {
         ))
     }
 
-    fn run_tab_action(&mut self, action: TabAction, window: &mut Window, cx: &App) {
+    fn run_tab_action(&mut self, action: TabAction, window: &mut Window, cx: &mut Context<Self>) {
         if self.pane_drag.is_some() {
             return;
         }
@@ -6294,6 +6920,7 @@ impl Desktop {
             TabAction::NewRoom => self.new_room(window),
             TabAction::Add => self.add_tab(),
             TabAction::Close => self.close_focused_tab(window, cx),
+            TabAction::Rename => return self.open_tab_rename(window, cx),
             TabAction::SplitHorizontal => self.split_focused(SplitAxis::Horizontal),
             TabAction::SplitVertical => self.split_focused(SplitAxis::Vertical),
             TabAction::FocusDir(dir) => self.focus_direction(dir),
@@ -6346,6 +6973,471 @@ impl Desktop {
             })
     }
 
+    fn show_tab_controls(&self) -> bool {
+        self.peek.is_none()
+            && self.active_machine().is_none_or(|m| {
+                !matches!(
+                    m.conn_state,
+                    ConnectionState::HostKeyMismatch(_)
+                        | ConnectionState::AuthRequired(_)
+                        | ConnectionState::HostNotInstalled(_)
+                        | ConnectionState::ProtocolIncompatible { .. }
+                )
+            })
+            && self.has_selectable_active_room()
+    }
+
+    fn tab_add_context_is_current(&self, menu: &TabAddMenu) -> bool {
+        self.show_tab_controls()
+            && self.active_host_id == menu.host_id
+            && self.machine(&menu.host_id).is_some()
+            && self.room().is_some_and(|room| room.id == menu.room_id)
+    }
+
+    fn tab_add_rows(&self) -> Vec<TabAddMenuRow> {
+        menu_rows(
+            &self.agents,
+            self.agent_error.is_some(),
+            self.is_active_connected(),
+            self.room().map_or(0, |room| room.tabs.len()),
+        )
+    }
+
+    fn open_tab_add_menu(&mut self, window: &mut Window, cx: &App) {
+        if !self.show_tab_controls() || self.active_overlay.is_some() {
+            return;
+        }
+        let Some(room_id) = self.room().map(|room| room.id.clone()) else {
+            return;
+        };
+        self.tab_add_agent_scroll = ScrollHandle::new();
+        self.tab_add_panel_scroll = ScrollHandle::new();
+        self.tab_add_scroll_selected = true;
+        self.active_overlay = Some(ActiveOverlay::TabAddMenu(TabAddMenu::open(
+            self.active_host_id.clone(),
+            room_id,
+            &self.tab_add_rows(),
+        )));
+        self.focus.focus(window);
+        self.sync_terminal_interaction(Some(window), cx);
+    }
+
+    fn close_tab_add_menu(&mut self, window: &mut Window) {
+        self.active_overlay = None;
+        self.focus_zone = KeyboardFocusZone::Terminal;
+        self.focus.focus(window);
+    }
+
+    fn activate_tab_add_item(
+        &mut self,
+        item: TabAddMenuItemId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ActiveOverlay::TabAddMenu(menu)) = &self.active_overlay else {
+            return;
+        };
+        let current = self.tab_add_context_is_current(menu);
+        let live = current
+            && self
+                .tab_add_rows()
+                .iter()
+                .any(|row| row.id == item && row.enabled);
+        let host = menu.host_id.clone();
+        self.close_tab_add_menu(window);
+        if !live {
+            return;
+        }
+        match item {
+            TabAddMenuItemId::Terminal => self.add_tab(),
+            TabAddMenuItemId::Agent(id) => self.launch_profile(&host, 0, &id),
+            TabAddMenuItemId::MoreLaunchOptions => self.open_launcher(),
+            TabAddMenuItemId::AgentSettings => self.open_agent_settings(window, cx),
+        }
+    }
+
+    fn tab_add_menu_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use TabAddMenuCommand::{Activate, Close};
+        let Some(ActiveOverlay::TabAddMenu(menu)) = &self.active_overlay else {
+            return;
+        };
+        let key = &event.keystroke;
+        if !self.tab_add_context_is_current(menu) {
+            self.close_tab_add_menu(window);
+            return;
+        }
+        let mac = cfg!(target_os = "macos");
+        let m = key.modifiers;
+        let primary = m.platform == mac && m.control != mac;
+        let command = if !event.is_held && tab_action(&key.key, m, mac) == Some(TabAction::Add) {
+            Activate(TabAddMenuItemId::Terminal)
+        } else if !event.is_held && primary && m.shift && !m.alt && !m.function && key.key == "p" {
+            Activate(TabAddMenuItemId::MoreLaunchOptions)
+        } else if !event.is_held && settings_key(&key.key, m, mac) {
+            Activate(TabAddMenuItemId::AgentSettings)
+        } else {
+            let live = self.tab_add_rows();
+            let Some(ActiveOverlay::TabAddMenu(menu)) = &mut self.active_overlay else {
+                return;
+            };
+            let previous = menu.selected.clone();
+            let command = menu.key(key, event.is_held, live);
+            self.tab_add_scroll_selected |= previous != menu.selected;
+            command
+        };
+        match command {
+            Activate(item) => self.activate_tab_add_item(item, window, cx),
+            Close => self.close_tab_add_menu(window),
+            TabAddMenuCommand::None => {}
+        }
+    }
+
+    fn tab_add_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let scale = self.ui_scale;
+        let open = matches!(self.active_overlay, Some(ActiveOverlay::TabAddMenu(_)));
+        let anchor = self.tab_add_anchor.clone();
+        icon_box(px(scale.px(17.)))
+            .id("add")
+            .debug_selector(|| "add".into())
+            .relative()
+            .rounded_sm()
+            .cursor_pointer()
+            .when(open, |button| {
+                button
+                    .bg(rgb(0x373737))
+                    .border_1()
+                    .border_color(rgb(0x5a6069))
+            })
+            .when(!open, |button| button.hover(|s| s.bg(rgb(0x505050))))
+            .child(icon(Icon::Plus, scale.px(11.), rgb(0xf2f2f2)))
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        let bounds = if open { bounds.dilate(px(1.)) } else { bounds };
+                        if anchor.replace(Some(bounds)) != Some(bounds) && open {
+                            window.request_animation_frame();
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .tooltip(move |_, cx| {
+                cx.new(|_| AgentTooltip("New terminal or agent".into(), scale.px(190.)))
+                    .into()
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                if matches!(this.active_overlay, Some(ActiveOverlay::TabAddMenu(_))) {
+                    this.close_tab_add_menu(window);
+                } else {
+                    this.open_tab_add_menu(window, cx);
+                }
+                cx.notify();
+            }))
+    }
+
+    fn tab_add_menu_view(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        use TabAddMenuItemId::*;
+        if !matches!(self.active_overlay, Some(ActiveOverlay::TabAddMenu(_))) {
+            return None;
+        }
+        let rows = self.tab_add_rows();
+        let Some(ActiveOverlay::TabAddMenu(menu)) = &mut self.active_overlay else {
+            return None;
+        };
+        let previous = menu.selected.clone();
+        menu.present(rows);
+        let Some(ActiveOverlay::TabAddMenu(menu)) = &self.active_overlay else {
+            return None;
+        };
+        let scale = self.ui_scale;
+        let row_h = scale.px(25.);
+        let header_h = scale.px(20.);
+        let pad = scale.px(4.);
+        let rule_margin = scale.px(3.);
+        let rule = || {
+            div()
+                .flex_none()
+                .h(px(1.))
+                .my(px(rule_margin))
+                .bg(rgb(0x383c42))
+        };
+        let profile_count = menu.presented_rows.len() - 3;
+        let connected = self.is_active_connected();
+        let unavailable = if !connected {
+            "Offline"
+        } else {
+            "Full (16/16)"
+        };
+        let note = if self.agent_error.is_some() {
+            Some(("Could not load agents.json", 0xffad9a, header_h))
+        } else if profile_count == 0 {
+            Some(("No saved agents", 0x8a8f98, header_h))
+        } else if !menu.presented_rows[0].enabled {
+            Some((
+                if connected {
+                    "Room full (16/16) — use More launch options…"
+                } else {
+                    "Offline — use More launch options…"
+                },
+                0xbcbcbc,
+                2. * header_h,
+            ))
+        } else {
+            None
+        };
+        let note_h = note.map_or(0., |(_, _, height)| height);
+        let fixed_h =
+            3. * row_h + header_h + note_h + 2. * (1. + 2. * rule_margin) + 2. * (1. + pad);
+        let layout = compute_popover_origin(
+            self.tab_add_anchor.get(),
+            window.viewport_size(),
+            scale,
+            self.canvas.y,
+            fixed_h,
+            profile_count as f32 * row_h,
+        );
+
+        if std::mem::take(&mut self.tab_add_scroll_selected) || previous != menu.selected {
+            match menu.selected.as_ref() {
+                Some(Terminal) => self.tab_add_panel_scroll.scroll_to_item(0),
+                Some(MoreLaunchOptions) => self
+                    .tab_add_panel_scroll
+                    .scroll_to_item(5 + usize::from(note.is_some())),
+                Some(AgentSettings) => self
+                    .tab_add_panel_scroll
+                    .scroll_to_item(6 + usize::from(note.is_some())),
+                Some(id @ Agent(_)) => {
+                    if let Some(index) = menu.presented_rows.iter().position(|row| &row.id == id) {
+                        self.tab_add_panel_scroll
+                            .scroll_to_item(3 + usize::from(note.is_some()));
+                        self.tab_add_agent_scroll.scroll_to_item(index - 1);
+                    }
+                }
+                None => {}
+            }
+        }
+        let host = &menu.host_id;
+        let machine = self.machine(host)?;
+        let room_label = self.room()?.label();
+        let mac = cfg!(target_os = "macos");
+        let mut items = menu.presented_rows.iter();
+        let mut render_row = |row: &TabAddMenuRow| {
+            let text = if row.enabled { 0xf2f2f2 } else { 0x6e7278 };
+            let glyph = |kind| {
+                icon(
+                    kind,
+                    scale.px(13.),
+                    rgb(if row.enabled { 0xd0d4da } else { text }),
+                )
+                .into_any_element()
+            };
+            let (selector, label, leading, hint, is_default) = match &row.id {
+                Terminal => (
+                    "tab-add-terminal".into(),
+                    "Terminal".into(),
+                    glyph(Icon::Terminal),
+                    if !row.enabled {
+                        unavailable
+                    } else if mac {
+                        "⌘T"
+                    } else {
+                        "Ctrl+T"
+                    }
+                    .into(),
+                    false,
+                ),
+                Agent(id) => {
+                    let profile = self
+                        .agents
+                        .find(id)
+                        .expect("row built from current saved profiles");
+                    (
+                        format!("tab-add-agent:{id}"),
+                        profile.label.clone(),
+                        self.launch_profile_presentation(host, profile).0,
+                        row.digit.map_or_else(String::new, |n| n.to_string()),
+                        self.agents.default_agent_id.as_ref() == Some(id),
+                    )
+                }
+                MoreLaunchOptions => (
+                    "tab-add-more".into(),
+                    "More launch options…".into(),
+                    glyph(Icon::Server),
+                    if mac { "⌘⇧P" } else { "Ctrl+Shift+P" }.into(),
+                    false,
+                ),
+                AgentSettings => (
+                    "tab-add-settings".into(),
+                    "Agent Settings…".into(),
+                    glyph(Icon::Settings),
+                    if mac { "⌘," } else { "Ctrl+Shift+," }.into(),
+                    false,
+                ),
+            };
+            let select_id = row.id.clone();
+            let click_id = select_id.clone();
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .flex()
+                .flex_none()
+                .h(px(row_h))
+                .items_center()
+                .overflow_hidden()
+                .px(px(scale.px(8.)))
+                .gap(px(scale.px(8.)))
+                .rounded_sm()
+                .text_color(rgb(text))
+                .when(
+                    row.enabled && menu.selected.as_ref() == Some(&row.id),
+                    |el| el.bg(rgb(0x373737)),
+                )
+                .child(div().flex_none().child(leading))
+                .child(div().min_w_0().truncate().child(label))
+                .when(is_default, |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(0x8aa8d6))
+                            .child("· Default"),
+                    )
+                })
+                .when(!hint.is_empty(), |el| {
+                    let selector = format!("tab-add-hint:{hint}");
+                    el.child(
+                        div()
+                            .ml_auto()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(0x8a8f98))
+                            .debug_selector(move || selector.clone())
+                            .child(hint),
+                    )
+                })
+                .when(row.enabled, |el| {
+                    el.cursor_pointer()
+                        .on_hover(cx.listener(move |this, entered, _, cx| {
+                            if *entered
+                                && let Some(ActiveOverlay::TabAddMenu(menu)) =
+                                    &mut this.active_overlay
+                                && menu.selected.as_ref() != Some(&select_id)
+                            {
+                                menu.selected = Some(select_id.clone());
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.activate_tab_add_item(click_id.clone(), window, cx);
+                            cx.notify();
+                        }))
+                })
+        };
+        let terminal = render_row(items.next()?);
+        let agents = div()
+            .id("tab-add-menu-agents")
+            .debug_selector(|| "tab-add-menu-agents".into())
+            .flex()
+            .flex_col()
+            .flex_none()
+            .min_h_0()
+            .max_h(layout.agent_list_h)
+            .overflow_y_scroll()
+            .track_scroll(&self.tab_add_agent_scroll)
+            .children(items.by_ref().take(profile_count).map(&mut render_row));
+        let more = render_row(items.next()?);
+        let settings = render_row(items.next()?);
+        let header = div()
+            .flex()
+            .flex_none()
+            .h(px(header_h))
+            .px(px(scale.px(8.)))
+            .gap_1()
+            .items_center()
+            .text_xs()
+            .text_color(rgb(0x8a8f98))
+            .child(div().flex_none().child("Start an agent"))
+            .child(
+                div()
+                    .ml_auto()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(0x6e7278))
+                    .child(format!(
+                        "{} · {room_label}",
+                        sanitize_display_text(&machine.profile.label, DISPLAY_TEXT_LIMIT),
+                    )),
+            );
+        Some(
+            div()
+                .id("tab-add-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        if matches!(this.active_overlay, Some(ActiveOverlay::TabAddMenu(_))) {
+                            this.close_tab_add_menu(window);
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .id("tab-add-menu-panel")
+                        .debug_selector(|| "tab-add-menu-panel".into())
+                        .absolute()
+                        .left(layout.panel.left())
+                        .top(layout.panel.top())
+                        .w(layout.panel.size.width)
+                        .max_h(layout.panel.size.height)
+                        .flex()
+                        .flex_col()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.tab_add_panel_scroll)
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(0x464a52))
+                        .bg(rgb(0x252525))
+                        .p(px(pad))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(terminal)
+                        .child(rule())
+                        .child(header)
+                        .children(note.map(|(label, color, height)| {
+                            div()
+                                .flex_none()
+                                .h(px(height))
+                                .overflow_hidden()
+                                .px(px(scale.px(8.)))
+                                .text_xs()
+                                .text_color(rgb(color))
+                                .child(label)
+                        }))
+                        .child(agents)
+                        .child(rule())
+                        .child(more)
+                        .child(settings),
+                ),
+        )
+    }
+
     fn render_tab_controls(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let room = self.room()?;
         let scale = self.ui_scale;
@@ -6390,6 +7482,10 @@ impl Desktop {
                         "terminal-tab",
                         &[&self.active_host_id, &primary],
                     ))
+                    .debug_selector({
+                        let primary = primary.clone();
+                        move || format!("terminal-tab-{primary}")
+                    })
                     .flex()
                     .flex_none()
                     .items_center()
@@ -6401,7 +7497,10 @@ impl Desktop {
                     .when(!active, |tab| tab.hover(|s| s.bg(rgb(0x262626))))
                     .child((i + 1).to_string())
                     .children(tab_icon)
-                    .child(div().max_w(px(scale.px(95.))).truncate().child(name))
+                    .child(div().max_w(px(scale.px(95.))).truncate().child(name.clone()))
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| AgentTooltip(name.to_string(), scale.px(280.))).into()
+                    })
                     .children(tab_status)
                     .when(active, |el| {
                         el.child(self.tab_bar_button(
@@ -6422,6 +7521,10 @@ impl Desktop {
                                 .iter()
                                 .position(|group| group.contains(&primary))
                         {
+                            if room.selected_group == index {
+                                this.open_tab_rename(window, cx);
+                                return;
+                            }
                             room.select_group(index);
                             this.focus_zone = KeyboardFocusZone::Terminal;
                             this.ensure_selected_attached();
@@ -6432,62 +7535,26 @@ impl Desktop {
             })
             .collect::<Vec<_>>();
 
-        let connected = self.is_active_connected();
-        let badge = self
-            .external_input_indicator
-            .as_ref()
-            .and_then(|badge| badge.label_at(Instant::now(), self.active_tab_key()))
-            .map(str::to_owned);
         Some(
             div()
                 .id("tab-bar-controls")
                 .flex()
                 .flex_1()
-                .min_w_0()
-                .overflow_x_scroll()
+                .min_w(px(scale.px(17.) + scale.rem_px() / 4.))
                 .items_center()
                 .gap_1()
                 .child(
                     div()
                         .id("tab-scroll")
                         .flex()
+                        .flex_initial()
                         .items_center()
                         .gap_1()
                         .min_w_0()
                         .overflow_x_scroll()
                         .children(tabs),
                 )
-                .child(Self::action_button(
-                    cx,
-                    "tab-agent-launch",
-                    "Launch Agent",
-                    |this, _, _| this.open_launcher(),
-                ))
-                .child(self.tab_bar_button(
-                    "add",
-                    Icon::Plus,
-                    11.,
-                    TabAction::Add,
-                    connected && room.tabs.len() < MAX_TABS_PER_ROOM,
-                    cx,
-                ))
-                .when_some(badge, |bar, label| {
-                    bar.child(
-                        div()
-                            .ml_auto()
-                            .flex_shrink_0()
-                            .mr_1()
-                            .px_1()
-                            .py_0p5()
-                            .max_w(px(scale.px(136.)))
-                            .truncate()
-                            .rounded_sm()
-                            .bg(rgb(0x28332b))
-                            .text_color(rgb(0xc5e6cb))
-                            .text_xs()
-                            .child(label),
-                    )
-                }),
+                .child(self.tab_add_button(cx)),
         )
     }
 
@@ -6498,6 +7565,11 @@ impl Desktop {
             .or((pct != UI_SCALE_DEFAULT).then_some(pct))
     }
 
+    fn take_control_label() -> Div {
+        const LABEL: &str = "Take Control";
+        div().debug_selector(|| LABEL.into()).child(LABEL)
+    }
+
     fn peek_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
         let peek = self.peek.as_ref()?;
         let machine = self.machine(&peek.host);
@@ -6505,11 +7577,7 @@ impl Desktop {
         let running = peek.tab.is_running();
         let control = peek.tab.mode == ControlMode::Control;
         let busy = peek.claim.as_ref().is_some_and(|c| !c.is_finished());
-        let title = if peek.tab.title.is_empty() {
-            &peek.tab.id
-        } else {
-            &peek.tab.title
-        };
+        let title = peek.tab.display_title().unwrap_or(&peek.tab.id);
         let label = match (running, connected, control) {
             (false, _, _) => peek.tab.status.clone(),
             (_, false, _) => "Disconnected".into(),
@@ -6555,7 +7623,7 @@ impl Desktop {
                 actions = actions.child(Self::action_button(
                     cx,
                     "peek-claim",
-                    "Request Control",
+                    Self::take_control_label(),
                     |this, _, _| {
                         if let Some(peek) = &mut this.peek {
                             peek.claim = this.bridge.claim_peek(&peek.host, peek.tab.id.clone());
@@ -6719,8 +7787,7 @@ impl Desktop {
         let show_cursor = self.focus.is_focused(window)
             && self.window_active
             && matches!(self.focus_zone, KeyboardFocusZone::Terminal)
-            && self.active_overlay.is_none()
-            && self.update_modal.is_none();
+            && self.active_overlay.is_none();
         let input = self.prepare_terminal_input(window, cx);
         let focus = self.focus.clone();
         let is_split = panes.len() > 1;
@@ -6763,11 +7830,7 @@ impl Desktop {
                                 ))
                                 .child(div().flex_1().min_w_0().truncate().child(
                                     sanitize_display_text(
-                                        if tab.title.is_empty() {
-                                            &tab.id
-                                        } else {
-                                            &tab.title
-                                        },
+                                        tab.display_title().unwrap_or(&tab.id),
                                         100,
                                     ),
                                 ))
@@ -6837,6 +7900,7 @@ impl Desktop {
                     bounds: surface.bounds.clone(),
                     ime_bounds: surface.ime_bounds.clone(),
                     capture_move,
+                    local_scroll_from_bottom: surface.local_scroll_from_bottom,
                 },
             );
             if let Some(ch) = resize {
@@ -6877,78 +7941,80 @@ impl Desktop {
                 }))
                 .children(header)
                 .child(
-                    self.terminal_body_events(&host_id, &tab_id, cx)
+                    div()
                         .absolute()
                         .top(px(header_h))
                         .bottom_0()
                         .left(inset)
                         .right(inset)
+                        .flex()
+                        .flex_col()
                         .overflow_hidden()
-                        .child(body)
-                        .when(!peek && connected && (stopped || readonly), |pane| {
-                            pane.child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .left_0()
-                                    .right_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_1()
-                                    .px_1()
-                                    .py_0p5()
-                                    .bg(rgb(if readonly { 0x2d2415 } else { 0x222832 }))
-                                    .font_family(".SystemUIFont")
-                                    .text_xs()
-                                    .line_height(px(scale.px(14.)))
-                                    .child(div().min_w_0().truncate().child(if readonly {
-                                        "Read-only".into()
-                                    } else {
-                                        status
-                                    }))
-                                    .child(
-                                        div()
-                                            .id(stable_elem_id(
-                                                if readonly { "claim-control" } else { "restart" },
-                                                &[&host_id, &tab_id],
-                                            ))
-                                            .flex_none()
-                                            .px_1()
-                                            .rounded_sm()
-                                            .cursor_pointer()
-                                            .whitespace_nowrap()
-                                            .when(readonly, Self::warning_action)
-                                            .when(!readonly, |button| {
-                                                button.text_color(rgb(0xf2f2f2))
-                                                    .hover(|s| s.bg(rgb(0x505b6b)))
-                                            })
-                                            .child(if readonly {
-                                                "Request Control"
+                        .children((!peek && connected && (stopped || readonly)).then(|| {
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .px_1()
+                                .py_0p5()
+                                .bg(rgb(if readonly { 0x2d2415 } else { 0x222832 }))
+                                .font_family(".SystemUIFont")
+                                .text_xs()
+                                .line_height(px(scale.px(14.)))
+                                .child(div().min_w_0().truncate().child(if readonly {
+                                    "Read-only".into()
+                                } else {
+                                    status
+                                }))
+                                .child(
+                                    div()
+                                        .id(stable_elem_id(
+                                            if readonly { "claim-control" } else { "restart" },
+                                            &[&host_id, &tab_id],
+                                        ))
+                                        .flex_none()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .whitespace_nowrap()
+                                        .when(readonly, Self::warning_action)
+                                        .when(!readonly, |button| {
+                                            button.text_color(rgb(0xf2f2f2))
+                                                .hover(|s| s.bg(rgb(0x505b6b)))
+                                        })
+                                        .when(readonly, |button| {
+                                            button.child(Self::take_control_label())
+                                        })
+                                        .when(!readonly, |button| button.child("Start New Session"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if readonly {
+                                                this.bridge.claim_control(
+                                                    &button_host,
+                                                    button_id.clone(),
+                                                    true,
+                                                );
                                             } else {
-                                                "Start New Session"
-                                            })
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                if readonly {
-                                                    this.bridge.claim_control(
-                                                        &button_host,
-                                                        button_id.clone(),
-                                                        true,
-                                                    );
-                                                } else {
-                                                    this.bridge.restart_tab(
-                                                        &button_host,
-                                                        button_id.clone(),
-                                                        size.0,
-                                                        size.1,
-                                                    );
-                                                }
-                                                this.focus_pane(&button_id, window);
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                        }),
+                                                this.bridge.restart_tab(
+                                                    &button_host,
+                                                    button_id.clone(),
+                                                    size.0,
+                                                    size.1,
+                                                );
+                                            }
+                                            this.focus_pane(&button_id, window);
+                                            cx.notify();
+                                        })),
+                                )
+                        }))
+                        .child(
+                            self.terminal_body_events(&host_id, &tab_id, cx)
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .child(body),
+                        ),
                 );
             terminal = terminal.child(pane);
         }
@@ -6988,9 +8054,13 @@ impl Desktop {
                     self.move_agent(&row.entry.key, key.key == "down");
                 }
             }
-            ("up", false) => self.agent_cursor = self.agent_cursor.saturating_sub(1),
+            ("up", false) => {
+                self.keyboard_group = None;
+                self.agent_cursor = self.agent_cursor.saturating_sub(1);
+            }
             ("down", false) => {
-                self.agent_cursor = (self.agent_cursor + 1).min(rows.len().saturating_sub(1))
+                self.keyboard_group = None;
+                self.agent_cursor = (self.agent_cursor + 1).min(rows.len().saturating_sub(1));
             }
             ("enter", false) => {
                 if let Some(row) = row {
@@ -7004,25 +8074,54 @@ impl Desktop {
             }
             ("m", false) => self.cycle_agent_sort(),
             ("left", false) => {
-                if let Some(row) = row
-                    && self.ui_prefs.agent_sort == AgentSortMode::Grouped
-                    && !row.pinned
-                {
-                    let group = format!("group:{}:{}", row.entry.host, row.entry.room);
-                    self.keyboard_group = Some(group.clone());
-                    self.toggle_section(&group);
+                if let Some(row) = row {
+                    if row.has_children && !self.collapsed_agent_parents.contains(&row.entry.key) {
+                        self.toggle_agent_parent(&row.entry.key);
+                    } else if row.depth > 0 {
+                        if let Some(parent) = rows[..self.agent_cursor]
+                            .iter()
+                            .rposition(|r| r.depth < row.depth)
+                        {
+                            self.agent_cursor = parent;
+                        }
+                    } else {
+                        self.toggle_agent_group(row.section);
+                    }
                 }
             }
             ("right", false) => {
-                if let Some(group) = self.keyboard_group.take()
-                    && self.section_collapsed(&group)
+                if self.section_collapsed("section:agents") {
+                    self.toggle_section("section:agents");
+                    return true;
+                }
+                let section = self.keyboard_group.take().or_else(|| {
+                    if !rows.is_empty() {
+                        return None;
+                    }
+                    tree.iter()
+                        .find(|r| self.section_collapsed(r.section.section_key()))
+                        .map(|r| r.section)
+                });
+                if let Some(section) = section
+                    && self.section_collapsed(section.section_key())
                 {
-                    self.toggle_section(&group);
-                    let index = self.visible_agent_rows(&tree).position(|r| {
-                        !r.pinned && group == format!("group:{}:{}", r.entry.host, r.entry.room)
-                    });
-                    if let Some(i) = index {
+                    self.toggle_agent_group(section);
+                    if let Some(i) = self
+                        .visible_agent_rows(&tree)
+                        .position(|r| r.section == section)
+                    {
                         self.agent_cursor = i;
+                    }
+                } else if let Some(row) = row
+                    && row.has_children
+                {
+                    if self.collapsed_agent_parents.contains(&row.entry.key) {
+                        self.toggle_agent_parent(&row.entry.key);
+                    } else if rows
+                        .get(self.agent_cursor + 1)
+                        .is_some_and(|r| r.depth > row.depth)
+                    {
+                        self.agent_cursor += 1;
                     }
                 }
             }
@@ -7046,13 +8145,24 @@ impl Desktop {
                 .position(|r| r.entry.host == host && r.entry.tab == tab.id)
         });
         let index = current.map_or(0, |i| (i + 1) % rows.len());
-        self.select_agent(&rows[index].entry, window);
+        let row = rows[index];
+        let row_index = tree
+            .iter()
+            .position(|r| std::ptr::eq(r, row))
+            .expect("urgent row in tree");
+        if self.reveal_agent_row(&tree, row_index, true) {
+            self.save_ui_prefs();
+        }
+        self.keyboard_group = None;
+        self.focus_agent_row(&row.entry.key);
+        self.select_agent(&row.entry, window);
     }
 
     fn route_key(
         zoom: Option<ZoomAction>,
         update: Option<bool>,
         machine: bool,
+        settings: bool,
         rename: bool,
         reset: bool,
         key: &str,
@@ -7067,6 +8177,8 @@ impl Desktop {
             }
         } else if machine {
             KeyRoute::Machine
+        } else if settings {
+            KeyRoute::Settings
         } else if rename {
             KeyRoute::Rename
         } else if reset && key == "escape" {
@@ -7078,6 +8190,21 @@ impl Desktop {
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
+        if matches!(self.active_overlay, Some(ActiveOverlay::TabAddMenu(_))) {
+            self.tab_add_repeat.insert(key.key.clone());
+            cx.stop_propagation();
+            window.prevent_default();
+            self.tab_add_menu_key(event, window, cx);
+            cx.notify();
+            return;
+        }
+        // A key pressed in the menu must not repeat in the next input owner.
+        if event.is_held && self.tab_add_repeat.contains(&key.key) {
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
+        self.tab_add_repeat.remove(&key.key);
         let m = key.modifiers;
         let reset = self.active_overlay.is_none()
             && self.peek.is_none()
@@ -7088,10 +8215,10 @@ impl Desktop {
                 .is_some_and(|machine| machine.reset_notice.is_some());
         let route = Self::route_key(
             zoom_action(&key.key, m, cfg!(target_os = "macos")),
-            self.update_modal
-                .as_ref()
+            self.active_update_modal()
                 .map(UpdateModal::has_confirmation),
-            self.machine_modal().is_some(),
+            self.active_machine_modal().is_some(),
+            self.settings_modal().is_some(),
             matches!(self.active_overlay, Some(ActiveOverlay::RenameModal(..))),
             reset,
             &key.key,
@@ -7107,7 +8234,7 @@ impl Desktop {
                 if route == KeyRoute::UpdateClose {
                     self.close_update_modal(window, cx);
                 } else if route == KeyRoute::UpdateCancel
-                    && let Some(modal) = &mut self.update_modal
+                    && let Some(modal) = self.active_update_modal_mut()
                 {
                     modal.cancel_confirmation();
                     cx.notify();
@@ -7129,7 +8256,7 @@ impl Desktop {
                     return;
                 }
                 "tab" => {
-                    if let Some(modal) = self.machine_modal_mut() {
+                    if let Some(modal) = self.active_machine_modal_mut() {
                         modal.cycle_field(m.shift);
                     }
                     cx.stop_propagation();
@@ -7137,7 +8264,7 @@ impl Desktop {
                     return;
                 }
                 "backspace" => {
-                    if let Some(modal) = self.machine_modal_mut().filter(|m| !m.is_busy()) {
+                    if let Some(modal) = self.active_machine_modal_mut().filter(|m| !m.is_busy()) {
                         modal.active_value_mut().pop();
                         modal.error = None;
                         modal.test_state = TestState::Idle;
@@ -7156,7 +8283,7 @@ impl Desktop {
                         None
                     };
                     if let Some(text) = text
-                        && let Some(modal) = self.machine_modal_mut().filter(|m| !m.is_busy())
+                        && let Some(modal) = self.active_machine_modal_mut().filter(|m| !m.is_busy())
                     {
                         let target = modal.active_value_mut();
                         target.extend(
@@ -7173,45 +8300,52 @@ impl Desktop {
                 }
             }
         }
-        if route == KeyRoute::Rename
-            && let Some(ActiveOverlay::RenameModal(_, name)) = &mut self.active_overlay
-        {
-            match key.key.as_str() {
-                "enter" | "escape" => return self.finish_rename(key.key == "enter", cx),
-                "backspace" => {
-                    name.pop();
-                }
-                _ => {
-                    let text = if m.platform && key.key == "v" {
-                        cx.read_from_clipboard().and_then(|item| item.text())
-                    } else {
-                        key.key_char.clone()
-                    };
-                    if let Some(text) = text {
-                        name.extend(
-                            text.chars()
-                                .filter(|c| !c.is_control())
-                                .take(80usize.saturating_sub(name.chars().count())),
-                        );
-                    }
-                }
-            }
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
         let mac = cfg!(target_os = "macos");
         let primary = if mac {
             m.platform && !m.control
         } else {
             m.control && !m.platform
         };
+        if route == KeyRoute::Rename
+            && let Some(ActiveOverlay::RenameModal(state)) = &self.active_overlay
+        {
+            let input = self.rename_input.clone();
+            if input.as_ref().is_some_and(|input| input.read(cx).has_marked()) {
+                return;
+            }
+            match key.key.as_str() {
+                "escape" => self.finish_rename(false, window, cx),
+                "enter" if !state.saving => self.finish_rename(true, window, cx),
+                "backspace" if !state.saving => {
+                    if let Some(input) = input {
+                        input.update(cx, |input, _| input.pop_char());
+                    }
+                    cx.notify();
+                }
+                "v" if primary && !state.saving => {
+                    if let Some(input) = input
+                        && let Some(clip) = cx.read_from_clipboard().and_then(|item| item.text())
+                    {
+                        input.update(cx, |input, _| input.paste(&clip));
+                        cx.notify();
+                    }
+                }
+                _ if !state.saving && !m.control && !m.alt && !m.platform
+                    && key.key_char.as_ref().is_some_and(|s| !s.chars().any(char::is_control)) =>
+                {
+                    return;
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
         let global = primary && m.shift && !m.alt;
         if let Some(ActiveOverlay::AgentLauncher(launcher)) = &mut self.active_overlay {
             if key.key == "escape" || (global && key.key == "p") {
                 self.active_overlay = None;
             } else if settings_key(&key.key, m, mac) {
-                self.open_agent_settings();
+                self.open_agent_settings(window, cx);
             } else {
                 let count = if self.agent_error.is_none() {
                     launcher.matches(&self.agents).len()
@@ -7231,12 +8365,19 @@ impl Desktop {
             cx.notify();
             return;
         }
-        if let Some(ActiveOverlay::AgentSettingsModal(modal)) = &mut self.active_overlay {
+        if route == KeyRoute::Settings {
+            cx.stop_propagation();
+            let Some(modal) = self.active_agent_modal_mut() else {
+                if key.key == "escape" {
+                    self.close_settings_modal(window, cx);
+                }
+                return;
+            };
             if key.key == "escape" {
                 if modal.confirm.is_some() {
                     modal.confirm = None;
                 } else {
-                    self.close_agent_settings();
+                    self.close_settings_modal(window, cx);
                 }
             } else if !modal.blocked
                 && key.key == "enter"
@@ -7253,8 +8394,8 @@ impl Desktop {
                     None
                 };
                 if key.key == "backspace" || text.is_some() {
-                    self.preset_control = None;
                     modal.update_value(key.key == "backspace", text.as_deref());
+                    self.preset_control = None;
                 }
             }
             cx.stop_propagation();
@@ -7290,7 +8431,7 @@ impl Desktop {
                 "a" => self.jump_urgent(window),
                 "t" => self.launch_default(0),
                 "n" => self.launch_default(2),
-                _ => self.open_agent_settings(),
+                _ => self.open_agent_settings(window, cx),
             }
             cx.stop_propagation();
             cx.notify();
@@ -7352,7 +8493,7 @@ impl Desktop {
         if self.peek.is_none()
             && let Some(action) = tab_action(&key.key, m, mac)
         {
-            if event.is_held && action == TabAction::Close {
+            if event.is_held && matches!(action, TabAction::Add | TabAction::Close) {
                 cx.stop_propagation();
                 return;
             }
@@ -7380,7 +8521,6 @@ impl Desktop {
         self.window_active
             && matches!(self.focus_zone, KeyboardFocusZone::Terminal)
             && self.active_overlay.is_none()
-            && self.update_modal.is_none()
     }
 
     fn terminal_tab(&self, host: &str, tab_id: &str) -> Option<&TabView> {
@@ -7586,14 +8726,13 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         use terminal_interaction::{
-            GestureModes, PointerRoute, hit_test_cell, pointer_route, return_to_bottom,
+            GestureModes, PointerRoute, pointer_route, return_to_bottom,
         };
         if self.pane_drag.is_some()
             || self.sidebar_drag.is_some()
             || self.terminal_mouse.is_some()
             || !self.window_active
             || self.active_overlay.is_some()
-            || self.update_modal.is_some()
             || !self.tab_is_visible(host, tab_id)
         {
             return;
@@ -7602,20 +8741,24 @@ impl Desktop {
         let Some(target) = self.mouse_target(host, tab_id) else {
             return;
         };
-        let Some((route, bounds, modes, badge)) = self.terminal_tab(host, tab_id).and_then(|tab| {
-            let vt = tab.vt.as_ref()?;
-            let bounds = tab.surface.bounds.get()?;
-            Some((
-                pointer_route(
-                    target.can_report,
-                    vt.mouse_tracking(),
-                    event.modifiers.shift,
-                ),
-                bounds,
-                GestureModes::read(vt),
-                terminal_canvas::scroll_badge_bounds(bounds, vt.scrollbar(), grid),
-            ))
-        }) else {
+        let Some((route, bounds, viewport, modes, badge)) =
+            self.terminal_tab(host, tab_id).and_then(|tab| {
+                let vt = tab.vt.as_ref()?;
+                let bounds = tab.surface.bounds.get()?;
+                let viewport = tab.surface.viewport(vt, grid.height);
+                Some((
+                    pointer_route(
+                        target.can_report,
+                        vt.mouse_tracking(),
+                        event.modifiers.shift,
+                    ),
+                    bounds,
+                    viewport,
+                    GestureModes::read(vt),
+                    terminal_canvas::scroll_badge_bounds(bounds, viewport.history(), grid),
+                ))
+            })
+        else {
             return;
         };
         if route == PointerRoute::Local && event.button != MouseButton::Left {
@@ -7630,11 +8773,10 @@ impl Desktop {
         if button == MouseButton::Left
             && badge.is_some_and(|bounds| bounds.contains(&event.position))
         {
-            if let Some(vt) = self
-                .find_tab_mut(host, tab_id)
-                .and_then(|tab| tab.vt.as_mut())
+            if let Some(tab) = self.find_tab_mut(host, tab_id)
+                && let Some(vt) = &mut tab.vt
             {
-                return_to_bottom(vt);
+                return_to_bottom(vt, &mut tab.surface.local_scroll_from_bottom);
             }
         } else {
             match route {
@@ -7657,24 +8799,20 @@ impl Desktop {
                     if let Some(vt) = self
                         .find_tab_mut(host, tab_id)
                         .and_then(|tab| tab.vt.as_mut())
-                    {
-                        let (cols, rows) = vt.size();
-                        if let Some(hit) = hit_test_cell(
+                        && let Some(hit) = viewport.hit(
                             bounds,
                             event.position,
-                            grid.width,
-                            grid.height,
-                            cols,
-                            rows,
-                        ) {
-                            self.terminal_mouse = Some(TerminalMouseState::start_selection(
-                                target,
-                                vt,
-                                event.position,
-                                hit,
-                                event.click_count,
-                            ));
-                        }
+                            (grid.width, grid.height),
+                            vt.size().0,
+                        )
+                    {
+                        self.terminal_mouse = Some(TerminalMouseState::start_selection(
+                            target,
+                            vt,
+                            event.position,
+                            hit,
+                            event.click_count,
+                        ));
                     }
                 }
             }
@@ -7715,8 +8853,13 @@ impl Desktop {
                 );
             }
             TerminalMouseState::Selecting { .. } => {
-                if let Some((vt, hit)) = self.selection_at(state.target(), event.position) {
-                    outside = !vt.alt_screen() && hit.vertical_outside != 0;
+                if let Some((vt, _, viewport, hit)) =
+                    self.selection_at(state.target(), event.position)
+                {
+                    outside = hit.vertical_outside != 0
+                        && (!vt.alt_screen()
+                            || (state.target().mode == ControlMode::Readonly
+                                && viewport.max_local > 0));
                     if state.update_selection(vt, event.position, hit) {
                         notify(cx, "selection");
                     }
@@ -7747,20 +8890,23 @@ impl Desktop {
         &mut self,
         target: &MouseTarget,
         position: Point<Pixels>,
-    ) -> Option<(&mut Vt, terminal_interaction::CellHit)> {
+    ) -> Option<(
+        &mut Vt,
+        &mut u16,
+        terminal_interaction::Viewport,
+        terminal_interaction::CellHit,
+    )> {
         let (_, width, height) = self.font_grid;
         let tab = self.find_tab_mut(&target.host_id, &target.tab_id)?;
         let vt = tab.vt.as_mut()?;
-        let (cols, rows) = vt.size();
-        let hit = terminal_interaction::hit_test_cell(
+        let viewport = tab.surface.viewport(vt, height);
+        let hit = viewport.hit(
             tab.surface.bounds.get()?,
             position,
-            width,
-            height,
-            cols,
-            rows,
+            (width, height),
+            vt.size().0,
         )?;
-        Some((vt, hit))
+        Some((vt, &mut tab.surface.local_scroll_from_bottom, viewport, hit))
     }
 
     fn tick_terminal_autoscroll(&mut self, cx: &mut Context<Self>) -> bool {
@@ -7771,7 +8917,7 @@ impl Desktop {
         };
         let changed = self
             .selection_at(state.target(), self.terminal_pointer)
-            .is_some_and(|(vt, hit)| state.autoscroll(vt, hit));
+            .is_some_and(|(vt, local, viewport, hit)| state.autoscroll(vt, hit, viewport, local));
         self.terminal_mouse = Some(state);
         if changed {
             notify(cx, "selection_autoscroll");
@@ -7791,7 +8937,7 @@ impl Desktop {
                 self.release_app_mouse(&state, *button, event.position, event.modifiers);
             }
             TerminalMouseState::Selecting { .. } if event.button == MouseButton::Left => {
-                if let Some((vt, hit)) = self.selection_at(state.target(), event.position)
+                if let Some((vt, _, _, hit)) = self.selection_at(state.target(), event.position)
                     && state.update_selection(vt, event.position, hit)
                 {
                     notify(cx, "selection");
@@ -7818,7 +8964,6 @@ impl Desktop {
             || self.sidebar_drag.is_some()
             || !self.window_active
             || self.active_overlay.is_some()
-            || self.update_modal.is_some()
             || !self.tab_is_visible(host, tab_id)
         {
             return;
@@ -7833,7 +8978,9 @@ impl Desktop {
         let (Some(vt), Some(bounds)) = (tab.vt.as_mut(), tab.surface.bounds.get()) else {
             return;
         };
-        let route = wheel_route(target.can_report, vt, event.modifiers.shift);
+        let viewport = tab.surface.viewport(vt, height);
+        let local_alt = target.mode == ControlMode::Readonly && viewport.max_local > 0;
+        let route = wheel_route(target.can_report, vt, event.modifiers.shift, local_alt);
         tab.surface.scroll.set_route(route);
         cx.stop_propagation();
         if matches!(route, WheelRoute::Ignore) {
@@ -7848,9 +8995,7 @@ impl Desktop {
             return;
         }
         if matches!(route, WheelRoute::Local) {
-            let offset = vt.scrollbar().offset;
-            vt.scroll(rows);
-            if vt.scrollbar().offset != offset {
+            if viewport.scroll(vt, &mut tab.surface.local_scroll_from_bottom, rows) {
                 notify(cx, "scroll");
             }
         } else if let Some(channel) = target.channel {
@@ -7890,11 +9035,12 @@ impl Desktop {
         }
         if let Some(tab) = self.find_tab_mut(host, tab_id) {
             tab.surface.scroll.reset();
-            if tab
-                .vt
-                .as_mut()
-                .is_some_and(terminal_interaction::return_to_bottom)
-            {
+            if tab.vt.as_mut().is_some_and(|vt| {
+                terminal_interaction::return_to_bottom(
+                    vt,
+                    &mut tab.surface.local_scroll_from_bottom,
+                )
+            }) {
                 notify(cx, "terminal_input");
             }
         }
@@ -8084,7 +9230,7 @@ impl Desktop {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        use terminal_interaction::{copy_selection, scroll_shortcut};
+        use terminal_interaction::copy_selection;
         if !self.terminal_has_keyboard() || !self.focus.is_focused(window) {
             return false;
         }
@@ -8111,16 +9257,19 @@ impl Desktop {
                     return false;
                 };
                 let (host, tab) = (host.to_owned(), tab.id.clone());
-                let Some(vt) = self
-                    .find_tab_mut(&host, &tab)
-                    .and_then(|tab| tab.vt.as_mut())
-                else {
+                let cell_h = self.font_grid.2;
+                let Some(tab) = self.find_tab_mut(&host, &tab) else {
                     return false;
                 };
-                if vt.alt_screen() {
+                let Some(vt) = &mut tab.vt else {
+                    return false;
+                };
+                let viewport = tab.surface.viewport(vt, cell_h);
+                if vt.alt_screen() && (tab.mode != ControlMode::Readonly || viewport.max_local == 0) {
                     return false;
                 }
-                if scroll_shortcut(vt, shortcut) {
+                if viewport.scroll_shortcut(vt, &mut tab.surface.local_scroll_from_bottom, shortcut)
+                {
                     notify(cx, "scroll");
                 }
             }
@@ -8186,6 +9335,7 @@ impl Render for Desktop {
         self.sync_terminal_interaction(Some(window), cx);
         self.spinner_slots.borrow_mut().clear();
         self.sync_spinner(cx);
+        self.sync_agent_age(cx);
         if let Some(scale) = self.pending_ui_scale.take() {
             self.apply_ui_scale(scale, window, cx);
         }
@@ -8244,7 +9394,13 @@ impl Render for Desktop {
         let peek_banner = self.peek_banner(cx);
         let old_host_banner = self.old_host_banner(cx);
         let peeking = peek_banner.is_some();
-        let show_tabs = !peeking && blocked_msg.is_none() && self.has_selectable_active_room();
+        let show_tabs = self.show_tab_controls();
+        if matches!(&self.active_overlay, Some(ActiveOverlay::TabAddMenu(menu)) if !self.tab_add_context_is_current(menu)) {
+            self.close_tab_add_menu(window);
+        }
+        if !show_tabs {
+            self.tab_add_anchor.set(None);
+        }
         let show_closing = !peeking && blocked_msg.is_none() && self.is_closing_last_room();
         let show_empty = !peeking && blocked_msg.is_none() && self.is_active_connected()
             && !show_tabs && !show_closing;
@@ -8330,18 +9486,41 @@ impl Render for Desktop {
             } else {
                 None
             };
+            let external_input = self
+                .external_input_indicator
+                .as_ref()
+                .filter(|_| show_tabs)
+                .and_then(|badge| badge.label_at(Instant::now(), self.active_tab_key()));
             div()
                 .debug_selector(|| "tab-bar".into())
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap_1()
+                .gap(px(scale.px(2.)))
                 .h(px(tab_bar_height))
                 .children(controls)
+                .when_some(external_input, |bar, label| {
+                    bar.child(
+                        div()
+                            .debug_selector(|| "tab-bar-external-input".into())
+                            .flex_initial()
+                            .min_w_0()
+                            .max_w(px(scale.px(136.)))
+                            .px(px(scale.px(2.)))
+                            .py_0p5()
+                            .truncate()
+                            .rounded_sm()
+                            .bg(rgb(0x28332b))
+                            .text_color(rgb(0xc5e6cb))
+                            .text_xs()
+                            .child(label.to_owned()),
+                    )
+                })
                 .when_some(zoom_badge_pct, |bar, pct| {
                     bar.child(
                         div()
                             .id("global-ui-zoom-reset")
+                            .debug_selector(|| "global-ui-zoom-reset".into())
                             .ml_auto()
                             .mr_1()
                             .px_1()
@@ -8373,6 +9552,9 @@ impl Render for Desktop {
             .text_sm()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
+                this.tab_add_repeat.remove(&event.keystroke.key);
+            }))
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
                 if event.pressed_button == Some(MouseButton::Left) {
                     if this.pane_drag.is_some() {
@@ -8427,8 +9609,19 @@ impl Render for Desktop {
                     )
                     .child(self.agent_sidebar(sidebar, f32::from(viewport.height), cx))
                     .child(self.room_sidebar(sidebar, cx))
+                    .when(
+                        self.section_collapsed("section:agents")
+                            && self.section_collapsed("section:rooms"),
+                        |el| el.child(div().flex_1().min_h_0()),
+                    )
                     .when_some(self.notice.clone(), |el, msg| {
-                        el.child(div().text_xs().text_color(rgb(0xe5c07b)).child(msg))
+                        el.child(
+                            div()
+                                .debug_selector(|| "sidebar-notice".into())
+                                .text_xs()
+                                .text_color(rgb(0xe5c07b))
+                                .child(msg),
+                        )
                     })
                     .child(
                         div()
@@ -8443,6 +9636,7 @@ impl Render for Desktop {
                             .child(
                                 div()
                                     .id("add-machine-btn")
+                                    .debug_selector(|| "add-machine-btn".into())
                                     .group(ICON_HOVER_GROUP)
                                     .flex()
                                     .items_center()
@@ -8464,25 +9658,28 @@ impl Render for Desktop {
                                         cx.notify();
                                     })),
                             )
-                            .child(Self::action_button(
+                            .child(Self::action_button_with_style(
                                 cx,
-                                "agent-settings",
+                                "settings-btn",
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_1()
                                     .child(icon(Icon::Settings, scale.px(12.), rgb(0xdddddd)))
-                                    .when(sidebar > scale.px(SIDEBAR_COMPACT_MAX), |d| {
-                                        d.child(if sidebar <= scale.px(204.) {
-                                            "Agents"
-                                        } else {
-                                            "Agent Settings"
-                                        })
+                                    .when(sidebar > scale.px(SIDEBAR_COMPACT_MAX), |d| d.child("Settings"))
+                                    .children(self.update_status_dot("settings-button-update-dot")),
+                                true,
+                                |b| b.debug_selector(|| "settings-btn".into())
+                                    .hover(|s| s.bg(rgb(0x394354)))
+                                    .when(sidebar <= scale.px(SIDEBAR_COMPACT_MAX), |b| {
+                                        b.tooltip(move |_, cx| cx.new(|_| AgentTooltip(
+                                            if cfg!(target_os = "macos") { "Settings (⌘,)" } else { "Settings (Ctrl+Shift+,)" }.into(),
+                                            scale.px(160.),
+                                        )).into())
                                     }),
-                                |this, _, _| this.open_agent_settings(),
+                                |this, window, cx| this.open_agent_settings(window, cx),
                             )),
-                    )
-                    .child(self.update_sidebar_row(sidebar, cx)),
+                    ),
             )
             .child(
                 div()
@@ -8558,8 +9755,7 @@ impl Render for Desktop {
                                                     "protocol-update",
                                                     action,
                                                     move |this, window, cx| {
-                                                        this.open_update_modal(guide, window, cx);
-                                                        if local_old && this.update_modal.is_some()
+                                                        if this.open_update_modal(guide, window, cx) && local_old
                                                         {
                                                             this.check_updates(false);
                                                         }
@@ -8656,8 +9852,8 @@ impl Render for Desktop {
             .children(self.rename_modal(cx))
             .children(self.machine_modal_view(cx))
             .children(self.launcher_view(cx))
-            .children(self.agent_settings_view(cx))
-            .children(self.update_modal_view(cx))
+            .children(self.settings_modal_view(cx))
+            .children(self.tab_add_menu_view(window, cx).map(deferred))
     }
 }
 
@@ -8775,8 +9971,7 @@ fn main() {
             cx.on_action(move |_: &CheckUpdates, cx| {
                 let _ = cx.update_window(_main_window.into(), |_, window, cx| {
                     let _ = desktop.update(cx, |this, cx| {
-                        this.open_update_modal(false, window, cx);
-                        if this.update_modal.is_some() {
+                        if this.open_update_modal(false, window, cx) {
                             this.check_updates(false);
                         }
                     });
@@ -8812,39 +10007,74 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn unadded_detected_presets_keeps_only_unadded_known_presets() {
+        use super::{AgentsConfig, Desktop, find_agent_preset};
+
+        let mut config = AgentsConfig::default();
+        config
+            .agents
+            .push(find_agent_preset("pi").unwrap().to_profile());
+        let found = ["pi".into(), "unknown".into(), "codex".into()];
+        let ids: Vec<_> = Desktop::unadded_detected_presets(&found, &config)
+            .map(|preset| preset.id)
+            .collect();
+        assert_eq!(ids, ["codex"]);
+    }
+
+    #[test]
+    fn unadded_detected_presets_is_empty_when_all_detected_presets_are_added() {
+        use super::{AgentsConfig, Desktop, find_agent_preset};
+
+        let mut config = AgentsConfig::default();
+        config
+            .agents
+            .push(find_agent_preset("pi").unwrap().to_profile());
+        let found = ["pi".into()];
+        assert!(
+            Desktop::unadded_detected_presets(&found, &config)
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn key_routing_update_modal_priority_and_enter_trap() {
         use super::{Desktop, KeyRoute};
         let zoom = Some(ZoomAction::Reset);
         assert_eq!(
-            Desktop::route_key(zoom, Some(true), true, true, true, "escape"),
+            Desktop::route_key(zoom, Some(true), true, false, true, true, "escape"),
             KeyRoute::Zoom(ZoomAction::Reset)
         );
         assert_eq!(
-            Desktop::route_key(None, Some(true), true, true, true, "enter"),
+            Desktop::route_key(None, Some(true), true, false, true, true, "enter"),
             KeyRoute::UpdateTrap
         );
         assert_eq!(
-            Desktop::route_key(None, Some(true), true, true, true, "escape"),
+            Desktop::route_key(None, Some(true), true, false, true, true, "escape"),
             KeyRoute::UpdateCancel
         );
         assert_eq!(
-            Desktop::route_key(None, Some(false), true, true, true, "escape"),
+            Desktop::route_key(None, Some(false), true, false, true, true, "escape"),
             KeyRoute::UpdateClose
         );
         assert_eq!(
-            Desktop::route_key(None, None, true, true, true, "escape"),
+            Desktop::route_key(None, None, true, false, true, true, "escape"),
             KeyRoute::Machine
         );
         assert_eq!(
-            Desktop::route_key(None, None, false, true, true, "escape"),
+            Desktop::route_key(None, None, false, false, true, true, "escape"),
             KeyRoute::Rename
         );
         assert_eq!(
-            Desktop::route_key(None, None, false, false, true, "escape"),
+            Desktop::route_key(None, None, false, false, false, true, "escape"),
             KeyRoute::ResetNotice
         );
         assert_eq!(
-            Desktop::route_key(None, None, false, false, false, "escape"),
+            Desktop::route_key(None, None, false, true, false, false, "enter"),
+            KeyRoute::Settings
+        );
+        assert_eq!(
+            Desktop::route_key(None, None, false, false, false, false, "escape"),
             KeyRoute::Terminal
         );
     }
@@ -8858,6 +10088,7 @@ mod tests {
             agent_profile: None,
             space_cwd: None,
             last_cwd: None,
+            name: None,
             title: String::new(),
             executor: ExecutorSpec::DefaultShell,
             pty_id: running.then_some(id),
@@ -8870,6 +10101,69 @@ mod tests {
                 TabRuntimeState::StoppedAfterReboot
             },
         }
+    }
+
+    #[test]
+    fn aggregate_badge_entries_show_only_nonzero_counts_in_priority_order() {
+        use super::{Desktop, TabActivity};
+        use ddg_agents_proto::terminal::{AgentState, AgentStatus};
+
+        let make_tab = |id, running, state: Option<AgentState>, seen_seq| {
+            let mut tab = TabView::from_record(&tab_rec(id, running), (80, 24));
+            tab.activity = Some(TabActivity {
+                tab_id: tab.id.clone(),
+                run_generation: tab.run_generation,
+                agent_status: state.map(|state| AgentStatus {
+                    state,
+                    kind: None,
+                    progress: None,
+                    app: None,
+                    title: None,
+                    msg: None,
+                    records: Vec::new(),
+                    status_ms: 0,
+                }),
+                foreground: None,
+                activity_seq: 1,
+                seen_seq,
+            });
+            tab
+        };
+
+        let working = make_tab(1, true, Some(AgentState::Working), 1);
+        assert_eq!(
+            Desktop::aggregate_badge_entries([&working].into_iter()),
+            vec![(0x92b6ff, "1".to_string())],
+        );
+
+        let ignored = [
+            make_tab(2, true, Some(AgentState::Idle), 0),
+            make_tab(3, true, Some(AgentState::Done), 1),
+            make_tab(4, false, Some(AgentState::Working), 0),
+            make_tab(5, true, None, 0),
+            TabView::from_record(&tab_rec(6, true), (80, 24)),
+        ];
+        assert!(Desktop::aggregate_badge_entries(std::iter::empty()).is_empty());
+        assert!(Desktop::aggregate_badge_entries(ignored.iter()).is_empty());
+
+        let mixed: Vec<_> = (7..)
+            .zip(
+                [AgentState::Done; 3]
+                    .into_iter()
+                    .chain([AgentState::Working; 12])
+                    .chain([AgentState::Error, AgentState::Blocked, AgentState::Blocked]),
+            )
+            .map(|(id, state)| make_tab(id, true, Some(state), 0))
+            .collect();
+        assert_eq!(
+            Desktop::aggregate_badge_entries(mixed.iter().chain(&ignored)),
+            vec![
+                (0xf2ca80, "2".to_string()),
+                (0xff9292, "1".to_string()),
+                (0x92b6ff, "12".to_string()),
+                (0x8ad3a6, "3".to_string()),
+            ],
+        );
     }
 
     fn room_rec(id: u32, tabs: Vec<TabRecord>) -> RoomRecord {
@@ -8930,7 +10224,7 @@ mod tests {
 
     mod headless {
         use super::super::{
-            AppAssets, Desktop, HostBridge, HostsConfig, RoomView, TabView, UiScale,
+            AppAssets, Desktop, HostBridge, HostsConfig, RoomView, SettingsModal, SettingsTab, TabView, UiScale,
         };
         use super::split_room_rec;
         use gpui::{AppContext, Entity, TestAppContext, VisualTestContext, px, size};
@@ -8940,12 +10234,19 @@ mod tests {
         const LEFT_BODY: &str = "terminal-body-ses_00000000000000000000000002";
 
         fn desktop(cx: &mut TestAppContext) -> (Entity<Desktop>, &mut VisualTestContext) {
+            desktop_with_prefs(cx, Default::default())
+        }
+
+        fn desktop_with_prefs(
+            cx: &mut TestAppContext,
+            prefs: crate::UiPrefs,
+        ) -> (Entity<Desktop>, &mut VisualTestContext) {
             let (root, cx) = cx.add_window_view(|window, cx| {
                 let desktop = cx.new(|cx| {
                     let mut desktop = Desktop::from_state(
                         HostsConfig::default(),
                         AppAssets::default(),
-                        (None, Default::default()),
+                        (None, prefs),
                         (Default::default(), None),
                         HostBridge::new(&[]),
                         window,
@@ -8971,9 +10272,846 @@ mod tests {
         }
 
         #[gpui::test]
+        fn tab_rename_click_targets_the_focused_leaf_and_close_does_not_rename(cx: &mut TestAppContext) {
+            use crate::{ActiveOverlay, RenameTarget, TestTabRequest};
+            const FIRST: &str = "terminal-tab-ses_00000000000000000000000001";
+            const SPLIT: &str = "terminal-tab-ses_00000000000000000000000002";
+
+            let (view, cx) = desktop(cx);
+            let record = split_room_rec();
+            cx.update(|_, app| view.update(app, |d, cx| {
+                connected_terminals(d);
+                let tabs = &mut d.room_mut().unwrap().tabs;
+                tabs[1].name = Some("Left".into());
+                tabs[2].name = Some("Right".into());
+                d.agent_ui.invalidate();
+                cx.notify();
+            }));
+            click_settings_control(cx, FIRST);
+            cx.update(|window, app| {
+                let d = view.read(app);
+                assert_eq!(d.room().unwrap().selected_group, 0);
+                assert!(d.active_overlay.is_none() && d.focus.is_focused(window));
+            });
+            click_settings_control(cx, SPLIT);
+            cx.update(|window, app| view.update(app, |d, cx| {
+                assert!(d.active_overlay.is_none());
+                assert!(d.room_mut().unwrap().select_tab_by_id(&record.tabs[2].id));
+                d.focus.focus(window);
+                cx.notify();
+            }));
+            click_settings_control(cx, SPLIT);
+            cx.update(|window, app| {
+                let d = view.read(app);
+                let Some(ActiveOverlay::RenameModal(state)) = &d.active_overlay else {
+                    panic!("active tab click must open rename");
+                };
+                assert!(matches!(&state.target, RenameTarget::Tab(key) if key.tab_id == record.tabs[2].id));
+                assert_eq!(d.rename_input.as_ref().unwrap().read(app).value(), "Right");
+                assert!(d.focus.is_focused(window));
+                assert_eq!(d.room().unwrap().tabs[1].name.as_deref(), Some("Left"));
+            });
+            click_settings_control(cx, "rename-cancel");
+            cx.update(|window, app| {
+                let d = view.read(app);
+                assert!(d.active_overlay.is_none() && d.rename_input.is_none());
+                assert!(d.focus.is_focused(window));
+            });
+            click_settings_control(cx, LEFT_BODY);
+            cx.update(|_, app| {
+                let d = view.read(app);
+                let room = d.room().unwrap();
+                assert_eq!(room.focused_tab_id(), Some(record.tabs[1].id.as_str()));
+                assert_eq!(
+                    d.top_tab_label(d.active_machine().unwrap(), room.focused_tab().unwrap()).name.as_ref(),
+                    "Left"
+                );
+            });
+            click_settings_control(cx, "close-tab");
+            cx.update(|_, app| {
+                let d = view.read(app);
+                assert!(d.active_overlay.is_none() && d.rename_input.is_none());
+                assert!(d.test_tab_requests.iter().any(|req| matches!(req,
+                    TestTabRequest::Close(host, tab) if host == "local" && *tab == record.tabs[1].id
+                )));
+            });
+        }
+
+        #[gpui::test]
+        fn tab_rename_routes_real_keys_and_ime_only_to_the_modal(cx: &mut TestAppContext) {
+            use crate::{ControlMode, KeyboardFocusZone};
+            use gpui::{ClipboardItem, EntityInputHandler};
+            let (view, cx) = desktop(cx);
+            let packets = cx.update(|window, app| view.update(app, |d, cx| {
+                connected_terminals(d);
+                d.window_active = true;
+                d.focus.focus(window);
+                d.room_mut().unwrap().focused_tab_mut().unwrap().mode = ControlMode::Control;
+                cx.notify();
+                observe_input(d)
+            }));
+            cx.run_until_parked();
+            cx.update(|_, app| assert!(view.read(app).terminal_input.is_some()));
+            cx.simulate_keystrokes("secondary-shift-r");
+            cx.run_until_parked();
+            let input = cx.update(|window, app| {
+                let d = view.read(app);
+                assert!(d.focus.is_focused(window));
+                assert!(d.terminal_input.is_none());
+                d.rename_input.clone().unwrap()
+            });
+            cx.simulate_keystrokes("a");
+            cx.update(|window, app| {
+                assert_eq!(input.read(app).value(), "a", "inserted once via canvas input handler");
+                input.update(app, |input, cx| {
+                    for preedit in ["ㅎ", "하", "한"] {
+                        input.replace_and_mark_text_in_range(None, preedit, None, window, cx);
+                        assert_eq!(input.marked, preedit);
+                    }
+                });
+            });
+            // A platform composing keydown does not insert the test helper's synthetic newline.
+            for key in ["enter", "backspace", "escape"] {
+                cx.simulate_event(gpui::KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse(key).unwrap(),
+                    is_held: false,
+                });
+            }
+            cx.update(|window, app| {
+                assert!(view.read(app).active_overlay.is_some());
+                input.update(app, |input, cx| {
+                    assert_eq!(input.marked_text_range(window, cx), Some(1..2));
+                    input.replace_text_in_range(Some(1..2), "한\u{202e}\n", window, cx);
+                    assert_eq!(input.value(), "a한");
+                    assert!(!input.has_marked());
+                });
+                app.write_to_clipboard(ClipboardItem::new_string("🙂\t\u{2066}Z".into()));
+            });
+            cx.simulate_keystrokes("secondary-v backspace");
+            cx.update(|window, app| {
+                assert_eq!(input.read(app).value(), "a한🙂");
+                input.update(app, |input, cx| {
+                    input.replace_and_mark_text_in_range(None, "글", None, window, cx);
+                    input.unmark_text(window, cx);
+                    assert_eq!(input.value(), "a한🙂글");
+                    assert!(!input.has_marked());
+
+                    input.replace_and_mark_text_in_range(None, "취", None, window, cx);
+                    input.replace_and_mark_text_in_range(None, "", None, window, cx);
+                    assert_eq!(input.value(), "a한🙂글");
+                    assert!(!input.has_marked());
+
+                    let paste = "가".repeat(100);
+                    input.replace_and_mark_text_in_range(None, &paste, None, window, cx);
+                    assert_eq!(input.marked.chars().count(), 76);
+                    input.unmark_text(window, cx);
+                    assert_eq!(input.value(), format!("a한🙂글{}", "가".repeat(76)));
+                    assert!(!input.has_marked());
+                });
+            });
+            assert!(packets.borrow().is_empty());
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            cx.update(|window, app| {
+                let d = view.read(app);
+                assert!(d.rename_input.is_none() && d.active_overlay.is_none());
+                assert!(d.focus.is_focused(window));
+                assert!(matches!(d.focus_zone, KeyboardFocusZone::Terminal));
+                assert!(d.terminal_input.is_some());
+            });
+            cx.simulate_keystrokes("x");
+            assert_eq!(*packets.borrow(), [b"x".to_vec()]);
+        }
+
+        #[gpui::test]
+        fn tab_rename_accepts_untruncated_process_evidence_and_preserves_non_backups(cx: &mut TestAppContext) {
+            use crate::TabActivity;
+            use ddg_agents_proto::terminal::{AgentState, AgentStatus, ForegroundHint};
+
+            let (view, cx) = desktop(cx);
+            cx.update(|_, app| {
+                let d = view.read(app);
+                let machine = d.active_machine().unwrap();
+                let mut tab = TabView::from_record(&split_room_rec().tabs[0], (80, 24));
+                let status = |app: &str| AgentStatus {
+                    state: AgentState::Idle, kind: None, progress: None, app: Some(app.into()),
+                    title: None, msg: None, records: Vec::new(), status_ms: 0,
+                };
+                let activity = |foreground, agent_status| TabActivity {
+                    tab_id: split_room_rec().tabs[0].id.clone(), run_generation: 1,
+                    agent_status, foreground, activity_seq: 0, seen_seq: 0,
+                };
+                let hint = |comm: &str, script: Option<&str>| ForegroundHint {
+                    pid: 5, comm: comm.into(), script_hint: script.map(str::to_owned),
+                };
+                const BACKUP: &str = "agy.1795852973143363000.old";
+                for (argv0, foreground, app) in [
+                    (None, Some(hint(BACKUP, None)), None),
+                    (None, Some(hint("node", Some(BACKUP))), None),
+                    (Some(BACKUP), None, None),
+                    (None, None, Some(status(BACKUP))),
+                ] {
+                    tab.argv0 = argv0.map(str::to_owned);
+                    tab.activity = Some(activity(foreground, app));
+                    let identity = d.resolve_tab_identity(machine, &tab);
+                    assert_eq!(identity.name.as_ref(), "agy");
+                    assert_eq!(identity.icon.key, "antigravity");
+                }
+                for raw in ["python3.11", "app.old", "app.2024.old"] {
+                    tab.activity = Some(activity(Some(hint(raw, None)), None));
+                    assert_eq!(d.resolve_tab_identity(machine, &tab).name.as_ref(), raw);
+                }
+                let long = "a".repeat(55);
+                let raw = format!("{long}.1795852973143363000.old");
+                tab.activity = Some(activity(None, Some(status(&raw))));
+                assert_eq!(d.resolve_tab_identity(machine, &tab).name.as_ref(), long);
+            });
+        }
+
+        #[gpui::test]
+        fn tab_rename_waits_for_host_and_updates_current_surface_labels(cx: &mut TestAppContext) {
+            use crate::{
+                ActiveOverlay, AgentState, BridgeMessage, PeekState, TabActivity,
+                host_bridge::TestRename,
+            };
+            use ddg_agents_proto::terminal::{AgentStatus, ForegroundHint};
+            let timer = cx.executor();
+            let (view, cx) = desktop(cx);
+            let record = split_room_rec().tabs[1].clone();
+            let original = "agy.1795852973143363000.old";
+            cx.update(|_, app| view.update(app, |d, cx| {
+                connected_terminals(d);
+                d.bridge.test_rename = Some(TestRename { generation: 7, ..TestRename::default() });
+                d.ui_prefs.pinned_agents.push(format!("local:{}", record.id));
+                let tab = d.room_mut().unwrap().focused_tab_mut().unwrap();
+                tab.title = original.into();
+                tab.activity = Some(TabActivity {
+                    tab_id: record.id.clone(),
+                    run_generation: tab.run_generation,
+                    agent_status: Some(AgentStatus {
+                        state: AgentState::Working, kind: None, progress: None, app: None,
+                        title: Some("Task title".into()), msg: None, records: Vec::new(), status_ms: 10,
+                    }),
+                    foreground: Some(ForegroundHint { pid: 10, comm: original.into(), script_hint: None }),
+                    activity_seq: 2, seen_seq: 1,
+                });
+                d.agent_ui.invalidate();
+                cx.notify();
+            }));
+
+            let request = |cx: &mut VisualTestContext| cx.update(|_, app| {
+                let d = view.read(app);
+                let test = d.bridge.test_rename.as_ref().unwrap();
+                let reqs = std::mem::take(&mut *test.requests.borrow_mut());
+                assert_eq!(reqs.len(), 1);
+                assert_eq!(reqs[0].1.tab_id, record.id);
+                (reqs[0].0, reqs[0].1.name.clone(), test.generation, test.connection())
+            });
+            let flush = |cx: &mut VisualTestContext| {
+                cx.run_until_parked();
+                timer.advance_clock(std::time::Duration::from_millis(32));
+                cx.run_until_parked();
+            };
+            let assert_labels = |cx: &mut VisualTestContext, alias: Option<&str>| {
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    let machine = d.active_machine().unwrap();
+                    let tab = &machine.rooms[0].tabs[1];
+                    let top = d.top_tab_label(machine, tab);
+                    assert_eq!(top.name.as_ref(), alias.unwrap_or("agy"));
+                    assert_eq!(top.icon.key, "antigravity");
+                    assert_eq!(tab.display_title(), Some(alias.unwrap_or("agy")));
+                    let rows = d.agent_rows();
+                    let row = rows.iter().find(|r| r.entry.tab == record.id).unwrap();
+                    assert_eq!(row.entry.title, alias.unwrap_or("Task title"));
+                    assert_eq!(row.entry.key, format!("local:{}", record.id));
+                    assert!(row.pinned && row.entry.unread);
+                    assert_eq!(row.entry.state, AgentState::Working);
+                    assert_eq!(row.entry.icon_key, "antigravity");
+                    if let Some(peek) = &d.peek {
+                        assert_eq!(peek.tab.display_title(), Some(alias.unwrap_or("agy")));
+                    }
+                });
+            };
+            assert_labels(cx, None);
+            cx.simulate_keystrokes("secondary-shift-r");
+            cx.simulate_input("Alias");
+            click_settings_control(cx, "rename-save");
+            cx.simulate_keystrokes("enter");
+            click_settings_control(cx, "rename-save");
+            let (req_id, name, generation, connection) = request(cx);
+            assert_eq!(name.as_deref(), Some("Alias"));
+            assert_labels(cx, None);
+            cx.update(|_, app| {
+                let d = view.read(app);
+                assert!(matches!(&d.active_overlay, Some(ActiveOverlay::RenameModal(s)) if s.saving));
+                for (g, request) in [(generation + 1, req_id), (generation, req_id + 1)] {
+                    d.bridge.enqueue_test(BridgeMessage::TabRenameFailed {
+                        host_id: "local".into(), generation: g, connection: connection.clone(),
+                        req_id: request, message: "stale failure".into(),
+                    });
+                }
+                let mut stale = record.clone();
+                stale.name = Some("stale success".into());
+                d.bridge.enqueue_test(BridgeMessage::TabRenamed {
+                    host_id: "local".into(), generation: generation + 1,
+                    connection: connection.clone(), req_id, tab: stale,
+                });
+            });
+            flush(cx);
+            assert_labels(cx, None);
+            cx.update(|_, app| {
+                let d = view.read(app);
+                assert!(matches!(&d.active_overlay, Some(ActiveOverlay::RenameModal(s)) if s.saving && s.error.is_none()));
+                d.bridge.enqueue_test(BridgeMessage::TabRenameFailed {
+                    host_id: "local".into(), generation, connection, req_id,
+                    message: "Failed to rename tab: Method not found".into(),
+                });
+            });
+            flush(cx);
+            assert!(cx.debug_bounds("rename-error").is_some());
+            assert_labels(cx, None);
+            cx.update(|_, app| {
+                let d = view.read(app);
+                assert!(matches!(&d.active_overlay, Some(ActiveOverlay::RenameModal(s)) if !s.saving && s.pending_req_id.is_none()));
+                assert_eq!(d.rename_input.as_ref().unwrap().read(app).value(), "Alias");
+            });
+            cx.simulate_keystrokes("enter");
+            let (req_id, name, generation, connection) = request(cx);
+            assert_eq!(name.as_deref(), Some("Alias"));
+            let mut named = record.clone();
+            named.name = name;
+            cx.update(|_, app| view.update(app, |d, cx| {
+                let room = d.room().unwrap();
+                d.peek = Some(PeekState {
+                    host: "local".into(), room: room.id.clone(),
+                    tab: room.focused_tab().unwrap().metadata_copy(), claim: None,
+                });
+                d.bridge.enqueue_test(BridgeMessage::TabRenamed {
+                    host_id: "local".into(), generation, connection, req_id, tab: named,
+                });
+                cx.notify();
+            }));
+            flush(cx);
+            assert_labels(cx, Some("Alias"));
+            cx.update(|window, app| view.update(app, |d, cx| {
+                assert!(d.active_overlay.is_none() && d.rename_input.is_none());
+                assert!(d.focus.is_focused(window));
+                d.close_peek(false);
+                cx.notify();
+            }));
+
+            cx.simulate_keystrokes("secondary-shift-r backspace backspace backspace backspace backspace enter");
+            let (req_id, name, generation, connection) = request(cx);
+            assert_eq!(name, None);
+            assert_labels(cx, Some("Alias"));
+            cx.update(|_, app| view.update(app, |d, cx| {
+                let room = d.room().unwrap();
+                d.peek = Some(PeekState {
+                    host: "local".into(), room: room.id.clone(),
+                    tab: room.focused_tab().unwrap().metadata_copy(), claim: None,
+                });
+                d.bridge.enqueue_test(BridgeMessage::TabRenamed {
+                    host_id: "local".into(), generation, connection, req_id, tab: record.clone(),
+                });
+                cx.notify();
+            }));
+            flush(cx);
+            assert_labels(cx, None);
+        }
+
+        #[gpui::test]
+        fn tab_rename_ignores_cancelled_replies_until_the_catalog_updates(cx: &mut TestAppContext) {
+            use crate::{ActiveOverlay, BridgeEvent, BridgeMessage, Catalog, host_bridge::TestRename};
+
+            let timer = cx.executor();
+            let (view, cx) = desktop(cx);
+            let mut room = split_room_rec();
+            let target = &mut room.tabs[1];
+            let mut reply = target.clone();
+            reply.name = Some("First draft".into());
+
+            cx.update(|_, app| view.update(app, |d, cx| {
+                connected_terminals(d);
+                d.bridge.test_rename = Some(TestRename { generation: 7, ..TestRename::default() });
+                cx.notify();
+            }));
+            cx.simulate_keystrokes("secondary-shift-r");
+            cx.simulate_input("First draft");
+            click_settings_control(cx, "rename-save");
+            click_settings_control(cx, "rename-cancel");
+            cx.simulate_keystrokes("secondary-shift-r");
+            cx.simulate_input("Second draft");
+            click_settings_control(cx, "rename-save");
+
+            let current_req = cx.update(|_, app| {
+                let d = view.read(app);
+                let bridge = &d.bridge;
+                let test = bridge.test_rename.as_ref().unwrap();
+                let requests = test.requests.borrow();
+                let [(cancelled, first), (current, second)] = requests.as_slice() else {
+                    panic!("expected two rename requests");
+                };
+                assert_ne!(cancelled, current);
+                assert_eq!(first.tab_id, reply.id);
+                assert_eq!(second.tab_id, reply.id);
+                assert_eq!(first.name, reply.name);
+                assert_eq!(second.name.as_deref(), Some("Second draft"));
+
+                let late = BridgeMessage::TabRenamed {
+                    host_id: "local".into(),
+                    generation: test.generation,
+                    connection: test.connection(),
+                    req_id: *cancelled,
+                    tab: reply.clone(),
+                };
+                assert!(bridge.is_current(&late), "only the request ID is stale");
+                bridge.enqueue_test(late);
+
+                let prior = TestRename { generation: test.generation - 1, ..TestRename::default() };
+                for (generation, connection) in [
+                    (prior.generation, test.connection()),
+                    (test.generation, prior.connection()),
+                ] {
+                    let success = BridgeMessage::TabRenamed {
+                        host_id: "local".into(),
+                        generation,
+                        connection: connection.clone(),
+                        req_id: *current,
+                        tab: reply.clone(),
+                    };
+                    let failure = BridgeMessage::TabRenameFailed {
+                        host_id: "local".into(),
+                        generation,
+                        connection,
+                        req_id: *current,
+                        message: "stale failure".into(),
+                    };
+                    assert!(!bridge.is_current(&success));
+                    assert!(!bridge.is_current(&failure));
+                    bridge.enqueue_test(success);
+                    bridge.enqueue_test(failure);
+                }
+                *current
+            });
+
+            let flush = |cx: &mut VisualTestContext| {
+                cx.run_until_parked();
+                timer.advance_clock(std::time::Duration::from_millis(32));
+                cx.run_until_parked();
+            };
+            let assert_state = |cx: &mut VisualTestContext, alias: Option<&str>| {
+                cx.update(|window, app| {
+                    let d = view.read(app);
+                    assert!(d.focus.is_focused(window));
+                    assert!(matches!(&d.active_overlay, Some(ActiveOverlay::RenameModal(s))
+                        if s.pending_req_id == Some(current_req) && s.saving && s.error.is_none()));
+                    assert_eq!(d.rename_input.as_ref().unwrap().read(app).value(), "Second draft");
+                    assert_eq!(d.room().unwrap().focused_tab().unwrap().name.as_deref(), alias);
+                });
+            };
+            flush(cx);
+            assert_state(cx, None);
+
+            target.name = reply.name;
+            let mut catalog = Catalog::empty("local");
+            catalog.rooms.push(room);
+            cx.update(|_, app| view.read(app).bridge.enqueue_test(BridgeMessage::Host(
+                "local".into(),
+                None,
+                BridgeEvent::CatalogUpdated { seq: 1, catalog },
+            )));
+            flush(cx);
+            assert_state(cx, Some("First draft"));
+        }
+
+        #[gpui::test]
+        fn tab_rename_dismisses_on_disconnect_closing_or_catalog_removal(cx: &mut TestAppContext) {
+            use crate::{ActiveOverlay, BridgeEvent, BridgeMessage, Catalog, ConnectionState, KeyboardFocusZone};
+            let timer = cx.executor();
+            let (view, cx) = desktop(cx);
+            let mut catalog = Catalog::empty("local");
+            let mut room = split_room_rec();
+            let id = room.tabs[1].id.clone();
+            room.tabs[1].name = Some("From catalog".into());
+            catalog.rooms.push(room);
+            let catalog_event = |seq, catalog| BridgeMessage::Host(
+                "local".into(), None, BridgeEvent::CatalogUpdated { seq, catalog },
+            );
+            let flush = |cx: &mut VisualTestContext| {
+                cx.run_until_parked();
+                timer.advance_clock(std::time::Duration::from_millis(32));
+                cx.run_until_parked();
+            };
+            cx.update(|_, app| view.update(app, |d, cx| {
+                connected_terminals(d);
+                d.bridge.enqueue_test(catalog_event(1, catalog.clone()));
+                cx.notify();
+            }));
+            flush(cx);
+            cx.simulate_keystrokes("secondary-shift-r enter");
+            cx.update(|_, app| {
+                let d = view.read(app);
+                assert!(matches!(&d.active_overlay, Some(ActiveOverlay::RenameModal(s))
+                    if !s.saving && s.error.as_deref() == Some("Cannot rename tab while disconnected.")));
+                assert_eq!(d.rename_input.as_ref().unwrap().read(app).value(), "From catalog");
+                assert_eq!(d.room().unwrap().focused_tab().unwrap().name.as_deref(), Some("From catalog"));
+            });
+            cx.simulate_keystrokes("escape");
+
+            for cause in ["disconnect", "closing", "catalog removal"] {
+                cx.update(|window, app| view.update(app, |d, cx| {
+                    connected_terminals(d);
+                    d.focus_zone = KeyboardFocusZone::AgentList;
+                    d.open_tab_rename(window, cx);
+                    let Some(ActiveOverlay::RenameModal(state)) = &mut d.active_overlay else {
+                        panic!("expected rename");
+                    };
+                    state.saving = true;
+                    state.pending_req_id = Some(77);
+                    match cause {
+                        "disconnect" => d.bridge.enqueue_test(BridgeMessage::Host(
+                            "local".into(), None, BridgeEvent::StateChanged(
+                                ConnectionState::Disconnected("test disconnected".into()),
+                            ),
+                        )),
+                        "closing" => d.close_focused_tab(window, cx),
+                        _ => {
+                            let mut removed = catalog.clone();
+                            removed.rooms[0].tabs.retain(|t| t.id != id);
+                            removed.rooms[0].layout = None;
+                            d.bridge.enqueue_test(catalog_event(2, removed));
+                        }
+                    }
+                    cx.notify();
+                }));
+                flush(cx);
+                cx.update(|window, app| {
+                    let d = view.read(app);
+                    assert!(d.active_overlay.is_none() && d.rename_input.is_none(), "{cause}");
+                    assert!(matches!(d.focus_zone, KeyboardFocusZone::AgentList), "{cause}");
+                    assert!(d.focus.is_focused(window));
+                    assert!(d.notice.as_deref().is_some_and(|text| text.contains("rename")));
+                });
+                if cause == "closing" {
+                    cx.update(|_, app| view.update(app, |d, _| {
+                        let room = d.room_mut().unwrap();
+                        room.tabs.iter_mut().find(|tab| tab.id == id).unwrap().closing = false;
+                        assert!(room.select_tab_by_id(&id));
+                    }));
+                }
+            }
+        }
+
+        fn click_settings_control(cx: &mut VisualTestContext, id: &'static str) {
+            let bounds = cx.debug_bounds(id).unwrap_or_else(|| panic!("missing {id}"));
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        }
+
+        fn offline_settings_desktop(cx: &mut TestAppContext) -> (Entity<Desktop>, &mut VisualTestContext) {
+            use ddg_agents_update::{UpdateError, UpdateErrorCode};
+            let (view, cx) = desktop(cx);
+            cx.update(|_, app| view.update(app, |d, _| {
+                d.update.paths = Err(UpdateError::new(UpdateErrorCode::InstallDirNotWritable, "offline test fixture"));
+            }));
+            (view, cx)
+        }
+
+        #[gpui::test]
+        fn settings_modal_routes_footer_and_preserves_background_selection(cx: &mut TestAppContext) {
+            use crate::{ActiveOverlay, update_controller::UpdatePhase};
+
+            let dir = tempfile::tempdir().unwrap();
+            let (view, cx) = offline_settings_desktop(cx);
+            let selection = cx.update(|_, app| view.update(app, |d, _| {
+                d.test_agents_path = Some(dir.path().join("agents.json"));
+                (d.active_host_id.clone(), d.active_room_id.clone())
+            }));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("update-version").is_none());
+            assert!(cx.debug_bounds("settings-button-update-dot").is_none());
+            assert!(cx.debug_bounds("settings-version-update-dot").is_none());
+            click_settings_control(cx, "settings-btn");
+            assert!(cx.debug_bounds("settings-modal-panel").is_some());
+            assert!(cx.debug_bounds("settings-agent-body").is_some());
+            assert!(cx.debug_bounds("agent-overlay-panel").is_none());
+            click_settings_control(cx, "settings-tab-machines");
+            assert!(cx.debug_bounds("settings-machine-list").is_some());
+            cx.update(|_, app| assert!(view.read(app).active_agent_modal().is_none()));
+            click_settings_control(cx, "settings-tab-version");
+            assert!(cx.debug_bounds("settings-version-body").is_some());
+            assert!(cx.debug_bounds("update-modal-panel").is_none());
+            cx.update(|_, app| view.update(app, |d, cx| {
+                assert_eq!((&d.active_host_id, &d.active_room_id), (&selection.0, &selection.1));
+                assert!(matches!(d.update.phase, UpdatePhase::Idle));
+                assert!(d.update.active_req_id.is_none());
+                d.update.phase = UpdatePhase::Applying("fixture".into());
+                assert_eq!(d.update_badge_status(), Some(("Applying", 0xe5c07b)));
+                cx.notify();
+            }));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("settings-version-update-dot").is_some());
+            click_settings_control(cx, "settings-close");
+            cx.update(|window, app| {
+                let d = view.read(app);
+                assert!(d.active_overlay.is_none());
+                assert!(d.focus.is_focused(window));
+            });
+            assert!(cx.debug_bounds("settings-button-update-dot").is_some());
+            click_settings_control(cx, "add-machine-btn");
+            assert!(cx.debug_bounds("machine-modal-panel").is_some());
+            cx.update(|_, app| assert!(matches!(view.read(app).active_overlay, Some(ActiveOverlay::MachineModal(_)))));
+        }
+
+        #[gpui::test]
+        fn settings_modal_draft_lazy_load_save_and_hidden_key_routing(cx: &mut TestAppContext) {
+            use crate::{BridgeMessage, PresetDetectionState, agent_modal::{Confirm, Field}, update_controller::UpdatePhase};
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("agents.json");
+            let (view, cx) = offline_settings_desktop(cx);
+            let (mut inbox, packets) = cx.update(|window, app| view.update(app, |d, cx| {
+                d.test_agents_path = Some(path.clone());
+                let mut bridge = HostBridge::new(&[]);
+                let inbox = bridge.take_inbox();
+                d.bridge = bridge;
+                let packets = observe_input(d);
+                assert!(d.open_update_modal(false, window, cx));
+                assert!(d.any_agent_modal().is_none());
+                assert!(matches!(d.update.phase, UpdatePhase::Idle));
+                assert!(d.update.active_req_id.is_none());
+                (inbox, packets)
+            }));
+            assert!(inbox.try_recv().is_none());
+            assert!(!path.exists());
+            cx.run_until_parked();
+            click_settings_control(cx, "settings-tab-agents");
+            let detection = inbox.try_recv().unwrap().message;
+            cx.update(|_, app| view.update(app, |d, _| {
+                let agent = d.active_agent_modal_mut().unwrap();
+                assert!(matches!(agent.detection, PresetDetectionState::Loading));
+                agent.add();
+                agent.command = "fixture-command".into();
+                agent.confirm = Some(Confirm::Delete);
+                d.preset_control = Some(crate::PresetControl::Refresh);
+            }));
+            click_settings_control(cx, "settings-tab-machines");
+            cx.update(|_, app| view.update(app, |d, cx| {
+                assert!(d.active_agent_modal().is_none());
+                assert!(d.any_agent_modal().unwrap().confirm.is_none());
+                assert!(d.preset_control.is_none());
+                d.apply_bridge_message(detection, &mut inbox, cx);
+                assert!(matches!(d.any_agent_modal().unwrap().detection, PresetDetectionState::Unavailable(_)));
+            }));
+            cx.simulate_keystrokes("tab enter x");
+            click_settings_control(cx, "settings-tab-version");
+            cx.simulate_keystrokes("tab enter y");
+            assert!(!path.exists(), "hidden key events must not save the draft");
+            assert!(packets.borrow().is_empty(), "hidden key events must not reach PTY");
+            cx.update(|_, app| view.update(app, |d, cx| {
+                assert!(d.preset_control.is_none());
+                let mut external = d.any_agent_modal().unwrap().config.clone();
+                external.agents[0].label = "External edit".into();
+                external.agents[0].argv = vec!["external-command".into()];
+                external.save(&path, &Default::default()).unwrap();
+                d.apply_bridge_message(BridgeMessage::AgentsReloaded(Ok(external)), &mut inbox, cx);
+                assert!(d.any_agent_modal().unwrap().conflict);
+            }));
+            click_settings_control(cx, "settings-tab-agents");
+            cx.update(|_, app| view.update(app, |d, _| {
+                let agent = d.active_agent_modal().unwrap();
+                assert_eq!(agent.command, "fixture-command");
+                assert!(agent.conflict);
+            }));
+            let external = std::fs::read(&path).unwrap();
+            cx.simulate_keystrokes("enter");
+            assert_eq!(std::fs::read(&path).unwrap(), external);
+            cx.update(|_, app| view.update(app, |d, cx| {
+                d.save_agent_settings(true);
+                cx.notify();
+            }));
+            cx.run_until_parked();
+            assert!(path.exists());
+            assert!(cx.debug_bounds("settings-agent-saved").is_some());
+            cx.update(|_, app| view.update(app, |d, _| {
+                let agent = d.active_agent_modal_mut().unwrap();
+                assert!(!agent.conflict);
+                agent.field = Field::Command;
+            }));
+            cx.simulate_keystrokes("x");
+            cx.run_until_parked();
+            cx.update(|_, app| {
+                let draft = view.read(app).active_agent_modal().unwrap();
+                assert!(!draft.saved_hint);
+                assert!(draft.command.ends_with('x'));
+            });
+        }
+
+        #[gpui::test]
+        fn settings_modal_machine_list_inline_form_and_install_guards(cx: &mut TestAppContext) {
+            use crate::{BridgeMessage, HostProfile, HostTransport, MachineView, TestState, update_controller::UpdatePhase};
+
+            let (view, cx) = offline_settings_desktop(cx);
+            cx.update(|window, app| view.update(app, |d, cx| {
+                assert!(d.open_settings_modal(SettingsTab::Machines, window, cx));
+                d.open_machine_editor("local", true, window);
+                assert!(d.any_machine_modal().is_none());
+                assert!(d.any_agent_modal().is_none());
+            }));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("settings-machine-local").is_some());
+            assert!(cx.debug_bounds("settings-edit-machine-local").is_none());
+            cx.update(|_, app| view.update(app, |d, cx| {
+                let mut remote = HostProfile::local_default();
+                remote.id = "fixture-remote".into();
+                remote.transport = HostTransport::Ssh {
+                    target: "user@fixture.invalid".into(), port: None,
+                    known_hosts_file: None, identity_file: None,
+                };
+                d.machines.push(MachineView::new(remote));
+                cx.notify();
+            }));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("settings-machine-local").unwrap().center().y
+                < cx.debug_bounds("settings-machine-fixture-remote").unwrap().center().y);
+            click_settings_control(cx, "settings-add-machine");
+            assert!(cx.debug_bounds("settings-machine-back").is_some());
+            assert!(cx.debug_bounds("machine-modal-panel").is_none());
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("settings-machine-list").is_some());
+            click_settings_control(cx, "settings-edit-machine-fixture-remote");
+            cx.update(|_, app| assert_eq!(view.read(app).active_machine_modal().unwrap().editing_id.as_deref(), Some("fixture-remote")));
+            click_settings_control(cx, "m-cancel");
+            assert!(cx.debug_bounds("settings-machine-list").is_some());
+            click_settings_control(cx, "settings-edit-machine-fixture-remote");
+            cx.update(|window, app| view.update(app, |d, cx| {
+                let mut inbox = HostBridge::new(&[]).take_inbox();
+                d.active_machine_modal_mut().unwrap().test_state = TestState::Running { req_id: 41 };
+                assert!(d.open_update_modal(false, window, cx));
+                assert!(d.active_machine_modal().is_none());
+                d.apply_bridge_message(BridgeMessage::DiscoveredCandidates {
+                    ssh_hosts: vec!["fixture".into()], docker_containers: vec![],
+                }, &mut inbox, cx);
+                assert_eq!(d.any_machine_modal().unwrap().ssh_candidates, ["fixture"]);
+                d.apply_bridge_message(BridgeMessage::TestConnectionResult { req_id: 40, result: Ok("stale".into()) }, &mut inbox, cx);
+                assert!(matches!(d.any_machine_modal().unwrap().test_state, TestState::Running { req_id: 41 }));
+                d.apply_bridge_message(BridgeMessage::TestConnectionResult { req_id: 41, result: Ok("fixture".into()) }, &mut inbox, cx);
+                d.switch_settings_tab(SettingsTab::Machines);
+                assert!(matches!(d.active_machine_modal().unwrap().test_state, TestState::Success { .. }));
+                d.active_machine_modal_mut().unwrap().test_state = TestState::Installing { req_id: 42, stage: "fixture".into() };
+                d.dismiss_machine_modal(cx);
+                d.close_settings_modal(window, cx);
+                d.switch_settings_tab(SettingsTab::Agents);
+                if d.open_update_modal(false, window, cx) {
+                    panic!("menu path must not open Version or start a check");
+                }
+                d.check_updates(false);
+                assert!(matches!(d.update.phase, UpdatePhase::Idle));
+                assert!(d.update.active_req_id.is_none());
+                assert_eq!(d.settings_modal().unwrap().tab, SettingsTab::Machines);
+                assert!(d.active_machine_modal().unwrap().is_installing());
+                cx.notify();
+            }));
+            cx.run_until_parked();
+            // Hit the old button positions: GPUI retains debug bounds across frames.
+            click_settings_control(cx, "settings-machine-back");
+            click_settings_control(cx, "settings-tab-version");
+            cx.simulate_keystrokes("escape enter");
+            cx.update(|_, app| view.update(app, |d, cx| {
+                assert!(d.active_machine_modal().unwrap().is_installing());
+                let mut inbox = HostBridge::new(&[]).take_inbox();
+                d.apply_bridge_message(BridgeMessage::InstallProgress {
+                    req_id: 42, machine_id: None, stage: "fixture progress".into(),
+                }, &mut inbox, cx);
+                assert!(matches!(&d.any_machine_modal().unwrap().test_state,
+                    TestState::Installing { stage, .. } if stage == "fixture progress"));
+                d.apply_bridge_message(BridgeMessage::InstallResult {
+                    req_id: 42, machine_id: None, result: Ok("fixture".into()),
+                }, &mut inbox, cx);
+                assert!(matches!(d.active_machine_modal().unwrap().test_state, TestState::Success { .. }));
+                cx.notify();
+            }));
+            click_settings_control(cx, "settings-machine-back");
+            assert!(cx.debug_bounds("settings-machine-list").is_some());
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            cx.update(|_, app| assert!(view.read(app).active_overlay.is_none()));
+        }
+
+        #[gpui::test]
+        fn settings_modal_rejects_saving_removed_or_now_local_machine(cx: &mut TestAppContext) {
+            use crate::{HostProfile, HostTransport, MachineView};
+
+            let (view, cx) = offline_settings_desktop(cx);
+            cx.update(|window, app| view.update(app, |d, cx| {
+                let mut profile = HostProfile::local_default();
+                profile.id = "fixture-remote".into();
+                profile.transport = HostTransport::Ssh {
+                    target: "fixture.invalid".into(),
+                    port: None,
+                    known_hosts_file: None,
+                    identity_file: None,
+                };
+                d.machines.push(MachineView::new(profile.clone()));
+                assert!(d.open_settings_modal(SettingsTab::Machines, window, cx));
+                d.open_machine_editor(&profile.id, true, window);
+                d.switch_settings_tab(SettingsTab::Version);
+
+                let removed = d.machines.pop().unwrap();
+                assert_eq!(removed.profile.id, profile.id);
+                d.switch_settings_tab(SettingsTab::Machines);
+                d.save_machine_modal(cx);
+                assert!(d.machine(&profile.id).is_none());
+                assert!(d.active_machine_modal().unwrap().error.is_some());
+
+                profile.transport = HostTransport::Local { sock_path: Some("/fixture.sock".into()) };
+                d.machines.push(MachineView::new(profile.clone()));
+                d.active_machine_modal_mut().unwrap().error = None;
+                d.save_machine_modal(cx);
+                assert_eq!(d.machine(&profile.id).unwrap().profile, profile);
+                assert!(d.active_machine_modal().unwrap().error.is_some());
+            }));
+        }
+
+        #[gpui::test]
+        fn settings_modal_version_confirmation_is_click_only(cx: &mut TestAppContext) {
+            use crate::update_controller::UpdatePhase;
+
+            let (view, cx) = offline_settings_desktop(cx);
+            cx.update(|window, app| view.update(app, |d, cx| {
+                d.update.rollback_version = Some("0.0.1".into());
+                assert!(d.open_update_modal(false, window, cx));
+                assert_eq!(d.update.current_version, env!("CARGO_PKG_VERSION"));
+            }));
+            cx.run_until_parked();
+            click_settings_control(cx, "settings-update-rollback");
+            assert!(cx.debug_bounds("settings-update-confirmation").is_some());
+            cx.simulate_keystrokes("enter");
+            cx.update(|_, app| {
+                let d = view.read(app);
+                assert!(d.active_update_modal().unwrap().has_confirmation());
+                assert!(d.update.active_req_id.is_none());
+                assert!(matches!(d.update.phase, UpdatePhase::Idle));
+            });
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            cx.update(|_, app| assert!(!view.read(app).active_update_modal().unwrap().has_confirmation()));
+            assert!(cx.debug_bounds("settings-modal-panel").is_some());
+            click_settings_control(cx, "settings-update-rollback");
+            click_settings_control(cx, "settings-tab-machines");
+            click_settings_control(cx, "settings-tab-version");
+            cx.update(|_, app| assert!(!view.read(app).active_update_modal().unwrap().has_confirmation()));
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            cx.update(|_, app| assert!(view.read(app).active_overlay.is_none()));
+        }
+
+        #[gpui::test]
         fn preset_keyboard_switch_refresh_and_reopen_reject_stale_answers(cx: &mut TestAppContext) {
             use super::super::{
-                AgentSettingsModal, MachineView, PresetControl, PresetDetectionState,
+                ActiveOverlay, AgentSettingsModal, MachineView, PresetControl, PresetDetectionState,
             };
             use crate::{HostProfile, agent_modal::Field};
             use gpui::{Keystroke, Modifiers};
@@ -8990,9 +11128,9 @@ mod tests {
                     d.machines.push(MachineView::new(remote));
                     let path = dir.path().join("agents.json");
                     let open = |d: &mut Desktop| {
-                        d.active_overlay = Some(crate::ActiveOverlay::AgentSettingsModal(Box::new(
-                            AgentSettingsModal::load(path.clone()),
-                        )));
+                        let mut settings = SettingsModal::new(SettingsTab::Agents);
+                        settings.agent = Some(AgentSettingsModal::load(path.clone()));
+                        d.active_overlay = Some(ActiveOverlay::SettingsModal(Box::new(settings)));
                     };
                     let key = |key: &str| Keystroke {
                         key: key.into(),
@@ -9000,30 +11138,30 @@ mod tests {
                         modifiers: Modifiers::default(),
                     };
                     open(d);
-                    d.agent_modal_mut().unwrap().host = Some("override".into());
+                    d.active_agent_modal_mut().unwrap().host = Some("override".into());
                     d.request_preset_detection("local".into());
                     let old_host = inbox.try_recv().unwrap().message;
                     assert!(d.handle_preset_key(&key("tab"), window));
                     assert_eq!(d.preset_control, Some(PresetControl::Machine));
                     assert!(d.handle_preset_key(&key("right"), window));
                     let before_refresh = inbox.try_recv().unwrap().message;
-                    assert_eq!(d.agent_modal().unwrap().detect_host, "remote");
-                    assert_eq!(d.agent_modal().unwrap().host.as_deref(), Some("override"));
+                    assert_eq!(d.active_agent_modal().unwrap().detect_host, "remote");
+                    assert_eq!(d.active_agent_modal().unwrap().host.as_deref(), Some("override"));
                     assert!(d.handle_preset_key(&key("tab"), window));
                     assert_eq!(d.preset_control, Some(PresetControl::Refresh));
                     assert!(d.handle_preset_key(&key("enter"), window));
                     let before_close = inbox.try_recv().unwrap().message;
-                    d.close_agent_settings();
+                    d.close_settings_modal(window, cx);
                     open(d);
                     d.request_preset_detection("remote".into());
                     let current = inbox.try_recv().unwrap().message;
                     for stale in [old_host, before_refresh, before_close] {
                         assert!(d.bridge.is_current(&stale), "request guard must reject it");
                         d.apply_bridge_message(stale, &mut inbox, cx);
-                        assert_eq!(d.agent_modal().unwrap().detection, PresetDetectionState::Loading);
+                        assert_eq!(d.active_agent_modal().unwrap().detection, PresetDetectionState::Loading);
                     }
                     d.apply_bridge_message(current, &mut inbox, cx);
-                    let modal = d.agent_modal().unwrap();
+                    let modal = d.active_agent_modal().unwrap();
                     assert!(matches!(modal.detection, PresetDetectionState::Unavailable(_)));
                     assert!(modal.field == Field::Id);
                     assert!(!path.exists(), "navigation and detection must not save the draft");
@@ -9062,6 +11200,802 @@ mod tests {
                 sink.borrow_mut().push(packet.to_vec());
             }));
             bytes
+        }
+
+
+        mod tab_add_menu {
+            use super::{connected_terminals, desktop, observe_input};
+            use crate::tests::{room_rec, tab_rec};
+            use crate::{
+                ActiveOverlay, BridgeMessage, ConnectionState, ControlMode, Desktop, ExecutorSpec,
+                ExternalInputIndicator, HostProfile, HostTransport, KeyboardFocusZone,
+                LaunchTarget, MachineView, PaneNode, PeekState, RoomView, SettingsTab,
+                TabAddMenuItemId, TabView, TestLaunchRequest, UiScale,
+            };
+            use ddg_agents_transport::agent::{AgentHostOverride, AgentProfile, AgentsConfig};
+            use gpui::{
+                Bounds, Entity, EntityInputHandler, KeyDownEvent, Keystroke, Modifiers,
+                MouseButton, Pixels, TestAppContext, VisualTestContext, point, px, size,
+            };
+            use std::time::{Duration, Instant};
+
+            const PRIMARY: &str = if cfg!(target_os = "macos") {
+                "cmd"
+            } else {
+                "ctrl"
+            };
+            const SETTINGS: &str = if cfg!(target_os = "macos") {
+                "cmd-,"
+            } else {
+                "ctrl-shift-,"
+            };
+
+            fn bounds(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
+                cx.debug_bounds(selector)
+                    .unwrap_or_else(|| panic!("missing {selector}"))
+            }
+
+            fn click(cx: &mut VisualTestContext, selector: &'static str) {
+                let position = bounds(cx, selector).center();
+                cx.simulate_click(position, Modifiers::none());
+                cx.run_until_parked();
+            }
+
+            fn event(key: &str, is_held: bool) -> KeyDownEvent {
+                KeyDownEvent {
+                    keystroke: Keystroke::parse(key).unwrap(),
+                    is_held,
+                }
+            }
+
+            fn primary(cx: &mut VisualTestContext, key: &str) {
+                cx.simulate_keystrokes(&format!("{PRIMARY}-{key}"));
+            }
+
+            fn profiles(ids: &[&str]) -> AgentsConfig {
+                AgentsConfig {
+                    default_agent_id: ids.first().map(|id| (*id).into()),
+                    agents: ids
+                        .iter()
+                        .map(|&id| AgentProfile {
+                            id: id.into(),
+                            label: format!("Agent {id}"),
+                            argv: vec![format!("run-{id}")],
+                            default_cwd: None,
+                            env: Default::default(),
+                            icon: None,
+                            host_overrides: Default::default(),
+                        })
+                        .collect(),
+                    ..Default::default()
+                }
+            }
+
+            fn fixture(cx: &mut TestAppContext) -> (Entity<Desktop>, &mut VisualTestContext) {
+                let (view, cx) = desktop(cx);
+                cx.update(|window, app| {
+                    view.update(app, |d, cx| {
+                        connected_terminals(d);
+                        d.room_mut().unwrap().focused_tab_mut().unwrap().mode =
+                            ControlMode::Control;
+                        d.window_active = true;
+                        d.focus.focus(window);
+                        d.agents = profiles(&["alpha", "beta"]);
+                        cx.notify();
+                    })
+                });
+                cx.run_until_parked();
+                (view, cx)
+            }
+
+            #[track_caller]
+            fn assert_closed(cx: &mut VisualTestContext, view: &Entity<Desktop>) {
+                // GPUI 0.2.2 retains old debug bounds when an element disappears.
+                cx.update(|window, app| {
+                    let d = view.read(app);
+                    assert!(d.active_overlay.is_none());
+                    assert!(d.terminal_has_keyboard());
+                    assert!(d.focus.is_focused(window));
+                });
+            }
+
+            fn add_remote(d: &mut Desktop) {
+                let mut remote = MachineView::new(HostProfile {
+                    id: "remote".into(),
+                    label: "Test remote".into(),
+                    transport: HostTransport::Ssh {
+                        target: "ssh.invalid".into(),
+                        port: None,
+                        known_hosts_file: None,
+                        identity_file: None,
+                    },
+                    expected_host_id: None,
+                });
+                remote.conn_state = ConnectionState::Connected {
+                    host_id: "remote-runtime".into(),
+                    conn_id: 1,
+                    features: vec![],
+                };
+                let record = room_rec(9, vec![tab_rec(92, true)]);
+                remote.rooms.push(RoomView::from_record(
+                    &record,
+                    vec![TabView::from_record(&record.tabs[0], (80, 24))],
+                ));
+                d.machines.push(remote);
+            }
+
+            fn extend_room(d: &mut Desktop, len: usize) {
+                let room = d.room_mut().unwrap();
+                for i in room.tabs.len()..len {
+                    let mut record = tab_rec(100 + i as u32, true);
+                    record.title = "A long terminal title to force tab scrolling".into();
+                    room.layout.groups.push(PaneNode::Leaf {
+                        tab_id: record.id.clone(),
+                    });
+                    room.tabs.push(TabView::from_record(&record, (80, 24)));
+                }
+                room.server_layout = room.layout.clone();
+            }
+
+            #[gpui::test]
+            fn hl_menu_01_trigger_and_dismissal(cx: &mut TestAppContext) {
+                let (view, cx) = fixture(cx);
+                let before = cx.update(|_, app| {
+                    let d = view.read(app);
+                    d.room().unwrap().focused_tab_id().unwrap().to_owned()
+                });
+                let packets = cx.update(|_, app| {
+                    view.update(app, |d, _| {
+                        d.focus_zone = KeyboardFocusZone::AgentList;
+                        observe_input(d)
+                    })
+                });
+                assert!(cx.debug_bounds("tab-agent-launch").is_none());
+                let add = bounds(cx, "add");
+                click(cx, "add");
+                assert!(cx.debug_bounds("tab-add-menu-panel").is_some());
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    assert!(d.test_launch_requests.is_empty());
+                    assert!(!d.terminal_has_keyboard());
+                    assert_eq!(d.tab_add_anchor.get(), Some(add));
+                });
+                let agent = bounds(cx, "tab-add-agent:beta").center();
+                cx.simulate_mouse_move(agent, None, Modifiers::none());
+                cx.update(|_, app| {
+                    let Some(ActiveOverlay::TabAddMenu(menu)) = &view.read(app).active_overlay else { panic!() };
+                    assert_eq!(menu.selected, Some(TabAddMenuItemId::Agent("beta".into())));
+                });
+                // A click inside the panel but outside a row must not dismiss the menu.
+                let panel = bounds(cx, "tab-add-menu-panel");
+                cx.simulate_click(
+                    point(panel.left() + px(2.), panel.center().y),
+                    Modifiers::none(),
+                );
+                cx.update(|_, app| assert!(matches!(view.read(app).active_overlay, Some(ActiveOverlay::TabAddMenu(_)))));
+                click(cx, "add");
+                assert_closed(cx, &view);
+                click(cx, "add");
+                cx.simulate_keystrokes("escape");
+                assert_closed(cx, &view);
+                click(cx, "add");
+                let outside = bounds(cx, super::RIGHT).center();
+                cx.simulate_mouse_down(outside, MouseButton::Left, Modifiers::none());
+                cx.run_until_parked();
+                assert_closed(cx, &view);
+                cx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+                assert_closed(cx, &view);
+                assert!(packets.borrow().is_empty());
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    assert_eq!(d.room().unwrap().focused_tab_id(), Some(before.as_str()));
+                    assert!(d.test_launch_requests.is_empty());
+                });
+            }
+
+            #[gpui::test]
+            fn hl_menu_02_shell_equivalence(cx: &mut TestAppContext) {
+                let (view, cx) = fixture(cx);
+                cx.update(|_, app| {
+                    view.update(app, |d, cx| {
+                        d.agents = AgentsConfig::default();
+                        cx.notify();
+                    })
+                });
+                click(cx, "add");
+                click(cx, "tab-add-terminal");
+                assert_closed(cx, &view);
+                cx.update(|_, app| {
+                    view.update(app, |d, cx| {
+                        d.agent_error = Some("invalid fixture".into());
+                        cx.notify();
+                    })
+                });
+                click(cx, "add");
+                cx.simulate_keystrokes("enter");
+                assert_closed(cx, &view);
+                click(cx, "add");
+                let shortcut = format!("{PRIMARY}-t");
+                cx.simulate_event(event(&shortcut, true));
+                assert!(cx.debug_bounds("tab-add-menu-panel").is_some());
+                primary(cx, "t");
+                assert_closed(cx, &view);
+                cx.simulate_event(event(&shortcut, true));
+                primary(cx, "t");
+                cx.update(|_, app| {
+                    view.update(app, |d, cx| {
+                        let expected = TestLaunchRequest::ShellTab(
+                            "local".into(),
+                            d.active_room_id.clone().unwrap(),
+                            d.viewport_grid,
+                        );
+                        assert_eq!(d.test_launch_requests.len(), 4);
+                        assert!(
+                            d.test_launch_requests
+                                .iter()
+                                .all(|request| *request == expected)
+                        );
+                        d.active_room_id = None;
+                        d.test_launch_requests.clear();
+                        cx.notify();
+                    })
+                });
+                primary(cx, "t");
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    assert_eq!(
+                        d.test_launch_requests,
+                        [TestLaunchRequest::ShellRoom(
+                            "local".into(),
+                            d.viewport_grid
+                        )]
+                    );
+                });
+            }
+
+            #[gpui::test]
+            fn hl_menu_03_launch_target_and_overrides(cx: &mut TestAppContext) {
+                let (view, cx) = fixture(cx);
+                cx.update(|_, app| {
+                    view.update(app, |d, cx| {
+                        add_remote(d);
+                        for (host, command, cwd) in [
+                            ("local", "local-command", "/local-cwd"),
+                            ("remote", "remote-command", "/remote-cwd"),
+                        ] {
+                            d.agents.agents[0].host_overrides.insert(
+                                host.into(),
+                                AgentHostOverride {
+                                    argv: Some(vec![command.into(), "--once".into()]),
+                                    cwd: Some(cwd.into()),
+                                    env: Default::default(),
+                                },
+                            );
+                        }
+                        cx.notify();
+                    })
+                });
+
+                for (host, command, cwd, mouse) in [
+                    ("local", "local-command", Some("/local-cwd"), true),
+                    ("remote", "remote-command", Some("/remote-cwd"), false),
+                    ("remote", "remote-command", None, true),
+                ] {
+                    let room = cx.update(|_, app| {
+                        view.update(app, |d, cx| {
+                            let room = d.machine(host).unwrap().rooms[0].id.clone();
+                            d.active_host_id = host.into();
+                            d.active_room_id = Some(room.clone());
+                            if cwd.is_none() {
+                                d.agents.agents[0].host_overrides.get_mut(host).unwrap().cwd = None;
+                            }
+                            d.test_launch_requests.clear();
+                            cx.notify();
+                            room
+                        })
+                    });
+                    click(cx, "add");
+                    if mouse {
+                        click(cx, "tab-add-agent:alpha");
+                    } else {
+                        cx.simulate_keystrokes("1");
+                    }
+                    assert_closed(cx, &view);
+                    cx.update(|_, app| {
+                        let d = view.read(app);
+                        let [TestLaunchRequest::Agent(target_host, target, id, resolved)] =
+                            d.test_launch_requests.as_slice()
+                        else {
+                            panic!("expected one agent dispatch: {:?}", d.test_launch_requests);
+                        };
+                        assert_eq!((target_host.as_str(), id.as_str()), (host, "alpha"));
+                        assert_eq!(target, &LaunchTarget::Tab(room));
+                        assert_eq!(resolved.cwd.as_deref(), cwd);
+                        assert_eq!(
+                            resolved.executor,
+                            ExecutorSpec::Command {
+                                argv: vec![command.into(), "--once".into()],
+                                env: Default::default(),
+                            }
+                        );
+                    });
+                }
+            }
+
+            #[gpui::test]
+            fn hl_menu_04_capacity_offline_and_picker(cx: &mut TestAppContext) {
+                let (view, cx) = fixture(cx);
+                cx.update(|_, app| {
+                    view.update(app, |d, cx| {
+                        add_remote(d);
+                        extend_room(d, 15);
+                        cx.notify();
+                    })
+                });
+                click(cx, "add");
+                assert!(cx.debug_bounds("tab-add-hint:1").is_some());
+                cx.update(|_, app| {
+                    view.update(app, |d, cx| {
+                        extend_room(d, 16);
+                        let room = d.room().unwrap();
+                        assert_eq!(
+                            room.projected_groups().len(),
+                            15,
+                            "one header contains a split"
+                        );
+                        cx.notify();
+                    })
+                });
+                cx.run_until_parked();
+
+                for reason in ["tab-add-hint:Full (16/16)", "tab-add-hint:Offline"] {
+                    assert!(cx.debug_bounds(reason).is_some());
+                    cx.update(|_, app| {
+                        let Some(ActiveOverlay::TabAddMenu(menu)) = &view.read(app).active_overlay else { panic!() };
+                        assert!(menu.presented_rows.iter().all(|row| row.digit.is_none()));
+                    });
+                    click(cx, "tab-add-terminal");
+                    click(cx, "tab-add-agent:alpha");
+                    cx.simulate_keystrokes("1");
+                    cx.update(|_, app| {
+                        let d = view.read(app);
+                        assert!(d.test_launch_requests.is_empty());
+                        assert!(matches!(
+                            d.active_overlay,
+                            Some(ActiveOverlay::TabAddMenu(_))
+                        ));
+                    });
+                    primary(cx, "t");
+                    assert_closed(cx, &view);
+                    click(cx, "add");
+                    click(cx, "tab-add-more");
+                    assert!(cx.debug_bounds("agent-overlay-panel").is_some());
+                    for (location, target) in
+                        [(2, LaunchTarget::Room), (3, LaunchTarget::Background)]
+                    {
+                        let selection = cx.update(|_, app| {
+                            view.update(app, |d, cx| {
+                                assert_eq!(
+                                    d.launch_target("remote", location),
+                                    Some(target.clone())
+                                );
+                                let Some(ActiveOverlay::AgentLauncher(launcher)) =
+                                    &mut d.active_overlay
+                                else {
+                                    panic!("expected picker")
+                                };
+                                launcher.host = "remote".into();
+                                launcher.target = location;
+                                cx.notify();
+                                (d.active_host_id.clone(), d.active_room_id.clone())
+                            })
+                        });
+                        cx.simulate_keystrokes("enter");
+                        cx.update(|_, app| {
+                            view.update(app, |d, _| {
+                                assert_eq!(
+                                    (d.active_host_id.clone(), d.active_room_id.clone()),
+                                    selection
+                                );
+                                let [TestLaunchRequest::Agent(host, actual, id, _)] =
+                                    d.test_launch_requests.as_slice()
+                                else {
+                                    panic!("expected one launch")
+                                };
+                                assert_eq!(
+                                    (host.as_str(), actual, id.as_str()),
+                                    ("remote", &target, "alpha")
+                                );
+                                d.test_launch_requests.clear();
+                            })
+                        });
+                        if location == 2 {
+                            primary(cx, "shift-p");
+                        }
+                    }
+                    if reason.ends_with("16/16)") {
+                        cx.update(|_, app| {
+                            view.update(app, |d, cx| {
+                                d.machines[0].conn_state =
+                                    ConnectionState::Disconnected("test".into());
+                                cx.notify();
+                            })
+                        });
+                        click(cx, "add");
+                    }
+                }
+            }
+
+            #[gpui::test]
+            fn hl_menu_05_stale_state_never_retargets(cx: &mut TestAppContext) {
+                let (view, cx) = fixture(cx);
+                let dir = tempfile::tempdir().unwrap();
+                let agents_path = dir.path().join("agents.json");
+                let ui_path = dir.path().join("ui.json");
+                let before = cx.update(|_, app| {
+                    view.update(app, |d, cx| {
+                        d.agents.save(&agents_path, &Default::default()).unwrap();
+                        d.test_agents_path = Some(agents_path.clone());
+                        d.ui_prefs_path = Some(ui_path.clone());
+                        add_remote(d);
+                        cx.notify();
+                        std::fs::read(&agents_path).unwrap()
+                    })
+                });
+
+                click(cx, "add");
+                cx.simulate_keystrokes("down");
+                cx.update(|window, app| {
+                    view.update(app, |d, cx| {
+                        let mut bridge = crate::HostBridge::new(&[]);
+                        let mut inbox = bridge.take_inbox();
+                        d.bridge = bridge;
+                        // Keep reload and input in the same frame, before the stored presentation changes.
+                        d.apply_bridge_message(
+                            BridgeMessage::AgentsReloaded(Ok(profiles(&["beta", "alpha"]))),
+                            &mut inbox,
+                            cx,
+                        );
+                        d.key(&event("1", false), window, cx);
+                        assert!(
+                            d.test_launch_requests.is_empty(),
+                            "stale 1 must not select the new default"
+                        );
+                        let Some(ActiveOverlay::TabAddMenu(menu)) = &d.active_overlay else {
+                            panic!()
+                        };
+                        assert_eq!(menu.selected, Some(TabAddMenuItemId::Agent("alpha".into())));
+                        d.apply_bridge_message(
+                            BridgeMessage::AgentsReloaded(Ok(profiles(&["beta"]))),
+                            &mut inbox,
+                            cx,
+                        );
+                        d.key(&event("enter", false), window, cx);
+                        assert!(
+                            d.test_launch_requests.is_empty(),
+                            "stale Enter must not select Terminal"
+                        );
+                        d.activate_tab_add_item(
+                            TabAddMenuItemId::Agent("alpha".into()),
+                            window,
+                            cx,
+                        );
+                        assert!(
+                            d.test_launch_requests.is_empty(),
+                            "stale click must not launch a deleted profile"
+                        );
+                    })
+                });
+
+                for invalid in ["offline", "host", "room", "closing"] {
+                    click(cx, "add");
+                    cx.update(|window, app| {
+                        view.update(app, |d, cx| {
+                            let local_room = d.active_room_id.clone();
+                            let connected = d.machines[0].conn_state.clone();
+                            match invalid {
+                                "offline" => {
+                                    d.machines[0].conn_state =
+                                        ConnectionState::Disconnected("test".into());
+                                    d.key(&event("1", false), window, cx);
+                                    assert!(matches!(
+                                        d.active_overlay,
+                                        Some(ActiveOverlay::TabAddMenu(_))
+                                    ));
+                                }
+                                "host" => {
+                                    d.active_host_id = "remote".into();
+                                    d.active_room_id = Some(d.machines[1].rooms[0].id.clone());
+                                }
+                                "room" => d.active_room_id = None,
+                                "closing" => d
+                                    .room_mut()
+                                    .unwrap()
+                                    .tabs
+                                    .iter_mut()
+                                    .for_each(|tab| tab.closing = true),
+                                _ => unreachable!(),
+                            }
+                            d.key(&event(&format!("{PRIMARY}-t"), false), window, cx);
+                            assert!(
+                                d.test_launch_requests.is_empty(),
+                                "invalid {invalid} must not fall back"
+                            );
+                            assert!(d.active_overlay.is_none());
+                            d.active_host_id = "local".into();
+                            d.active_room_id = local_room;
+                            d.machines[0].conn_state = connected;
+                            d.room_mut()
+                                .unwrap()
+                                .tabs
+                                .iter_mut()
+                                .for_each(|tab| tab.closing = false);
+                            cx.notify();
+                        })
+                    });
+                    assert_closed(cx, &view);
+                }
+                assert_eq!(std::fs::read(&agents_path).unwrap(), before);
+                assert!(!ui_path.exists());
+            }
+
+            #[gpui::test]
+            fn hl_menu_06_input_ownership_and_legacy_keys(cx: &mut TestAppContext) {
+                let (view, cx) = fixture(cx);
+                let dir = tempfile::tempdir().unwrap();
+                let (packets, stale_ime) = cx.update(|window, app| {
+                    view.update(app, |d, cx| {
+                        d.test_agents_path = Some(dir.path().join("agents.json"));
+                        (
+                            observe_input(d),
+                            d.prepare_terminal_input(window, cx).unwrap(),
+                        )
+                    })
+                });
+                click(cx, "add");
+                cx.update(|window, app| {
+                    stale_ime.update(app, |ime, cx| {
+                        ime.replace_text_in_range(None, "stale", window, cx)
+                    });
+                    view.update(app, |d, cx| {
+                        assert!(d.control_target().is_none());
+                        assert!(d.file_drop_blocked());
+                        assert!(d.terminal_input.is_none());
+                        let id = d.room().unwrap().focused_tab_id().unwrap().to_owned();
+                        d.handle_file_drop(&id, &["/tmp/file".into()], window, cx);
+                    });
+                });
+                cx.simulate_keystrokes("x tab 0 9");
+                for key in ["=", "-", "0", "v", "1", "n", "shift-t", "shift-n"] {
+                    primary(cx, key);
+                }
+                cx.simulate_input("99");
+                for key in [
+                    "enter",
+                    "1",
+                    "escape",
+                    SETTINGS,
+                    &format!("{PRIMARY}-shift-p"),
+                ] {
+                    cx.simulate_event(event(key, true));
+                }
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    assert!(matches!(
+                        d.active_overlay,
+                        Some(ActiveOverlay::TabAddMenu(_))
+                    ));
+                    assert!(d.test_launch_requests.is_empty());
+                    assert_eq!(d.ui_scale.percent(), 100);
+                });
+                assert!(packets.borrow().is_empty());
+
+                primary(cx, "shift-p");
+                assert!(cx.debug_bounds("agent-overlay-panel").is_some());
+                cx.simulate_event(event(&format!("{PRIMARY}-shift-p"), true));
+                assert!(cx.debug_bounds("agent-overlay-panel").is_some());
+                cx.simulate_keystrokes("7");
+                cx.update(|_, app| {
+                    let Some(ActiveOverlay::AgentLauncher(picker)) = &view.read(app).active_overlay
+                    else {
+                        panic!()
+                    };
+                    assert_eq!(picker.filter, "7");
+                });
+                cx.simulate_keystrokes("backspace");
+                primary(cx, "1");
+                assert_closed(cx, &view);
+                cx.simulate_event(event("9", true));
+                cx.simulate_keystrokes("7");
+                assert_eq!(*packets.borrow(), [b"7".to_vec()]);
+
+                click(cx, "add");
+                cx.simulate_keystrokes(SETTINGS);
+                cx.simulate_event(event(SETTINGS, true));
+                cx.update(|_, app| {
+                    assert_eq!(
+                        view.read(app).settings_modal().unwrap().tab,
+                        SettingsTab::Agents
+                    )
+                });
+                cx.simulate_keystrokes("escape");
+                assert_closed(cx, &view);
+
+                primary(cx, "1");
+                cx.update(|_, app| assert_eq!(view.read(app).room().unwrap().selected_group, 0));
+                primary(cx, "2");
+                cx.update(|_, app| assert_eq!(view.read(app).room().unwrap().selected_group, 1));
+                for key in ["t", "n", "shift-t", "shift-n"] {
+                    primary(cx, key);
+                }
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    assert!(matches!(
+                        d.test_launch_requests.as_slice(),
+                        [
+                            TestLaunchRequest::Agent(_, LaunchTarget::Tab(_), _, _),
+                            TestLaunchRequest::ShellTab(..),
+                            TestLaunchRequest::ShellRoom(..),
+                            TestLaunchRequest::Agent(_, LaunchTarget::Tab(_), _, _),
+                            TestLaunchRequest::Agent(_, LaunchTarget::Room, _, _),
+                        ]
+                    ));
+                });
+                let divider = bounds(cx, "pane-divider-0").center();
+                cx.simulate_mouse_down(divider, MouseButton::Left, Modifiers::none());
+                cx.simulate_mouse_move(
+                    point(divider.x + px(20.), divider.y),
+                    MouseButton::Left,
+                    Modifiers::none(),
+                );
+                cx.simulate_mouse_up(
+                    point(divider.x + px(20.), divider.y),
+                    MouseButton::Left,
+                    Modifiers::none(),
+                );
+                let moved = bounds(cx, "pane-divider-0").center();
+                assert!(moved.x > divider.x);
+                primary(cx, "shift-enter");
+                cx.update(|_, app| assert!(view.read(app).room().unwrap().zoomed_tab_id.is_some()));
+                primary(cx, "shift-enter");
+                cx.update(|_, app| assert!(view.read(app).room().unwrap().zoomed_tab_id.is_none()));
+                primary(cx, "=");
+                cx.update(|_, app| assert_eq!(view.read(app).ui_scale.percent(), 110));
+            }
+
+            #[gpui::test]
+            fn hl_menu_07_layout_and_hidden_contexts(cx: &mut TestAppContext) {
+                let (view, cx) = fixture(cx);
+                cx.update(|_, app| {
+                    view.update(app, |d, cx| {
+                        extend_room(d, 15);
+                        d.agents = profiles(&[]);
+                        d.agents.agents = (0..128)
+                            .map(|i| profiles(&[&format!("a{i:03}")]).agents.remove(0))
+                            .collect();
+                        d.agents.default_agent_id = Some("a000".into());
+                        let (host, tab, run_generation) = d.active_tab_key().unwrap();
+                        d.external_input_indicator = Some(ExternalInputIndicator {
+                            host_id: host.into(),
+                            tab_id: tab.into(),
+                            run_generation,
+                            label: "External input from a long-named test client".into(),
+                            expires_at: Instant::now() + Duration::from_secs(60),
+                        });
+                        cx.notify();
+                    })
+                });
+
+                for (percent, width, height) in [
+                    (50, 435., 340.),
+                    (100, 620., 420.),
+                    (200, 800., 560.),
+                    (200, 350., 198.), // The fixed sections cannot fit without panel scrolling.
+                ] {
+                    cx.simulate_resize(size(px(width), px(height)));
+                    cx.update(|window, app| {
+                        view.update(app, |d, cx| {
+                            d.apply_ui_scale(UiScale::from_percent(percent), window, cx);
+                            cx.notify();
+                        })
+                    });
+                    cx.run_until_parked();
+                    let grid = cx.update(|_, app| {
+                        let d = view.read(app);
+                        (d.canvas, d.viewport_grid)
+                    });
+                    let add = bounds(cx, "add");
+                    let external = bounds(cx, "tab-bar-external-input");
+                    let zoom = bounds(cx, "global-ui-zoom-reset");
+                    assert!(add.right() <= external.left() && external.right() <= zoom.left());
+                    assert!(zoom.right() <= px(width), "{percent}% at {width}: add {add:?}; external {external:?}; zoom {zoom:?}");
+                    click(cx, "add");
+                    let panel = bounds(cx, "tab-add-menu-panel");
+                    assert!(panel.left() >= px(0.) && panel.right() <= px(width));
+                    assert!(panel.top() >= px(0.) && panel.bottom() <= px(height));
+                    cx.update(|_, app| {
+                        let d = view.read(app);
+                        assert_eq!((d.canvas, d.viewport_grid), grid);
+                    });
+                    cx.simulate_keystrokes("end up up");
+                    let last = bounds(cx, "tab-add-agent:a127");
+                    let list = bounds(cx, "tab-add-menu-agents");
+                    assert!(
+                        last.top() >= list.top() && last.bottom() <= list.bottom(),
+                        "zoom {percent}: {last:?} outside {list:?}"
+                    );
+                    assert!(last.top() >= panel.top() && last.bottom() <= panel.bottom());
+                    cx.simulate_keystrokes("end");
+                    let footer = bounds(cx, "tab-add-settings");
+                    let panel = bounds(cx, "tab-add-menu-panel");
+                    assert!(footer.top() >= panel.top() && footer.bottom() <= panel.bottom());
+                    // Resize with the menu open; both measured anchor and panel must stay in-window.
+                    cx.simulate_resize(size(px(width - 24.), px(height - 36.)));
+                    cx.run_until_parked();
+                    assert!(bounds(cx, "add").right() <= px(width - 24.));
+                    assert!(bounds(cx, "tab-add-menu-panel").bottom() <= px(height - 36.));
+                    cx.simulate_keystrokes("escape");
+                    assert_closed(cx, &view);
+                }
+
+                for context in ["peek", "blocked", "closing", "zoom-only", "no-room"] {
+                    click(cx, "add");
+                    cx.update(|_, app| {
+                        view.update(app, |d, cx| {
+                            match context {
+                                "peek" => {
+                                    d.peek = Some(PeekState {
+                                        host: "local".into(),
+                                        room: "peek-fixture".into(),
+                                        tab: d
+                                            .room()
+                                            .unwrap()
+                                            .focused_tab()
+                                            .unwrap()
+                                            .metadata_copy(),
+                                        claim: None,
+                                    })
+                                }
+                                "blocked" => {
+                                    d.machines[0].conn_state =
+                                        ConnectionState::AuthRequired("fixture".into())
+                                }
+                                "closing" => d
+                                    .room_mut()
+                                    .unwrap()
+                                    .tabs
+                                    .iter_mut()
+                                    .for_each(|tab| tab.closing = true),
+                                "zoom-only" => d.active_room_id = None,
+                                "no-room" => {
+                                    d.active_room_id = None;
+                                    d.ui_scale = UiScale::default();
+                                    d.zoom_indicator = None;
+                                }
+                                _ => unreachable!(),
+                            }
+                            cx.notify();
+                        })
+                    });
+                    cx.run_until_parked();
+                    cx.update(|_, app| assert!(view.read(app).tab_add_anchor.get().is_none(), "visible in {context}"));
+                    assert_closed(cx, &view);
+                    cx.update(|_, app| {
+                        view.update(app, |d, cx| {
+                            d.peek = None;
+                            d.active_room_id = Some(d.machines[0].rooms[0].id.clone());
+                            d.room_mut()
+                                .unwrap()
+                                .tabs
+                                .iter_mut()
+                                .for_each(|tab| tab.closing = false);
+                            connected_terminals(d);
+                            cx.notify();
+                        })
+                    });
+                    cx.run_until_parked();
+                }
+            }
         }
 
         mod pending_close {
@@ -9452,10 +12386,10 @@ mod tests {
             use super::{TestAppContext, VisualTestContext, desktop};
             use crate::tests::{room_rec, tab_rec};
             use crate::{
-                ActiveOverlay, AgentLauncher, AgentSettingsModal, BridgeEvent, Catalog,
+                ActiveOverlay, AgentLauncher, AgentSettingsModal, BridgeEvent, Catalog, SettingsModal, SettingsTab,
                 ConnectionState, ControlMode, Desktop, HostBridge, HostProfile, KeyboardFocusZone,
                 MachineModal, MachineView, PaneDrag, PeekState, ResetNotice, RoomKey, RoomLayout,
-                RoomNavDir, RoomView, SplitAxis, TabAction, TabView, UiPrefs, UpdateModal, Vt,
+                RoomNavDir, RoomView, SplitAxis, TabAction, TabView, UiPrefs, Vt,
                 room_nav_action, tab_action,
             };
             use gpui::{Entity, KeyDownEvent, Keystroke, Modifiers};
@@ -9877,7 +12811,9 @@ mod tests {
                     ),
                     (
                         "rename form",
-                        ActiveOverlay::RenameModal(source.clone(), String::new()),
+                        ActiveOverlay::RenameModal(crate::RenameModalState::new(
+                            crate::RenameTarget::Room(source.clone()), KeyboardFocusZone::Terminal,
+                        )),
                     ),
                     (
                         "launcher",
@@ -9885,9 +12821,10 @@ mod tests {
                     ),
                     (
                         "agent settings",
-                        ActiveOverlay::AgentSettingsModal(Box::new(AgentSettingsModal::load(
-                            temp.path().join("agents.json"),
-                        ))),
+                        ActiveOverlay::SettingsModal(Box::new(SettingsModal {
+                            agent: Some(AgentSettingsModal::load(temp.path().join("agents.json"))),
+                            ..SettingsModal::new(SettingsTab::Agents)
+                        })),
                     ),
                 ] {
                     cx.update(|_, app| view.update(app, |d, _| d.active_overlay = Some(overlay)));
@@ -9902,15 +12839,17 @@ mod tests {
 
                 cx.update(|_, app| {
                     view.update(app, |d, _| {
-                        d.active_overlay = None;
-                        d.update_modal = Some(UpdateModal::default());
+                        d.active_overlay = Some(ActiveOverlay::SettingsModal(Box::new(
+                            SettingsModal::new(SettingsTab::Version),
+                        )));
                     })
                 });
                 assert!(nav(cx, "]"));
                 cx.update(|_, app| {
                     view.update(app, |d, _| {
                         active(d, "local", 2);
-                        assert!(d.update_modal.take().is_some());
+                        assert!(d.active_update_modal().is_some());
+                        d.active_overlay = None;
                         d.focus_zone = KeyboardFocusZone::AgentList;
                     })
                 });
@@ -10251,6 +13190,593 @@ mod tests {
                 records: vec![],
                 status_ms: 0,
             }
+        }
+
+        #[gpui::test]
+        fn agent_list_disclosure_navigation_and_hidden_spinner(cx: &mut TestAppContext) {
+            use super::super::{
+                AgentSection, AgentSortMode, AgentState, KeyboardFocusZone, StatusGroup, TabActivity,
+            };
+            use gpui::Modifiers;
+            use std::rc::Rc;
+
+            let timer = cx.executor();
+            let (view, cx) = desktop(cx);
+            let prefs = tempfile::tempdir().unwrap();
+            let prefs_path = prefs.path().join("ui.json");
+            let (root, child, grandchild, selected) = cx.update(|window, app| {
+                view.update(app, |d, cx| {
+                    window.activate_window();
+                    d.window_active = true;
+                    connected_terminals(d);
+                    let selected = d.room().unwrap().focused_tab_id().unwrap().to_owned();
+                    let status_for = |tab: &TabView, state| TabActivity {
+                        tab_id: tab.id.clone(),
+                        run_generation: 1,
+                        agent_status: Some(ddg_agents_proto::terminal::AgentStatus {
+                            status_ms: Desktop::agent_now_ms(),
+                            ..status(state, None)
+                        }),
+                        foreground: None,
+                        activity_seq: 1,
+                        seen_seq: 0,
+                    };
+                    let root = &mut d.room_mut().unwrap().tabs[0];
+                    root.runtime = super::super::TabRuntimeState::Exited {
+                        status: "done".into(),
+                    };
+                    root.activity = Some(status_for(root, AgentState::Done));
+                    let root = root.id.clone();
+                    let mut add = |id, parent: &str, state| {
+                        let mut record = super::tab_rec(id, true);
+                        record.parent_session_id = Some(parent.into());
+                        let mut tab = TabView::from_record(&record, (80, 24));
+                        tab.activity = Some(status_for(&tab, state));
+                        let id = tab.id.clone();
+                        d.machines[0].background.push(("rm_bg_tree".into(), tab));
+                        id
+                    };
+                    let child = add(41, &root, AgentState::Working);
+                    let grandchild = add(42, &child, AgentState::Blocked);
+                    add(43, &root, AgentState::Idle);
+
+                    d.ui_prefs_path = Some(prefs_path.clone());
+                    d.ui_prefs.collapsed_sections.insert("section:rooms".into());
+                    d.ui_prefs
+                        .collapsed_sections
+                        .insert("group:local:legacy".into());
+                    d.ui_prefs.ui_scale_pct = 110;
+                    d.ui_prefs.seeded_preset_ids.insert("pi".into());
+                    d.agent_ui.invalidate();
+                    d.focus.focus(window);
+                    d.focus_zone = KeyboardFocusZone::AgentList;
+                    cx.notify();
+                    (root, child, grandchild, selected)
+                })
+            });
+            cx.run_until_parked();
+            const CHILD: &str = "agent-row:local:ses_00000000000000000000000041";
+            const GRANDCHILD: &str = "agent-row:local:ses_00000000000000000000000042";
+            const SIBLING: &str = "agent-row:local:ses_00000000000000000000000043";
+            const TOGGLE: &str = "agent-tree-toggle:local:ses_00000000000000000000000001";
+            let branch = cx
+                .debug_bounds("agent-guide:local:ses_00000000000000000000000042:0")
+                .unwrap();
+            let bounds = cx.debug_bounds(GRANDCHILD).unwrap();
+            assert!(branch.size.height > px(12.) && branch.size.height <= bounds.size.height);
+            assert!(cx.debug_bounds(CHILD).unwrap().center().y < bounds.center().y);
+            assert!(bounds.center().y < cx.debug_bounds(SIBLING).unwrap().center().y);
+            let full_tree = cx.update(|_, app| {
+                let d = view.read(app);
+                assert!(d.spinner_task.is_some() && d.agent_age_task.is_some());
+                d.agent_rows()
+            });
+            let visible = |cx: &mut VisualTestContext, id: &str| {
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    d.visible_agent_rows(&d.agent_rows())
+                        .any(|row| row.entry.tab == id)
+                })
+            };
+            assert_eq!(full_tree[0].entry.state, AgentState::Done);
+            assert_eq!(
+                full_tree[0].section,
+                AgentSection::Status(StatusGroup::NeedsAttention)
+            );
+            timer.advance_clock(std::time::Duration::from_secs(60));
+            cx.run_until_parked();
+            assert!(cx.update(|_, app| Rc::ptr_eq(&view.read(app).agent_rows(), &full_tree)));
+
+            let click = |cx: &mut VisualTestContext, selector: &'static str| {
+                let bounds = cx.debug_bounds(selector).unwrap();
+                cx.simulate_click(bounds.center(), Modifiers::none());
+                cx.run_until_parked();
+            };
+            click(cx, TOGGLE);
+            cx.update(|_, app| {
+                let d = view.read(app);
+                assert!(
+                    d.collapsed_agent_parents.contains(&format!("local:{root}")),
+                    "parent control must receive click"
+                );
+                assert!(d.peek.is_none() && d.spinner_task.is_none());
+                assert_eq!(d.active_terminal_target().unwrap().1.id, selected);
+                assert_eq!(
+                    d.room().unwrap().tabs[0]
+                        .activity
+                        .as_ref()
+                        .unwrap()
+                        .seen_seq,
+                    0
+                );
+            });
+            assert!(!visible(cx, &grandchild));
+            click(cx, TOGGLE);
+            assert!(visible(cx, &grandchild));
+            click(cx, "status:needs_attention");
+            assert!(!visible(cx, &root));
+            cx.update(|_, app| {
+                let d = view.read(app);
+                assert!(d.peek.is_none() && d.spinner_task.is_none() && d.agent_age_task.is_none());
+                assert_eq!(d.active_terminal_target().unwrap().1.id, selected);
+            });
+
+            let key = |cx: &mut VisualTestContext, name: &str| {
+                cx.simulate_keystrokes(name);
+                cx.run_until_parked();
+            };
+            let cursor = |cx: &mut VisualTestContext| {
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    d.visible_agent_rows(&d.agent_rows())
+                        .nth(d.agent_cursor)
+                        .unwrap()
+                        .entry
+                        .tab
+                        .clone()
+                })
+            };
+
+            key(cx, "right");
+            assert_eq!(cursor(cx), root);
+            key(cx, "right");
+            assert_eq!(cursor(cx), child);
+            key(cx, "down");
+            assert_eq!(cursor(cx), grandchild);
+            key(cx, "left");
+            assert_eq!(cursor(cx), child);
+            key(cx, "up");
+            assert_eq!(cursor(cx), root);
+            key(cx, "m");
+            cx.update(|_, app| {
+                let d = view.read(app);
+                assert_eq!(d.ui_prefs.agent_sort, AgentSortMode::Grouped);
+                assert!(d.ui_prefs.pinned_agents.is_empty());
+            });
+            key(cx, "right");
+            key(cx, "alt-down");
+            assert_eq!(cursor(cx), child);
+            assert!(
+                cx.debug_bounds(SIBLING).unwrap().center().y
+                    < cx.debug_bounds(CHILD).unwrap().center().y
+            );
+            key(cx, "left");
+            assert!(!visible(cx, &grandchild));
+            key(cx, "left");
+            key(cx, "left");
+            key(cx, "left");
+            assert!(!visible(cx, &root));
+
+            cx.update(|window, app| {
+                view.update(app, |d, cx| {
+                    d.jump_urgent(window);
+                    assert_eq!(d.peek.as_ref().unwrap().tab.id, grandchild);
+                    assert!(matches!(d.focus_zone, KeyboardFocusZone::Terminal));
+                    d.close_peek(false);
+                    d.focus_zone = KeyboardFocusZone::AgentList;
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            assert!(visible(cx, &grandchild));
+            assert_eq!(cursor(cx), grandchild);
+            key(cx, "enter");
+            cx.update(|_, app| {
+                let d = view.read(app);
+                assert_eq!(d.peek.as_ref().unwrap().tab.id, grandchild);
+                assert!(matches!(d.focus_zone, KeyboardFocusZone::Terminal));
+            });
+
+            let saved = super::super::UiPrefs::load(&prefs_path).unwrap();
+            assert_eq!(saved.ui_scale_pct, 110);
+            assert!(saved.seeded_preset_ids.contains("pi"));
+            assert!(saved.collapsed_sections.contains("group:local:legacy"));
+            assert!(!saved.collapsed_sections.contains("status:needs_attention"));
+            assert_eq!(saved.agent_sort, AgentSortMode::Manual);
+        }
+
+        #[gpui::test]
+        fn agent_list_preserves_exited_error_and_does_not_assume_remote_parent_is_local(
+            cx: &mut TestAppContext,
+        ) {
+            use super::super::{AgentSection, AgentState, StatusGroup, TabActivity};
+            let (view, cx) = desktop(cx);
+            cx.update(|_, app| {
+                view.update(app, |d, _| {
+                    connected_terminals(d);
+                    let tabs = &mut d.room_mut().unwrap().tabs;
+                    tabs[0].agent_profile = Some("pi".into());
+                    tabs[1].parent = Some((Some("missing-remote".into()), tabs[0].id.clone()));
+                    tabs[1].runtime = super::super::TabRuntimeState::Exited {
+                        status: "error".into(),
+                    };
+                    tabs[1].activity = Some(TabActivity {
+                        tab_id: tabs[1].id.clone(),
+                        run_generation: 1,
+                        agent_status: Some(status(AgentState::Error, None)),
+                        foreground: None,
+                        activity_seq: 1,
+                        seen_seq: 1,
+                    });
+                    let rows = d.build_agent_rows();
+                    assert_eq!(rows.len(), 2);
+                    assert_eq!(rows[0].entry.state, AgentState::Error);
+                    assert_eq!(
+                        rows[0].section,
+                        AgentSection::Status(StatusGroup::NeedsAttention)
+                    );
+                    assert!(rows[0].entry.parent.is_none());
+                    assert!(rows.iter().all(|row| row.depth == 0));
+                })
+            });
+        }
+
+        #[gpui::test]
+        fn agent_list_pinned_section_interactions_sorting_and_persistence(cx: &mut TestAppContext) {
+            use super::super::{
+                AgentSection, AgentSortMode, AgentState, BridgeMessage, ConnectionState,
+                HostProfile, KeyboardFocusZone, MachineView, TabActivity, UiPrefs,
+            };
+            use gpui::Modifiers;
+
+            let (view, cx) = desktop(cx);
+            let prefs_dir = tempfile::tempdir().unwrap();
+            let prefs_path = prefs_dir.path().join("ui.json");
+            let activity = |tab: &TabView, state| TabActivity {
+                tab_id: tab.id.clone(),
+                run_generation: tab.run_generation,
+                agent_status: Some(ddg_agents_proto::terminal::AgentStatus {
+                    status_ms: Desktop::agent_now_ms(),
+                    ..status(state, None)
+                }),
+                foreground: None,
+                activity_seq: 1,
+                seen_seq: 0,
+            };
+            let background = |id, state| {
+                let mut tab = TabView::from_record(&super::tab_rec(id, true), (80, 24));
+                tab.activity = Some(activity(&tab, state));
+                ("rm_bg_pins".into(), tab)
+            };
+            let (root, working, done, blocked, remote, selected) = cx.update(|window, app| {
+                view.update(app, |d, cx| {
+                    window.activate_window();
+                    d.window_active = true;
+                    connected_terminals(d);
+                    let selected = d.room().unwrap().focused_tab_id().unwrap().to_owned();
+                    let root = &mut d.room_mut().unwrap().tabs[0];
+                    root.activity = Some(activity(root, AgentState::Idle));
+                    let root_id = root.id.clone();
+                    let mut working = background(41, AgentState::Working);
+                    working.1.parent = Some((None, root_id.clone()));
+                    let done = background(42, AgentState::Done);
+                    let blocked = background(43, AgentState::Blocked);
+                    let visible_parent = background(44, AgentState::Done);
+                    let mut visible_child = background(45, AgentState::Idle);
+                    visible_child.1.parent = Some((None, visible_parent.1.id.clone()));
+                    let working_key = format!("local:{}", working.1.id);
+                    let done_key = format!("local:{}", done.1.id);
+                    let blocked_key = format!("local:{}", blocked.1.id);
+                    let remote_key = format!("remote:{}", working.1.id);
+                    let mut profile = HostProfile::local_default();
+                    profile.id = "remote".into();
+                    let mut remote = MachineView::new(profile);
+                    remote.conn_state = ConnectionState::Connected {
+                        host_id: "remote".into(),
+                        conn_id: 2,
+                        features: vec![],
+                    };
+                    remote.background.push(background(41, AgentState::Idle));
+                    d.machines.push(remote);
+                    d.machines[0].background.extend([
+                        working,
+                        done,
+                        blocked,
+                        visible_parent,
+                        visible_child,
+                    ]);
+                    d.ui_prefs_path = Some(prefs_path.clone());
+                    d.ui_prefs.pinned_agents.push(done_key.clone());
+                    d.ui_prefs.collapsed_sections.extend(
+                        ["section:pinned", "section:rooms", "group:local:legacy"]
+                            .map(str::to_owned),
+                    );
+                    d.agent_ui.invalidate();
+                    d.focus.focus(window);
+                    d.focus_zone = KeyboardFocusZone::AgentList;
+                    cx.notify();
+                    (
+                        format!("local:{root_id}"),
+                        working_key,
+                        done_key,
+                        blocked_key,
+                        remote_key,
+                        selected,
+                    )
+                })
+            });
+            cx.run_until_parked();
+            const WORK_ROW: &str = "agent-row:local:ses_00000000000000000000000041";
+            const WORK_PIN: &str = "agent-pin:local:ses_00000000000000000000000041";
+            const WORK_DOWN: &str = "agent-move:local:ses_00000000000000000000000041:down";
+            const DONE_ROW: &str = "agent-row:local:ses_00000000000000000000000042";
+            let click = |cx: &mut VisualTestContext, selector: &'static str| {
+                let bounds = cx
+                    .debug_bounds(selector)
+                    .unwrap_or_else(|| panic!("missing {selector}"));
+                cx.simulate_click(bounds.center(), Modifiers::none());
+                cx.run_until_parked();
+            };
+            let key = |cx: &mut VisualTestContext, name: &str| {
+                cx.simulate_keystrokes(name);
+                cx.run_until_parked();
+            };
+            let cursor = |cx: &mut VisualTestContext| {
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    d.visible_agent_rows(&d.agent_rows())
+                        .nth(d.agent_cursor)
+                        .unwrap()
+                        .entry
+                        .key
+                        .clone()
+                })
+            };
+            let pinned_order = |cx: &mut VisualTestContext| {
+                cx.update(|_, app| {
+                    view.read(app)
+                        .agent_rows()
+                        .iter()
+                        .take_while(|r| r.pinned)
+                        .map(|r| r.entry.key.clone())
+                        .collect::<Vec<_>>()
+                })
+            };
+            let headers = [
+                "section:pinned",
+                "status:needs_attention",
+                "status:working",
+                "status:done",
+                "status:idle",
+            ];
+            let header_y = headers.map(|id| cx.debug_bounds(id).unwrap().center().y);
+            assert!(header_y.windows(2).all(|p| p[0] < p[1]));
+            assert!(cx.debug_bounds(DONE_ROW).is_none());
+
+            let work_bounds = cx.debug_bounds(WORK_ROW).unwrap();
+            cx.simulate_mouse_move(work_bounds.center(), None, Modifiers::none());
+            cx.run_until_parked();
+            click(cx, WORK_PIN);
+            assert_eq!(cursor(cx), working);
+            assert_eq!(pinned_order(cx), [working.as_str(), done.as_str()]);
+            cx.update(|_, app| {
+                let d = view.read(app);
+                assert!(d.peek.is_none() && d.spinner_task.is_some());
+                assert_eq!(d.active_terminal_target().unwrap().1.id, selected);
+                assert_eq!(
+                    d.machines[0].background[0]
+                        .1
+                        .activity
+                        .as_ref()
+                        .unwrap()
+                        .seen_seq,
+                    0
+                );
+                assert!(!d.section_collapsed("section:pinned"));
+                let rows = d.agent_rows();
+                let other = rows.iter().find(|row| row.entry.key == remote).unwrap();
+                assert_eq!(other.entry.tab, rows[0].entry.tab);
+                assert!(!other.pinned);
+            });
+
+            click(cx, "section:pinned");
+            let assert_pinned_collapsed = |cx: &mut VisualTestContext| {
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    assert!(d.section_collapsed("section:pinned"));
+                    assert!(!d.visible_agent_rows(&d.agent_rows()).any(|row| row.pinned));
+                    assert!(d.spinner_task.is_none());
+                });
+            };
+            assert_pinned_collapsed(cx);
+            key(cx, "right");
+            assert_eq!(cursor(cx), working);
+            key(cx, "left");
+            assert_pinned_collapsed(cx);
+            key(cx, "right");
+            assert_eq!(cursor(cx), working);
+            assert_eq!(cx.update(|_, app| view.read(app).keyboard_group), None);
+
+            const VISIBLE_PARENT: &str = "local:ses_00000000000000000000000044";
+            const VISIBLE_CHILD: &str = "local:ses_00000000000000000000000045";
+            cx.update(|_, app| {
+                view.update(app, |d, _| {
+                    d.collapsed_agent_parents.insert(VISIBLE_PARENT.into());
+                })
+            });
+            key(cx, "left");
+            key(cx, "down");
+            cx.update(|_, app| assert!(view.read(app).keyboard_group.is_none()));
+            assert_eq!(cursor(cx), VISIBLE_PARENT);
+            key(cx, "right");
+            assert_pinned_collapsed(cx);
+            assert_eq!(cursor(cx), VISIBLE_PARENT);
+            key(cx, "right");
+            assert_pinned_collapsed(cx);
+            assert_eq!(cursor(cx), VISIBLE_CHILD);
+
+            click(cx, "section:pinned");
+            key(cx, "up");
+            key(cx, "up");
+            assert_eq!(cursor(cx), working);
+            key(cx, "alt-down");
+            assert_eq!(cursor(cx), working);
+            assert_eq!(pinned_order(cx), [done.as_str(), working.as_str()]);
+            cx.update(|_, app| {
+                assert_eq!(view.read(app).ui_prefs.agent_sort, AgentSortMode::Manual)
+            });
+            key(cx, "alt-up");
+            assert_eq!(pinned_order(cx), [working.as_str(), done.as_str()]);
+            click(cx, WORK_DOWN);
+            assert_eq!(pinned_order(cx), [done.as_str(), working.as_str()]);
+            let manual = cx.update(|_, app| view.read(app).ui_prefs.manual_agent_order.clone());
+            key(cx, "alt-down");
+            assert_eq!(cursor(cx), working);
+            cx.update(|_, app| assert_eq!(view.read(app).ui_prefs.manual_agent_order, manual));
+
+            cx.update(|_, app| {
+                view.update(app, |d, _| {
+                    d.ui_prefs
+                        .collapsed_sections
+                        .insert("status:working".into());
+                    d.collapsed_agent_parents.insert(root.clone());
+                })
+            });
+            key(cx, "p");
+            assert_eq!(cursor(cx), working);
+            cx.update(|_, app| {
+                let d = view.read(app);
+                assert!(!d.section_collapsed("status:working"));
+                assert!(!d.collapsed_agent_parents.contains(&root));
+                let rows = d.agent_rows();
+                let row = rows.iter().find(|row| row.entry.key == working).unwrap();
+                assert_eq!(row.depth, 1);
+                assert!(!row.pinned);
+            });
+            key(cx, "p");
+            assert_eq!(cursor(cx), working);
+            click(cx, WORK_PIN);
+            assert_eq!(cursor(cx), working);
+            assert_eq!(pinned_order(cx), [done.as_str()]);
+            key(cx, "p");
+            assert_eq!(cursor(cx), working);
+
+            // Pinned Working is ahead in display order, but unpinned Blocked wins the jump.
+            let jump = |cx: &mut VisualTestContext, pin_blocked: bool| {
+                cx.update(|window, app| {
+                    view.update(app, |d, cx| {
+                        if pin_blocked {
+                            d.toggle_agent_pin(&blocked);
+                            d.toggle_section("section:pinned");
+                            d.toggle_section("section:agents");
+                        }
+                        d.jump_urgent(window);
+                        let peek = d.peek.as_ref().unwrap();
+                        assert_eq!(format!("{}:{}", peek.host, peek.tab.id), blocked);
+                        assert!(!d.section_collapsed("section:agents"));
+                        assert!(!d.section_collapsed("section:pinned"));
+                        d.close_peek(false);
+                        d.focus_zone = KeyboardFocusZone::AgentList;
+                        cx.notify();
+                    })
+                });
+                cx.run_until_parked();
+                assert_eq!(cursor(cx), blocked);
+            };
+            jump(cx, false);
+            jump(cx, true);
+
+            click(cx, "status:done");
+            click(cx, "section:pinned");
+            let saved = UiPrefs::load(&prefs_path).unwrap();
+            assert_eq!(
+                saved.pinned_agents,
+                [done.as_str(), working.as_str(), blocked.as_str()]
+            );
+            assert_eq!(saved.manual_agent_order, manual);
+            assert_eq!(saved.agent_sort, AgentSortMode::Manual);
+            assert_eq!(
+                saved.collapsed_sections,
+                [
+                    "section:pinned",
+                    "section:rooms",
+                    "status:done",
+                    "group:local:legacy"
+                ]
+                .map(str::to_owned)
+                .into()
+            );
+            let mut inbox = HostBridge::new(&[]).take_inbox();
+            cx.update(|_, app| {
+                view.update(app, |d, cx| {
+                    d.collapsed_agent_parents.insert(root.clone());
+                    d.save_ui_prefs();
+                    assert_eq!(UiPrefs::load(&prefs_path).unwrap(), saved);
+
+                    let mut reloaded = saved.clone();
+                    reloaded.pinned_agents.clear();
+                    assert!(d.apply_bridge_message(
+                        BridgeMessage::UiPrefsReloaded(reloaded),
+                        &mut inbox,
+                        cx
+                    ));
+                    assert!(
+                        d.agent_rows()
+                            .iter()
+                            .all(|r| r.section != AgentSection::Pinned)
+                    );
+                    assert!(d.section_collapsed("section:pinned"));
+                    assert!(d.apply_bridge_message(
+                        BridgeMessage::UiPrefsReloaded(saved.clone()),
+                        &mut inbox,
+                        cx
+                    ));
+                    assert_eq!(d.agent_rows()[0].section, AgentSection::Pinned);
+                    assert!(!d.visible_agent_rows(&d.agent_rows()).any(|r| r.pinned));
+
+                    d.toggle_section("section:agents");
+                    d.toggle_agent_pin(&remote);
+                    assert!(d.section_collapsed("section:agents"));
+                    assert!(d.ui_prefs.pinned_agents.contains(&working));
+                    assert!(d.ui_prefs.pinned_agents.contains(&remote));
+                    let connected = std::mem::replace(
+                        &mut d.machines[1].conn_state,
+                        ConnectionState::Disconnected("test".into()),
+                    );
+                    d.agent_ui.invalidate();
+                    assert!(!d.agent_rows().iter().any(|r| r.entry.key == remote));
+                    assert!(d.ui_prefs.pinned_agents.contains(&remote));
+                    d.machines[1].conn_state = connected;
+                    d.agent_ui.invalidate();
+                    assert!(d.agent_rows().iter().any(|r| r.entry.key == remote && r.pinned));
+
+                    let mut capped = saved.clone();
+                    capped
+                        .pinned_agents
+                        .extend((capped.pinned_agents.len()..256).map(|i| format!("missing:{i}")));
+                    d.apply_bridge_message(
+                        BridgeMessage::UiPrefsReloaded(capped.clone()),
+                        &mut inbox,
+                        cx,
+                    );
+                    let disk = std::fs::read(&prefs_path).unwrap();
+                    let before_cursor = d.agent_cursor;
+                    d.toggle_agent_pin(&remote);
+                    assert_eq!(d.ui_prefs, capped);
+                    assert_eq!(d.agent_cursor, before_cursor);
+                    assert_eq!(std::fs::read(&prefs_path).unwrap(), disk);
+                })
+            });
         }
 
         #[gpui::test]
@@ -10904,6 +14430,376 @@ mod tests {
             assert_eq!(*sent.borrow(), ["한".as_bytes()]);
         }
 
+        mod readonly_viewport {
+            use super::{LEFT_BODY, connected_terminals, desktop};
+            use crate::host_bridge::TestTerminalRequest;
+            use crate::{
+                BridgeEvent, ControlMode, Desktop, HostBridge, PeekState, TabFrame,
+                TabStreamHandle, accept_tab_attach, terminal_canvas,
+                terminal_interaction::Viewport,
+            };
+            use gpui::{
+                Bounds, Entity, Modifiers, MouseButton, Pixels, ScrollDelta, ScrollWheelEvent,
+                TestAppContext, VisualTestContext, point, px,
+            };
+
+            const CH: u32 = 11;
+
+            fn attach(d: &mut Desktop, id: &str) {
+                let tab = d.find_tab_mut("local", id).unwrap();
+                tab.surface.local_scroll_from_bottom = 7;
+                let handle = TabStreamHandle {
+                    tab_id: id.into(),
+                    run_generation: tab.run_generation,
+                    channel: CH,
+                    mode: ControlMode::Readonly,
+                    control_epoch: 0,
+                    cols: 80,
+                    rows: 40,
+                };
+                let stale = tab.channel.filter(|&channel| channel != CH);
+                assert_eq!(accept_tab_attach(Some(tab), &handle), stale);
+                assert_eq!(tab.surface.local_scroll_from_bottom, 0);
+            }
+
+            fn fixture(
+                cx: &mut TestAppContext,
+            ) -> (Entity<Desktop>, &mut VisualTestContext, String) {
+                let (view, cx) = desktop(cx);
+                let id = cx.update(|window, app| {
+                    view.update(app, |d, cx| {
+                        connected_terminals(d);
+                        d.bridge.test_terminal_requests = Some(Default::default());
+                        d.window_active = true;
+                        d.focus.focus(window);
+                        let id = d.active_terminal_target().unwrap().1.id.clone();
+                        for tab in &mut d.room_mut().unwrap().tabs {
+                            tab.channel = None;
+                        }
+                        attach(d, &id);
+                        cx.notify();
+                        id
+                    })
+                });
+                (view, cx, id)
+            }
+
+            fn frame(
+                cx: &mut VisualTestContext,
+                view: &Entity<Desktop>,
+                id: &str,
+                frame: TabFrame,
+            ) {
+                cx.update(|_, app| {
+                    view.update(app, |d, cx| {
+                        assert!(d.handle_tab_frame("local", id, CH, frame));
+                        cx.notify();
+                    })
+                });
+                cx.run_until_parked();
+            }
+
+            fn data(bytes: impl Into<Vec<u8>>) -> TabFrame {
+                TabFrame::Data(bytes.into().into())
+            }
+
+            fn lines(rows: std::ops::Range<u16>) -> String {
+                rows.map(|i| format!("R{i:02}"))
+                    .collect::<Vec<_>>()
+                    .join("\r\n")
+            }
+
+            fn fit(
+                cx: &mut VisualTestContext,
+                view: &Entity<Desktop>,
+                selector: &'static str,
+                rows: u16,
+            ) {
+                cx.run_until_parked();
+                let bounds = cx.debug_bounds(selector).unwrap();
+                let (mut size, cell_h) =
+                    cx.update(|window, app| (window.viewport_size(), view.read(app).font_grid.2));
+                size.height += px((f32::from(rows) + 0.25) * cell_h) - bounds.size.height;
+                cx.simulate_resize(size);
+                cx.run_until_parked();
+            }
+
+            type PaintedRows = Vec<(Bounds<Pixels>, String)>;
+
+            fn snapshot(
+                cx: &mut VisualTestContext,
+                view: &Entity<Desktop>,
+                id: &str,
+            ) -> (Bounds<Pixels>, Viewport, PaintedRows) {
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    let tab = d.terminal_tab("local", id).unwrap();
+                    let bounds = tab.surface.bounds.get().unwrap();
+                    let viewport = tab
+                        .surface
+                        .viewport(tab.vt.as_ref().unwrap(), d.font_grid.2);
+                    let visible = tab
+                        .surface
+                        .cache
+                        .visible_text(bounds, tab.surface.local_scroll_from_bottom);
+                    (bounds, viewport, visible)
+                })
+            }
+
+            fn wheel(cx: &mut VisualTestContext, view: &Entity<Desktop>, rows: i16) {
+                let position = cx.debug_bounds(LEFT_BODY).unwrap().center();
+                let h = cx.update(|_, app| view.read(app).font_grid.2);
+                cx.simulate_event(ScrollWheelEvent {
+                    position,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(f32::from(rows) * h))),
+                    ..Default::default()
+                });
+                cx.run_until_parked();
+            }
+
+            fn requests(
+                cx: &mut VisualTestContext,
+                view: &Entity<Desktop>,
+            ) -> Vec<TestTerminalRequest> {
+                cx.update(|_, app| {
+                    view.read(app)
+                        .bridge
+                        .test_terminal_requests
+                        .as_ref()
+                        .unwrap()
+                        .take()
+                })
+            }
+
+            #[gpui::test]
+            fn readonly_last_row_is_in_bounds_in_single_split_and_peek(cx: &mut TestAppContext) {
+                let (view, cx, left) = fixture(cx);
+                let single = "ses_00000000000000000000000001";
+                for (id, selector, peek) in [
+                    (
+                        single,
+                        "terminal-body-ses_00000000000000000000000001",
+                        false,
+                    ),
+                    (left.as_str(), LEFT_BODY, false),
+                    (left.as_str(), LEFT_BODY, true),
+                ] {
+                    cx.update(|_, app| {
+                        view.update(app, |d, cx| {
+                            assert!(d.room_mut().unwrap().select_tab_by_id(id));
+                            if peek {
+                                let tab = d.room().unwrap().focused_tab().unwrap().metadata_copy();
+                                d.peek = Some(PeekState {
+                                    host: "local".into(),
+                                    room: "background".into(),
+                                    tab,
+                                    claim: None,
+                                });
+                            }
+                            attach(d, id);
+                            cx.notify();
+                        })
+                    });
+                    fit(cx, &view, selector, 24);
+                    frame(cx, &view, id, data(b"\x1b[40;1HLAST".to_vec()));
+                    let check = |cx: &mut VisualTestContext, rows, first| {
+                        let (bounds, viewport, painted) = snapshot(cx, &view, id);
+                        assert_eq!(
+                            (viewport.visible_rows, viewport.first_visible_row),
+                            (rows, first)
+                        );
+                        assert_eq!(painted.len(), usize::from(rows));
+                        let (rect, last) = painted.last().unwrap();
+                        assert_eq!(last.trim_end(), "LAST");
+                        assert!(rect.top() >= bounds.top() && rect.bottom() <= bounds.bottom());
+                    };
+                    check(cx, 24, 16);
+                    fit(cx, &view, selector, 20);
+                    check(cx, 20, 20);
+                    frame(cx, &view, id, TabFrame::Resize(80, 43));
+                    frame(cx, &view, id, data(b"\x1b[43;1HLAST".to_vec()));
+                    check(cx, 20, 23);
+                }
+                assert!(requests(cx, &view).is_empty());
+            }
+
+            #[gpui::test]
+            fn readonly_primary_scroll_holds_real_lines_and_returns_to_live(
+                cx: &mut TestAppContext,
+            ) {
+                let (view, cx, id) = fixture(cx);
+                fit(cx, &view, LEFT_BODY, 24);
+                frame(cx, &view, &id, data(lines(0..45)));
+                let state = |cx: &mut VisualTestContext| {
+                    let (_, viewport, painted) = snapshot(cx, &view, &id);
+                    (
+                        viewport.history(),
+                        painted[0].1.trim_end().to_owned(),
+                        painted.last().unwrap().1.trim_end().to_owned(),
+                    )
+                };
+                assert_eq!(state(cx), (0, "R21".into(), "R44".into()));
+                wheel(cx, &view, 1);
+                assert_eq!(state(cx), (1, "R20".into(), "R43".into()));
+                frame(cx, &view, &id, TabFrame::Resize(80, 42));
+                assert_eq!(state(cx).1, "R20");
+                frame(cx, &view, &id, TabFrame::Resize(80, 40));
+                assert_eq!(state(cx), (1, "R20".into(), "R43".into()));
+                frame(cx, &view, &id, data(format!("\r\n{}", lines(45..65))));
+                assert_eq!(state(cx), (21, "R20".into(), "R43".into()));
+                frame(cx, &view, &id, data(format!("\r\n{}", lines(65..68))));
+                assert_eq!(state(cx), (24, "R20".into(), "R43".into()));
+                frame(cx, &view, &id, TabFrame::Resize(80, 42));
+                assert_eq!(state(cx).1, "R20");
+                frame(cx, &view, &id, TabFrame::Resize(80, 40));
+                assert_eq!(state(cx), (24, "R20".into(), "R43".into()));
+                wheel(cx, &view, -1);
+                assert_eq!(state(cx), (23, "R21".into(), "R44".into()));
+                cx.simulate_keystrokes("shift-pageup");
+                assert_eq!(state(cx), (44, "R00".into(), "R23".into()));
+                cx.simulate_keystrokes("shift-pagedown");
+                assert_eq!(state(cx), (20, "R24".into(), "R47".into()));
+                cx.simulate_keystrokes("shift-end");
+                assert_eq!(state(cx), (0, "R44".into(), "R67".into()));
+                wheel(cx, &view, 1);
+                wheel(cx, &view, -1);
+                assert_eq!(state(cx), (0, "R44".into(), "R67".into()));
+                cx.simulate_keystrokes("shift-home");
+                let (bounds, viewport, _) = snapshot(cx, &view, &id);
+                let grid = cx.update(|_, app| view.read(app).terminal_font_grid());
+                let badge =
+                    terminal_canvas::scroll_badge_bounds(bounds, viewport.history(), grid).unwrap();
+                let claim = cx.debug_bounds("Take Control").unwrap();
+                assert!(
+                    badge.top() >= claim.bottom(),
+                    "readonly banner must not cover the badge"
+                );
+                cx.simulate_click(badge.center(), Modifiers::none());
+                assert_eq!(state(cx), (0, "R44".into(), "R67".into()));
+                frame(cx, &view, &id, data("\r\nR68"));
+                assert_eq!(state(cx), (0, "R45".into(), "R68".into()));
+
+                wheel(cx, &view, 1);
+                frame(cx, &view, &id, data(b"\x1b[?1049h".to_vec()));
+                frame(cx, &view, &id, data(b"\x1b[?1049l".to_vec()));
+                assert_eq!(state(cx), (0, "R45".into(), "R68".into()));
+                assert!(requests(cx, &view).is_empty());
+            }
+
+            #[gpui::test]
+            fn readonly_alt_scroll_selection_and_take_control(cx: &mut TestAppContext) {
+                let (view, cx, id) = fixture(cx);
+                for peek in [false, true] {
+                    if peek {
+                        cx.update(|_, app| {
+                            view.update(app, |d, cx| {
+                                let tab = d.room().unwrap().focused_tab().unwrap().metadata_copy();
+                                d.peek = Some(PeekState {
+                                    host: "local".into(),
+                                    room: "background".into(),
+                                    tab,
+                                    claim: None,
+                                });
+                                attach(d, &id);
+                                cx.notify();
+                            })
+                        });
+                    }
+                    fit(cx, &view, LEFT_BODY, 24);
+                    frame(
+                        cx,
+                        &view,
+                        &id,
+                        data(format!("\x1b[?1049h\x1b[?1000h{}", lines(0..40))),
+                    );
+                    let state = |cx: &mut VisualTestContext| {
+                        let (_, viewport, _) = snapshot(cx, &view, &id);
+                        assert_eq!(
+                            viewport.vt_history, 0,
+                            "alternate screen has no Ghostty history"
+                        );
+                        viewport.first_visible_row
+                    };
+                    assert_eq!(state(cx), 16);
+                    wheel(cx, &view, 1);
+                    assert_eq!(state(cx), 15);
+                    cx.simulate_keystrokes("shift-pageup");
+                    assert_eq!(state(cx), 0);
+                    cx.simulate_keystrokes("shift-pagedown");
+                    assert_eq!(state(cx), 16);
+                    cx.simulate_keystrokes("shift-home");
+                    assert_eq!(state(cx), 0);
+                    cx.simulate_keystrokes("shift-end");
+                    assert_eq!(state(cx), 16);
+                    let (body, _, _) = snapshot(cx, &view, &id);
+                    let (w, h) = cx.update(|_, app| {
+                        let grid = view.read(app).terminal_font_grid();
+                        (grid.width, grid.height)
+                    });
+                    let start = body.origin + point(px(w * 0.5), px(h * 0.5));
+                    let end = body.origin + point(px(w * 2.5), px(h * 1.5));
+                    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+                    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+                    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+                    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+                        "cmd-c"
+                    } else {
+                        "ctrl-shift-c"
+                    });
+                    assert_eq!(
+                        cx.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()))
+                            .as_deref(),
+                        Some("R16\nR17")
+                    );
+                    wheel(cx, &view, 1);
+                    cx.simulate_keystrokes("x");
+                    assert!(
+                        requests(cx, &view).is_empty(),
+                        "readonly gestures must not emit DATA or RESIZE"
+                    );
+
+                    super::click_settings_control(cx, "Take Control");
+                    assert_eq!(
+                        requests(cx, &view),
+                        [TestTerminalRequest::Claim("local".into(), id.clone(), true)]
+                    );
+                    assert_eq!(state(cx), 15, "the click alone does not grant control");
+                    cx.update(|_, app| {
+                        view.update(app, |d, cx| {
+                            let mut inbox = HostBridge::new(&[]).take_inbox();
+                            d.handle_host_event(
+                                "local",
+                                None,
+                                BridgeEvent::TabControlChanged {
+                                    tab_id: id.clone(),
+                                    mode: ControlMode::Control,
+                                },
+                                &mut inbox,
+                                cx,
+                            );
+                            assert_eq!(
+                                d.terminal_tab("local", &id)
+                                    .unwrap()
+                                    .surface
+                                    .local_scroll_from_bottom,
+                                0
+                            );
+                            cx.notify();
+                        })
+                    });
+                    cx.run_until_parked();
+                    assert!(
+                        matches!(requests(cx, &view).as_slice(), [TestTerminalRequest::Resize(host, CH, _, _)] if host == "local")
+                    );
+                    cx.simulate_keystrokes("x");
+                    assert_eq!(
+                        requests(cx, &view),
+                        [TestTerminalRequest::Data("local".into(), CH, b"x".to_vec())]
+                    );
+                }
+            }
+        }
+
         #[gpui::test]
         fn canvas_wheel_drag_and_outside_mouse_up(cx: &mut TestAppContext) {
             use super::super::ControlMode;
@@ -11155,14 +15051,20 @@ mod tests {
                         match blocker {
                             "overlay" => {
                                 d.active_overlay = Some(ActiveOverlay::RenameModal(
-                                    RoomKey {
-                                        host_id: "local".into(),
-                                        room_id: d.room().unwrap().id.clone(),
-                                    },
-                                    String::new(),
+                                    crate::RenameModalState::new(
+                                        crate::RenameTarget::Room(RoomKey {
+                                            host_id: "local".into(),
+                                            room_id: d.room().unwrap().id.clone(),
+                                        }),
+                                        KeyboardFocusZone::AgentList,
+                                    ),
                                 ));
                             }
-                            "update modal" => d.update_modal = Some(Default::default()),
+                            "update modal" => {
+                                d.active_overlay = Some(ActiveOverlay::SettingsModal(Box::new(
+                                    SettingsModal::new(SettingsTab::Version),
+                                )));
+                            }
                             _ => d.peek = peek.take(),
                         }
 
@@ -11183,7 +15085,7 @@ mod tests {
                         );
                         assert!(other_focus.is_focused(window), "{blocker}");
                         d.active_overlay = None;
-                        d.update_modal = None;
+
                         d.peek = None;
                     }
                 })
@@ -11413,9 +15315,9 @@ mod tests {
             let bad = temp.path().join("broken.json");
             std::fs::write(&bad, b"{").unwrap();
 
-            for (percent, launcher, settings, selector, update, tooltip) in [
-                (100, 472., 598., 122., 486., 337.),
-                (150, 708., 898., 183., 729., 505.),
+            for (percent, launcher, settings, height, rail, selector, tooltip) in [
+                (100, 472., 748., 572., 154., 122., 337.),
+                (150, 708., 1122., 858., 231., 183., 505.),
             ] {
                 let scale = UiScale::from_percent(percent);
                 let (view, visual) = desktop(cx);
@@ -11433,20 +15335,22 @@ mod tests {
                     px(launcher)
                 );
 
-                for (path, blocked) in [(&good, false), (&bad, true)] {
+                for (path, blocked) in [(&bad, true), (&good, false)] {
                     visual.update(|_, app| {
                         view.update(app, |d, cx| {
                             let modal = AgentSettingsModal::load(path.clone());
                             assert_eq!(modal.blocked, blocked);
-                            d.active_overlay =
-                                Some(ActiveOverlay::AgentSettingsModal(Box::new(modal)));
+                            d.active_overlay = Some(ActiveOverlay::SettingsModal(Box::new(SettingsModal {
+                                agent: Some(modal),
+                                ..SettingsModal::new(SettingsTab::Agents)
+                            })));
                             cx.notify();
                         })
                     });
                     visual.run_until_parked();
                     assert_eq!(
-                        visual.debug_bounds("agent-overlay-panel").unwrap().size.width,
-                        px(settings)
+                        visual.debug_bounds("settings-modal-panel").unwrap().size,
+                        size(px(settings), px(height))
                     );
                     let actual = visual
                         .debug_bounds("agent-settings-selector")
@@ -11459,8 +15363,13 @@ mod tests {
                 });
                 visual.run_until_parked();
                 assert_eq!(
-                    visual.debug_bounds("update-modal-panel").unwrap().size.width,
-                    px(update)
+                    visual.debug_bounds("settings-modal-panel").unwrap().size,
+                    size(px(settings), px(height))
+                );
+
+                assert_eq!(
+                    visual.debug_bounds("settings-side-rail").unwrap().size.width,
+                    px(rail)
                 );
 
                 let (_, tooltip_window) = cx.add_window_view(|window, cx| {
@@ -11520,6 +15429,122 @@ mod tests {
             });
             assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), sentinel);
             assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+
+        fn sidebar_footer_bottom_offsets(cx: &mut VisualTestContext) -> [gpui::Pixels; 2] {
+            let sidebar = cx.debug_bounds("sidebar").unwrap();
+            ["settings-btn", "add-machine-btn"].map(|id| {
+                let button = cx.debug_bounds(id).unwrap();
+                assert!(
+                    button.top() >= sidebar.top() && button.bottom() <= sidebar.bottom(),
+                    "{id} is outside the sidebar vertically",
+                );
+                assert!(
+                    button.left() >= sidebar.left() && button.right() <= sidebar.right(),
+                    "{id} is outside the sidebar horizontally",
+                );
+                sidebar.bottom() - button.bottom()
+            })
+        }
+
+        fn assert_sidebar_footer_pinned(cx: &mut VisualTestContext, baseline: [gpui::Pixels; 2]) {
+            let actual = sidebar_footer_bottom_offsets(cx);
+            assert!(
+                actual.into_iter().zip(baseline).all(|(a, b)| (a - b).abs() <= px(1.)),
+                "footer bottom offsets: expected {baseline:?}, got {actual:?}",
+            );
+        }
+
+        #[gpui::test]
+        fn sidebar_footer_stays_pinned_through_both_collapse_orders(cx: &mut TestAppContext) {
+            let (view, cx) = offline_settings_desktop(cx);
+            cx.simulate_resize(size(px(1000.), px(600.)));
+            let baseline = sidebar_footer_bottom_offsets(cx);
+            let agents_top = cx.debug_bounds("agents-section").unwrap().top();
+
+            let assert_state = |cx: &mut VisualTestContext, collapsed: [bool; 2]| {
+                assert_sidebar_footer_pinned(cx, baseline);
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    assert_eq!(d.section_collapsed("section:agents"), collapsed[0]);
+                    assert_eq!(d.section_collapsed("section:rooms"), collapsed[1]);
+                });
+                if collapsed == [true, true] {
+                    let agents = cx.debug_bounds("agents-section").unwrap();
+                    let rooms = cx.debug_bounds("rooms-section").unwrap();
+                    let settings = cx.debug_bounds("settings-btn").unwrap();
+                    assert!((agents.top() - agents_top).abs() <= px(1.));
+                    let gap = rooms.top() - agents.bottom();
+                    assert!(gap >= px(0.) && gap <= px(16.));
+                    assert!(rooms.bottom() < settings.top());
+                }
+                click_settings_control(cx, "settings-btn");
+                assert!(cx.debug_bounds("settings-modal-panel").is_some());
+                click_settings_control(cx, "settings-close");
+                click_settings_control(cx, "add-machine-btn");
+                assert!(cx.debug_bounds("machine-modal-panel").is_some());
+                cx.update(|_, app| {
+                    view.update(app, |d, cx| {
+                        d.notice = None;
+                        d.dismiss_machine_modal(cx);
+                    });
+                });
+                cx.run_until_parked();
+            };
+
+            assert_state(cx, [false, false]);
+            for order in [[0, 1], [1, 0]] {
+                let mut collapsed = [false, false];
+                for index in order.into_iter().chain(order) {
+                    click_settings_control(cx, ["agents-section", "rooms-section"][index]);
+                    collapsed[index] = !collapsed[index];
+                    assert_state(cx, collapsed);
+                }
+            }
+        }
+
+        #[gpui::test]
+        fn sidebar_footer_pins_restored_collapsed_sections_with_notice_and_resize(
+            cx: &mut TestAppContext,
+        ) {
+            let compact = size(px(260.), px(600.));
+            let (_, open) = desktop(cx);
+            let startup_baseline = sidebar_footer_bottom_offsets(open);
+            open.simulate_resize(compact);
+            let baseline = sidebar_footer_bottom_offsets(open);
+
+            let (view, cx) = desktop_with_prefs(
+                cx,
+                crate::UiPrefs {
+                    collapsed_sections: ["section:agents".into(), "section:rooms".into()].into(),
+                    ..Default::default()
+                },
+            );
+            assert_sidebar_footer_pinned(cx, startup_baseline);
+            cx.simulate_resize(compact);
+            let sidebar = cx.debug_bounds("sidebar").unwrap();
+            assert!(sidebar.size.width <= px(crate::SIDEBAR_COMPACT_MAX));
+            assert_sidebar_footer_pinned(cx, baseline);
+
+            cx.update(|_, app| {
+                view.update(app, |d, cx| {
+                    d.notice = Some("Sidebar notice".into());
+                    cx.notify();
+                });
+            });
+            cx.run_until_parked();
+            let assert_notice_above_footer = |cx: &mut VisualTestContext| {
+                assert_sidebar_footer_pinned(cx, baseline);
+                let notice = cx.debug_bounds("sidebar-notice").unwrap();
+                assert!(notice.top() >= cx.debug_bounds("rooms-section").unwrap().bottom());
+                for id in ["settings-btn", "add-machine-btn"] {
+                    assert!(notice.bottom() <= cx.debug_bounds(id).unwrap().top());
+                }
+            };
+            assert_notice_above_footer(cx);
+            cx.simulate_resize(size(compact.width, px(420.)));
+            assert!(cx.debug_bounds("sidebar").unwrap().bottom() < sidebar.bottom());
+            assert_notice_above_footer(cx);
         }
 
         #[gpui::test]
