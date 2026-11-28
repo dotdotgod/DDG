@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=390, initial-scale=1" />
+<title>DDG Mobile — Add Remote Machine</title>
+<style>
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  overflow: hidden; background: #191919; color: #f2f2f2;
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", "Apple SD Gothic Neo", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+.mono { font-family: "JetBrains Mono", "SF Mono", Menlo, monospace; }
+
+/* Exact Desktop GPUI Sidebar Tokens reused 1:1 */
+.sidebar {
+  display: flex; flex-direction: column; gap: 14px;
+  background: #191919; user-select: none;
+}
+.brand { display: flex; align-items: center; gap: 9px; font-weight: 500; font-size: 15px; color: #f2f2f2; }
+.brand img { width: 16px; height: 16px; border-radius: 3px; }
+.brand-sub { font-size: 11px; color: #7c828d; padding: 1px 6px; border-radius: 4px; background: #24272c; }
+
+.section-btn { font-size: 12.5px; font-weight: 500; color: #b6bbc1; padding: 2px 4px; }
+.group-hdr { display: flex; align-items: center; gap: 4px; padding: 4px 4px 2px 4px; font-size: 11.5px; color: #b6bbc1; margin-top: 4px; }
+
+.agent-row {
+  display: flex; align-items: center; gap: 6px; padding: 0 8px;
+  border-radius: 5px; border: 1px solid transparent; color: #d4d7dd; font-size: 13px;
+}
+.agent-row.active { background: #2a2d33; color: #ffffff; }
+.agent-row .title { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.agent-row .age { font-size: 11px; color: #7c828d; flex: none; }
+.tree-indent { padding-left: 22px; position: relative; }
+.tree-indent::before {
+  content: ""; position: absolute; left: 11px; top: 0; height: 50%; width: 8px;
+  border-left: 1px solid #3a3f47; border-bottom: 1px solid #3a3f47; border-bottom-left-radius: 4px;
+}
+
+.st-slot { width: 15px; display: flex; align-items: center; justify-content: center; flex: none; }
+.dot { width: 6px; height: 6px; border-radius: 999px; display: inline-block; flex: none; }
+.ring { width: 8px; height: 8px; border-radius: 999px; border: 1.2px solid; display: inline-block; }
+
+.rooms-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.machine-hdr {
+  display: flex; align-items: center; gap: 7px; padding: 5px 6px; margin-top: 2px;
+  border-radius: 4px; color: #9a9a9a; font-size: 13px;
+}
+.machine-hdr .label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.room-row {
+  display: flex; align-items: center; gap: 6px; padding: 5px 8px 5px 18px; margin-top: 2px;
+  border-radius: 4px; color: #d4d7dd; font-size: 13px;
+}
+.room-row.active { background: #373737; color: #ffffff; }
+.room-row .label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.agg { display: inline-flex; gap: 5px; font-size: 11.5px; font-weight: 500; }
+
+.sidebar-footer {
+  flex: none; padding-top: 10px; border-top: 1px solid #2b2b2b;
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+}
+.footer-btn {
+  display: inline-flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: 4px;
+  font-size: 13px; color: #9a9a9a;
+}
+.footer-btn.settings { color: #dddddd; }
+
+/* Top Tab Bar (Desktop GPUI 1:1 + Top-Left Sidebar Button on Mobile) */
+.tab-bar {
+  flex: none; display: flex; align-items: center; gap: 5px;
+  padding: 0 8px; background: #111513; border-bottom: 1px solid #242424;
+}
+.menu-btn {
+  width: 32px; height: 32px; flex: none; display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 5px; color: #d4d7dd; background: #1e2227; border: 1px solid #30353d;
+}
+.tabs-scroll { display: flex; align-items: center; gap: 4px; flex: 1; min-width: 0; overflow: hidden; }
+.tab {
+  display: inline-flex; align-items: center; gap: 5px; padding: 5px 8px; border-radius: 4px;
+  font-size: 12.5px; color: #b6bbc1; flex: none;
+}
+.tab.active { background: #373737; color: #f2f2f2; }
+.tab-num { color: #888888; font-size: 11.5px; }
+.tab.active .tab-num { color: #d0d0d0; }
+
+/* Read-only / Control Bar (Desktop GPUI exact #2d2415 / #e5c07b) */
+.ro-bar {
+  flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 10px; background: #2d2415; border-bottom: 1px solid #4a3b20;
+  font-size: 12px; color: #e1d4b8;
+}
+.ro-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+.fit-pill {
+  padding: 2px 7px; border-radius: 4px; font-size: 11.5px; color: #d4d7dd;
+  background: #252a31; border: 1px solid #3a3f47;
+}
+.ro-btn {
+  padding: 3px 9px; border-radius: 4px; font-size: 12px; font-weight: 600;
+  color: #e5c07b; background: #4a3b20; border: 1px solid #6b5225;
+}
+.ctrl-pill {
+  padding: 2px 8px; border-radius: 4px; font-size: 11.5px; font-weight: 600;
+  color: #def0ff; background: #30456b; border: 1px solid #92b6ff;
+}
+.release-btn {
+  padding: 2px 7px; border-radius: 4px; font-size: 11.5px; color: #b6bbc1;
+  background: #24272c; border: 1px solid #3a3f47;
+}
+
+/* Terminal Canvas */
+.term-wrap {
+  flex: 1; min-height: 0; display: flex; flex-direction: column;
+  background: #191919; position: relative; overflow: hidden;
+}
+.term-wrap.control-active { border: 1.5px solid #5c8aff; }
+.term {
+  flex: 1; padding: 10px 10px; font-family: "JetBrains Mono", "SF Mono", Menlo, monospace;
+  font-size: 12.2px; line-height: 17.5px; color: #f2f2f2; white-space: pre; overflow: hidden;
+}
+.t-dim { color: #7c828d; }
+.t-green { color: #9ece6a; }
+.t-blue { color: #92b6ff; }
+.t-amber { color: #e5c07b; }
+.t-red { color: #e06c75; }
+.cursor { display: inline-block; width: 7px; height: 14px; background: #f2f2f2; vertical-align: -2px; }
+.ime-comp { border-bottom: 1.5px solid #92b6ff; padding-bottom: 1px; }
+
+.h-scroll-track {
+  height: 3px; background: #24272c; flex: none; position: relative;
+}
+.h-scroll-thumb { position: absolute; left: 0; top: 0; bottom: 0; width: 42%; background: #505660; border-radius: 2px; }
+
+/* Touch Accessory Bar + Dark Korean Keyboard */
+.acc-bar {
+  height: 44px; flex: none; display: flex; align-items: center; gap: 5px;
+  padding: 0 6px; background: #1e2126; border-top: 1px solid #323740;
+}
+.kcap {
+  height: 32px; padding: 0 9px; border-radius: 5px; background: #2a2d33; border: 1px solid #3a3f47;
+  color: #e6e8ec; font-family: "JetBrains Mono", monospace; font-size: 11.5px;
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+}
+.kcap.latched { background: #30456b; border-color: #92b6ff; color: #ffffff; font-weight: 600; }
+.kcap.paste { margin-left: auto; gap: 4px; font-family: inherit; }
+
+.kbd {
+  flex: none; background: #141518; padding: 8px 4px 22px 4px; display: flex; flex-direction: column; gap: 7px;
+  border-top: 1px solid #262930;
+}
+.kbd-row { display: flex; justify-content: center; gap: 4px; }
+.key {
+  height: 40px; flex: 1; max-width: 35px; border-radius: 5px; background: #2a2d33;
+  color: #f2f2f2; font-size: 15px; display: flex; align-items: center; justify-content: center;
+}
+.key.fn { max-width: 48px; background: #202328; font-size: 13px; color: #b6bbc1; }
+.key.space { max-width: 170px; font-size: 12.5px; color: #b6bbc1; }
+.key.enter { max-width: 72px; background: #30456b; border: 1px solid #92b6ff; color: #ffffff; font-size: 13px; font-weight: 600; }
+
+/* Mobile Modal (Desktop #252525 / #505050 exact tokens) */
+.scrim { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.66); display: flex; }
+.modal-card {
+  width: 100%; margin: auto 14px; background: #252525; border: 1px solid #505050; border-radius: 6px;
+  padding: 16px; display: flex; flex-direction: column; gap: 12px;
+}
+.field { display: flex; flex-direction: column; gap: 4px; }
+.field label { font-size: 11.5px; color: #bcbcbc; }
+.input-box {
+  padding: 8px 10px; border-radius: 4px; background: #191919; border: 1px solid #454545;
+  color: #f2f2f2; font-size: 13px;
+}
+.input-box.focused { border-color: #80a8ff; }
+.btn { padding: 8px 12px; border-radius: 4px; font-size: 13px; color: #e2e6ec; background: #313740; border: 1px solid #424851; text-align: center; }
+.btn.primary { background: #30456b; border-color: #92b6ff; color: #ffffff; font-weight: 600; }
+.btn.ghost { background: transparent; border-color: transparent; color: #9a9a9a; }
+
+.status-bar-ios {
+  height: 44px; flex: none; display: flex; align-items: center; justify-content: space-between;
+  padding: 0 22px; background: #111513; font-size: 13px; font-weight: 600; color: #f2f2f2;
+}
+.home-ind {
+  height: 22px; flex: none; display: flex; align-items: center; justify-content: center; background: #191919;
+}
+.home-bar { width: 128px; height: 4px; border-radius: 999px; background: #4a4d54; }
+
+html, body { width: 390px; height: 844px; }
+.phone { width: 390px; height: 844px; display: flex; flex-direction: column; position: relative; background: #191919; overflow: hidden; }
+</style>
+</head>
+<body>
+<div class="phone">
+  <div class="status-bar-ios">
+    <span>9:41</span>
+    <span style="font-size:11px;color:#b6bbc1">5G · 92%</span>
+  </div>
+
+  <header class="tab-bar" style="height:44px">
+    <span class="menu-btn"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="1.5" y="2.5" width="13" height="11" rx="1.8"/><path d="M5.5 2.5v11"/></svg></span>
+    <div class="tabs-scroll">
+      <div class="tab active"><span class="tab-num">1</span><span style="color:#92b6ff"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="2.5" width="13" height="11" rx="1.8"/><path d="M4.5 6.5l2.5 2-2.5 2M8.5 10.5h3"/></svg></span><span>pi</span><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="#92b6ff" stroke-width="2"><path d="M8 2a6 6 0 1 1-4.24 1.76" stroke-linecap="round"/></svg></div>
+      <div class="tab"><span class="tab-num">2</span><span style="color:#f2ca80"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="2.5" width="13" height="11" rx="1.8"/><path d="M4.5 6.5l2.5 2-2.5 2M8.5 10.5h3"/></svg></span><span>claude</span><span style="color:#f2ca80;font-weight:700">!</span></div>
+      <div class="tab"><span class="tab-num">3</span><span style="color:#ababab"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="2.5" width="13" height="11" rx="1.8"/><path d="M4.5 6.5l2.5 2-2.5 2M8.5 10.5h3"/></svg></span><span>zsh</span></div>
+    </div>
+  </header>
+  <div class="ro-bar">
+    <span>Read-only · <span class="mono">160×48</span></span>
+    <div class="ro-actions">
+      <span class="fit-pill">폭 맞춤</span>
+      <span class="ro-btn">Take Control</span>
+    </div>
+  </div>
+  <main class="term-wrap">
+    <div class="term"><span class="t-dim">dotdot@prod-mac-studio ~/backend-api</span>
+$ cargo test -p ddg-agents-proto --locked
+  <span class="t-green">Compiling</span> ddg-agents-proto v0.1.0
+   <span class="t-green">Finished</span> `test` profile in 1.18s
+    Running unittests src/lib.rs
+
+running 14 tests
+test frame::round_trips ... <span class="t-green">ok</span>
+test frame::rejects_invalid ... <span class="t-green">ok</span>
+test host::split_tree_leaves ... <span class="t-green">ok</span>
+test result: <span class="t-green">ok</span>. 14 passed; 0 failed
+
+$ git diff --stat
+ crates/ddg-agents-host/server.rs | 28 +++
+ crates/ddg-agents-proto/host.rs  | 14 ++
+ 2 files changed, 42 insertions(+)
+
+<span class="t-blue">[pi]</span> auth-flow 리팩터링 검증 완료.
+<span class="t-amber">승인 대기:</span> migration_04.sql 적용할까요?
+[y/N] </div>
+    <div class="h-scroll-track"><div class="h-scroll-thumb"></div></div>
+  </main>
+  <div class="home-ind"><div class="home-bar"></div></div>
+
+  <div class="scrim" style="top:44px">
+    <div class="modal-card">
+      <div style="display:flex;align-items:center;justify-content:space-between">
+        <span style="font-size:14.5px;font-weight:600">Add Remote Machine</span>
+        <span style="font-size:11.5px;color:#9a9a9a">Step 2 / 3</span>
+      </div>
+      <div style="padding:8px 10px;border-radius:4px;background:#191919;border:1px solid #353535;display:flex;flex-direction:column;gap:4px">
+        <div style="display:flex;align-items:center;gap:6px;font-size:12.5px">
+          <span style="color:#92b6ff"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="7" width="10" height="7" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg></span>
+          <span class="mono">prod-linux · dotdot@10.0.0.18:22</span>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;font-size:11.5px;color:#9a9a9a">
+          <span>P-256 Hardware Key (Secure Enclave)</span>
+          <span style="color:#92b6ff">공개 키 복사</span>
+        </div>
+      </div>
+      <div class="field">
+        <label>SSH Server Fingerprint (ssh-ed25519)</label>
+        <div class="input-box focused mono" style="font-size:11.5px;line-height:1.5;word-break:break-all">
+          SHA256:9xK4mP2vQ8rT1wZ7nL0cB5yF3hJ6dS8aE4uV2kM1qR0
+        </div>
+        <span style="font-size:11.5px;color:#9a9a9a">서버 콘솔에서 확인한 지문과 일치할 때만 계속하세요.</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;padding:6px 2px;font-size:12.5px;color:#e2e6ec">
+        <span style="width:16px;height:16px;border-radius:3px;background:#30456b;border:1px solid #92b6ff;display:inline-flex;align-items:center;justify-content:center;font-size:11px;color:#fff">✓</span>
+        <span>SSH 서버 지문이 일치함을 확인했습니다</span>
+      </div>
+      <div style="padding:8px 10px;border-radius:4px;background:#1e2620;border:1px solid #3f5d47;font-size:11.5px;color:#9ece6a">
+        다음 단계: 관측된 DDG host_id 확인 후 기기 전용 저장소에 고정
+      </div>
+      <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;padding-top:4px">
+        <span class="btn ghost">Cancel</span>
+        <span class="btn primary">Verify &amp; Test</span>
+      </div>
+    </div>
+  </div>
+
+</div>
+</body>
+</html>

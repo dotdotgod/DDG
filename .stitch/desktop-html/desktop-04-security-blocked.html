@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=1440, initial-scale=1" />
+<title>DDG Agents Desktop — Security Blocked Host</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  width: 1440px; height: 900px; overflow: hidden;
+  background: #191919; color: #f2f2f2;
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", "Apple SD Gothic Neo", sans-serif;
+  font-size: 13.5px; line-height: 1.35;
+  -webkit-font-smoothing: antialiased;
+}
+.mono { font-family: "JetBrains Mono", "SF Mono", Menlo, monospace; }
+.app { display: flex; width: 100%; height: 100%; position: relative; background: #191919; }
+
+/* Sidebar (native/src/main.rs: sidebar_base=190 * 1.1 = 209px) */
+.sidebar {
+  width: 212px; flex: none; display: flex; flex-direction: column; gap: 12px;
+  padding: 8px 6px 6px 6px; background: #191919; user-select: none;
+}
+.brand { display: flex; align-items: center; gap: 9px; padding: 2px 4px; font-weight: 500; font-size: 14px; color: #f2f2f2; }
+.brand img { width: 15px; height: 15px; border-radius: 3px; }
+
+.section-btn {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: 4px;
+  font-size: 12.5px; font-weight: 500; color: #b6bbc1; background: transparent;
+}
+.section-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+.group-hdr {
+  display: flex; align-items: center; gap: 4px; padding: 3px 4px 2px 4px;
+  font-size: 11.5px; color: #b6bbc1; margin-top: 4px;
+}
+
+.agent-row {
+  display: flex; align-items: center; gap: 5px; height: 26px; padding: 0 6px;
+  border-radius: 5px; border: 1px solid transparent; color: #d4d7dd; font-size: 12.5px;
+}
+.agent-row.active { background: #2a2d33; color: #ffffff; }
+.agent-row .title { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.agent-row .age { font-size: 11px; color: #7c828d; flex: none; }
+.tree-indent { padding-left: 18px; position: relative; }
+.tree-indent::before {
+  content: ""; position: absolute; left: 9px; top: 0; height: 13px; width: 7px;
+  border-left: 1px solid #3a3f47; border-bottom: 1px solid #3a3f47; border-bottom-left-radius: 4px;
+}
+
+.st-slot { width: 14px; display: flex; align-items: center; justify-content: center; flex: none; }
+.dot { width: 6px; height: 6px; border-radius: 999px; display: inline-block; flex: none; }
+.ring { width: 8px; height: 8px; border-radius: 999px; border: 1.2px solid; display: inline-block; }
+.ring-err { width: 12px; height: 12px; border-radius: 999px; border: 1.2px solid #ff9292; color: #ff9292; font-size: 9px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; }
+
+.rooms-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.machine-hdr {
+  display: flex; align-items: center; gap: 6px; padding: 3px 4px; margin-top: 2px;
+  border-radius: 4px; color: #9a9a9a; font-size: 12.5px;
+}
+.machine-hdr .label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.room-row {
+  display: flex; align-items: center; gap: 6px; padding: 3px 6px 3px 14px; margin-top: 2px;
+  border-radius: 4px; color: #d4d7dd; font-size: 12.5px;
+}
+.room-row.active { background: #373737; color: #ffffff; }
+.room-row .label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.agg { display: inline-flex; gap: 4px; font-size: 11px; font-weight: 500; }
+
+.sidebar-footer {
+  flex: none; padding-top: 6px; border-top: 1px solid #2b2b2b;
+  display: flex; align-items: center; justify-content: space-between; gap: 4px;
+}
+.footer-btn {
+  display: inline-flex; align-items: center; gap: 6px; padding: 3px 6px; border-radius: 4px;
+  font-size: 12.5px; color: #9a9a9a;
+}
+.footer-btn.settings { color: #dddddd; }
+
+.v-divider { width: 1px; flex: none; background: #353535; }
+
+/* Main Right Workspace */
+.main { flex: 1; min-width: 0; display: flex; flex-direction: column; background: #111513; }
+.tab-bar {
+  height: 29px; flex: none; display: flex; align-items: center; gap: 4px;
+  padding: 0 6px; background: #111513; border-bottom: 1px solid #242424;
+}
+.tab {
+  display: inline-flex; align-items: center; gap: 5px; padding: 3px 7px; border-radius: 4px;
+  font-size: 12.5px; color: #b6bbc1;
+}
+.tab.active { background: #373737; color: #f2f2f2; }
+.tab-num { color: #888888; font-size: 11.5px; }
+.tab.active .tab-num { color: #c8c8c8; }
+.tab-plus { padding: 2px 7px; color: #9a9a9a; font-size: 14px; border-radius: 4px; }
+.zoom-pill { margin-left: auto; font-size: 11px; color: #bcbcbc; padding: 2px 5px; }
+
+/* Terminal Panes */
+.panes { flex: 1; min-height: 0; display: flex; gap: 2px; background: #2b2b2b; padding: 0; }
+.pane {
+  flex: 1; min-width: 0; display: flex; flex-direction: column; background: #191919;
+  border: 1.5px solid #2b2b2b; overflow: hidden;
+}
+.pane.focused { border-color: #5c8aff; }
+.pane-hdr {
+  height: 22px; flex: none; display: flex; align-items: center; gap: 6px; padding: 0 8px;
+  background: #252a31; font-size: 11.5px; color: #e2e6ec;
+}
+.pane-hdr .title { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ro-bar {
+  height: 24px; flex: none; display: flex; align-items: center; justify-content: space-between;
+  padding: 0 8px; background: #2d2415; font-size: 11.5px; color: #e1d4b8;
+  border-bottom: 1px solid #4a3b20;
+}
+.ro-btn { color: #e5c07b; font-weight: 600; padding: 1px 6px; border-radius: 3px; }
+.term {
+  flex: 1; padding: 10px 12px; font-family: "JetBrains Mono", "SF Mono", Menlo, monospace;
+  font-size: 13.2px; line-height: 18px; color: #f2f2f2; white-space: pre; overflow: hidden;
+}
+.t-dim { color: #7c828d; }
+.t-green { color: #9ece6a; }
+.t-blue { color: #92b6ff; }
+.t-amber { color: #e5c07b; }
+.t-red { color: #e06c75; }
+.cursor { display: inline-block; width: 7.5px; height: 15px; background: #f2f2f2; vertical-align: -2px; }
+
+/* Overlay Scrim & Modals */
+.scrim {
+  position: absolute; inset: 0; background: rgba(0, 0, 0, 0.66);
+  display: flex; align-items: center; justify-content: center; padding: 16px;
+}
+.modal-machine {
+  width: 430px; background: #252525; border: 1px solid #505050; border-radius: 6px;
+  padding: 14px; display: flex; flex-direction: column; gap: 12px;
+}
+.modal-title { font-size: 14px; font-weight: 600; color: #f2f2f2; }
+.seg-tabs { display: flex; gap: 6px; }
+.seg-tab { padding: 4px 10px; border-radius: 4px; font-size: 12.5px; color: #b6bbc1; background: #1e1e1e; border: 1px solid #353535; }
+.seg-tab.active { background: #30456b; color: #ffffff; border-color: #92b6ff; }
+.chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.chip { padding: 2px 7px; border-radius: 4px; font-size: 11.5px; color: #d0d0d0; background: #1c1c1c; border: 1px solid #353535; }
+.field { display: flex; flex-direction: column; gap: 4px; }
+.field label { font-size: 11.5px; color: #bcbcbc; }
+.input-box {
+  padding: 6px 8px; border-radius: 4px; background: #191919; border: 1px solid #454545;
+  color: #f2f2f2; font-size: 12.5px;
+}
+.input-box.focused { border-color: #80a8ff; }
+.modal-actions { display: flex; align-items: center; justify-content: space-between; padding-top: 4px; }
+.btn { padding: 5px 10px; border-radius: 4px; font-size: 12.5px; color: #e2e6ec; background: #313740; border: 1px solid #424851; }
+.btn.primary { background: #30456b; border-color: #92b6ff; color: #ffffff; font-weight: 500; }
+.btn.ghost { background: transparent; border-color: transparent; color: #9a9a9a; }
+
+/* Settings Modal (680x520, rail 140px) */
+.modal-settings {
+  width: 680px; height: 520px; background: #202328; border: 1px solid #424851; border-radius: 6px;
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.settings-top {
+  height: 36px; flex: none; display: flex; align-items: center; justify-content: space-between;
+  padding: 0 12px; border-bottom: 1px solid #323740; font-size: 13.5px; font-weight: 600;
+}
+.settings-body { flex: 1; display: flex; min-height: 0; }
+.settings-rail {
+  width: 154px; flex: none; background: #1b1e23; border-right: 1px solid #323740;
+  padding: 8px 6px; display: flex; flex-direction: column; gap: 4px;
+}
+.rail-item {
+  display: flex; align-items: center; gap: 7px; padding: 6px 8px; border-radius: 4px;
+  font-size: 12.5px; color: #d4d7dd;
+}
+.rail-item.active { background: #30456b; color: #def0ff; font-weight: 600; }
+.settings-pane { flex: 1; padding: 14px; display: flex; flex-direction: column; gap: 10px; overflow: hidden; }
+.machine-item {
+  display: flex; align-items: center; justify-content: space-between; padding: 8px 10px;
+  border-radius: 5px; background: #191919; border: 1px solid #323740;
+}
+.blocked-wrap {
+  flex: 1; display: flex; align-items: center; justify-content: center; padding: 24px;
+}
+.blocked-card {
+  width: 440px; padding: 14px; border-radius: 6px; background: #2c1a1c;
+  border: 1px solid #e06c75; color: #f5c2c7; display: flex; flex-direction: column; gap: 10px;
+}
+</style>
+</head>
+<body>
+<div class="app">
+
+  <aside class="sidebar">
+    <div class="brand">
+      <img src="data:image/png;base64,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PkQLsxZm3CrNyjIJAGbv8mO/mHoJO1eYcaswa2FGlk8AMHt/eOTBqZewc4UZtwqzFmZk+QQAs/fbn3936iXsXGHGrcKshRlZPgHA7P39r9c2f/zNT6Zexs6M2caMFfYT5kEAsAi/+unXp17Czqx5thtZ88xrno11EQAswniieo0PVo2Zik+L20+YngBgMX72gy9OvYQTt8aZjmuNs69xJtZLALAY48pqTT87Hg+Kla8W7SdMSwCwKD86+ujmH3/7y9TLuGljhoe+8+mplzE5+wnTEQAsyni6ehwaSzdm8KS4/YQpCQAWZ3zJypKftB5r90Ux/2E/YRoCgEUat1v/dOX3Uy/jeRtrdqv4mewn7J8AYLG+9fn7F3VojLWONfPs7CfslwBgscbPXJdyaGwPCz8nvjH7CfslAFi0JRwaDovjs5+wPwKAxRsfxEefuW+WD5KNNY21OSyOz37CfpyaegFwUsbDWOOrWN9x4SubF7/05ZOuZfxe+PjVME+Hv3D2E3bLHQBWZXxAf+1Tb5r0G+bGN8KNNTgsbp79hN1xB4DVGbdnv//VD2xe9erzmze/6xObw3P37OV9x9Xq+C54Xwd7suwn7IYAYLXGB/d4jYPjjW95YHPn6966k/cZV6fjZ8MOit2yn3CyBACrtz04XvKy05u7733v5q7Xv+2mryLH1eG4JTxuD3sgbL/sJ5wMAUDG+GAfV3bbp8vHleThufOb07fdvjl95o5///nfrj15ZXPtqSf+/eflxx52ZTgT9hNujgAga3slyTrYT3h+/BYAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBAgAAggQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBAgAAggQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBAgAAggQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBAgAAggQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBAgAAggQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBAgAAggQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBAgAAggQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBp6ZeACfr4tHVqZcAwAK4AwAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABB0auoFrNWlC2enXgLAibp4dHXqJXCC3AEAgCABAABBAgAAggQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBAgAAggQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBAgAAggQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBAgAAgk5NvYC1unh0dZL3vXTh7CTvC8CyuAMAAEECAACCBAAABAkAAAgSAAAQJAAAIEgAAECQAACAIAEAAEECAACCBAAABAkAAAgSAAAQJAAAIEgAAECQAACAIAEAAEECAACCBAAABAkAAAgSAAAQJAAAIEgAAECQAACAIAEAAEECAACCBAAABAkAAAgSAAAQdGrqBXCyLh5dnXoJACyAOwAAECQAACBIAABAkAAAgCABAABBAgAAggQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBAgAAggQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBAgAAggQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBtxwcHDw99SIAgP1yBwAAggQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBAgAAggQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBAgAAggQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBAgAAggQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBAgAAggQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBAgAAggQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBAgAAggQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBAgAAggQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBAgAAggQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBAgAAggQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBAgAAggQAAAQJAAAIEgAAECQAACBIAABA0D8BsywnnwrfkvIAAAAASUVORK5CYII=" alt="Ddg" />
+      <span>Ddg</span>
+    </div>
+
+    <div>
+      <div class="section-head"><span class="section-btn">Agents</span></div>
+      <div class="group-hdr"><svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6l4 4 4-4"/></svg><span>Pinned</span></div>
+      <div class="agent-row ">
+        <span style="color:#92b6ff"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="2.5" width="13" height="11" rx="1.8"/><path d="M4.5 6.5l2.5 2-2.5 2M8.5 10.5h3"/></svg></span>
+        <svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="#e5c07b" stroke-width="1.6"><path d="M9.5 2.5l4 4-3 3v3l-2-2-4 4-1-1 4-4-2-2h3z"/></svg>
+        <span class="title">pi · auth refactor</span>
+        <span class="age">2m</span>
+        <span class="st-slot"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="#92b6ff" stroke-width="2"><path d="M8 2a6 6 0 1 1-4.24 1.76" stroke-linecap="round"/></svg></span>
+      </div>
+      <div class="agent-row tree-indent">
+        <span style="color:#ababab"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="2.5" width="13" height="11" rx="1.8"/><path d="M4.5 6.5l2.5 2-2.5 2M8.5 10.5h3"/></svg></span>
+        <span class="title">cargo watch</span>
+        <span class="age">4m</span>
+        <span class="st-slot"><span class="ring" style="border-color:#6e737c"></span></span>
+      </div>
+
+      <div class="group-hdr"><svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6l4 4 4-4"/></svg><span>Needs Attention</span></div>
+      <div class="agent-row">
+        <span style="color:#f2ca80"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="2.5" width="13" height="11" rx="1.8"/><path d="M4.5 6.5l2.5 2-2.5 2M8.5 10.5h3"/></svg></span>
+        <span class="title">claude · PR review</span>
+        <span class="age">1m</span>
+        <span class="st-slot" style="color:#f2ca80;font-weight:700">!</span>
+      </div>
+
+      <div class="group-hdr"><svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6l4 4 4-4"/></svg><span>Done</span></div>
+      <div class="agent-row">
+        <span style="color:#8ad3a6"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="2.5" width="13" height="11" rx="1.8"/><path d="M4.5 6.5l2.5 2-2.5 2M8.5 10.5h3"/></svg></span>
+        <span class="title">codex · deploy check</span>
+        <span class="age">12m</span>
+        <span class="st-slot"><span class="dot" style="background:#8ad3a6"></span></span>
+      </div>
+    </div>
+
+    <div class="rooms-wrap">
+      <div class="section-head"><span class="section-btn">Rooms</span></div>
+      <div class="machine-hdr">
+        <span style="color:#888888"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2.5" width="12" height="4.5" rx="1"/><rect x="2" y="9" width="12" height="4.5" rx="1"/><circle cx="4.5" cy="4.75" r="0.6" fill="currentColor"/><circle cx="4.5" cy="11.25" r="0.6" fill="currentColor"/></svg></span>
+        <span class="label">local</span>
+        <span class="dot" style="background:#8ad3a6"></span>
+        <span style="color:#888888"><svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6l4 4 4-4"/></svg></span>
+      </div>
+      <div class="room-row ">
+        <span class="label">dotdotgod-agents</span>
+        <span class="agg"><span style="color:#f2ca80">1</span><span style="color:#92b6ff">1</span></span>
+      </div>
+      <div class="room-row">
+        <span class="label">infra-ops</span>
+        <span class="agg"><span style="color:#8ad3a6">1</span></span>
+      </div>
+
+      <div class="machine-hdr">
+        <span style="color:#888888"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2.5" width="12" height="4.5" rx="1"/><rect x="2" y="9" width="12" height="4.5" rx="1"/><circle cx="4.5" cy="4.75" r="0.6" fill="currentColor"/><circle cx="4.5" cy="11.25" r="0.6" fill="currentColor"/></svg></span>
+        <span class="label">prod-mac-studio</span>
+        <span class="dot" style="background:#8ad3a6"></span>
+        <span style="color:#888888"><svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6l4 4 4-4"/></svg></span>
+      </div>
+      <div class="room-row">
+        <span class="label">backend-api</span>
+        <span class="agg"><span style="color:#92b6ff">1</span></span>
+      </div>
+
+      <div class="machine-hdr">
+        <span style="color:#888888"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2.5" width="12" height="4.5" rx="1"/><rect x="2" y="9" width="12" height="4.5" rx="1"/><circle cx="4.5" cy="4.75" r="0.6" fill="currentColor"/><circle cx="4.5" cy="11.25" r="0.6" fill="currentColor"/></svg></span>
+        <span class="label">staging-container</span>
+        <span class="dot" style="background:#6e737c"></span>
+        <span style="color:#888888"><svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 4l4 4-4 4"/></svg></span>
+      </div>
+
+      <div class="machine-hdr" style="background:#373737;color:#f5c2c7;">
+        <span style="color:#e06c75"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2.5" width="12" height="4.5" rx="1"/><rect x="2" y="9" width="12" height="4.5" rx="1"/><circle cx="4.5" cy="4.75" r="0.6" fill="currentColor"/><circle cx="4.5" cy="11.25" r="0.6" fill="currentColor"/></svg></span>
+        <span class="label">dev-linux-box</span>
+        <span class="dot" style="background:#ff9292"></span>
+        <span style="color:#888888"><svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 4l4 4-4 4"/></svg></span>
+      </div>
+    </div>
+
+    <div class="sidebar-footer">
+      <span class="footer-btn"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2.5" width="12" height="4.5" rx="1"/><rect x="2" y="9" width="12" height="4.5" rx="1"/><circle cx="4.5" cy="4.75" r="0.6" fill="currentColor"/><circle cx="4.5" cy="11.25" r="0.6" fill="currentColor"/></svg><span>Add Machine</span></span>
+      <span class="footer-btn settings"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="2.5"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M12.6 3.4l-1.4 1.4M4.8 11.2l-1.4 1.4"/></svg><span>Settings</span></span>
+    </div>
+  </aside>
+  <div class="v-divider"></div>
+
+  <main class="main">
+    <header class="tab-bar">
+      <div class="zoom-pill">100%</div>
+    </header>
+    <div class="blocked-wrap">
+      <div class="blocked-card">
+        <div style="font-weight:600;font-size:13.5px">Host key verification failed for dev-linux-box</div>
+        <div style="font-size:12.5px;color:#e8c5c9;line-height:1.45">
+          The remote SSH server key does not match the pinned entry in known_hosts. Automatic reconnect is paused to protect against MITM tampering.
+        </div>
+        <div class="mono" style="font-size:11.5px;padding:8px;border-radius:4px;background:#181818;color:#d0d0d0;border:1px solid #4a2226">
+          expected: SHA256:9xK4mP2vQ8rT1wZ7nL0cB5yF3hJ6dS8aE4uV2kM1qR0
+        </div>
+        <div style="display:flex;gap:8px;margin-top:4px">
+          <span class="btn">Edit Machine</span>
+        </div>
+      </div>
+    </div>
+  </main>
+
+</div>
+</body>
+</html>
