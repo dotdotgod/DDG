@@ -23,10 +23,7 @@ pub struct AgentEntry {
 
 impl AgentEntry {
     pub fn sidebar_label(&self) -> String {
-        match &self.name {
-            Some(name) => format!("{name} · {}", self.room_label),
-            None => self.room_label.clone(),
-        }
+        self.name.as_deref().unwrap_or(&self.room_label).to_owned()
     }
 
     pub fn priority(&self) -> u8 {
@@ -285,13 +282,11 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_label_puts_alias_before_room() {
+    fn sidebar_label_uses_alias_or_falls_back_to_room() {
         let mut row = entry("agent", AgentState::Idle, None);
         assert_eq!(row.sidebar_label(), "Room");
         row.name = Some("a".into());
-        assert_eq!(row.sidebar_label(), "a · Room");
-        row.name = Some("Room".into());
-        assert_eq!(row.sidebar_label(), "Room · Room");
+        assert_eq!(row.sidebar_label(), "a");
     }
 
     #[test]
