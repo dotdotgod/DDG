@@ -7,6 +7,7 @@ mod host_service;
 mod hub;
 mod paths;
 mod plugin_host;
+mod plugin_store;
 mod server;
 mod term_conn;
 mod token_store;
@@ -33,6 +34,7 @@ fn main() {
         }
         Some("connect") if args.len() == 1 => connect::run_connect(),
         Some("health") if args.len() == 1 => connect::run_health(),
+        Some("plugin-admin") => admin::run_helper(&args[1..]),
         _ => cli::run(&args),
     };
     if let Err(e) = res {

@@ -64,6 +64,7 @@ mod tests {
         let wire = before.snapshot().unwrap();
         let mut after = TokenStore::restore(&wire).unwrap();
         after.reconcile_with_live_ptys(&[ddg_agents_proto::terminal::PtyInfo {
+            awaiting_initial_fit: false,
             session_id: A.into(),
             run_generation: 2,
             ..serde_json::from_value(serde_json::json!({

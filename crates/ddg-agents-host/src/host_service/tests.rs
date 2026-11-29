@@ -173,12 +173,13 @@ async fn ut_host_02_relay_rejects_preset_detection() {
 #[tokio::test]
 async fn ut_host_02_plugin_reverse_calls_cannot_detect_presets() {
     let f = Fixture::new(fixture_catalog()).await;
-    let dir = f.host.paths.plugins_dir.join("boundary");
+    let manual = f.root.join("manual");
+    let dir = manual.join("boundary");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("plugin.json"),
         json!({
-            "name": "boundary", "version": "1", "command": ["/bin/sh", "probe.sh"],
+            "name": "boundary", "version": "1", "command": ["sh", "probe.sh"],
             "capabilities": ["host_read", "host_write", "pty_observe", "pty_control"],
             "timeout_ms": 1500,
         })
@@ -199,10 +200,18 @@ for method in host.agent_presets_detect pty.probe_bins; do
 done
 printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":true}'
 "#).unwrap();
-    f.host
-        .plugins
-        .load_dir(&f.host.paths.plugins_dir, Arc::downgrade(&f.host))
-        .await;
+    let plugins = &f.host.plugins;
+    let host = Arc::downgrade(&f.host);
+    plugins.load_dir(&manual, host.clone()).await;
+    let approved = plugins.trust_prepare(&manual, "boundary").unwrap();
+    plugins.trust_commit(
+        ddg_agents_proto::plugin::admin::TrustCommitParams {
+            stage_id: approved.stage_id,
+            expected_tree_sha256: approved.package_tree_sha256,
+            expected_old_state: approved.old_state,
+        },
+        host,
+    ).await.unwrap();
     assert_eq!(
         f.host
             .plugins
@@ -239,6 +248,7 @@ fn running_tab(id: &str, pty_id: u32, parent: Option<String>) -> TabRecord {
         agent_profile: None,
         parent_session_id: parent,
         parent_host_id: None,
+        plugin_origin: None,
         space_cwd: None,
         last_cwd: None,
         name: None,
@@ -249,15 +259,66 @@ fn running_tab(id: &str, pty_id: u32, parent: Option<String>) -> TabRecord {
 
 fn tab_create(key: &str) -> TabCreateParams {
     TabCreateParams {
+        source_tab_id: None,
+        default_home_cwd: false,
+        default_size: false,
         agent_profile: None,
         request_id: Some(key.into()),
         room_id: Some(VISIBLE.into()),
         background: false,
         space_cwd: None,
+        name: None,
         title: None,
         executor: ExecutorSpec::DefaultShell,
         cols: 80,
         rows: 24,
+    }
+}
+
+#[tokio::test]
+async fn tab_create_from_plugin_source_inherits_context_or_host_home() {
+    let mut f = Fixture::new(fixture_catalog()).await;
+    let internal = f.root.join("package");
+    let context = f.root.join("context");
+    for dir in [&internal, &context] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let internal = internal.to_str().unwrap();
+    let context = context.to_str().unwrap();
+    let home = resolve_host_home_dir().unwrap();
+
+    for (key, launch_cwd, expected) in [
+        ("plugin-context", Some(context), context),
+        ("plugin-home", None, home.as_str()),
+    ] {
+        {
+            let mut st = f.host.lock();
+            let source = &mut st.catalog.rooms[0].tabs[0];
+            source.pty_id = None;
+            source.runtime = TabRuntimeState::StoppedAfterReboot;
+            source.plugin_origin = Some(PluginTabOrigin::ReverseRpc {
+                plugin_name: "fixture".into(),
+                source_digest: "fixture".into(),
+            });
+            source.space_cwd = launch_cwd.map(str::to_owned);
+            source.last_cwd = Some(internal.into());
+        }
+        let host = f.host.clone();
+        let created = tokio::spawn(async move {
+            host.tab_create(TabCreateParams {
+                source_tab_id: Some(PARENT.into()),
+                default_home_cwd: true,
+                ..tab_create(key)
+            })
+            .await
+            .unwrap()
+        });
+        let spawn = f.expect("pty.spawn").await;
+        assert_ne!(spawn.params["cwd"], internal);
+        assert_eq!(spawn.params["cwd"], expected);
+        let pty_id = if launch_cwd.is_some() { 12 } else { 13 };
+        f.reply(spawn, json!({"pty_id": pty_id, "pid": 100 + pty_id})).await;
+        assert_eq!(created.await.unwrap().tab.space_cwd.as_deref(), Some(expected));
     }
 }
 
@@ -267,12 +328,16 @@ async fn inflight_keys_and_tab_limits_hold_until_failed_commit_is_compensated() 
     for _ in 1..MAX_TABS_PER_ROOM - 1 {
         catalog.rooms[0]
             .tabs
-            .push(new_tab(None, ExecutorSpec::DefaultShell, None, None).unwrap());
+            .push(new_tab(None, ExecutorSpec::DefaultShell, None, None, None).unwrap());
     }
     let mut f = Fixture::new(catalog).await;
     std::fs::create_dir(&f.host.paths.catalog_file).unwrap();
     let host = f.host.clone();
-    let attempt = tokio::spawn(async move { host.tab_create(tab_create("same")).await });
+    let attempt = tokio::spawn(async move {
+        let mut params = tab_create("same");
+        params.name = Some("uncommitted name".into());
+        host.tab_create(params).await
+    });
     let spawn = f.expect("pty.spawn").await;
     let failed_token = spawn.params["env"]["DDG_SESSION_TOKEN"].clone();
     let retry = tokio::time::timeout(
@@ -339,7 +404,9 @@ async fn inflight_keys_and_tab_limits_hold_until_failed_commit_is_compensated() 
         }),
     )
     .await;
-    assert_eq!(retry.await.unwrap().unwrap().tab.pty_id, Some(24));
+    let tab = retry.await.unwrap().unwrap().tab;
+    assert_eq!(tab.pty_id, Some(24));
+    assert_eq!(tab.name, None);
     assert!(f.host.lock().ops.in_flight_creates.is_empty());
     let promote = f.host.session_move(
         CHILD,
@@ -388,7 +455,7 @@ async fn split_checks_depth_before_spawn_and_compensates_if_layout_changes() {
     let room = &mut catalog.rooms[0];
     let mut deep = RoomLayout::default_for_tabs(&room.tabs);
     for _ in 0..MAX_SPLIT_DEPTH {
-        let tab = new_tab(None, ExecutorSpec::DefaultShell, None, None).unwrap();
+        let tab = new_tab(None, ExecutorSpec::DefaultShell, None, None, None).unwrap();
         assert!(
             deep.split_leaf(
                 PARENT,
@@ -402,6 +469,7 @@ async fn split_checks_depth_before_spawn_and_compensates_if_layout_changes() {
     }
     let mut f = Fixture::new(catalog).await;
     let params = TabSplitParams {
+        default_size: false,
         agent_profile: None,
         request_id: Some("split".into()),
         anchor_tab_id: PARENT.into(),
@@ -451,7 +519,7 @@ async fn background_reservations_enforce_64_and_close_restart_exclude_each_other
     for _ in 1..MAX_BACKGROUND_TABS - 1 {
         catalog.rooms[1]
             .tabs
-            .push(new_tab(None, ExecutorSpec::DefaultShell, None, None).unwrap());
+            .push(new_tab(None, ExecutorSpec::DefaultShell, None, None, None).unwrap());
     }
     let f = Fixture::new(catalog).await;
     let target = CreateTarget::Background(BACKGROUND.into());
@@ -815,6 +883,7 @@ async fn activity_and_seen_rebuilds_from_pty_info() {
         script_hint: None,
     };
     let pty = |id: &str, pty_id, state| PtyInfo {
+        awaiting_initial_fit: false,
         pty_id,
         session_id: id.into(),
         run_generation: 1,
@@ -951,6 +1020,7 @@ async fn lifecycle_and_security_promote_restart_exit_and_close() {
     let restart = tokio::spawn(async move {
         host.tab_restart_with_visibility(
             TabRestartParams {
+                default_size: false,
                 tab_id: CHILD.into(),
                 cols: 80,
                 rows: 24,
@@ -1009,7 +1079,7 @@ async fn authenticated_create_passes_dimensions_and_rejects_invalid_token() {
         .host
         .session_rpc(
             "host.session_create",
-            json!({"session_token": "invalid-test-token"}),
+            json!({"session_token": "invalid-test-token", "host_id": "remote", "name": "   "}),
         )
         .await
         .unwrap_err();
@@ -1023,11 +1093,14 @@ async fn authenticated_create_passes_dimensions_and_rejects_invalid_token() {
     let parent = parent.await.unwrap().unwrap().tab.id;
 
     let host = f.host.clone();
+    let child_token = token.clone();
     let create = tokio::spawn(async move {
         host.session_rpc(
             "host.session_create",
             json!({
-                "session_token": token, "cols": 112, "rows": 35,
+                "session_token": child_token, "cols": 112, "rows": 35,
+                "room_id": VISIBLE, "name": "  \u{202e}별칭\n  ",
+                "idempotency_key": "dimensions",
             }),
         )
         .await
@@ -1037,10 +1110,78 @@ async fn authenticated_create_passes_dimensions_and_rejects_invalid_token() {
     assert_eq!(spawn.params["cols"], 112);
     assert_eq!(spawn.params["rows"], 35);
     f.reply(spawn, json!({"pty_id": 22, "pid": 122})).await;
-    assert_eq!(
-        create.await.unwrap()["session"]["parent_session_id"],
-        parent
-    );
+    let result = create.await.unwrap();
+    assert_eq!(result["session"]["parent_session_id"], parent);
+    assert_eq!(result["session"]["room_id"], VISIBLE);
+    assert_eq!(result["session"]["name"], "별칭");
+    let replay = tokio::time::timeout(
+        Duration::from_secs(1),
+        f.host.session_rpc(
+            "host.session_create",
+            json!({"session_token": token, "name": "replacement", "idempotency_key": "dimensions"}),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(replay, result);
+
+    let host = f.host.clone();
+    let create = tokio::spawn(async move {
+        host.session_rpc(
+            "host.session_create",
+            json!({"session_token": token, "name": " \n\u{2066} "}),
+        ).await.unwrap()
+    });
+    let spawn = f.expect("pty.spawn").await;
+    f.reply(spawn, json!({"pty_id": 23, "pid": 123})).await;
+    let blank = create.await.unwrap();
+    assert_eq!(blank["session"]["visibility"], "hidden");
+    assert!(blank["session"].get("name").is_none());
+
+    let host = f.host.clone();
+    let create = tokio::spawn(async move {
+        let mut params = tab_create("named-background-exit");
+        params.room_id = None;
+        params.background = true;
+        params.name = Some("exiting alias".into());
+        host.tab_create(params).await.unwrap().tab
+    });
+    let spawn = f.expect("pty.spawn").await;
+    f.reply(spawn, json!({"pty_id": 24, "pid": 124})).await;
+    let tab = create.await.unwrap();
+    assert_eq!(tab.name.as_deref(), Some("exiting alias"));
+    f.event(PtyEvent::Exited {
+        pty_id: 24,
+        session_id: tab.id.clone(),
+        run_generation: 1,
+        exit_code: Some(0),
+        signal: None,
+    }).await;
+    assert!(f.host.lookup_tab_any(&tab.id).is_err());
+}
+
+#[tokio::test]
+async fn v2_catalog_load_normalizes_only_names_without_resetting_tabs() {
+    let mut catalog = fixture_catalog();
+    let alias = "한".repeat(80);
+    catalog.rooms[0].tabs[0].name = Some(format!("\u{202e}\t{alias}overflow"));
+    catalog.rooms[1].tabs[0].name = Some(" \t\n\u{2066} ".into());
+    let mut sibling = new_tab(None, ExecutorSpec::DefaultShell, None, None, Some("Sibling".into())).unwrap();
+    sibling.title = "unchanged title".into();
+    catalog.rooms[0].tabs.push(sibling.clone());
+
+    let f = Fixture::new(catalog.clone()).await;
+    let path = &f.host.paths.catalog_file;
+    save_catalog(path, &catalog, None).unwrap();
+    let (loaded, notice) = load_catalog(path, "test").unwrap();
+
+    assert!(notice.is_none());
+    catalog.rooms[0].tabs[0].name = Some(alias);
+    catalog.rooms[1].tabs[0].name = None;
+    assert_eq!(loaded, catalog);
+    assert_eq!(loaded.rooms[0].tabs[1], sibling);
+    assert!(path.is_file());
 }
 
 #[tokio::test]
@@ -1052,6 +1193,7 @@ async fn lifecycle_and_security_derives_remote_parent_and_never_notifies_local_c
             "host.session_create",
             json!({
                 "parent_session_id":CHILD, "parent_host_id":"forged", "agent_profile":"pi",
+                "name":null, "idempotency_key":"remote-create",
             }),
             &Caller {
                 session_id: PARENT.into(),
@@ -1067,6 +1209,25 @@ async fn lifecycle_and_security_derives_remote_parent_and_never_notifies_local_c
     assert_eq!(spawn.params["rows"], 24);
     f.reply(spawn, json!({"pty_id": 12, "pid": 112})).await;
     let result = create.await.unwrap();
+    assert!(result["session"].get("name").is_none());
+    for (key, name) in [("remote-create", "   "), ("fresh", "forbidden")] {
+        let denied = tokio::time::timeout(
+            Duration::from_secs(1),
+            f.host.session_local(
+                "host.session_create",
+                json!({"idempotency_key":key, "name":name}),
+                &Caller {
+                    session_id: PARENT.into(),
+                    host_id: "remote".into(),
+                    is_remote: true,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(denied.data.code.as_deref(), Some("permission_denied"));
+    }
     let id = result["session"]["session_id"].as_str().unwrap();
     let tab = f.host.lookup_tab_any(id).unwrap();
     assert_eq!(tab.parent_session_id.as_deref(), Some(PARENT));

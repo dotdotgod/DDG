@@ -22,6 +22,16 @@ use std::time::{Duration, Instant};
 const TAIL_BYTES: usize = 1 << 20;
 const EXIT_DRAIN: Duration = Duration::from_millis(200);
 
+pub(crate) const SESSION_BRIDGE_ENV: [&str; 7] = [
+    "DDG_SESSION_TOKEN",
+    "DDG_SESSION_ID",
+    "DDG_ROOM_ID",
+    "DDG_HOST_ID",
+    "DDG_HOST_SOCK",
+    "DDG_TERMINAL_SOCK",
+    "DDG_ADMIN_SOCK",
+];
+
 pub(crate) fn unknown_bins() -> proto::HolderProbeBinsResult {
     proto::HolderProbeBinsResult {
         items: BUILTIN_AGENT_PRESET_BINS
@@ -338,6 +348,7 @@ impl Holder {
                 features.push("fg_pgrp_v1".into());
             }
             features.push(proto::FEATURE_PROBE_BINS_V1.into());
+            features.push(proto::FEATURE_NO_SESSION_BRIDGE_V1.into());
             let welcome = proto::HolderWelcome {
                 version: proto::HOLDER_PROTO_VERSION,
                 instance: self.instance.clone(),
@@ -547,8 +558,15 @@ impl Holder {
             );
             return;
         }
-        let started = pty::spawn_pty(&spec.argv, &spec.env, &spec.cwd, spec.cols, spec.rows)
-            .and_then(|(pty, child)| Ok((pty.reader()?, pty.writer()?, pty, child)));
+        let started = pty::spawn_pty(
+            &spec.argv,
+            &spec.env,
+            &spec.cwd,
+            spec.cols,
+            spec.rows,
+            spec.auth_policy,
+        )
+        .and_then(|(pty, child)| Ok((pty.reader()?, pty.writer()?, pty, child)));
         let reply = match started {
             Err(e) => proto::encode_json(
                 proto::SPAWN_FAILED,
@@ -904,7 +922,11 @@ mod tests {
             proto::parse_json::<proto::HolderWelcome>(&payload)
                 .unwrap()
                 .features,
-            ["fg_pgrp_v1", proto::FEATURE_PROBE_BINS_V1]
+            [
+                "fg_pgrp_v1",
+                proto::FEATURE_PROBE_BINS_V1,
+                proto::FEATURE_NO_SESSION_BRIDGE_V1,
+            ]
         );
 
         let id = 3;
@@ -920,6 +942,7 @@ mod tests {
                     cwd: String::new(),
                     cols: 80,
                     rows: 24,
+                    auth_policy: proto::SpawnAuthPolicy::SessionBridge,
                 },
             ))
             .unwrap();
