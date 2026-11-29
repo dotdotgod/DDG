@@ -26,6 +26,6 @@ No user files, keystrokes, or personal data are sent to SignPath or the project 
 
 [Report vulnerabilities privately through GitHub](https://github.com/dotdotgod/DDG/security/advisories/new). Please coordinate disclosure with the maintainer and do not publish exploits for unpatched vulnerabilities.
 
-## 한국어 요약
+## Summary
 
-현재 SignPath 서명은 적용되지 않았습니다. SignPath Foundation 온보딩 후에는 공식 Windows x64 태그 릴리스에만 적용되며, Linux 체크섬의 Ed25519·GPG 서명과 macOS의 Apple Developer ID 서명은 별개입니다. DDG는 텔레메트리나 개인정보를 수집하지 않습니다. 선택적 업데이트 확인은 GitHub에만 접속하며 `ddg update config --auto-check off`로 자동 확인을 끌 수 있습니다. 취약점은 [GitHub에서 비공개로 신고](https://github.com/dotdotgod/DDG/security/advisories/new)하고, 패치 전에는 익스플로잇을 공개하지 말아 주세요.
+SignPath signing is not yet in use. After SignPath Foundation onboarding, it will apply only to official Windows x64 tagged releases. The Ed25519 and GPG signatures for Linux checksums and Apple Developer ID signing for macOS are separate. DDG does not collect telemetry or personal data. Optional update checks contact GitHub only. To disable automatic checks, run `ddg update config --auto-check off`. Please [report vulnerabilities privately through GitHub](https://github.com/dotdotgod/DDG/security/advisories/new) and do not publish exploits before a patch is available.

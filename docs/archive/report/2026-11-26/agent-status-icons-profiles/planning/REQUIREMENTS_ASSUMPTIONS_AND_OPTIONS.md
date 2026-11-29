@@ -1,0 +1,13 @@
+## Requirements, assumptions, and design options
+- **Selected options, rationale, evidence, and impact**:
+  - **Keep activity state in RAM and retain `catalog.json` v2**: Avoid `fsync` amplification from frequent OSC 7501/`foreground` updates and incompatible v3 `.corrupt` resets. Send `TabActivityChanged`/`TabSeenChanged` on a dedicated `catalog_subscribe` channel (`after_reply`) to prevent deltas from arriving ahead of the snapshot.
+  - **Single `Relay` FIFO reply buffer and `TERM_PROGRAM=ddg`**: Observations of a locally installed `pi 1.6.1` showed that activation required the `7501;?` reply before `DA1`, and that spoofing `TERM_PROGRAM=ghostty` incorrectly reserved Kitty image support. Adopted a FIFO buffer and scrubbed foreign terminal variables.
+  - **Local SVG `roxmltree` XML AST allowlist, `DdgAssetSource`, and content-hash keys**: Source review of GPUI `0.2.2` confirmed BGRA/1.0x defects in `Image::from_bytes(Svg)`, permanent caching in `Resource::Embedded`, and `Pixmap` OOM risk. Adopted a static AST allowlist with limits of `128 KiB` and `512px`, and hash keys (`custom/<name>#<fnv64>`).
+  - **`AgentProfile.argv: Vec<String>` and byte-comparison CAS (`flock`)**: Align with existing `ExecutorSpec::Command` and avoid adding `sha2` or redundant, unjustified `color`/`program_id`/`turn`/`tab_activity_snapshot` constructs.
+- **Alternatives and why they were rejected**:
+  - `catalog.json` v3 migration and persisted activity: risk of `.corrupt` resets on older hosts and excessive disk `fsync` calls.
+  - String-blocklist SVG filter: bypasses via `<SCRIPT>`/`<svg:script>`/`data:image/svg+xml` and a false positive for `version="1.1"`.
+  - GPUI `with_animation().repeat()` spinner: continuous 60/120Hz battery drain; replaced with a 125ms/0Hz `drain` gate.
+  - Remote OS `cmd.env_remove` wire extension: removing inherited keys with `Option<String>` meets the requirement without changing the protocol at every layer.
+- **Why work beyond the initial required scope was necessary, and alternatives within scope**:
+  - Fixes for dropped `UiPrefs` fields in `native/src/ui_scale.rs:108` and `native/src/config_watch.rs:47,86`, `redact_for_plugin` on five return paths in `plugin_host.rs`, and separate `tab_create` idempotency scopes were prerequisites for the new `ui.json`/`executor.env` contracts, so they were included in `T4-A` and `T5`. Project-local `.ddg/config.json` and automatic injection of wrappers for agents without 7501 support were deferred out of scope (P2).

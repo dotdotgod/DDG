@@ -1,4 +1,4 @@
-# 2026-11-21 · 작업 보고서
+# 2026-11-21 · Work reports
 
-- [GPUI 터미널 보고](gpui-terminal/README.md)
-- [렌더링 최적화 보고](terminal-render-performance/README.md)
+- [GPUI terminal report](gpui-terminal/README.md)
+- [Rendering optimization report](terminal-render-performance/README.md)

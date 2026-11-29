@@ -1,0 +1,14 @@
+## 1. Deliverables and decision sources
+
+[Active plan](../../../../../plan/plugin-system/README.md) · [Requirements](../../../../../plan/plugin-system/REQUIREMENTS.md) · [Initial investigation](../../../../../plan/plugin-system/PHASE_B_BRIEF.md) · [UX and presentation](../../../../../plan/plugin-system/DESIGN_UI.md) · [Data and authorization](../../../../../plan/plugin-system/DESIGN_DATA.md) · [Test design](../../../../../plan/plugin-system/TESTS.md) · [Original independent review and follow-up](../../../../../plan/plugin-system/SEC_REVIEW_ASTRA.md) · [Implementation specification](../../../../../plan/plugin-system/TASKS.md) · [Report index](../README.md).
+
+Phase A identified docs/plan/** as the planning area. The investigation used HEAD 2a3e854 and the working tree at the time. The original request was for a plan covering the development loop, GUI, and distribution, plus a mobile compatibility assessment. In Phase B, Astra led the usage, data, and required verification reviews in sequence. The user explicitly answered **A to every question**, resolving the phase without conflicts. The original mobile plan and product specifications were unchanged.
+
+| Decision | Rationale and impact | Rejected alternatives |
+|---|---|---|
+| Q1 · Existing visible TUI and standard state | Mobile is a remote observer-first client. Keep the same wire protocol and make the badge contract client-neutral. | In-app badges, installation, and arbitrary actions would change mobile scope and the live testing schedule. |
+| Q2 · Post-event notifications and latest visible state | Recovering the final state after a restart or traffic spike meets the goal. Slow subscribers do not stop the PTY. | Synchronous veto and persistent replay of every transition would block execution or add history maintenance costs. |
+| Q3 · Operator-trusted code | Disclose same-UID risk and require trust approval even for manually placed plugins. Approve the mutability of development links separately. | Allowing untrusted code: current process separation and PID checks cannot guarantee an OS sandbox. |
+| Q4 · Prepared public GitHub Release | Activate the exact version, bytes, and hash that were reviewed. No build or install hooks. | A source checkout or arbitrary ref would change the build process and what is reviewed. |
+| Q5 · Local or one explicitly pinned SSH target | Limit changes to one execution account and host. Development links are local only. | Writes to all hosts or containers risk target confusion and state loss on recreation. Manage containers through their images. |
+| Q6 · Interactive human approval | A person checks the target, source, contents, and permissions for initial installation, replacement, and permission changes. Previously approved calls can be automated. | A blanket --yes or CI preapproval would require a separate audit and authorization system that binds approval to the exact target. |

@@ -1,0 +1,2 @@
+## Task order, dependencies, and parallel groups
+- `PG-0` research (`T0-A`∥`T0-B`) *(in parallel with POSIX `T1-A`)* → `T1-A` (`proto`+`os`) → `T2-A` → `T2-B` (`update`) → `PG-3` (`T3-A` `terminal-server`+`host` ∥ `T3-B` `transport`) → `PG-4` (`T4-A` `cli`+`requirements.md` ∥ `T4-B` `native`) → `T5-A` (Windows OS; requires `T0-A`) → `T5-B` (CI/packaging; requires `T0-A/B`) → `T6-A` (`US-03..06`, can start immediately after `T4`) and `T7-A` (`GATE-01..05`) → `T6-B` (`US-01..02`) → `T8-A` (`FINAL.md`, archiving, and `GATE-06`).

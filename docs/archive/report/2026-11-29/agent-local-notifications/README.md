@@ -1,10 +1,10 @@
-# 에이전트 로컬 알림 보고 목차 — 2026-11-29
+# Agent local notifications report index — 2026-11-29
 
-| 보고 대상 | 상태 |
+| Report | Status |
 |---|---|
-| [계획 작성 보고](PLANNING.md) | 계획 작성 시점의 요구·설계·승인 경계 기록 |
-| [구현 배치 보고](BATCH_T0_T5.md) | 부분 완료 — T0–T4 구현·자동 검증·Neon 리뷰 완료 · 물리 macOS 실기 및 크로스 CI 대기 |
+| [Planning report](PLANNING.md) | Records the requirements, design, and approval boundaries at the time of planning |
+| [Implementation batch report](BATCH_T0_T5.md) | Partial completion — T0–T4 implementation, automated verification, and Neon review complete; testing on physical macOS hardware and cross-platform CI pending |
 
-[활성 계획과 문서 목차](../../../../plan/agent-local-notifications/README.md) · [전체 작업 기록](../../../README.md)
+[Active plan and document index](../../../../plan/agent-local-notifications/README.md) · [Full work history](../../../README.md)
 
-전체 완료 보고는 아직 없다. 기술 리뷰 수락은 서명·통합·배포 승인이 아니다.
+There is no final completion report yet. Technical review acceptance does not authorize signing, integration, or deployment.

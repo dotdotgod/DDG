@@ -1,0 +1,10 @@
+# Irreversible Actions and Approval Gates — None Performed
+
+[Windows and Linux installers planning report](../PLANNING.md)
+
+| Task / target | Rationale and excluded approaches | Required authorization and evidence | Recovery limits |
+|---|---|---|---|
+| K1: Production credentials and pins | Protected environment with an Azure signing profile/OIDC, plus independent Ed25519/GPG keys, permissions, and fingerprint distribution. Test keys or updater keys cannot substitute. | Explicit owner approval for each production key creation/registration and external trust change. Use least privilege, never record secrets, publish pins independently, and plan and reverify rotation/revocation. | Rotation and revocation are possible, but copies of distributed keys or pins and past signatures cannot be retroactively recalled. |
+| K2: Actual signing/notarization, tag push, and GitHub draft | Fixtures cannot prove the OS signing identity, timestamp, or actual service permissions. An unsigned draft is not an alternative. | Reviewed commit, exact tag/version and channel, existing Apple gate, and permissions and approval for each signing/notarization operation, the tag, and private attachments. Independently verify the attached bytes. | External signing and notarization records and distributed tags persist. Keep failures private; do not overwrite. |
+| K3: Public release | Promote only the final verified digests to honor the contract with users who download the release. CI or a design PASS is not a substitute for publication. | V0/V1/V2, verified production draft, final integrity recheck, and separate user approval. | The release can be made private or a correction posted, but bytes already downloaded cannot be recalled. |
+| C1/C2: Archive and main merge/push | Archive only once the whole effort is complete, and record auditable decisions in main’s history. No early archiving or unauthorized pushes. | Check completion evidence and links. A merge/push requires explicit approval, permissions, review, and CI. | Docs and code can be reverted, but deletion does not undo shared history or releases already carried out. |

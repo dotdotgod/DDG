@@ -1,70 +1,83 @@
-# 최종 실행 보고 · 이전/다음 룸 전환 단축키
+# Final execution report · Previous/next room shortcut
 
-**2026-11-28 | 실행 결과:** T0 사전 확인, T1 구현·독립 리뷰, T2-A macOS 실창 검증을 마쳤다. macOS 한글 조합 중 동작 한 건은 원래 기대와 달랐고 사용자가 수용했다. **T2-B Windows/Linux 실창은 `Unverified`다.** T3 문서 이관은 통합 승인이 아니다. **`main` 커밋·머지, 원격 push 모두 미승인·미수행.**
+**2026-11-28 | Result:** T0 preflight, T1 implementation and independent review, and T2-A macOS live verification complete. The user accepted one deviation during Korean IME composition. **T2-B Windows/Linux live verification: `Unverified`.** T3 archiving does not authorize integration. **No commit or merge to `main` or remote push was approved or performed.**
 
-[보관 계획](../../../plan/room-switch-shortcut/README.md) · [태스크·승인 조건](../../../plan/room-switch-shortcut/TASKS.md) · [계획 당시 보고](PLANNING.md) · [보고 목차](README.md)
+[Archived plan](../../../plan/room-switch-shortcut/README.md) · [Tasks and approval conditions](../../../plan/room-switch-shortcut/TASKS.md) · [Original planning report](PLANNING.md) · [Report index](README.md)
 
-## 실행한 범위와 근거
+## Executed scope and evidence
 
-기준은 로컬 `main`의 `87c816640872bdaf3dde34c501472e4d449cf5c2`. **검수본은 이 SHA 자체가 아니다.** T0 전에 이미 추적 경로 52개와 기본 status 기준 미추적 항목 12개가 변경돼 있었다. 아래 증감은 HEAD가 아니라 T0 작업 파일 스냅샷과 비교한 **T1만의 diff**다.
+Base: local `main` at `87c816640872bdaf3dde34c501472e4d449cf5c2`. **That SHA alone is not the reviewed version.** Before T0: 52 modified tracked paths, 12 untracked entries per default status. Compare **T1-only diffs** to the T0 file snapshot, not HEAD.
 
-| 단계 | 증거와 판정 |
+| Phase | Evidence and verdict |
 |---|---|
-| T0 · Astra | Sol 인증, Darwin arm64 Ghostty VT 라이브러리, `ResetNotice` 직후·`tab_action` 직전 키 처리 위치, 루트 포커스·카탈로그·IME 입력 대상 검사 및 README 표 확인. 기존 변경과 기준 파일 해시 보존. **PASS**. |
-| T1 · Sol TDD | `native/src/main.rs` **+912/−0**(테스트·픽스처 789행 포함), `native/README.md` **+5/−0**(키 표·클릭 대안). 기존 테스트 삭제·완화 없음. 먼저 테스트 하네스 컴파일 오류, 이후 전환·소비 단언 4건의 실제 실패를 확인했다. 페인트 이후 새 입력 핸들러를 보던 단언은 dispatch 직후로 바로잡고, 구 핸들러 커밋이 양쪽 입력 sink에 도달하지 않는지도 확인했다. |
-| T1 · Neon 독립 검수 | T0 스냅샷 대비 두 파일 외 변경 없음, A1–A5·DN-1 및 UT-1–UT-5(새 테스트 6개)의 diff·실제 로그 확인. 키 충돌, 머신/룸 순서·무효 후보, 양쪽 입력과 소비, 제외 문맥·오래된 IME/paste, 저장 실패·재구독 경로 포함. **PASS**. |
-| 최종 자동 검증 | `cargo test --locked -p ddg-agents-native`: **101 passed**, 실패·ignored 0, exit 0. `cargo build -p ddg-terminal-server -p ddg-agents-host`: exit 0. `cargo test --workspace`: **371 top-level passed**, 실패 0, 기존 ignored 1, exit 0(자기 재실행 테스트의 중복 출력 제외). |
-| 기존 미실행 테스트 | `live_docker_exec_sshd_control_takeover_and_restart_restore`는 `ddg-agents-host:test` 이미지가 필요한 기존 ignored 테스트로 별도 활성화하지 않았다. H1에서 Docker를 사용한 사실은 이 테스트의 통과 증거가 아니다. |
+| T0 · Astra | Checked Sol auth, the Darwin arm64 Ghostty VT library, key handling just after `ResetNotice` and before `tab_action`, root focus, catalog and IME input targets, and the README table. Preserved existing changes and baseline file hashes. **PASS**. |
+| T1 · Sol TDD | `native/src/main.rs` **+912/−0** (789 lines of tests and fixtures); `native/README.md` **+5/−0** (key table and click fallback). No existing tests removed or weakened. First confirmed a harness compile error, then four actual failures in switch and consumption assertions. Moved an assertion that inspected the new input handler after paint to just after dispatch; also confirmed a commit from the old handler reached neither input sink. |
+| T1 · Neon independent review | Only two files changed vs. the T0 snapshot. Verified diffs and actual logs for A1–A5, DN-1, and UT-1–UT-5 (six new tests). Covered key conflicts, machine/room ordering and invalid candidates, both input paths and consumption, excluded contexts and stale IME/paste, save failures, and resubscription. **PASS**. |
+| Final automated verification | `cargo test --locked -p ddg-agents-native`: **101 passed**, 0 failed or ignored, exit 0. `cargo build -p ddg-terminal-server -p ddg-agents-host`: exit 0. `cargo test --workspace`: **371 top-level passed**, 0 failed, 1 existing ignored, exit 0 (excluding duplicate output from a self-rerunning test). |
+| Existing test not run | `live_docker_exec_sshd_control_takeover_and_restart_restore` is an existing ignored test that needs the `ddg-agents-host:test` image; it was not enabled separately. H1’s use of Docker does not show that this test passed. |
 
-T0 → T1 독립 검수 뒤 동일 검수본에서 H1/H2를 별개 환경으로 확인하는 계획이었다. H1은 실제 프로세스에 이벤트를 주입해 확인했고 H2는 환경이 없어 실행하지 않았다. T3는 당시 로그와 결과를 대조한 문서 작업이며 테스트를 다시 돌린 단계가 아니다.
+Plan: T0 → independent T1 review → H1/H2 in separate environments on the same reviewed version. H1 injected events into the actual process; H2 lacked an environment and was not run. T3 checked docs against the logs and results without rerunning tests.
 
-## 플랫폼별 실측과 사용자 결정
+## Platform observations and user decisions
 
-H1은 격리한 macOS arm64 Aqua 앱(`ddg-agents-native` SHA-256 `dce42bad442a5f388e5e9a55f100eb6b8b564519c4d22e829b1f2da671ee97bd`), 별도 config/state/run·소켓, 전용 컨테이너 2개와 키 불일치 호스트에서 수행했다. CGEvent를 보내 실제 ABC/두벌식 입력기, 7개 raw/no-echo PTY, 화면 및 실제 `ui.json`을 관측했다.
+H1 ran in an isolated macOS arm64 Aqua app (`ddg-agents-native` SHA-256 `dce42bad442a5f388e5e9a55f100eb6b8b564519c4d22e829b1f2da671ee97bd`), with separate config/state/run paths and sockets, two dedicated containers, and a host with a mismatched key. CGEvent injection exercised the real ABC and Korean Dubeolsik input methods; observations covered seven raw/no-echo PTYs, the screen, and the actual `ui.json`.
 
-| 시나리오 | 결과 |
+| Scenario | Result |
 |---|---|
-| H1-1 / H1-2 | **PASS.** `B(BRight) → C(Tab1) → D(Readonly) → A(Tab2)` 및 역순환. 끊긴 머신·호스트 키 불일치 머신은 목적지에서 제외했고, 끊긴 캐시 X에서 다음은 C, 이전은 B였다. 일반 입력은 예상 PTY에서만 관측됐다. |
-| H1-3 / H1-4 | **PASS.** 대상 머신·Rooms 섹션이 펼쳐지고 `ui.json`의 `section:rooms`가 제거됐다. Control/Readonly에서 단발·길게 누른 반복(정·역 각 4회) 모두 7개 PTY에서 **단축키 유래 0바이트**. Readonly에서 일반 입력도 차단됐다. |
-| H1-5 ①, ③–⑥ / H1-6 | **PASS.** 두벌식 비조합 상태에서 정상 전환. 유효 paste 확인·AgentList·Peek·Launcher·설정 모달에서 룸 불변. 기존 탭 키·분할 포커스 키 정상, 단독 `Option+[`는 전환하지 않고 기존 터미널 입력으로 전달됐다. |
-| H1-5 ② | **원안과 다른 관측, 사용자 수용(2026-11-28, 옵션 1).** 한글 두벌식 조합 중 `⌘+Option+]`를 누르면 GPUI 0.2.2의 macOS `platform/mac/window.rs:1696–1734`에서 AppKit의 `[inputContext handleEvent:]`가 `Desktop::key`보다 먼저 실행된다. IME가 조합을 **출발 PTY `local_A2`에 확정**하고 `marked`를 지운 뒤 룸이 전환됐다. 목적지로 넘어간 입력·단축키 유래 입력은 0바이트. 기존 `⌘+Shift+[` 탭 전환과 같았다. **밑줄 유지·룸 불변을 확인한 것이 아니다.** 앱에 marked가 남아 있을 때 기존 입력기로 위임하는 UT-4와도 구분한다. 이 관측을 기록하고 플랫폼 키 처리 변경은 하지 않기로 했다. |
-| H2 · Windows/Linux | **`Unverified`(2026-11-28 사용자 수용).** Windows 또는 X11/Wayland GUI가 없어 실제 `Ctrl+왼쪽 Alt+[`/`]` 전달·OS/WM 선점, AltGr 문자 입력, DDG 창 안 `ddg session attach` 후 `Ctrl+]` detach(룸 불변·프롬프트 복귀·세션 생존)를 확인하지 못했다. UT-1의 비Mac 매처 통과는 실창 결과가 아니다. 키가 도달하지 않으면 사이드바 클릭이 대안이다. |
+| H1-1 / H1-2 | **PASS.** `B(BRight) → C(Tab1) → D(Readonly) → A(Tab2)` and reverse traversal. Disconnected and host-key-mismatch machines were excluded. From disconnected cached X, next was C and previous was B. Ordinary input appeared only in the expected PTY. |
+| H1-3 / H1-4 | **PASS.** The target machine and Rooms section expanded, and `section:rooms` was removed from `ui.json`. In Control and Readonly, single presses and held repeats (four each forward/reverse) produced **0 shortcut-derived bytes** across seven PTYs. Readonly also blocked ordinary input. |
+| H1-5 ①, ③–⑥ / H1-6 | **PASS.** Dubeolsik switched rooms when not composing. The room stayed unchanged during valid paste confirmation, AgentList, Peek, Launcher, and Settings modals. Existing tab and split-focus keys worked. `Option+[` alone went through as existing terminal input without switching rooms. |
+| H1-5 ② | **Different from the original expectation; accepted by the user (2026-11-28, option 1).** With Dubeolsik composing, pressing `⌘+Option+]` runs AppKit’s `[inputContext handleEvent:]` before `Desktop::key` in GPUI 0.2.2’s macOS `platform/mac/window.rs:1696–1734`. The IME **commits to source PTY `local_A2`**, clears `marked`, then the room switches. Zero input bytes reached the destination and zero bytes came from the shortcut. This matches existing `⌘+Shift+[` tab switching. **It does not establish that the underline stays or that the room stays unchanged.** It also differs from UT-4, which delegates to the existing input method when the app still has marked text. The decision was to record this behavior without changing platform key handling. |
+| H2 · Windows/Linux | **`Unverified` (accepted by the user on 2026-11-28).** With no Windows or X11/Wayland GUI, the team could not check real delivery of `Ctrl+Left Alt+[`/`]`, OS/WM interception, AltGr character input, or `Ctrl+]` detach after `ddg session attach` in the DDG window (room unchanged, prompt restored, session alive). UT-1’s non-Mac matcher pass is not live evidence. Click the sidebar if the keystroke is not delivered. |
 
-실측 후 전용 프로세스·컨테이너·임시 디렉터리를 정리하고 입력기·클립보드를 복원했다. 원본 대조 자료: 실행 세션 scratch(`326b8a1f-7642-4609-8648-51a30d463fd4`)의 `t0_report.md`, `t1_handoff.md`, `t1_test_logs.txt`, `t1_main.diff`, `t1_readme.diff`, `neon_t1_review.md`, `t2a_h1_live_report.md`.
+After live testing, dedicated processes, containers, and temp directories were cleaned up; the input method and clipboard were restored. Original evidence in session scratch (`326b8a1f-7642-4609-8648-51a30d463fd4`): `t0_report.md`, `t1_handoff.md`, `t1_test_logs.txt`, `t1_main.diff`, `t1_readme.diff`, `neon_t1_review.md`, and `t2a_h1_live_report.md`.
 
-## 승인 요청: 무엇을 어디에 반영할 것인가
+## Approval request: What to integrate and where
 
-1. **범위:** 제품은 위 두 T1 diff만. 문서는 이 기능의 계획 6개를 `docs/plan/room-switch-shortcut/`에서 `docs/archive/plan/room-switch-shortcut/`로 이관하고, 해당 보고 3개와 활성·아카이브 목차의 해당 항목만 포함한다. `PLANNING.md`는 과거 보고로 보존하며 이관 대상 6개 링크의 목적지만 수정했다. archive가 무시되는 환경에서는 강제 추가하지 않는다.
-2. **대상과 방법(제안, 미실행):** 명시 승인·권한 확인 후 깨끗한 별도 작업 트리에서 두 T1 패치를 기준 스냅샷과 대조해 기능 단위로 분리한다. **T1 뒤 동시 작업이 `native/src/main.rs`를 더 수정했고 README도 T1 해시와 다르다. 현재 파일 전체 또는 HEAD 대비 전체 diff를 커밋하지 않는다.** 공용 목차도 해당 문단만 본다. 기준선의 미커밋 선행 코드가 필요하거나 충돌하면 중지하고 의존 범위를 재검토한다. 타 작업을 딸려 넣지 않는다. 분리본에서 diff 재검수와 T1 검증을 반복하고 동작 변경 시 해당 H1도 재검증한 뒤, 승인된 단일 squash 커밋으로 **로컬 `main`**에 반영하는 안이다. 미승인 시 검수 자료만 유지한다.
-3. **원격은 별도 결정:** 목적지는 `origin` = `git@github.com:dotdotgod/DDG.git`, `refs/heads/main`. 로컬 `main` 통합 승인은 원격 반영 승인이 아니다. 원격·브랜치와 push 권한까지 명시 승인되고 fast-forward 가능한 경우에만 일반 push. 기준선이 달라졌으면 먼저 재검토한다.
-4. **복구:** 통합 전이면 분리본 작업만 중단하고 기존 dirty 트리는 보존한다. 통합 후 문제가 있으면 해당 단일 커밋을 `git revert <통합 SHA>`로 되돌려 검증한다. 공유 원격 반영은 별도 승인된 일반 push로만 한다. 이미 가져간 복제본·배포물은 회수할 수 없다. 강제 push·reset·이력 재작성은 사용하지 않는다.
+1. **Scope:** Product changes are only the two T1 diffs above. For docs, move the six feature plan files from `docs/plan/room-switch-shortcut/` to `docs/archive/plan/room-switch-shortcut/` and include only the three reports and the associated active and archive index entries. Retain `PLANNING.md` as a historical report; only the six moved links’ destinations were updated. Do not force-add ignored archives.
+2. **Target and method (proposed, not performed):** After explicit approval and permission checks, isolate both T1 patches against the baseline snapshot in a separate clean worktree. **Concurrent work after T1 changed `native/src/main.rs` further, and the README no longer matches the T1 hash. Do not commit current files wholesale or their full diff against HEAD.** Review only the relevant shared index paragraphs. If uncommitted baseline code is needed or a conflict occurs, stop and reevaluate dependencies. Do not include unrelated work. Review the isolated diff and repeat T1 verification; rerun affected H1 checks if behavior changes. Proposed: one approved squash commit into **local `main`**. Without approval, keep only review materials.
+3. **Separate remote decision:** Destination: `origin` = `git@github.com:dotdotgod/DDG.git`, `refs/heads/main`. Local `main` integration approval does not authorize a remote update. Use a normal push only if the remote, branch, and push permission are explicitly approved and a fast-forward is possible. If the baseline changed, review first.
+4. **Recovery:** Before integration, stop work on the isolated copy only and preserve the existing dirty tree. After integration, if a problem appears, undo that single commit with `git revert <통합 SHA>` (the integration SHA) and verify. Update the shared remote only through a separately approved normal push. Copies already fetched or deployed cannot be recalled. No force push, reset, or history rewrite.
 
-### 제안 커밋 메시지 (승인·검증 후 실제 승인 범위를 기입)
+### Proposed commit message (fill in the actual approved scope after approval and verification)
 
 ```text
-feat(native): 키보드로 이전·다음 룸 보기
+feat(native): switch to the previous or next room with the keyboard
 
-A1: 세션 이동·재정렬이 아니라 보는 룸만 바꿔 기존 탭·분할·확대를 보존한다.
-A2: 한 머신/끝에서 멈추지 않고 설정 머신 순서 × 카탈로그 룸 순서로 양방향 순환한다.
-A3: 접힌 행도 방문할 수 있게 실제 전환 때만 Rooms와 대상 머신을 펼친다.
-A4: 전역 훅이나 PTY 제어권 요구 대신 활성 창·루트 포커스·일반 터미널에만 적용한다.
-Readonly도 이동 가능하며 폼·모달·Peek·AgentList·유효 paste/marked 입력은 침범하지 않는다.
-macOS는 Cmd+Option, Windows/Linux는 Ctrl+Alt와 대괄호만 사용한다.
-A5: 방문해도 작업할 수 없는 비연결 캐시는 건너뛴다. DN-1: Connected 단독으로는
-이전 카탈로그에 attach할 수 있어 기존 Peek처럼 이번 연결의 catalog_seq도 요구한다.
-새 RPC·서버 변경, 키맵 편집기는 없다. 키 미전달 시 사이드바를 클릭할 수 있다.
+A1: Change only the room in view, not session placement or order, preserving
+existing tabs, splits, and zoom.
+A2: Cycle both ways through configured machine order × catalog room order
+without stopping at machine boundaries or the ends.
+A3: Expand Rooms and the target machine only on an actual switch, so collapsed
+rows can be visited.
+A4: Limit this to the active window, root focus, and normal terminal context
+rather than a global hook or requiring PTY control.
+Readonly can switch too; leave forms, modals, Peek, AgentList, and valid
+paste/marked input alone.
+Use only Cmd+Option on macOS and Ctrl+Alt on Windows/Linux with bracket keys.
+A5: Skip disconnected cached rooms where work is not possible.
+DN-1: Connected alone can attach to an old catalog. Require catalog_seq
+from this connection, as Peek already does.
+No new RPC, server change, or keymap editor. Click the sidebar if the key
+is not delivered.
 
-T0 main 87c816640872bdaf3dde34c501472e4d449cf5c2의 dirty 기준선 대비
-native/src/main.rs +912(테스트 포함), native/README.md +5. 타 작업은 제외한다.
-Sol TDD·Neon 독립 PASS. native 101 통과, 두 데몬 빌드 성공, workspace 371 통과,
-기존 Docker/SSHD 1 ignored. H1 macOS 실창: 순환·제외·펼침·기존 키 확인,
-7개 PTY에서 단축키 유래 0바이트. H1-5② 두벌식 조합은 AppKit이 출발 PTY에 먼저
-확정한 뒤 전환한다(기존 탭과 같음). 조합 유지가 아니며 목적지 유출 없음.
-사용자(2026-11-28)는 이 동작과 H2 Unverified 기록을 수용했다. 비Mac 매처만 통과;
-GUI 부재로 OS/WM 선점·AltGr·DDG 창 안 Ctrl+] detach는 미검증이다.
+Against T0's dirty baseline on main 87c816640872bdaf3dde34c501472e4d449cf5c2:
+native/src/main.rs +912 (including tests), native/README.md +5.
+Exclude unrelated work.
+Sol TDD and Neon independent review PASS. Native 101 passed, both daemons
+built, workspace 371 passed, 1 existing Docker/SSHD test ignored.
+H1 macOS live: checked cycling, exclusions, expansion, and existing keys;
+0 shortcut-derived bytes across 7 PTYs. For H1-5② Dubeolsik composition,
+AppKit commits to the source PTY before switching (same as existing tabs).
+Composition is not retained; no input leaked to the destination.
+The user (2026-11-28) accepted this behavior and H2 Unverified.
+Only the non-Mac matcher passed; without a GUI, OS/WM interception, AltGr,
+and Ctrl+] detach in the DDG window were not verified.
 
-보고: docs/archive/report/2026-11-28/room-switch-shortcut/FINAL.md
-계획: docs/archive/plan/room-switch-shortcut/README.md
-통합 승인: <별도 명시 승인 일시·로컬 main 범위>. 원격 push: <별도 승인 없으면 미승인>.
-분리본 재검증: <실제 결과>. 복구는 후속 revert로 하며 이력을 재작성하지 않는다.
+Report: docs/archive/report/2026-11-28/room-switch-shortcut/FINAL.md
+Plan: docs/archive/plan/room-switch-shortcut/README.md
+Integration approval: <separate explicit approval date/time and local main scope>.
+Remote push: <not approved unless separately authorized>.
+Isolated re-verification: <actual results>.
+Recover with a follow-up revert; do not rewrite history.
 ```

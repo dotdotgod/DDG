@@ -1,0 +1,9 @@
+## Deliverables and sources
+
+| Deliverable | Ownership and evidence |
+|---|---|
+| [Active plan / 5W1H and decisions](../../../../../plan/agent-sidebar-tab-name/README.md) | Astra investigated the operator, data, and verification perspectives in sequence. In the same working tree, Astra confirmed that BG rows displayed the room label as the main text, tooltips preferred the alias, and manual rename was limited to visible tabs. A read-only query confirmed that live Pi had `name:null` and used an OSC title based on the same cwd. The user confirmed Q1/Q2/Q3-1/2/3. |
+| [Approved design / tests / resolution of counterexamples](../../../../../plan/agent-sidebar-tab-name/DESIGN.md) | Antigravity Gemini 4 Neon owns UX, presentation, data/network, test design, and technical review in C–E. A separate Pi Astra high independently reviewed R1–R13 against the actual source and uncommitted changes. Appendix A contains the original report; `6 contains the final verdict for each counterexample. Sections 1–6 of the final Neon PASS document supplied by the user were incorporated. The author's own review did not count as independent review. |
+| [Implementation tasks / gates](../../../../../plan/agent-sidebar-tab-name/TASKS.md) | Pi Astra high `task-planner` assigned prerequisite contracts, tests, write boundaries, shared Cargo resources, and evidence for the integration gate. `completion-reporter` wrote this planning report and the cross-links. No Sol was assigned or started. |
+
+The investigation used HEAD `2a3e854` plus the current WIP. It covered tracked code as well as uncommitted exploration/read-only fit work, supporting schemas, and notification policy and implementation. `dotdotgod config <repo> --json` confirmed the active root `docs/plan/**`. The design appendix preserves evidence down to file and line and records the initial counterexamples so a new session can proceed without local scratch files.

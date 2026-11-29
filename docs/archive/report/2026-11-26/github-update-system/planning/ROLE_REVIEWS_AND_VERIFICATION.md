@@ -1,0 +1,10 @@
+## Role results, reviews, and verification evidence
+| Phase | Roles (original reports collected from all 15 roles) | Status | Key deliverables and review evidence |
+|---|---|---|---|
+| **B** | `user-requirements` ∥ `data-requirements` ∥ `validation-requirements` | Review complete | Who, what, when, where, why, and how; data inventory; boundary validation table; confirmed `A1`–`A11` |
+| **C** | `ux-designer` → `ux-reviewer` ∥ `security-reviewer` (first pass) | Review complete | Three entry points, `UpdateModal`, and CLI; incorporated `UX-01..11` and `SEC-UX-01..06`, confirmed `A12`–`A15` |
+| **D** | `presentation-layer-designer` ∥ `data-network-layer-designer` → `presentation-layer-reviewer` ∥ `data-network-layer-reviewer` ∥ `security-reviewer` (second pass) ∥ `validation-requirements` (second pass) | Review complete | ASCII diagrams, 31 mappings, OS/protocol/CI; incorporated `F-01..14`, `DN-01..16`, `SEC-D-01..06`, and `VAL-4.6`; integrated `A16`–`A18` Rev. 2 |
+| **E** | `test-designer` → `test-reviewer` ∥ `security-reviewer` (third pass) ∥ `review-conductor` | Review complete | 22 UTs + six USs; `test-reviewer F-01..10`, `SEC-E-01..05` (leaf OID checked with real `codesign -dr -`), `review-conductor` audit passed and nine items synchronized |
+| **F–G** | `task-planner` · `completion-reporter` | Review complete | Cross-checked seven documents under `docs/plan/github-update-system/` (`T0-A`–`T8-A`) and wrote `PLANNING.md` and the index (no implementation or test execution) |
+
+- **Changes and review updates before and during design sign-off**: Phase D reviews (`DN-01`/`F-01`/`F-05`/`SEC-D-01`) led to `A14→A16`, `A17`, `A18`, the two-phase anonymous pipe handoff, `DN-02` synchronous `BYE`, `DN-05` `.old.<nonce>`, `DN-06` `renamex_np`, and `SEC-D-02` using only Rust `zip`. The Phase E three-party review rechecked the final design and synchronized nine items across all documents, including the four `ApplyOutcome` variants, five-part `codesign -R`, `EXDEV` copy fallback, manual retries for `failed_versions`, and no `ContainerSsh` regression in `install_remote_host`.

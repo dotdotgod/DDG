@@ -1,0 +1,17 @@
+## Confirmed requirements and design decisions, with sources
+- **Phase B, confirmed by the user (`A1`–`A6`)**:
+  - `A1`: Dedicated entry points (`ddg run [agent]`, `ddg agent ...`, and `--agent` on existing commands), launcher profiles (`argv` and nonsensitive `env`), 100% compatibility with existing `DefaultShell` behavior, and a formal update to the CLI provisions in `docs/spec/REQUIREMENTS.md` §1.
+  - `A2`: By default, `ddg run` creates a session in a visible room and attaches interactively at once. `--bg`/`--background` creates a hidden, noninteractive background session.
+  - `A3`: CLI and GUI share the local `~/.config/ddg/agents.json` configuration (with `host_overrides`). Regular `+` tabs still open a shell; provide a separate agent launcher.
+  - `A4`: Include sessions that report OSC 7501 or run agents launched by `ddg`. Show `rm_bg_*` in the tree only while running and remove them immediately on exit.
+  - `A5`: Phase one includes built-in SVGs, OSC 7501 `app`, minimal OS `foreground` identifiers (no full `argv`), and local overrides from `~/.config/ddg/icons/` and `programs.json`.
+  - `A6`: Plan P0 + P1 as one milestone (pinning, sorting, manual ordering, and a GUI settings modal).
+- **Phase C, confirmed by the user (`UX-1`–`UX-3`)**:
+  - `UX-1`: Background Peek defaults to `want_control = false` (`Readonly`); the [Request Control] banner action temporarily enables keyboard input, and control is released automatically on close.
+  - `UX-2`: Allow manual reordering across the list, switching automatically to `manual` when an item is moved.
+  - `UX-3`: Two collapsible sidebar sections (Agents on top, capped at 45%; Rooms below). Running `ddg run` from an external shell creates a visible room in the current `cwd`.
+- **Phase D, confirmed by the user (`D-1`–`D-4`)**:
+  - `D-1`: In Peek `Control` mode, pass `Esc` to the terminal; `Cmd/Ctrl+W` or [Close] exits Peek (with `release_control`/`detach_channel`).
+  - `D-2`: Four launcher choices ([New Tab in Current Room], [Split], [New Room], [Background]), and manual subtree moves only within the pinned or unpinned section.
+  - `D-3`: `ddg agent show` masks `env` by default (`--reveal-env` shows plaintext); block four dynamic loader variables (`LD_PRELOAD`/`LD_AUDIT`/`DYLD_INSERT_LIBRARIES`/`DYLD_FORCE_FLAT_NAMESPACE`) and allow `LD_LIBRARY_PATH`.
+  - `D-4`: `host_overrides.env: BTreeMap<String, Option<String>>` for removing inherited keys only (no wire change). For a legacy remote host, use exact `ps` argument matching (only `ddg-agents-host serve`/`ddg-terminal-server core`, excluding `holder`) for a one-time safe restart, then verify `hello.features`.
