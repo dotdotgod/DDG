@@ -15,12 +15,10 @@ gpui = "=0.2.2"
 image = { version = "0.25", default-features = false, features = ["ico", "jpeg", "png", "webp"] }
 notify = "8"
 libc = "0.2"
-png = "0.18"
-resvg = { version = "0.45", default-features = false }
+ddg-room-image = { path = "../crates/ddg-room-image" }
 roxmltree = "0.20"
 serde = { workspace = true }
 serde_json = { workspace = true }
-sha2 = "0.10"
 tempfile = "3"
 tokio = { workspace = true }
 unicode-segmentation = "1.13"
