@@ -12,7 +12,7 @@ use ddg_agents_proto::frame::{
     CONTROL_CHANNEL, Frame, FrameKind, HEADER_LEN, decode_header, encode_frame,
 };
 use ddg_agents_proto::host::{
-    FEATURE_AGENT_PRESETS_V1, HostAgentPresetsDetectParams, HostHelloResult, MsgRecvParams,
+    FEATURE_AGENT_PRESETS_V1, FEATURE_GIT_WORKTREES_V1, HostAgentPresetsDetectParams, HostHelloResult, MsgRecvParams,
     RelayAttachResult, RoomCreateParams, RoomRenameParams, RoomSetLayoutParams, TabAttachParams,
     TabAttachResult, TabClaimControlParams, TabCloseParams, TabCreateParams, TabMarkSeenParams,
     TabMoveParams, TabMsgSendParams, TabReleaseControlParams, TabRestartParams, TabScreenParams,
@@ -435,6 +435,7 @@ async fn dispatch_rpc(
                         "passthrough_v1".into(),
                         "agent_activity_v1".into(),
                         FEATURE_AGENT_PRESETS_V1.into(),
+                        FEATURE_GIT_WORKTREES_V1.into(),
                     ],
                     app_version: Some(env!("CARGO_PKG_VERSION").into()),
                     platform: Some(crate::daemon_swap::platform()),
@@ -531,6 +532,8 @@ async fn dispatch_rpc(
             Err(e) => Err(e),
         },
         "host.tab_create" => match parse_params::<TabCreateParams>(req.params) {
+            Ok(p) if p.worktree_scope.is_some() && session.token_seen.load(Ordering::Acquire) =>
+                Err(RpcError::permission_denied("scoped tab creation requires an operator connection")),
             Ok(p) => host.tab_create(p).await.map(|r| json!(r)),
             Err(e) => Err(e),
         },
@@ -612,7 +615,15 @@ async fn dispatch_rpc(
                 Err(error) => Err(error),
             }
         }
-        method if hub::allowed(method) => host.session_rpc(method, req.params).await,
+        method if crate::host_service::worktrees::operator_method(method) => {
+            if session.token_seen.load(Ordering::Acquire) || session.closed.load(Ordering::Acquire) {
+                Err(RpcError::permission_denied("worktree operator method requires an operator connection"))
+            } else {
+                host.worktree_rpc(method, req.params).await
+            }
+        }
+        method if hub::allowed(method) || crate::host_service::worktrees::bridge_method(method).is_some() =>
+            host.session_rpc(method, req.params).await,
         ext if ext.starts_with("ext.") => host.plugins.call_ext(ext, req.params).await,
         other => Err(RpcError::new(
             ErrorKind::NotFound,

@@ -29,16 +29,19 @@ pub struct HostSandbox {
 }
 
 impl HostSandbox {
-    pub fn new(name: &str) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = PathBuf::from(format!(
-            "/tmp/ddg-{}-{name}-{:x}",
-            std::process::id(),
-            nanos
-        ));
+    pub fn new(_name: &str) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        // Keep the socket path under sockaddr_un's limit even in the workspace TMPDIR.
+        let root = loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("h{:x}.{n:x}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => break path,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("could not create fixture directory: {err}"),
+            }
+        };
         let state = root.join("st");
         let run = root.join("rn");
         let config = root.join("cfg");
@@ -390,6 +393,43 @@ impl Drop for HostClient {
 pub fn control_note(frame: &Frame) -> Option<Value> {
     (frame.channel == CONTROL_CHANNEL && frame.kind == FrameKind::Data)
         .then(|| serde_json::from_slice(&frame.payload).unwrap())
+}
+
+pub fn git(cwd: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("LC_ALL", "C")
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+pub fn git_repo(path: &Path) {
+    std::fs::create_dir(path).unwrap();
+    git(path, &["init", "-q", "-b", "main"]);
+    git(
+        path,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "initial",
+        ],
+    );
 }
 
 pub fn executor(script: &str) -> Value {

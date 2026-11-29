@@ -4,6 +4,7 @@
 use crate::agent_launcher::LaunchTarget;
 use crate::config_watch::{ConfigReloadState, auto_seed_detected_presets, spawn_config_watcher};
 use crate::ui_scale::UiPrefs;
+use crate::worktrees::{WorktreeCommand, WorktreeConnection, WorktreeReply, WorktreeTicket};
 use ddg_agents_proto::host::{
     Catalog, ExecutorSpec, FEATURE_AGENT_PRESETS_V1, HostHelloResult, PresetDetectStatus,
     ResetNotice, RoomCreateParams, RoomId, RoomLayout, SessionMoveTarget, SplitAxis, TabActivity,
@@ -99,7 +100,9 @@ pub enum BridgeEvent {
     },
     LayoutSaveFailed {
         room_id: RoomId,
-        attempted: Option<RoomLayout>,
+        attempted: RoomLayout,
+        connection: Option<PresetConnection>,
+        message: String,
     },
     SelectRoomAndTab {
         room_id: RoomId,
@@ -168,6 +171,7 @@ impl Drop for TabData {
 
 pub enum BridgeMessage {
     Host(String, Option<u64>, BridgeEvent),
+    Worktree(WorktreeTicket, Result<WorktreeReply, ddg_agents_proto::rpc::RpcError>),
     UpdateResult {
         req_id: u64,
         machine_id: Option<String>,
@@ -253,6 +257,7 @@ struct ClientState {
     preset_flight: Arc<Mutex<Option<PresetFlight>>>,
     seeded_connection: Option<PresetConnection>,
     preset_epoch: Arc<AtomicU64>,
+    catalog: Arc<Mutex<Option<(u64, Catalog)>>>,
 }
 
 fn invalidate_preset_flight(epoch: &AtomicU64, flight: &Mutex<Option<PresetFlight>>) {
@@ -461,6 +466,8 @@ pub struct HostBridge {
     #[cfg(test)]
     pub(crate) test_rename: Option<TestRename>,
     #[cfg(test)]
+    pub(crate) test_worktrees: Option<TestWorktrees>,
+    #[cfg(test)]
     pub(crate) test_terminal_requests: Option<std::cell::RefCell<Vec<TestTerminalRequest>>>,
 }
 
@@ -490,6 +497,15 @@ impl TestRename {
             supported: false,
         }
     }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestWorktrees {
+    pub generation: u64,
+    pub supported: bool,
+    pub requests: std::cell::RefCell<Vec<(WorktreeTicket, WorktreeCommand)>>,
+    pub layouts: std::cell::RefCell<Vec<(String, RoomId, Option<u64>, RoomLayout)>>,
 }
 
 impl HostBridge {
@@ -523,6 +539,8 @@ impl HostBridge {
             req_seq: AtomicU64::new(1),
             #[cfg(test)]
             test_rename: None,
+            #[cfg(test)]
+            test_worktrees: None,
             #[cfg(test)]
             test_terminal_requests: None,
         };
@@ -577,6 +595,8 @@ impl HostBridge {
         let preset_epoch = Arc::new(AtomicU64::new(0));
         let flight = preset_flight.clone();
         let epoch = preset_epoch.clone();
+        let catalog = Arc::new(Mutex::new(None));
+        let latest = catalog.clone();
         let forward = rt.spawn(async move {
             while let Some(ev) = ev_rx.recv().await {
                 let mapped = match ev {
@@ -726,6 +746,16 @@ impl HostBridge {
                         frame: TabFrame::Close(reason),
                     },
                 };
+                match &mapped {
+                    BridgeEvent::StateChanged(state) if !matches!(state, ConnectionState::Connected { .. }) => {
+                        *latest.lock().unwrap() = None;
+                    }
+                    BridgeEvent::CatalogSubscribed { seq, catalog, .. }
+                    | BridgeEvent::CatalogUpdated { seq, catalog } => {
+                        *latest.lock().unwrap() = Some((*seq, catalog.clone()));
+                    }
+                    _ => {}
+                }
                 if out_tx
                     .send(BridgeMessage::Host(
                         host_id.clone(),
@@ -745,6 +775,7 @@ impl HostBridge {
             preset_flight,
             seeded_connection: None,
             preset_epoch,
+            catalog,
         }
     }
 
@@ -768,6 +799,9 @@ impl HostBridge {
                 *generation == self.generation(id)
                     && *connection == self.preset_connection(id)
             }
+            BridgeMessage::Host(id, generation, BridgeEvent::LayoutSaveFailed { connection, .. }) => {
+                *generation == self.generation(id) && *connection == self.preset_connection(id)
+            }
             BridgeMessage::Host(id, generation, _) => *generation == self.generation(id),
             BridgeMessage::TabRenamed { host_id, generation, connection, .. }
             | BridgeMessage::TabRenameFailed { host_id, generation, connection, .. } => {
@@ -780,6 +814,65 @@ impl HostBridge {
             }
             _ => true,
         }
+    }
+
+    pub fn worktree_connection(&self, machine: &str) -> Option<WorktreeConnection> {
+        #[cfg(test)]
+        if let Some(test) = &self.test_worktrees {
+            let generation = test.generation;
+            return Some(WorktreeConnection(generation, PresetConnection {
+                host_id: machine.into(),
+                conn_id: generation,
+                boot_generation: 1,
+                epoch: generation,
+                supported: false,
+            }));
+        }
+        let state = self.clients.get(machine)?;
+        Some(WorktreeConnection(state.generation, state.preset_connection()?))
+    }
+
+    pub fn supports_git_worktrees(&self, machine: &str) -> bool {
+        #[cfg(test)]
+        if let Some(test) = &self.test_worktrees {
+            return test.supported;
+        }
+        self.clients.get(machine).is_some_and(|state| state.client.supports_git_worktrees())
+    }
+
+    pub fn request_worktree(&self, ticket: WorktreeTicket, mut command: WorktreeCommand) {
+        #[cfg(test)]
+        if let Some(test) = &self.test_worktrees {
+            test.requests.borrow_mut().push((ticket, command));
+            return;
+        }
+        let Some(state) = self.clients.get(&ticket.key.host_id) else {
+            return;
+        };
+        let client = state.client.clone();
+        let epoch = state.preset_epoch.clone();
+        let tx = self.tx.clone();
+        if let WorktreeCommand::Tab(params) = &mut command {
+            params.request_id = Some(self.next_req_id("scoped-tab"));
+        }
+        if let WorktreeCommand::Split(params) = &mut command {
+            params.request_id = Some(self.next_req_id("scoped-split"));
+        }
+        self.rt.spawn(async move {
+            if PresetConnection::capture(&client, &epoch).as_ref() != Some(&ticket.connection.1) {
+                return;
+            }
+            let result = match command {
+                WorktreeCommand::List(params) => client.worktree_list(params).await.map(WorktreeReply::List),
+                WorktreeCommand::Attach(params) => client.room_attach_repo(params).await.map(|_| WorktreeReply::Attached),
+                WorktreeCommand::Detach(params) => client.room_detach_repo(params).await.map(|_| WorktreeReply::Detached),
+                WorktreeCommand::Create(params) => client.worktree_create(params).await.map(WorktreeReply::Created),
+                WorktreeCommand::Remove(params) => client.worktree_remove(params).await.map(WorktreeReply::Removed),
+                WorktreeCommand::Tab(params) => client.tab_create_with_agent(params).await.map(|r| WorktreeReply::Tab(r.tab.id)),
+                WorktreeCommand::Split(params) => client.tab_split_with_agent(params).await.map(|r| WorktreeReply::Tab(r.tab.id)),
+            };
+            let _ = tx.send(BridgeMessage::Worktree(ticket, result));
+        });
     }
 
     pub fn preset_connection(&self, host_id: &str) -> Option<PresetConnection> {
@@ -1129,6 +1222,7 @@ impl HostBridge {
                     let background = room_id.is_none();
                     client
                         .tab_create_with_agent(TabCreateParams {
+                            worktree_scope: None,
                             agent_profile,
                             request_id,
                             room_id: room_id.clone(),
@@ -1416,18 +1510,32 @@ impl HostBridge {
         });
     }
 
-    pub fn set_room_layout(&self, host_id: &str, room_id: RoomId, layout: Option<RoomLayout>) {
-        let client = self.client(host_id);
+    pub fn set_room_layout(&self, host_id: &str, room_id: RoomId, seq: Option<u64>, layout: RoomLayout) {
+        #[cfg(test)]
+        if let Some(test) = &self.test_worktrees {
+            test.layouts.borrow_mut().push((host_id.into(), room_id, seq, layout));
+            return;
+        }
+        let state = self.clients.get(host_id);
+        let client = state.map(|state| (state.client.clone(), state.catalog.clone(),
+            state.preset_connection(), state.preset_epoch.clone()));
         let generation = self.generation(host_id);
         let host_id = host_id.to_owned();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
+            let connection = client.as_ref().and_then(|(_, _, connection, _)| connection.clone());
             let error = match client {
-                Some(client) => client
-                    .room_set_layout(room_id.clone(), layout.clone())
-                    .await
-                    .err()
-                    .map(|e| e.message),
+                Some((client, latest, _, epoch)) => {
+                    let current = latest.lock().unwrap().as_ref().is_some_and(|(latest_seq, catalog)| {
+                        seq == Some(*latest_seq) && catalog.rooms.iter().find(|room| room.id == room_id)
+                            .is_some_and(|room| crate::worktrees::layout_matches_tabs(&layout, &room.tabs))
+                    });
+                    if current && connection.is_some() && connection == PresetConnection::capture(&client, &epoch) {
+                        client.room_set_layout(room_id.clone(), Some(layout.clone())).await.err().map(|e| e.message)
+                    } else {
+                        Some("Room changed before the layout could be saved.".into())
+                    }
+                }
                 None => Some("No machine connection.".into()),
             };
             if let Some(error) = error {
@@ -1437,9 +1545,10 @@ impl HostBridge {
                     BridgeEvent::LayoutSaveFailed {
                         room_id,
                         attempted: layout,
+                        connection,
+                        message: error,
                     },
                 ));
-                let _ = tx.send(BridgeMessage::Error(format!("Failed to save layout: {error}")));
             }
         });
     }

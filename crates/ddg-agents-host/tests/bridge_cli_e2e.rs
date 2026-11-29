@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{HostSandbox, eventually};
+use common::{HostSandbox, eventually, git_repo};
 use ddg_agents_proto::host::RoomCreateResult;
 use serde_json::{Value, json};
 use std::{fs, process::Command};
@@ -116,4 +116,68 @@ echo ok > "$OUT/done"
     assert_eq!(read("move")["session"]["visibility"], "visible");
     assert_eq!(read("restart")["session"]["run_generation"], 2);
     assert_eq!(read("close")["removed_room"], true);
+}
+
+#[test]
+fn same_host_worktree_cli_uses_injected_token_and_scopes_its_child() {
+    let mut sb = HostSandbox::new("cli-worktrees");
+    let root = sb.space.canonicalize().unwrap();
+    let repo = root.join("test repo");
+    let worktree = root.join("한 글 worktree");
+    git_repo(&repo);
+    sb.start_host();
+    let mut host = sb.connect();
+    let script = r#"
+exec 2> "$OUT/stderr"
+trap 'echo failed > "$OUT/done"' EXIT
+set -eu
+"$BRIDGE" repo attach --room "$DDG_ROOM_ID" "$REPO" > "$OUT/attached"
+repo_id=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["repo"]["id"])' < "$OUT/attached")
+"$BRIDGE" worktree add --room "$DDG_ROOM_ID" --repo "$repo_id" --detach HEAD "$WORKTREE" > "$OUT/added"
+"$BRIDGE" worktree ls --room "$DDG_ROOM_ID" --repo "$repo_id" > "$OUT/list"
+"$BRIDGE" session create --room "$DDG_ROOM_ID" --repo "$repo_id" --worktree "$WORKTREE" -- /bin/cat > "$OUT/child"
+"$BRIDGE" worktree rm --room "$DDG_ROOM_ID" --repo "$repo_id" "$WORKTREE" > "$OUT/removed"
+"$BRIDGE" repo detach --room "$DDG_ROOM_ID" --repo "$repo_id" > "$OUT/detached"
+if "$BRIDGE" worktree ls --room "$DDG_ROOM_ID" --host another-host > "$OUT/invalid"; then exit 1; fi
+if "$BRIDGE" session create --room "$DDG_ROOM_ID" --repo "$repo_id" --worktree "$WORKTREE" --host another-host > "$OUT/invalid"; then exit 1; fi
+if env -u DDG_SESSION_TOKEN "$BRIDGE" worktree ls --room "$DDG_ROOM_ID" > "$OUT/invalid"; then exit 1; fi
+trap - EXIT
+echo ok > "$OUT/done"
+"#;
+    let made: RoomCreateResult = host.call("host.room_create", json!({"cols":80,"rows":24,
+        "executor":{"kind":"command","argv":["/bin/sh","-c",script],"env":{
+            "BRIDGE":env!("CARGO_BIN_EXE_ddg-agents-host"),"OUT":root,"REPO":repo,"WORKTREE":worktree,
+        }}})).unwrap();
+    let status = eventually(|| {
+        fs::read_to_string(root.join("done"))
+            .ok()
+            .filter(|s| !s.is_empty())
+    });
+    let stderr = fs::read_to_string(root.join("stderr")).unwrap();
+    assert_eq!(status.trim(), "ok", "{stderr}");
+    assert!(stderr.contains("missing_env"));
+    let read =
+        |name| -> Value { serde_json::from_slice(&fs::read(root.join(name)).unwrap()).unwrap() };
+    assert_eq!(read("added")["worktree"]["path"], json!(worktree));
+    assert_eq!(read("added")["worktree"]["detached"], true);
+    assert_eq!(
+        read("list")["repos"][0]["status"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let child = read("child");
+    assert_eq!(child["session"]["parent_session_id"], made.room.tabs[0].id);
+    assert_eq!(child["session"]["room_id"], made.room.id);
+    assert_eq!(
+        read("removed")["reclassified_tabs"],
+        json!([child["session"]["session_id"]])
+    );
+    assert_eq!(
+        read("detached")["room"]["tabs"][1]["space_cwd"],
+        json!(worktree)
+    );
+    assert!(read("detached")["room"]["tabs"][1]["worktree_scope"].is_null());
+    assert!(!worktree.exists() && repo.join(".git").exists());
 }

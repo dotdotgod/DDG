@@ -1,0 +1,65 @@
+{
+  "schema_version": 2,
+  "host_id": "host1",
+  "rooms": [
+    {
+      "id": "rm_00000000000000000000000001",
+      "kind": "standard",
+      "visibility": "visible",
+      "name": "작업",
+      "auto_name": "api",
+      "tabs": [
+        {
+          "id": "ses_00000000000000000000000001",
+          "run_generation": 7,
+          "agent_profile": "pi",
+          "space_cwd": "/src/api",
+          "last_cwd": "/src/api/tests",
+          "title": "pi",
+          "executor": {"kind": "command", "argv": ["pi"]},
+          "pty_id": 11,
+          "runtime": {"state": "running", "pty_id": 11, "pid": 4711}
+        },
+        {
+          "id": "ses_00000000000000000000000002",
+          "run_generation": 3,
+          "parent_session_id": "ses_00000000000000000000000001",
+          "parent_host_id": "host1",
+          "space_cwd": "/src/web",
+          "name": "shell",
+          "title": "Web",
+          "executor": {"kind": "default_shell"},
+          "pty_id": 12,
+          "runtime": {"state": "running", "pty_id": 12, "pid": 4712}
+        }
+      ],
+      "layout": {
+        "groups": [
+          {
+            "kind": "split",
+            "axis": "horizontal",
+            "ratio_bp": 5100,
+            "first": {"kind": "leaf", "tab_id": "ses_00000000000000000000000001"},
+            "second": {"kind": "leaf", "tab_id": "ses_00000000000000000000000002"}
+          }
+        ]
+      }
+    },
+    {
+      "id": "rm_bg_host1",
+      "kind": "background",
+      "visibility": "hidden",
+      "auto_name": "Background",
+      "tabs": [
+        {
+          "id": "ses_00000000000000000000000003",
+          "run_generation": 1,
+          "title": "bg",
+          "executor": {"kind": "default_shell"},
+          "pty_id": 13,
+          "runtime": {"state": "running", "pty_id": 13, "pid": 4713}
+        }
+      ]
+    }
+  ]
+}

@@ -1,17 +1,21 @@
 #![cfg(unix)]
 
-use ddg_agents_proto::{holder, id::encode_base64};
+use ddg_agents_proto::{
+    holder,
+    id::encode_base64,
+    rpc::{Request, Response},
+};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{fs::PermissionsExt, net::UnixStream},
     },
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const DDG: &str = env!("CARGO_BIN_EXE_ddg");
@@ -26,6 +30,7 @@ impl Drop for Process {
 }
 
 struct Sandbox {
+    _dir: tempfile::TempDir,
     root: PathBuf,
     host: Option<Process>,
     core: Option<Process>,
@@ -33,12 +38,11 @@ struct Sandbox {
 
 impl Sandbox {
     fn new() -> Self {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        // Keep the socket suffix short under the caller's TMPDIR (macOS sun_path: 104 bytes).
+        let dir = tempfile::Builder::new().prefix("d").tempdir().unwrap();
         Self {
-            root: PathBuf::from(format!("/tmp/ddg-cli-{}-{now:x}", std::process::id())),
+            root: dir.path().to_path_buf(),
+            _dir: dir,
             host: None,
             core: None,
         }
@@ -58,15 +62,15 @@ impl Sandbox {
             host.env("PATH", &self.root);
         }
         self.core = Some(Process(core.arg("core").spawn().unwrap()));
-        eventually(|| UnixStream::connect(self.root.join("run/terminal.sock")).ok());
+        eventually(|| UnixStream::connect(self.root.join("r/terminal.sock")).ok());
         self.host = Some(Process(host.arg("serve").spawn().unwrap()));
-        eventually(|| UnixStream::connect(self.root.join("run/host.sock")).ok());
+        eventually(|| UnixStream::connect(self.root.join("r/host.sock")).ok());
     }
 
     fn command(&self, bin: impl AsRef<Path>) -> Command {
         let mut cmd = Command::new(bin.as_ref());
         cmd.env("DDG_STATE_DIR", self.root.join("state"))
-            .env("DDG_RUN_DIR", self.root.join("run"))
+            .env("DDG_RUN_DIR", self.root.join("r"))
             .env("DDG_CONFIG_DIR", self.root.join("config"))
             .env("DDG_PLUGINS_DIR", self.root.join("plugins"))
             .env("DDG_TERMINAL_SERVER_BIN", sibling("ddg-terminal-server"))
@@ -148,7 +152,7 @@ impl Drop for Sandbox {
     fn drop(&mut self) {
         drop(self.host.take());
         drop(self.core.take());
-        if let Ok(mut socket) = UnixStream::connect(self.root.join("run/holder.sock")) {
+        if let Ok(mut socket) = UnixStream::connect(self.root.join("r/holder.sock")) {
             let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
             let _ = socket.write_all(&holder::encode_json(
                 holder::HELLO,
@@ -168,7 +172,6 @@ impl Drop for Sandbox {
                 }
             }
         }
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -335,7 +338,7 @@ fn skill_prints_and_installs_without_host_or_config() -> io::Result<()> {
         skill
     );
     assert!(!sb.root.join("config").exists());
-    assert!(!sb.root.join("run").exists());
+    assert!(!sb.root.join("r").exists());
     Ok(())
 }
 
@@ -361,7 +364,7 @@ fn preset_workflow_uses_holder_path_without_running_candidates() -> io::Result<(
     assert_eq!(rows.len(), 5);
     assert!(rows.iter().all(|row| row["status"] == "unknown"));
     assert!(!agents.exists());
-    assert!(!sb.root.join("run").exists());
+    assert!(!sb.root.join("r").exists());
 
     sb.start_daemons(Some(&bins));
     let detected = sb.json(&["agent", "presets", "--host", "local"]);
@@ -413,6 +416,342 @@ fn preset_workflow_uses_holder_path_without_running_candidates() -> io::Result<(
     assert_eq!(fs::read_to_string(executions)?, "pi\n");
     assert_eq!(fs::read(agents)?, saved);
     Ok(())
+}
+
+fn git(sb: &Sandbox, dir: &Path, args: &[&str]) {
+    let out = sb
+        .command("git")
+        .current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn legacy_host_refuses_worktree_commands_without_fallback() {
+    let sb = Sandbox::new();
+    let socket = sb.root.join("h.sock");
+    let listener = ddg_agents_os::ipc::LocalListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let config = sb.root.join("hosts.json");
+    fs::write(&config, json!({
+        "schema_version": 1,
+        "default_host_id": "local",
+        "hosts": [
+            { "id": "local", "label": "Legacy", "transport": { "kind": "local", "sock_path": socket } }
+        ]
+    }).to_string()).unwrap();
+    for command in [
+        &["worktree", "ls", "room"][..],
+        &[
+            "session",
+            "create",
+            "--room",
+            "room",
+            "--repo",
+            "repo",
+            "--worktree",
+            "/tree",
+        ][..],
+    ] {
+        let mut argv = vec![
+            "--json",
+            "--config",
+            config.to_str().unwrap(),
+            "-H",
+            "local",
+        ];
+        argv.extend(command);
+        let process = sb.start_cli(&argv);
+        let stream = eventually(|| listener.accept().ok()).0;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut peer = BufReader::new(stream);
+        let mut hello = String::new();
+        peer.read_line(&mut hello).unwrap();
+        let req: Request = serde_json::from_str(&hello).unwrap();
+        assert_eq!(req.method, "hello");
+        writeln!(
+            peer.get_mut(),
+            "{}",
+            json!(Response::ok(
+                req.id,
+                json!({
+                    "protocol_version": 1, "host_id": "legacy", "conn_id": 1, "boot_generation": 1,
+                    "features": []
+                })
+            ))
+        )
+        .unwrap();
+        let output = finish(process);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["error"]["code"], "host_update_required");
+    }
+}
+
+#[test]
+fn operator_repo_worktree_workflow_uses_real_git_and_daemons() {
+    let sb = Sandbox::start();
+    let root = sb.root.canonicalize().unwrap();
+    let api = root.join("api");
+    let web = root.join("web");
+    for repo in [&api, &web] {
+        fs::create_dir(repo).unwrap();
+        git(&sb, repo, &["init", "-b", "main"]);
+        git(
+            &sb,
+            repo,
+            &[
+                "-c",
+                "user.name=DDG Test",
+                "-c",
+                "user.email=ddg-test@example.test",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
+        );
+    }
+    let external = root.join("external tree");
+    let external_path = external.to_str().unwrap();
+    git(
+        &sb,
+        &api,
+        &["worktree", "add", "--detach", "--", external_path, "HEAD"],
+    );
+
+    let room = sb.json(&["room", "create", "--name", "worktree room"]);
+    let room = room["room"]["id"].as_str().unwrap();
+    let a = sb.json(&[
+        "repo",
+        "attach",
+        room,
+        api.to_str().unwrap(),
+        "--label",
+        "Backend",
+        "-H",
+        "local",
+    ]);
+    let b = sb.json(&["repo", "attach", room, web.to_str().unwrap()]);
+    let a_id = a["repo"]["id"].as_str().unwrap();
+    let b_id = b["repo"]["id"].as_str().unwrap();
+    assert_ne!(a_id, b_id);
+    assert_eq!(a["repo"]["label"], "Backend");
+
+    let listing = sb.json(&["worktree", "ls", room, "-H", "local"]);
+    assert_eq!(listing["repos"].as_array().unwrap().len(), 2);
+    for (id, repo) in [(a_id, &api), (b_id, &web)] {
+        let listed = listing["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["repo_id"] == id)
+            .unwrap();
+        assert!(
+            listed["status"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["path"] == repo.to_str().unwrap()
+                    && item["branch"].as_str().unwrap().ends_with("main")
+                    && item["is_main"] == true)
+        );
+    }
+    let filtered = sb.json(&["worktree", "ls", room, "--repo", a_id]);
+    assert_eq!(filtered["repos"].as_array().unwrap().len(), 1);
+    assert!(
+        filtered["repos"][0]["status"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["path"] == external_path && item["detached"] == true)
+    );
+
+    let agent_cwd = web.to_str().unwrap();
+    sb.json(&[
+        "agent",
+        "add",
+        "worktree-agent",
+        "--cwd",
+        agent_cwd,
+        "--",
+        "/bin/sh",
+        "-c",
+        "printf 'ACTUAL:%s\\n' \"$PWD\"; exec cat",
+    ]);
+    let scoped = |path, explicit_cwd| {
+        let mut args = vec![
+            "session",
+            "create",
+            "--room",
+            room,
+            "--repo",
+            a_id,
+            "--worktree",
+            path,
+            "--agent",
+            "worktree-agent",
+            "-H",
+            "local",
+        ];
+        if let Some(cwd) = explicit_cwd {
+            args.extend(["--cwd", cwd]);
+        }
+        sb.json(&args)
+    };
+    let tab = scoped(external_path, None);
+    assert_eq!(tab["tab"]["space_cwd"], external_path);
+    assert_eq!(
+        tab["tab"]["worktree_scope"],
+        json!({"repo_id": a_id, "worktree_path": external_path})
+    );
+    let tab_id = tab["tab"]["id"].as_str().unwrap();
+    eventually(|| {
+        sb.checked(&["session", "read", tab_id])
+            .contains(&format!("ACTUAL:{external_path}"))
+            .then_some(())
+    });
+    let unscoped = sb.json(&[
+        "session",
+        "create",
+        "--room",
+        room,
+        "--agent",
+        "worktree-agent",
+    ]);
+    assert!(unscoped["tab"]["worktree_scope"].is_null());
+    assert_eq!(unscoped["tab"]["space_cwd"], agent_cwd);
+
+    fs::write(external.join("dirty"), "untracked").unwrap();
+    let remove = ["worktree", "rm", room, a_id, external_path];
+    sb.error(&remove, "git_command_failed");
+    assert!(external.join("dirty").exists());
+    let mut forced = remove.to_vec();
+    forced.extend(["--force", "-H", "local"]);
+    let deleted = sb.json(&forced);
+    assert_eq!(deleted["git_removed"], true);
+    assert_eq!(deleted["catalog_saved"], true);
+    assert_eq!(deleted["reclassified_tabs"], json!([tab_id]));
+    assert!(!external.exists());
+
+    let partial = root.join("partial");
+    let path = partial.to_str().unwrap();
+    let added = sb.json(&[
+        "worktree",
+        "add",
+        room,
+        a_id,
+        path,
+        "--new-branch",
+        "sandbox",
+        "--from",
+        "main",
+    ]);
+    assert_eq!(added["worktree"]["path"], path);
+    let tab = scoped(path, Some(agent_cwd));
+    assert_eq!(tab["tab"]["space_cwd"], agent_cwd);
+    assert_eq!(tab["tab"]["worktree_scope"]["worktree_path"], path);
+
+    let caller = sb.background(
+        r#"set -e
+           create() { "$1" --json session create --room "$2" --repo "$3" --worktree "$4" -- /bin/sleep 30; }
+           create "$@" > "$5/scoped-child.json"
+           if DDG_SESSION_TOKEN=invalid-test-token create "$@" > "$5/rejected.out" 2> "$5/rejected.json"; then
+               exit 1
+           fi
+           printf 'SCOPED_LINEAGE_READY\n'
+           read stop"#,
+        &[DDG, room, a_id, path, root.to_str().unwrap()],
+    );
+    let caller = caller["tab"]["id"].as_str().unwrap();
+    let ready = sb.json(&[
+        "session",
+        "wait",
+        caller,
+        "--output",
+        "SCOPED_LINEAGE_READY",
+        "--timeout",
+        "5",
+    ]);
+    assert_eq!(ready["reason"], "output");
+    let read_json = |name: &str| -> Value {
+        serde_json::from_slice(&fs::read(root.join(name)).unwrap()).unwrap()
+    };
+    let child = read_json("scoped-child.json");
+    assert_eq!(child["tab"]["parent_session_id"], caller);
+    assert_eq!(child["tab"]["worktree_scope"]["worktree_path"], path);
+    assert_eq!(read_json("rejected.json")["error"]["code"], "token_invalid");
+    assert_eq!(fs::metadata(root.join("rejected.out")).unwrap().len(), 0);
+    sb.json(&["session", "close", caller]);
+
+    let catalog = sb.root.join("state/catalog.json");
+    let backup = catalog.with_extension("backup");
+    fs::rename(&catalog, &backup).unwrap();
+    fs::create_dir(&catalog).unwrap();
+    let removed = sb.json(&["worktree", "rm", room, a_id, path]);
+    assert_eq!(removed["git_removed"], true);
+    assert_eq!(removed["catalog_saved"], false);
+    assert!(
+        removed["catalog_save_error"]
+            .as_str()
+            .unwrap()
+            .contains("reconcile")
+    );
+    assert_eq!(removed["reclassified_tabs"], json!([]));
+    assert!(!partial.exists());
+    fs::remove_dir(&catalog).unwrap();
+    fs::rename(&backup, &catalog).unwrap();
+    sb.json(&["worktree", "ls", room, "--repo", a_id]);
+
+    sb.json(&["worktree", "add", room, a_id, path, "--detach", "HEAD"]);
+    git(&sb, &api, &["worktree", "lock", "--", path]);
+    sb.error(
+        &["worktree", "rm", room, a_id, path, "--force"],
+        "git_command_failed",
+    );
+    assert!(partial.exists());
+    let removed = sb.json(&["worktree", "rm", room, a_id, path, "--force-locked"]);
+    assert_eq!(removed["git_removed"], true);
+    assert_eq!(removed["catalog_saved"], true);
+    assert!(!partial.exists());
+
+    let detached = sb.json(&["repo", "detach", room, a_id, "-H", "local"]);
+    assert_eq!(detached["reclassified_tabs"], json!([]));
+    assert!(api.join(".git").exists());
+
+    fs::rename(web.join(".git"), web.join("offline")).unwrap();
+    let unavailable = sb.json(&["worktree", "ls", room, "--repo", b_id]);
+    assert_eq!(unavailable["repos"][0]["status"]["kind"], "error");
+    assert_eq!(unavailable["repos"][0]["status"]["code"], "path_missing");
+    sb.error(&["worktree", "ls", room, "--repo", a_id], "not_found");
+    sb.error(
+        &[
+            "worktree",
+            "rm",
+            room,
+            b_id,
+            "--force",
+            "--force-locked",
+            path,
+        ],
+        "invalid_params",
+    );
+    sb.json(&["room", "close", room, "--yes"]);
 }
 
 #[test]
@@ -772,7 +1111,7 @@ fn session_sender_wait_message_and_inbox_subscription() {
     fs::write(
         &config,
         serde_json::to_vec(&json!({"schema_version": 1, "default_host_id": "local", "hosts": [
-            {"id": "local", "label": "Local", "transport": {"kind": "local", "sock_path": sb.root.join("run/host.sock")}}
+            {"id": "local", "label": "Local", "transport": {"kind": "local", "sock_path": sb.root.join("r/host.sock")}}
         ]})).unwrap(),
     ).unwrap();
     let caller = sb.background(

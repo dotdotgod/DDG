@@ -15,7 +15,7 @@ struct Command {
     enter: bool,
 }
 
-const USAGE: &str = "usage: ddg-agents-host <serve|connect|health|host list|session <create|list|move|close|restart|screen|write>|msg <send|recv|subscribe>>; Agent? Run: ddg-agents-host --skill";
+const USAGE: &str = "usage: ddg-agents-host <serve|connect|health|host list|session <create|list|move|close|restart|screen|write>|repo <attach|detach>|worktree <ls|add|rm>|msg <send|recv|subscribe>>; Agent? Run: ddg-agents-host --skill";
 const SKILL: &str = include_str!("SKILL.md");
 const MAX_INPUT: usize = 65536;
 
@@ -40,7 +40,27 @@ fn parse(args: &[String]) -> Result<Command, RpcError> {
         ("host", "list") => ("host.list_hosts", &[], &[]),
         ("session", "create") => (
             "host.session_create",
-            &["room", "host", "cwd", "title"],
+            &["room", "host", "cwd", "title", "repo", "worktree"],
+            &[],
+        ),
+        ("repo", "attach") => ("host.session_room_attach_repo", &["room", "label"], &[]),
+        ("repo", "detach") => ("host.session_room_detach_repo", &["room", "repo"], &[]),
+        ("worktree", "ls") => ("host.session_worktree_list", &["room", "repo"], &[]),
+        ("worktree", "add") => (
+            "host.session_worktree_create",
+            &[
+                "room",
+                "repo",
+                "branch",
+                "new-branch",
+                "start-point",
+                "detach",
+            ],
+            &[],
+        ),
+        ("worktree", "rm") => (
+            "host.session_worktree_remove",
+            &["room", "repo", "force-level"],
             &[],
         ),
         ("session", "list") => ("host.session_list", &["host", "room"], &["include-hidden"]),
@@ -103,6 +123,8 @@ fn parse(args: &[String]) -> Result<Command, RpcError> {
 
     let flag = |name| flags.get(name).copied().flatten();
     let has = |name| flags.contains_key(name);
+    let required =
+        |name| flag(name).ok_or_else(|| RpcError::invalid_params(format!("--{name} is required")));
     let mut params = json!({});
     if let Some(host) = flag("host") {
         let host = host.trim();
@@ -139,8 +161,83 @@ fn parse(args: &[String]) -> Result<Command, RpcError> {
                     params[key] = json!(value);
                 }
             }
+            match (flag("repo"), flag("worktree")) {
+                (None, None) => {}
+                (Some(repo_id), Some(worktree_path))
+                    if has("room") && flag("host").is_none_or(|h| h == "local") =>
+                {
+                    params["worktree_scope"] =
+                        json!({"repo_id":repo_id,"worktree_path":worktree_path});
+                }
+                _ => {
+                    return Err(RpcError::invalid_params(
+                        "scoped creation requires --room, --repo, and --worktree on the same host",
+                    ));
+                }
+            }
             if !argv.is_empty() {
                 params["executor"] = json!({"kind": "command", "argv": argv});
+            }
+        }
+        "host.session_room_attach_repo"
+        | "host.session_room_detach_repo"
+        | "host.session_worktree_list"
+        | "host.session_worktree_create"
+        | "host.session_worktree_remove" => {
+            params["room_id"] = json!(required("room")?);
+            match method {
+                "host.session_room_attach_repo" => {
+                    params["path"] =
+                        json!(positional.next().ok_or_else(|| RpcError::invalid_params(
+                            "expected a repository path"
+                        ))?);
+                    if let Some(label) = flag("label") {
+                        params["label"] = json!(label);
+                    }
+                }
+                "host.session_worktree_list" => {
+                    if let Some(repo) = flag("repo") {
+                        params["repo_id"] = json!(repo);
+                    }
+                }
+                _ => params["repo_id"] = json!(required("repo")?),
+            }
+            if method == "host.session_worktree_create" {
+                params["path"] = json!(
+                    positional
+                        .next()
+                        .ok_or_else(|| RpcError::invalid_params("expected a worktree path"))?
+                );
+                params["branch_mode"] = match (
+                    flag("branch"),
+                    flag("new-branch"),
+                    flag("detach"),
+                    flag("start-point"),
+                ) {
+                    (Some(branch), None, None, None) => {
+                        json!({"kind":"existing_branch","branch":branch})
+                    }
+                    (None, Some(branch), None, start_point) => {
+                        json!({"kind":"new_branch","branch":branch,"start_point":start_point})
+                    }
+                    (None, None, Some(target), None) => json!({"kind":"detached","target":target}),
+                    _ => {
+                        return Err(RpcError::invalid_params(
+                            "choose --branch, --new-branch [with --start-point], or --detach",
+                        ));
+                    }
+                };
+            }
+            if method == "host.session_worktree_remove" {
+                params["worktree_path"] =
+                    json!(positional.next().ok_or_else(|| RpcError::invalid_params(
+                        "expected a registered worktree path"
+                    ))?);
+                let force = number::<u8>("force-level", flag("force-level"))?.unwrap_or(0);
+                if force > 2 {
+                    return Err(RpcError::invalid_params("--force-level must be 0, 1, or 2"));
+                }
+                params["force_level"] = json!(force);
             }
         }
         "host.session_list" => {
@@ -276,7 +373,22 @@ pub fn run(args: &[String]) -> io::Result<()> {
                 .map_err(|e| error(e.into()))?;
             drop(events);
             let mut out = io::stdout().lock();
+            macro_rules! typed {
+                ($method:ident) => {{
+                    let params = serde_json::from_value(command.params)?;
+                    let result = client.$method(params).await.map_err(error)?;
+                    print_result(&mut out, command.method, json!(result))?;
+                }};
+            }
             match command.method {
+                "host.session_room_attach_repo" => typed!(session_room_attach_repo),
+                "host.session_room_detach_repo" => typed!(session_room_detach_repo),
+                "host.session_worktree_list" => typed!(session_worktree_list),
+                "host.session_worktree_create" => typed!(session_worktree_create),
+                "host.session_worktree_remove" => typed!(session_worktree_remove),
+                "host.session_create" if command.params.get("worktree_scope").is_some() => {
+                    typed!(session_create)
+                }
                 "host.msg_subscribe" => {
                     let params: MsgSubscribeParams = serde_json::from_value(command.params)?;
                     let mut stream = client.msg_subscribe(params).await.map_err(error)?;

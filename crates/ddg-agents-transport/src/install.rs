@@ -865,12 +865,10 @@ mod tests {
 
     impl TempDir {
         fn new(name: &str) -> Self {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let path = std::env::temp_dir()
-                .join(format!("ddg-install-{name}-{}-{nanos}", std::process::id()));
+            // Leave room for a Unix socket basename even under a build scratch directory.
+            let mut nonce = [0; 4];
+            ddg_agents_proto::id::fill_csprng(&mut nonce).unwrap();
+            let path = std::env::temp_dir().join(format!("i-{name}-{:08x}", u32::from_ne_bytes(nonce)));
             std::fs::create_dir(&path).unwrap();
             Self(path)
         }
