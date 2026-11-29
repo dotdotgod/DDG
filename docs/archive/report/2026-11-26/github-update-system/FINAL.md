@@ -13,7 +13,7 @@
   - `ddg-agents-update`: 31종 `UpdateErrorCode`, 4배리언트 `ApplyOutcome`, HTTPS:443 5호스트·SHA-256·`manifest.json.sig`·Rust `zip`/`tar`, `update.lock` RMW·Dist GC·macOS 5요소 `codesign -R`·`renamex_np`·N-1 롤백.
   - `ddg-terminal-server` / `ddg-agents-host` / `ddg-agents-transport`: `DN-02` Core Detach, `SEC-D-01` 2단계 익명 파이프 직접 인계(`--restore-tokens-pipe`), Windows ConPTY(`STARTF_USESTDHANDLES`) + JobObject, `HostTransport::Ssh` 원격 업데이트·수동 롤백, 컨테이너 인플레이스 차단(`A16`) 및 `ContainerSsh` 부트스트랩 무회귀.
   - `ddg-agents-cli` / `native/` / CI·패키징: `ddg update` 5서브커맨드(`-H local` 고정, 5종 레닥션), GPUI 단일 `UpdateModal`·A17 즉시 재시작·A18 세션 닫기, `.github/workflows/{ci,release}.yml`, `scripts/release/*`, `assets/macos/*`, `docker/Dockerfile`(`release-binaries`).
-- **실환경 시나리오 검증 (`T6-A`, [T6-A-report.md](../../../../plan/github-update-system/verification/T6-A-report.md))**: `US-04`(실 Docker `ddg-agents-host:test` 차단·무회귀) **PASS**, `US-05`(실 `codesign -R` ad-hoc 거부, PTY `host-admin.sock` `permission_denied`, 토큰 0건 유출, symlink TOCTOU 차단) **PASS**, `US-06`(`-H` 미지정 로컬 고정·0 TCP·단일 JSON·`--skill`) **PASS**.
+- **실환경 시나리오 검증 (`T6-A`, [T6_A_REPORT.md](../../../../plan/github-update-system/verification/T6_A_REPORT.md))**: `US-04`(실 Docker `ddg-agents-host:test` 차단·무회귀) **PASS**, `US-05`(실 `codesign -R` ad-hoc 거부, PTY `host-admin.sock` `permission_denied`, 토큰 0건 유출, symlink TOCTOU 차단) **PASS**, `US-06`(`-H` 미지정 로컬 고정·0 TCP·단일 JSON·`--skill`) **PASS**.
 
 ### B. 3플랫폼 실 GitHub Actions CI 통과 증거 (Run [`45793163847`](https://github.com/dotdotgod/DDG/actions/runs/45793163847), 커밋 `846c450`)
 

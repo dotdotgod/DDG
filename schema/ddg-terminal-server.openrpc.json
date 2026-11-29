@@ -286,6 +286,10 @@
                   }
                 ]
               },
+              "awaiting_initial_fit": {
+                "default": false,
+                "type": "boolean"
+              },
               "cols": {
                 "format": "uint16",
                 "maximum": 65535,
@@ -1028,6 +1032,15 @@
           "name": "params",
           "required": true,
           "schema": {
+            "$defs": {
+              "SpawnAuthPolicy": {
+                "enum": [
+                  "session_bridge",
+                  "no_session_bridge"
+                ],
+                "type": "string"
+              }
+            },
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "properties": {
               "argv": {
@@ -1038,6 +1051,11 @@
                   "array",
                   "null"
                 ]
+              },
+              "auth_policy": {
+                "$ref": "#/$defs/SpawnAuthPolicy",
+                "default": "session_bridge",
+                "description": "NoSessionBridge requires no_session_bridge_v1 at both Core and Holder."
               },
               "cols": {
                 "format": "uint16",
@@ -1050,6 +1068,10 @@
                   "string",
                   "null"
                 ]
+              },
+              "default_size": {
+                "default": false,
+                "type": "boolean"
               },
               "env": {
                 "additionalProperties": {
@@ -1325,6 +1347,10 @@
                       "type": "null"
                     }
                   ]
+                },
+                "awaiting_initial_fit": {
+                  "default": false,
+                  "type": "boolean"
                 },
                 "cols": {
                   "format": "uint16",
@@ -1692,6 +1718,10 @@
                     }
                   ]
                 },
+                "awaiting_initial_fit": {
+                  "default": false,
+                  "type": "boolean"
+                },
                 "cols": {
                   "format": "uint16",
                   "maximum": 65535,
@@ -1811,6 +1841,10 @@
                 "maximum": 65535,
                 "minimum": 0,
                 "type": "integer"
+              },
+              "fit_initial_readonly": {
+                "default": false,
+                "type": "boolean"
               },
               "history_lines": {
                 "default": 2000,

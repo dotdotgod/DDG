@@ -2,11 +2,19 @@
 
 mod common;
 
+// Seed the host-owned approval store explicitly; no approval RPC exists in I4.
+#[allow(dead_code)]
+#[path = "../src/paths.rs"]
+mod paths;
+#[allow(dead_code)]
+#[path = "../src/plugin_store.rs"]
+mod plugin_store;
+
 use common::{HostSandbox, code, control_note, executor};
 use ddg_agents_proto::host::{
-    Catalog, ExecutorSpec, PaneNode, RoomKind, RoomLayout, RoomRecord, RoomVisibility,
-    SessionMoveTarget, SessionScreenResult, SplitAxis, TabCreateResult, TabSplitParams,
-    TabSplitResult,
+    Catalog, ExecutorSpec, PaneNode, RoomCreateResult, RoomKind,
+    RoomLayout, RoomRecord, RoomVisibility, SessionMoveTarget, SessionScreenResult, SplitAxis,
+    TabCreateResult, TabRecord, TabRuntimeState, TabSplitParams, TabSplitResult,
 };
 use ddg_agents_proto::id::{background_room_id, encode_base64};
 use ddg_agents_proto::terminal::{ControlMode, SessionMessagePayload, SessionRecvResult};
@@ -136,6 +144,285 @@ async fn operator_can_message_attach_restart_and_close_hidden_tabs() {
     operator.close();
 }
 
+fn start_cwd_host(sb: &HostSandbox, home: Option<&std::path::Path>) -> std::process::Child {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ddg-agents-host"));
+    sb.configure(command.arg("serve"));
+    command
+        .current_dir(&sb.root)
+        .env("SHELL", "/bin/sh")
+        .env_remove("ENV");
+    match home {
+        Some(home) => command.env("HOME", home),
+        None => command.env_remove("HOME"),
+    };
+    let child = command.spawn().unwrap();
+    common::eventually(|| std::os::unix::net::UnixStream::connect(sb.run.join("host.sock")).ok());
+    child
+}
+
+fn send_cwd_command(ui: &mut common::HostClient, tab: &TabRecord, input: &str) {
+    let _: Value = ui
+        .call(
+            "host.tab_write",
+            json!({
+                "tab_id": tab.id, "expect_run_generation": tab.run_generation,
+                "data_b64": encode_base64(input.as_bytes()),
+            }),
+        )
+        .unwrap();
+}
+
+fn assert_shell_cwd(ui: &mut common::HostClient, tab: &TabRecord, dir: &std::path::Path) {
+    assert_eq!(tab.executor, ExecutorSpec::DefaultShell);
+    send_cwd_command(ui, tab, "printf 'CWD:%s\\n' \"$(pwd -P)\"\n");
+    let expected = format!("CWD:{}", dir.canonicalize().unwrap().display());
+    common::eventually(|| {
+        let screen: SessionScreenResult = ui
+            .call("host.tab_screen", json!({"tab_id": tab.id}))
+            .unwrap();
+        screen
+            .text
+            .lines()
+            .any(|line| line.trim() == expected)
+            .then_some(())
+    });
+}
+
+fn wait_for_source(ui: &mut common::HostClient, tab_id: &str, ready: impl Fn(&TabRecord) -> bool) {
+    common::eventually(|| {
+        ui.catalog()
+            .catalog
+            .rooms
+            .into_iter()
+            .flat_map(|room| room.tabs)
+            .any(|tab| tab.id == tab_id && ready(&tab))
+            .then_some(())
+    });
+}
+
+#[test]
+fn operator_new_room_uses_target_home_only_when_requested() {
+    let mut sb = HostSandbox::new("cwd-home");
+    let mut child = start_cwd_host(&sb, Some(&sb.space));
+    let mut ui = sb.connect();
+    for (opt_in, expected) in [(false, &sb.root), (true, &sb.space)] {
+        let created: RoomCreateResult = ui
+            .call(
+                "host.room_create",
+                json!({
+                    "default_home_cwd": opt_in, "cols": 160, "rows": 24,
+                }),
+            )
+            .unwrap();
+        assert_shell_cwd(&mut ui, &created.room.tabs[0], expected);
+        if !opt_in {
+            assert_eq!(created.room.auto_name, "Terminal");
+            assert_eq!(created.room.tabs[0].space_cwd, None);
+        }
+    }
+    sb.stop_host_and_terminal();
+    child.wait().unwrap();
+}
+
+#[test]
+fn operator_new_tab_inherits_source_cwd_and_always_starts_requested_shell() {
+    let mut sb = HostSandbox::new("cwd-source");
+    let mut child = start_cwd_host(&sb, Some(&sb.space));
+    let mut ui = sb.connect();
+    let observed = sb.root.join("with spaces");
+    std::fs::create_dir(&observed).unwrap();
+    let root = sb.root.to_str().unwrap();
+    let room = |ui: &mut common::HostClient, cwd, executor| {
+        ui.call::<RoomCreateResult>(
+            "host.room_create",
+            json!({
+                "space_cwd": cwd, "executor": executor, "cols": 160, "rows": 24,
+            }),
+        )
+        .unwrap()
+        .room
+    };
+    let inherit = |ui: &mut common::HostClient, room: &RoomRecord, expected| {
+        let result: TabCreateResult = ui
+            .call(
+                "host.tab_create",
+                json!({
+                    "room_id": room.id, "source_tab_id": room.tabs[0].id,
+                    "default_home_cwd": true, "cols": 160, "rows": 24,
+                }),
+            )
+            .unwrap();
+        assert_shell_cwd(ui, &result.tab, expected);
+        result.tab
+    };
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let source = room(&mut ui, Some(root), json!(ExecutorSpec::DefaultShell));
+        send_cwd_command(
+            &mut ui,
+            &source.tabs[0],
+            &format!("cd '{}'\n", sb.space.display()),
+        );
+        assert_shell_cwd(&mut ui, &source.tabs[0], &sb.space);
+        wait_for_source(&mut ui, &source.tabs[0].id, |tab| {
+            tab.last_cwd.as_deref() == Some(root)
+        });
+        inherit(&mut ui, &source, &sb.space);
+    }
+
+    let osc = format!("printf '\\033]7;%s\\007' 'file://localhost{root}/with%20spaces'");
+    let source = room(&mut ui, Some(root), executor(&format!("{osc}; exec cat")));
+    wait_for_source(&mut ui, &source.tabs[0].id, |tab| {
+        tab.last_cwd.as_deref() == observed.to_str()
+    });
+    inherit(&mut ui, &source, &observed);
+    send_cwd_command(&mut ui, &source.tabs[0], "\x04");
+    wait_for_source(&mut ui, &source.tabs[0].id, |tab| {
+        matches!(tab.runtime, TabRuntimeState::Exited { .. })
+            && tab.last_cwd.as_deref() == observed.to_str()
+    });
+    inherit(&mut ui, &source, &observed);
+
+    for (cwd, expected) in [(Some(root), &sb.root), (None, &sb.space)] {
+        let source = room(&mut ui, cwd, executor("exit"));
+        wait_for_source(&mut ui, &source.tabs[0].id, |tab| {
+            matches!(tab.runtime, TabRuntimeState::Exited { .. })
+        });
+        inherit(&mut ui, &source, expected);
+    }
+    sb.stop_host_and_terminal();
+    child.wait().unwrap();
+}
+
+#[test]
+fn operator_new_tab_rejects_invalid_sources_and_deleted_cwd() {
+    let mut sb = HostSandbox::new("cwd-errors");
+    sb.start_host();
+    let mut ui = sb.connect();
+    let deleted = sb.root.join("deleted");
+    std::fs::create_dir(&deleted).unwrap();
+    let mut create_room = |cwd| -> RoomRecord {
+        ui.call::<RoomCreateResult>(
+            "host.room_create",
+            json!({
+                "space_cwd": cwd, "executor": executor("exit"), "cols": 80, "rows": 24,
+            }),
+        )
+        .unwrap()
+        .room
+    };
+    let source = create_room(&deleted);
+    let other = create_room(&sb.space);
+    wait_for_source(&mut ui, &source.tabs[0].id, |tab| {
+        matches!(tab.runtime, TabRuntimeState::Exited { .. })
+    });
+    std::fs::remove_dir(&deleted).unwrap();
+    let hidden: TabCreateResult = ui
+        .call(
+            "host.tab_create",
+            json!({
+                "background": true, "executor": executor("exec cat"), "cols": 80, "rows": 24,
+            }),
+        )
+        .unwrap();
+    for (source_id, target_room, background, kind, message) in [
+        (
+            &source.tabs[0].id,
+            Some(&other.id),
+            false,
+            "invalid_params",
+            "source_tab_id must belong to target room",
+        ),
+        (
+            &hidden.tab.id,
+            Some(&source.id),
+            false,
+            "permission_denied",
+            "",
+        ),
+        (
+            &source.tabs[0].id,
+            None,
+            true,
+            "invalid_params",
+            "source_tab_id requires a visible room_id",
+        ),
+        (
+            &source.tabs[0].id,
+            None,
+            false,
+            "invalid_params",
+            "source_tab_id requires a visible room_id",
+        ),
+        (
+            &source.tabs[0].id,
+            Some(&source.id),
+            false,
+            "invalid_params",
+            "cwd must be an existing absolute directory on this host",
+        ),
+    ] {
+        let error = ui
+            .call::<Value>(
+                "host.tab_create",
+                json!({
+                    "room_id": target_room, "source_tab_id": source_id, "background": background,
+                    "default_home_cwd": true, "cols": 80, "rows": 24,
+                }),
+            )
+            .unwrap_err();
+        if !message.is_empty() {
+            assert_eq!(error.message, message);
+        }
+        assert_eq!(code(error), kind);
+    }
+    let explicit: TabCreateResult = ui
+        .call(
+            "host.tab_create",
+            json!({
+                "room_id": source.id, "source_tab_id": source.tabs[0].id, "space_cwd": sb.space,
+                "default_home_cwd": true, "executor": executor("exec cat"), "cols": 80, "rows": 24,
+            }),
+        )
+        .unwrap();
+    assert_eq!(explicit.tab.space_cwd.as_deref(), sb.space.to_str());
+}
+
+#[test]
+fn operator_room_home_rejects_invalid_home_and_uses_account_when_unset() {
+    for (home, invalid) in [
+        (Some(std::path::Path::new("relative-home")), true),
+        (None, false),
+    ] {
+        let mut sb = HostSandbox::new("cwd-env");
+        let mut child = start_cwd_host(&sb, home);
+        let mut ui = sb.connect();
+        let result = ui.call::<RoomCreateResult>(
+            "host.room_create",
+            json!({
+                "default_home_cwd": true, "cols": 160, "rows": 24,
+            }),
+        );
+        if invalid {
+            let error = result.unwrap_err();
+            assert_eq!(error.message, "cannot resolve home directory on this host");
+            assert_eq!(code(error), "invalid_params");
+        } else if let Ok(result) = result {
+            let tab = &result.room.tabs[0];
+            let home = std::path::Path::new(tab.space_cwd.as_deref().unwrap());
+            assert_ne!(home, sb.root);
+            assert_shell_cwd(&mut ui, tab, home);
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.message, "cannot resolve home directory on this host");
+            assert_eq!(code(error), "invalid_params");
+        }
+        sb.stop_host_and_terminal();
+        child.wait().unwrap();
+    }
+}
+
 #[tokio::test]
 async fn operator_splits_and_persists_room_layout() {
     let mut sb = HostSandbox::new("op-split");
@@ -156,7 +443,7 @@ async fn operator_splits_and_persists_room_layout() {
     let cwd = sb.space.display().to_string();
     let room = operator
         .room_create(
-            None,
+            Some("Room name".into()),
             Some(root.clone()),
             serde_json::from_value(executor(&format!(
                 "printf '\\033]7;file://localhost%s\\007' '{cwd}'; exec cat"
@@ -169,6 +456,8 @@ async fn operator_splits_and_persists_room_layout() {
         .await
         .unwrap()
         .room;
+    assert_eq!(room.name.as_deref(), Some("Room name"));
+    assert_eq!(room.tabs[0].name, None);
     let id = room.id;
     let anchor = &room.tabs[0].id;
     common::eventually(|| {
@@ -180,6 +469,7 @@ async fn operator_splits_and_persists_room_layout() {
 
     let command = serde_json::from_value::<ExecutorSpec>(executor("pwd -P; exec cat")).unwrap();
     let params = TabSplitParams {
+        default_size: false,
         agent_profile: None,
         request_id: Some("split-once".into()),
         anchor_tab_id: anchor.clone(),
@@ -194,6 +484,7 @@ async fn operator_splits_and_persists_room_layout() {
     let first = operator.tab_split(params.clone()).await.unwrap();
     assert_eq!(operator.tab_split(params.clone()).await.unwrap(), first);
     assert_eq!(first.tab.title, "right");
+    assert_eq!(first.tab.name, None);
     assert_eq!(first.tab.space_cwd.as_deref(), Some(cwd.as_str()));
     let physical_cwd = sb.space.canonicalize().unwrap();
     common::eventually(|| {
@@ -219,6 +510,7 @@ async fn operator_splits_and_persists_room_layout() {
     );
     let nested = operator
         .tab_split(TabSplitParams {
+            default_size: false,
             request_id: None,
             anchor_tab_id: first.tab.id.clone(),
             axis: SplitAxis::Vertical,
@@ -302,6 +594,7 @@ async fn operator_splits_and_persists_room_layout() {
         code(
             operator
                 .tab_split(TabSplitParams {
+                    default_size: false,
                     request_id: None,
                     anchor_tab_id: hidden.id.clone(),
                     ..params
@@ -421,9 +714,26 @@ for line in sys.stdin:
         reply["id"] = req["id"]
         print(json.dumps(reply), flush=True)
 "#).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let child = plugin.join("child.sh");
+    std::fs::write(&child, r#"#!/bin/sh
+if env | grep -Eq '^DDG_(SESSION_(TOKEN|ID)|ROOM_ID|HOST_(ID|SOCK)|TERMINAL_SOCK|ADMIN_SOCK)='; then
+    echo unexpected-bridge-env
+fi
+echo "approved-child:$DDG_PLUGIN_CONTEXT_CWD"
+exec cat
+"#).unwrap();
+    std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(sb.space.join("child.sh"), "echo wrong-child").unwrap();
+    sb.start_core();
+    plugin_store::approve_integration_snapshot(&sb.state, &plugin);
     sb.start_host();
     let mut ui = sb.connect();
     let room = ui.visible().room;
+    common::eventually(|| {
+        let doc: Value = ui.call("rpc.discover", json!({})).unwrap();
+        doc["methods"].as_array()?.iter().any(|m| m["name"] == "ext.pane.reverse").then_some(())
+    });
     let permitted: Value = ui.call("ext.pane.reverse", json!({
         "method": "host.room_rename", "params": {"room_id": room.id, "name": "Plugin renamed"}
     })).unwrap();
@@ -446,9 +756,90 @@ for line in sys.stdin:
             .unwrap_err();
         assert_eq!(code(error), "permission_denied", "{method}");
     }
+    let params = json!({
+        "room_id":room.id, "request_id":"plugin-tab", "name":null,
+        "cols":160, "rows":24, "space_cwd": sb.space,
+        "executor":{"kind":"command","argv":["./child.sh"]},
+    });
+    let created: Value = ui
+        .call("ext.pane.reverse", json!({"method":"host.tab_create","params":params}))
+        .unwrap();
+    assert!(created["tab"].get("name").is_none());
+    for (key, name) in [("plugin-tab", "   "), ("fresh", "forbidden")] {
+        let mut params = params.clone();
+        params["request_id"] = json!(key);
+        params["name"] = json!(name);
+        let error = ui
+            .call::<Value>("ext.pane.reverse", json!({"method":"host.tab_create","params":params}))
+            .unwrap_err();
+        assert_eq!(code(error), "permission_denied");
+    }
     let live: RoomRecord = ui.catalog().catalog.rooms.remove(0);
     assert!(live.layout.is_none());
-    assert_eq!(live.tabs.len(), 1);
+    assert_eq!(live.tabs.len(), 2);
+    assert_eq!(live.tabs[1].id, created["tab"]["id"]);
+    assert_eq!(live.tabs[1].name, None);
+
+    let other: Value = ui.call("ext.pane.reverse", json!({
+        "method":"host.room_create",
+        "params":{"cols":160,"rows":24,"space_cwd":sb.space,
+            "executor":{"kind":"command","argv":["sh","./child.sh"]}}
+    })).unwrap();
+    let ids = [live.tabs[1].id.clone(), other["room"]["tabs"][0]["id"].as_str().unwrap().into()];
+    for id in &ids {
+        let tab = ui.catalog().catalog.rooms.into_iter().flat_map(|r| r.tabs).find(|t| &t.id == id).unwrap();
+        let origin = json!(tab.plugin_origin);
+        assert_eq!(origin["kind"], "reverse_rpc");
+        assert_eq!(origin["plugin_name"], "pane");
+        assert_eq!(origin["source_digest"].as_str().unwrap().len(), 64);
+        common::eventually(|| {
+            let screen: Value = ui.call("host.tab_screen", json!({"tab_id":id,"lines":24,"max_bytes":8192})).ok()?;
+            let text = screen["text"].as_str()?;
+            assert!(!text.contains("wrong-child") && !text.contains("unexpected-bridge-env"), "{text}");
+            text.contains(&format!("approved-child:{}", sb.space.display())).then_some(())
+        });
+    }
+
+    let token = sb.get_token(&room.tabs[0].id).0;
+    let a = json!({"tab_id": ids[0], "cols": 80, "rows": 24});
+    let b = json!({"session_id":ids[1], "session_token":token});
+    let host_sock = sb.run.join("host.sock");
+    let gate = std::sync::Barrier::new(3);
+    let admin = sb.run.join("host-admin.sock");
+    let generations = |ui: &mut common::HostClient| {
+        let catalog = ui.catalog().catalog;
+        ids.each_ref().map(|id| {
+            let tab = catalog.rooms.iter().flat_map(|r| &r.tabs).find(|t| &t.id == id).unwrap();
+            (tab.run_generation, tab.pty_id.expect("PTY remains running"))
+        })
+    };
+    let after_revoke = std::thread::scope(|scope| {
+        let gate = &gate;
+        let a = &a;
+        let b = &b;
+        let host_sock = &host_sock;
+        let left = scope.spawn(move || {
+            gate.wait();
+            common::plain_rpc(host_sock, "host.tab_restart", a.clone())
+        });
+        let right = scope.spawn(move || {
+            gate.wait();
+            common::plain_rpc(host_sock, "host.session_restart", b.clone())
+        });
+        gate.wait();
+        assert_eq!(common::plain_rpc(&admin, "admin.plugin_revoke", json!({"name":"pane"}))
+            .result.unwrap(), json!({"ok":true}));
+        let after = generations(&mut ui);
+        for result in [left.join().unwrap(), right.join().unwrap()] {
+            if let Some(err) = result.error {
+                assert_eq!(code(err), "plugin_revoked");
+            }
+        }
+        after
+    });
+    assert_eq!(code(ui.call::<Value>("host.tab_restart", a).unwrap_err()), "plugin_revoked");
+    assert_eq!(code(sb.connect().call::<Value>("host.session_restart", b).unwrap_err()), "plugin_revoked");
+    assert_eq!(after_revoke, generations(&mut ui));
 }
 
 #[tokio::test]
@@ -467,20 +858,19 @@ async fn operator_can_read_write_and_promote_tabs_without_a_session_token() {
     )
     .await
     .unwrap();
-    let command = json!({"kind": "command", "argv": ["/bin/sh", "-c", "stty -echo; printf 'ready\\n'; exec cat"]});
+    let command = json!({
+        "kind":"command",
+        "argv":["/bin/sh", "-c", r#"stty -echo; printf '\033]0;OSC title\007ready\n'; exec cat"#],
+    });
     let created = operator
-        .tab_create_ext(
-            None,
-            None,
-            Some("Back\nground".into()),
-            serde_json::from_value(command.clone()).unwrap(),
-            80,
-            24,
-            None,
-        )
+        .tab_create_with_agent(serde_json::from_value(json!({
+            "background":true, "name":"  Background alias  ", "title":"Back\nground",
+            "executor":command, "cols":80, "rows":24,
+        })).unwrap())
         .await
         .unwrap()
         .tab;
+    assert_eq!(created.name.as_deref(), Some("Background alias"));
     let tab_id = &created.id;
     let host_id = operator.hello().unwrap().host_id;
     assert_eq!(created.title, "Background");
@@ -499,6 +889,12 @@ async fn operator_can_read_write_and_promote_tabs_without_a_session_token() {
             .unwrap();
         (screen.text.contains("ready") && screen.run_generation == created.run_generation)
             .then_some(())
+    });
+    common::eventually(|| {
+        let catalog = ui.catalog().catalog;
+        let tab = &catalog.rooms[0].tabs[0];
+        assert_eq!(tab.name.as_deref(), Some("Background alias"));
+        (tab.title == "OSC title").then_some(())
     });
     let screen = operator.tab_screen(tab_id.clone(), 24, 2).await.unwrap();
     assert_eq!(screen.text, "re");
@@ -525,6 +921,7 @@ async fn operator_can_read_write_and_promote_tabs_without_a_session_token() {
     assert_eq!(promoted.runtime, created.runtime);
     assert_eq!(promoted.run_generation, created.run_generation);
     assert_eq!(promoted.visibility, RoomVisibility::Visible);
+    assert_eq!(promoted.name.as_deref(), Some("Background alias"));
     assert_ne!(promoted.room_id, room.id);
     let catalog = ui.catalog().catalog;
     assert!(

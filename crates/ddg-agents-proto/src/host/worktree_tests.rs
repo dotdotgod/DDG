@@ -22,7 +22,7 @@ fn scoped_catalog() -> Catalog {
 }
 
 fn legacy_catalog_round_trip(bytes: &[u8]) -> Vec<u8> {
-    // Pre-worktree v2 wire types from 2a3e854. The unrelated wire types are unchanged.
+    // Pre-worktree v2 records from ded80b3, including icon and plugin provenance.
     #[derive(Serialize, Deserialize)]
     struct LegacyTabRecord {
         id: TabId,
@@ -46,6 +46,8 @@ fn legacy_catalog_round_trip(bytes: &[u8]) -> Vec<u8> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pty_id: Option<u32>,
         runtime: TabRuntimeState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plugin_origin: Option<PluginTabOrigin>,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -59,6 +61,8 @@ fn legacy_catalog_round_trip(bytes: &[u8]) -> Vec<u8> {
         tabs: Vec<LegacyTabRecord>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         layout: Option<RoomLayout>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<RoomIconMeta>,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -84,10 +88,9 @@ fn old_and_new_catalogs_round_trip_with_only_scope_loss_on_downgrade() {
     let scoped = scoped_catalog();
     let bytes = serde_json::to_vec(&scoped).unwrap();
     assert_eq!(scoped, Catalog::from_json_bytes(&bytes).unwrap());
-    assert_eq!(
-        old,
-        Catalog::from_json_bytes(&legacy_catalog_round_trip(&bytes)).unwrap()
-    );
+    let saved = serde_json::from_slice::<Value>(&legacy_catalog_round_trip(&bytes)).unwrap();
+    assert_eq!(saved, serde_json::from_slice::<Value>(V2).unwrap());
+    assert_eq!(old, Catalog::from_json_bytes(&serde_json::to_vec(&saved).unwrap()).unwrap());
 }
 
 #[test]

@@ -9,14 +9,18 @@ use crate::paths::{self, Paths};
 use crate::term_conn::TermConn;
 use ddg_agents_os::ipc::{self, AsyncStream};
 use ddg_agents_proto::frame::{
-    CONTROL_CHANNEL, Frame, FrameKind, HEADER_LEN, decode_header, encode_frame,
+    CONTROL_CHANNEL, Frame, FrameKind, HEADER_LEN, decode_credit, decode_header, encode_frame,
 };
 use ddg_agents_proto::host::{
-    FEATURE_AGENT_PRESETS_V1, FEATURE_GIT_WORKTREES_V1, HostAgentPresetsDetectParams, HostHelloResult, MsgRecvParams,
-    RelayAttachResult, RoomCreateParams, RoomRenameParams, RoomSetLayoutParams, TabAttachParams,
-    TabAttachResult, TabClaimControlParams, TabCloseParams, TabCreateParams, TabMarkSeenParams,
-    TabMoveParams, TabMsgSendParams, TabReleaseControlParams, TabRestartParams, TabScreenParams,
-    TabRenameParams, TabSplitParams, TabWriteParams,
+    FEATURE_AGENT_PRESETS_V1, FEATURE_DEFAULT_SIZE_FIT_V1, FEATURE_GIT_WORKTREES_V1,
+    FEATURE_PLUGINS_V1, FEATURE_TAB_CREATE_NAME_V1, HostAgentPresetsDetectParams, HostHelloResult,
+    MsgRecvParams, PluginActionRunParams, PluginBadgesGetParams, PluginInspectParams,
+    PluginInspectResult, PluginListParams, PluginListResult, PluginOverlayCloseParams,
+    PluginOverlayPromoteParams, PluginSubscribeParams, RelayAttachResult, RoomCreateParams,
+    RoomRenameParams, RoomSetLayoutParams, TabAttachParams, TabAttachResult, TabClaimControlParams,
+    TabCloseParams, TabCreateParams, TabMarkSeenParams, TabMoveParams, TabMsgSendParams,
+    TabReleaseControlParams, TabRenameParams, TabRestartParams, TabScreenParams, TabSplitParams,
+    TabWriteParams,
 };
 use ddg_agents_proto::openrpc::agents_host_openrpc;
 use ddg_agents_proto::rpc::{ErrorKind, Request, Response, RpcError};
@@ -93,9 +97,6 @@ pub fn serve(restoring: bool) -> io::Result<()> {
         };
         let host = HostService::start(paths.clone(), Relay::from_env()?, tokens).await?;
         let mut binding = if let Some((_start, lock)) = startup {
-            host.plugins
-                .load_dir(&paths.plugins_dir, Arc::downgrade(&host))
-                .await;
             Some(Binding::with_lock(&paths, lock)?)
         } else {
             let mut output = io::stdout().lock();
@@ -106,14 +107,20 @@ pub fn serve(restoring: bool) -> io::Result<()> {
             if let Err(e) = host.flush_catalog() {
                 eprintln!("ddg-agents-host: could not flush restored catalog: {e}");
             }
-            host.plugins
-                .load_dir(&paths.plugins_dir, Arc::downgrade(&host))
-                .await;
             Some(binding)
         };
         drop(input);
+        let plugins = host.plugins.clone();
+        let weak = Arc::downgrade(&host);
+        tokio::spawn(async move {
+            // Keep startup mutations inside the handoff's drain boundary.
+            let Some(host) = weak.upgrade() else { return };
+            let _startup = host.reload_gate.read().await;
+            plugins.load_dir(&paths.plugins_dir, weak).await;
+        });
         Relay::start(&host);
-        let mut prepared = None;
+        let prepared = admin::ReloadState::default();
+        let mut admin_clients = tokio::task::JoinSet::new();
         loop {
             let sockets = binding.as_ref().expect("host binding");
             tokio::select! {
@@ -134,11 +141,21 @@ pub fn serve(restoring: bool) -> io::Result<()> {
                 }
                 accepted = sockets.admin.accept() => {
                     let (stream, _) = accepted?;
-                    if admin::handle(&host, stream, &mut prepared, &mut binding).await? {
+                    if admin_clients.len() < 8 {
+                        admin_clients.spawn(admin::handle(host.clone(), stream, prepared.clone()));
+                    }
+                }
+                completed = admin_clients.join_next(), if !admin_clients.is_empty() => {
+                    if let Some(Ok(Some(update))) = completed
+                        // Only the actual handoff needs exclusive ownership of listeners.
+                        && admin::handle_update(&host, update, &prepared, &mut binding,
+                            #[cfg(windows)]
+                            &mut admin_clients,
+                        ).await?
+                    {
                         break;
                     }
                 }
-                _ = admin::expire(prepared.as_ref()) => { prepared.take(); }
                 _ = &mut shutdown => break,
                 _ = host.stop.notified() => break,
             }
@@ -154,6 +171,8 @@ struct ClientSession {
     closed: AtomicBool,
     token_seen: AtomicBool,
     operator_revoked: Notify,
+    plugin_channel: Mutex<Option<(u32, mpsc::Sender<u32>)>>,
+    peer: Option<ipc::PeerCred>,
     /// Per-client connection to `ddg-terminal-server` so single-controller leases
     /// natively isolate every client connection!
     term: tokio::sync::Mutex<Option<Arc<TermConn>>>,
@@ -170,6 +189,8 @@ impl ClientSession {
             closed: AtomicBool::new(false),
             token_seen: AtomicBool::new(false),
             operator_revoked: Notify::new(),
+            plugin_channel: Mutex::new(None),
+            peer: None,
             term: tokio::sync::Mutex::new(None),
             passthrough: Mutex::new(HashMap::new()),
         }
@@ -185,6 +206,7 @@ impl ClientSession {
             && !self.token_seen.swap(true, Ordering::AcqRel)
         {
             self.operator_revoked.notify_waiters();
+            self.plugin_channel.lock().unwrap_or_else(|p| p.into_inner()).take();
             host.relay.detach(self.conn_id, None);
         }
         Ok(request)
@@ -231,10 +253,13 @@ async fn handle_client(
     stream: AsyncStream,
     #[cfg(windows)] mut closing: tokio::sync::watch::Receiver<bool>,
 ) -> io::Result<()> {
+    let peer = ipc::peer_credentials(&stream).ok();
     let (read_half, mut write_half) = ipc::split(stream);
     let mut reader = BufReader::new(read_half);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let session = Arc::new(ClientSession::new(host.next_conn_id(), out_tx));
+    let mut session = ClientSession::new(host.next_conn_id(), out_tx);
+    session.peer = peer;
+    let session = Arc::new(session);
     let mut line = String::new();
 
     // Phase 1: Plain NDJSON JSON-RPC 2.0 until `hello { framed: true }`.
@@ -296,6 +321,7 @@ async fn handle_client(
     };
 
     session.closed.store(true, Ordering::Release);
+    session.plugin_channel.lock().unwrap_or_else(|p| p.into_inner()).take();
     session.operator_revoked.notify_waiters();
     host.relay.detach(session.conn_id, None);
     host.disconnect_conn(session.conn_id);
@@ -346,6 +372,23 @@ async fn read_framed(
             continue;
         }
 
+        {
+            let mut plugin = session.plugin_channel.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((ch, tx)) = plugin.as_ref()
+                && *ch == channel
+            {
+                match kind {
+                    FrameKind::Close => { plugin.take(); }
+                    FrameKind::Credit => {
+                        if let Ok(bytes) = decode_credit(&payload) {
+                            let _ = tx.try_send(bytes);
+                        }
+                    }
+                    _ => {} // Plugin snapshots are server-to-client only.
+                }
+                continue;
+            }
+        }
         let Some(Frame { payload, .. }) = host.relay.feed(
             session.conn_id,
             Frame {
@@ -424,19 +467,28 @@ async fn dispatch_rpc(
                 };
                 let state_dir = host.paths.state_dir.clone();
                 let rollback_version = tokio::task::spawn_blocking(move || crate::daemon_swap::rollback_version(&state_dir)).await.ok().flatten();
+                let mut features = vec![
+                    "credit_v1".into(),
+                    "single_control_v1".into(),
+                    "passthrough_v1".into(),
+                    "agent_activity_v1".into(),
+                    FEATURE_AGENT_PRESETS_V1.into(),
+                    FEATURE_GIT_WORKTREES_V1.into(),
+                    FEATURE_TAB_CREATE_NAME_V1.into(),
+                    FEATURE_PLUGINS_V1.into(),
+                ];
+                if term
+                    .as_ref()
+                    .is_some_and(|term| term.supports_feature(FEATURE_DEFAULT_SIZE_FIT_V1))
+                {
+                    features.push(FEATURE_DEFAULT_SIZE_FIT_V1.into());
+                }
                 Ok(json!(HostHelloResult {
                     protocol_version: PROTOCOL_VERSION,
                     host_id: host.host_id.clone(),
                     boot_generation: host.boot_generation(),
                     conn_id: session.conn_id,
-                    features: vec![
-                        "credit_v1".into(),
-                        "single_control_v1".into(),
-                        "passthrough_v1".into(),
-                        "agent_activity_v1".into(),
-                        FEATURE_AGENT_PRESETS_V1.into(),
-                        FEATURE_GIT_WORKTREES_V1.into(),
-                    ],
+                    features,
                     app_version: Some(env!("CARGO_PKG_VERSION").into()),
                     platform: Some(crate::daemon_swap::platform()),
                     terminal_server_version: term.as_ref().and_then(|term| term.hello.app_version.clone()),
@@ -509,6 +561,15 @@ async fn dispatch_rpc(
                 Ok(json!(host.catalog_subscribe(session.conn_id, ch, ev_tx)))
             }
         }
+        "host.plugin_subscribe" => {
+            match handle_plugin_subscribe(host, session, req.params, is_framed).await {
+                Ok((result, go)) => {
+                    after_reply = Some(go);
+                    Ok(result)
+                }
+                Err(err) => Err(err),
+            }
+        }
         "host.room_create" => match parse_params::<RoomCreateParams>(req.params) {
             Ok(p) => host.room_create(p).await.map(|r| json!(r)),
             Err(e) => Err(e),
@@ -528,12 +589,30 @@ async fn dispatch_rpc(
         "host.room_set_layout" => parse_params::<RoomSetLayoutParams>(req.params)
             .and_then(|p| host.room_set_layout(p).map(|r| json!(r))),
         "host.tab_split" => match parse_params::<TabSplitParams>(req.params) {
-            Ok(p) => host.tab_split(p).await.map(|r| json!(r)),
+            Ok(p) => {
+                let scoped = host.lookup_tab_any(&p.anchor_tab_id)
+                    .is_ok_and(|tab| tab.worktree_scope.is_some());
+                if scoped && let Err(error) = authorize_worktree_operator(host, session).await {
+                    Err(error)
+                } else {
+                    host.tab_split(p).await.map(|r| json!(r))
+                }
+            }
             Err(e) => Err(e),
         },
         "host.tab_create" => match parse_params::<TabCreateParams>(req.params) {
-            Ok(p) if p.worktree_scope.is_some() && session.token_seen.load(Ordering::Acquire) =>
-                Err(RpcError::permission_denied("scoped tab creation requires an operator connection")),
+            Ok(p) if p.worktree_scope.is_some() => {
+                match authorize_worktree_operator(host, session).await {
+                    Ok(()) => host.tab_create(p).await.map(|r| json!(r)),
+                    Err(error) => Err(error),
+                }
+            }
+            Ok(p) if p.name.is_some()
+                && (session.token_seen.load(Ordering::Acquire)
+                    || session.closed.load(Ordering::Acquire)) =>
+            {
+                Err(RpcError::permission_denied("tab create with name requires an operator connection"))
+            }
             Ok(p) => host.tab_create(p).await.map(|r| json!(r)),
             Err(e) => Err(e),
         },
@@ -616,15 +695,25 @@ async fn dispatch_rpc(
             }
         }
         method if crate::host_service::worktrees::operator_method(method) => {
-            if session.token_seen.load(Ordering::Acquire) || session.closed.load(Ordering::Acquire) {
-                Err(RpcError::permission_denied("worktree operator method requires an operator connection"))
-            } else {
-                host.worktree_rpc(method, req.params).await
+            match authorize_worktree_operator(host, session).await {
+                Ok(()) => host.worktree_rpc(method, req.params).await,
+                Err(error) => Err(error),
             }
         }
-        method if hub::allowed(method) || crate::host_service::worktrees::bridge_method(method).is_some() =>
-            host.session_rpc(method, req.params).await,
-        ext if ext.starts_with("ext.") => host.plugins.call_ext(ext, req.params).await,
+        method if hub::allowed(method) || crate::host_service::worktrees::bridge_method(method).is_some() => {
+            if (crate::host_service::worktrees::bridge_method(method).is_some()
+                || (method == "host.session_create" && !req.params["worktree_scope"].is_null()))
+                && is_plugin_peer(host, session)
+            {
+                Err(RpcError::permission_denied("plugins cannot use session worktree methods"))
+            } else {
+                host.session_rpc(method, req.params).await
+            }
+        },
+        method if method.starts_with("ext.") || matches!(method,
+            "host.plugin_list" | "host.plugin_inspect" | "host.plugin_badges_get"
+            | "host.plugin_action_run" | "host.plugin_overlay_close" | "host.plugin_overlay_promote") =>
+            dispatch_plugin(host, session, method, req.params).await,
         other => Err(RpcError::new(
             ErrorKind::NotFound,
             format!("unknown method {other:?}"),
@@ -637,6 +726,146 @@ async fn dispatch_rpc(
         Err(e) => Response::err(id, e),
     };
     (resp, upgrade, after_reply)
+}
+
+async fn dispatch_plugin(
+    host: &HostService, session: &ClientSession, method: &str, params: Value,
+) -> Result<Value, RpcError> {
+    authorize_plugin_operator(host, session).await?;
+    let result = match method {
+        "host.plugin_list" => {
+            parse_params::<PluginListParams>(params)?;
+            let plugins = host.plugins.inventory(&host.paths.plugins_dir)
+                .map_err(admin::plugin_error)?;
+            Ok(json!(PluginListResult { plugins }))
+        }
+        "host.plugin_inspect" => {
+            let p = parse_params::<PluginInspectParams>(params)?;
+            let plugin = host.plugins.inspect_readonly(&host.paths.plugins_dir, &host.host_id, &p.name)
+                .map_err(admin::plugin_error)?.plugin
+                .ok_or_else(|| RpcError::not_found("plugin not found"))?;
+            Ok(json!(PluginInspectResult { plugin }))
+        }
+        "host.plugin_badges_get" => {
+            parse_params::<PluginBadgesGetParams>(params)?;
+            Ok(json!(host.plugin_badges_get()))
+        }
+        "host.plugin_action_run" => host.plugins.action_run(host, parse_params::<PluginActionRunParams>(params)?, || plugin_operator(session))
+            .await.map(|r| json!(r)),
+        "host.plugin_overlay_close" => host.plugin_overlay_close(parse_params::<PluginOverlayCloseParams>(params)?)
+            .await.map(|r| json!(r)),
+        "host.plugin_overlay_promote" => host.plugin_overlay_promote(parse_params::<PluginOverlayPromoteParams>(params)?)
+            .map(|r| json!(r)),
+        // A submitted v1 request must keep its in-flight slot until it finishes,
+        // even if this client loses operator eligibility before the reply.
+        _ => host.plugins.call_ext(method, params).await,
+    };
+    if plugin_operator(session) { result } else { Err(plugin_operator_denied()) }
+}
+
+fn is_plugin_peer(host: &HostService, session: &ClientSession) -> bool {
+    session.peer.and_then(|peer| peer.pid).is_some_and(|pid| host.is_plugin_pid(pid))
+}
+
+async fn authorize_worktree_operator(host: &HostService, session: &ClientSession) -> Result<(), RpcError> {
+    // Check Core's live PTYs as well, including spawns not yet published in the catalog.
+    authorize_plugin_operator(host, session).await.map_err(|_| {
+        RpcError::permission_denied("worktree operator method requires an operator connection")
+    })
+}
+
+fn plugin_operator(session: &ClientSession) -> bool {
+    !session.token_seen.load(Ordering::Acquire) && !session.closed.load(Ordering::Acquire)
+}
+
+fn plugin_operator_denied() -> RpcError {
+    RpcError::permission_denied("plugin operations require a local operator connection")
+}
+
+async fn authorize_plugin_operator(host: &HostService, session: &ClientSession) -> Result<(), RpcError> {
+    if !plugin_operator(session) {
+        return Err(plugin_operator_denied());
+    }
+    admin::authorize_peer(host, session.peer).await?;
+    if !plugin_operator(session) {
+        return Err(plugin_operator_denied());
+    }
+    Ok(())
+}
+
+async fn handle_plugin_subscribe(
+    host: &HostService,
+    session: &Arc<ClientSession>,
+    params: Value,
+    is_framed: bool,
+) -> Result<(Value, tokio::sync::oneshot::Sender<()>), RpcError> {
+    authorize_plugin_operator(host, session).await?;
+    if !is_framed {
+        return Err(RpcError::invalid_params("host.plugin_subscribe requires framed mode"));
+    }
+    parse_params::<PluginSubscribeParams>(params)?;
+    let (tx, mut credits) = mpsc::channel(1);
+    let channel = session.alloc_channel();
+    {
+        let mut plugin = session.plugin_channel.lock().unwrap_or_else(|p| p.into_inner());
+        if !plugin_operator(session) {
+            return Err(plugin_operator_denied());
+        }
+        if plugin.is_some() {
+            return Err(RpcError::new(ErrorKind::Conflict, "plugin stream already attached", None));
+        }
+        *plugin = Some((channel, tx));
+    }
+    let (snapshot, mut updates) = host.plugin_subscribe(channel);
+    let session = Arc::downgrade(session);
+    let (go, ready) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        if ready.await.is_ok() {
+            'stream: loop {
+                let changed = tokio::select! {
+                    changed = updates.changed() => changed.is_ok(),
+                    credit = credits.recv() => {
+                        if credit.is_none() { break; }
+                        continue;
+                    }
+                };
+                if !changed { break; }
+                let Some(snapshot) = updates.borrow_and_update().clone() else { continue };
+                let Ok(bytes) = serde_json::to_vec(&*snapshot) else { break };
+                let Ok(frame) = encode_frame(channel, FrameKind::Data, &bytes) else { break };
+                {
+                    let Some(session) = session.upgrade() else { return };
+                    let stream = session.plugin_channel.lock().unwrap_or_else(|p| p.into_inner());
+                    if stream.as_ref().is_none_or(|(ch, _)| *ch != channel) || !plugin_operator(&session)
+                        || session.out_tx.send(frame).is_err()
+                    {
+                        break;
+                    }
+                }
+                // One complete snapshot in flight; latest state coalesces while the client is slow.
+                loop {
+                    match credits.recv().await {
+                        Some(n) if n as usize == bytes.len() => break,
+                        Some(_) => continue,
+                        None => break 'stream,
+                    }
+                }
+            }
+        }
+        if let Some(session) = session.upgrade() {
+            let mut stream = session.plugin_channel.lock().unwrap_or_else(|p| p.into_inner());
+            let registered = stream.as_ref().is_some_and(|(ch, _)| *ch == channel);
+            if registered {
+                stream.take();
+            }
+            if (registered || session.token_seen.load(Ordering::Acquire))
+                && let Ok(frame) = encode_frame(channel, FrameKind::Close, &[])
+            {
+                let _ = session.out_tx.send(frame);
+            }
+        }
+    });
+    Ok((json!(snapshot), go))
 }
 
 async fn handle_tab_attach(
@@ -662,6 +891,9 @@ async fn handle_tab_attach(
                 cols: p.cols,
                 rows: p.rows,
                 history_lines: p.history_lines,
+                fit_initial_readonly: !p.want_control
+                    && p.fit_initial_readonly
+                    && term.supports_feature(FEATURE_DEFAULT_SIZE_FIT_V1),
             }),
             sink_tx,
         )
@@ -911,6 +1143,56 @@ async fn ut_host_01_operator_advertises_and_probes_fixed_presets() {
 
 #[cfg(all(test, unix))]
 #[tokio::test]
+async fn readonly_fit_omits_new_fields_for_legacy_terminal_server() {
+    use crate::host_service::tests::{Fixture, fixture_catalog};
+
+    let catalog = fixture_catalog();
+    let child = catalog.rooms[1].tabs[0].id.clone();
+    let mut f = Fixture::new(catalog).await;
+    let host = f.host.clone();
+    let client = Arc::new(ClientSession::new(1, mpsc::unbounded_channel().0));
+    *client.term.lock().await = Some(host.term().unwrap());
+    let call = |method: &str, params| {
+        dispatch_rpc(&host, &client, Ok(Request::new(1, method, params)), true)
+    };
+    let (hello, _) = tokio::join!(
+        call("hello", json!({"protocol_version": PROTOCOL_VERSION})),
+        async {
+            let req = f.expect("pty.list").await;
+            f.reply(req, json!({"ptys": []})).await;
+        },
+    );
+    let hello: HostHelloResult = serde_json::from_value(hello.0.result.unwrap()).unwrap();
+    assert!(!hello.features.iter().any(|f| f == FEATURE_DEFAULT_SIZE_FIT_V1));
+
+    let (created, _) = tokio::join!(
+        call("host.tab_create", json!({"cols": 80, "rows": 24, "default_size": true})),
+        async {
+            let req = f.expect("pty.spawn").await;
+            assert!(req.params.get("default_size").is_none());
+            f.reply(req, json!({"pty_id": 23, "pid": 123})).await;
+        },
+    );
+    assert!(created.0.result.is_some());
+
+    let (attached, _) = tokio::join!(
+        call("host.tab_attach", json!({
+            "tab_id": child, "want_control": false, "fit_initial_readonly": true,
+            "cols": 124, "rows": 38,
+        })),
+        async {
+            let req = f.expect("pty.attach").await;
+            assert!(req.params.get("fit_initial_readonly").is_none());
+            f.reply(req, json!({
+                "channel": 1, "mode": "readonly", "control_epoch": 0, "cols": 80, "rows": 24,
+            })).await;
+        },
+    );
+    assert!(attached.0.result.is_some());
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
 async fn ut_host_02_operator_requires_empty_object_and_never_allows_token_connections() {
     use crate::host_service::tests::{Fixture, fixture_catalog};
 
@@ -1019,6 +1301,71 @@ async fn tab_rename_dispatch_is_operator_only() {
     let response = send("host.tab_rename", json!({"tab_id": tab_id, "name": "forbidden"})).await.0;
     assert_eq!(response.error.unwrap().data.kind, ErrorKind::PermissionDenied);
     assert_eq!(f.host.lookup_tab_any(&tab_id).unwrap().name.as_deref(), Some("alias"));
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn named_tab_create_requires_an_operator_even_on_cache_hit() {
+    use crate::host_service::tests::{Fixture, fixture_catalog};
+    use std::time::Duration;
+
+    let mut f = Fixture::new(fixture_catalog()).await;
+    let host = f.host.clone();
+    let client = Arc::new(ClientSession::new(1, mpsc::unbounded_channel().0));
+    let send = |method: &str, params| {
+        let raw = serde_json::to_vec(&Request::new(1, method, params)).unwrap();
+        let req = client.parse_request(&host, &raw);
+        dispatch_rpc(&host, &client, req, true)
+    };
+    let (hello, _) = tokio::join!(
+        send("hello", json!({"protocol_version": PROTOCOL_VERSION})),
+        async {
+            let req = f.expect("pty.list").await;
+            f.reply(req, json!({"ptys": []})).await;
+        }
+    );
+    let hello: HostHelloResult = serde_json::from_value(hello.0.result.unwrap()).unwrap();
+    assert!(hello.features.iter().any(|feature| feature == FEATURE_TAB_CREATE_NAME_V1));
+    assert!(!hello.features.iter().any(|feature| feature == FEATURE_DEFAULT_SIZE_FIT_V1));
+
+    let alias = "한".repeat(80);
+    let params = json!({
+        "room_id": "rm_00000000000000000000000001", "cols": 80, "rows": 24,
+        "request_id": "named", "name": format!("\u{202e}\n{alias}overflow"),
+    });
+    let (created, _) = tokio::join!(
+        send("host.tab_create", params.clone()),
+        async {
+            let req = f.expect("pty.spawn").await;
+            f.reply(req, json!({"pty_id": 21, "pid": 121})).await;
+        }
+    );
+    let created = created.0.result.unwrap();
+    assert_eq!(created["tab"]["name"], alias);
+    let mut modified = params.clone();
+    modified["name"] = json!("   ");
+    let replay = tokio::time::timeout(Duration::from_secs(1), send("host.tab_create", modified.clone()))
+        .await.unwrap().0;
+    assert_eq!(replay.result.unwrap(), created);
+
+    let invalid = send("host.session_list", json!({"session_token":"invalid-test-token"})).await.0;
+    assert_eq!(invalid.error.unwrap().data.code.as_deref(), Some("token_invalid"));
+    let denied = send("host.tab_create", modified.clone()).await.0;
+    assert_eq!(denied.error.unwrap().data.kind, ErrorKind::PermissionDenied);
+
+    let closed = Arc::new(ClientSession::new(2, mpsc::unbounded_channel().0));
+    closed.closed.store(true, Ordering::Release);
+    let denied = dispatch_rpc(&host, &closed, Ok(Request::new(1, "host.tab_create", modified)), true).await.0;
+    assert_eq!(denied.error.unwrap().data.kind, ErrorKind::PermissionDenied);
+
+    let (unnamed, _) = tokio::join!(
+        send("host.tab_create", json!({"background":true,"cols":80,"rows":24,"name":null})),
+        async {
+            let req = f.expect("pty.spawn").await;
+            f.reply(req, json!({"pty_id": 22, "pid": 122})).await;
+        }
+    );
+    assert!(unnamed.0.result.unwrap()["tab"].get("name").is_none());
 }
 
 #[cfg(all(test, unix))]

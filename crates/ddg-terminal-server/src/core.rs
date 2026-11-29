@@ -253,6 +253,47 @@ mod core_activity_and_lifecycle {
     }
 
     #[tokio::test]
+    async fn ut_04_old_holder_rejects_only_no_session_bridge() {
+        let (core, holder) = recovered_core(vec!["fg_pgrp_v1".into()], b"");
+        assert!(!core.supports_no_session_bridge());
+        let legacy = json!({"session_id": "new-session", "cols": 80, "rows": 24});
+        let mut restricted = legacy.clone();
+        restricted["auth_policy"] = json!("no_session_bridge");
+
+        let err = core
+            .spawn_pty(serde_json::from_value(restricted).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.data.code.as_deref(),
+            Some("terminal_server_upgrade_required")
+        );
+        assert!(holder.try_recv().is_err());
+        assert!(core.lock().pending_spawns.is_empty());
+
+        let (result, ()) = tokio::join!(
+            core.spawn_pty(serde_json::from_value(legacy).unwrap()),
+            async {
+                let frame = holder.try_recv().unwrap();
+                let (kind, id, payload) =
+                    hproto::read_frame(&mut frame.as_slice()).unwrap().unwrap();
+                assert_eq!((kind, id), (hproto::SPAWN, 2));
+                let wire: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                assert!(!wire.as_object().unwrap().contains_key("auth_policy"));
+                core.handle_spawned(
+                    id,
+                    hproto::HolderSpawned {
+                        session_id: "new-session".into(),
+                        run_generation: 0,
+                        pid: 101,
+                    },
+                );
+            },
+        );
+        assert_eq!(result.unwrap().pid, 101);
+    }
+
+    #[tokio::test]
     async fn ut_term_02_negotiation_and_pending_cleanup() {
         use std::task::{Context, Poll, Waker};
 
@@ -334,6 +375,7 @@ use ddg_agents_proto::terminal::{
     PtySpawnResult, PtySubscribeResult, SessionInboxSubscribeParams, SessionInboxSubscribeResult,
     SessionReadScreenParams, SessionReadScreenResult, SessionRecvParams, SessionRecvResult,
     SessionSendParams, SessionSendResult, SessionWriteInputParams, SessionWriteInputResult,
+    SpawnAuthPolicy,
 };
 use ddg_agents_vt::{Relay, Vt};
 use serde::{Deserialize, Serialize};
@@ -447,6 +489,7 @@ struct LivePty {
     foreground_sampled_at: Option<Instant>,
     status_coalescer: StatusCoalescer,
     control: ControlState,
+    initial_viewport_fitted: bool,
     viewers: Vec<Viewer>,
 }
 
@@ -459,6 +502,7 @@ impl LivePty {
             pid: self.pid,
             cols: self.cols,
             rows: self.rows,
+            awaiting_initial_fit: !self.initial_viewport_fitted,
             cwd: self.cwd.clone(),
             title: self.title.clone(),
             controller: self.control.current(),
@@ -499,6 +543,7 @@ impl LivePty {
 struct PendingSpawn {
     cols: u16,
     rows: u16,
+    default_size: bool,
     vt: Vt,
     reply: oneshot::Sender<Result<u32, String>>,
 }
@@ -514,6 +559,7 @@ struct CoreState {
     mailboxes: Mailboxes,
     pending_spawns: HashMap<u32, PendingSpawn>,
     probe_bins_supported: bool,
+    no_session_bridge_supported: bool,
     next_probe_id: u32,
     pending_probe: Option<(u32, oneshot::Sender<PtyProbeBinsResult>)>,
     pending_kills: HashMap<u32, Vec<oneshot::Sender<hproto::HolderExit>>>,
@@ -592,6 +638,7 @@ impl Core {
         let supports = |name| welcome.features.iter().any(|feature| feature == name);
         let fg_pgrp = supports("fg_pgrp_v1");
         let probe_bins = supports(hproto::FEATURE_PROBE_BINS_V1);
+        let no_session_bridge = supports(hproto::FEATURE_NO_SESSION_BRIDGE_V1);
         let core = Self::new(
             identity,
             holder_tx,
@@ -600,7 +647,11 @@ impl Core {
             fg_pgrp,
             welcome.instance,
         );
-        core.lock().probe_bins_supported = probe_bins;
+        {
+            let mut st = core.lock();
+            st.probe_bins_supported = probe_bins;
+            st.no_session_bridge_supported = no_session_bridge;
+        }
         Ok(core)
     }
 
@@ -635,6 +686,7 @@ impl Core {
                 mailboxes,
                 pending_spawns: HashMap::new(),
                 probe_bins_supported: false,
+                no_session_bridge_supported: false,
                 next_probe_id: 1,
                 pending_probe: None,
                 pending_kills: HashMap::new(),
@@ -645,6 +697,10 @@ impl Core {
             stop: Notify::new(),
             stopping: AtomicBool::new(false),
         }
+    }
+
+    pub fn supports_no_session_bridge(&self) -> bool {
+        self.lock().no_session_bridge_supported
     }
 
     pub fn next_conn_id(&self) -> u64 {
@@ -671,6 +727,7 @@ impl Core {
         {
             let mut st = self.lock();
             st.probe_bins_supported = false;
+            st.no_session_bridge_supported = false;
             st.pending_probe = None;
             st.pending_kills.clear();
         }
@@ -868,6 +925,7 @@ impl Core {
             foreground_sampled_at: None,
             status_coalescer: StatusCoalescer::default(),
             control: ControlState::default(),
+            initial_viewport_fitted: !pending.default_size,
             viewers: Vec::new(),
         };
         if let Some(old) = st.mailboxes.owner(&pty.session_id)
@@ -1096,9 +1154,20 @@ impl Core {
     pub async fn spawn_pty(&self, params: PtySpawnParams) -> Result<PtySpawnResult, RpcError> {
         let cols = params.cols.clamp(1, 500);
         let rows = params.rows.clamp(1, 300);
-        let vt = Vt::new(cols, rows).map_err(|e| RpcError::new(ErrorKind::Internal, e, None))?;
         let (pty_id, rx) = {
             let mut st = self.lock();
+            if params.auth_policy == SpawnAuthPolicy::NoSessionBridge
+                && !st.no_session_bridge_supported
+            {
+                return Err(RpcError::with_code(
+                    ErrorKind::Unavailable,
+                    "terminal_server_upgrade_required",
+                    "Holder does not support spawning a PTY without the session bridge",
+                    None,
+                ));
+            }
+            let vt =
+                Vt::new(cols, rows).map_err(|e| RpcError::new(ErrorKind::Internal, e, None))?;
             let id = st.next_pty_id;
             st.next_pty_id += 1;
             let (reply, rx) = oneshot::channel();
@@ -1107,6 +1176,7 @@ impl Core {
                 PendingSpawn {
                     cols,
                     rows,
+                    default_size: params.default_size,
                     vt,
                     reply,
                 },
@@ -1119,6 +1189,7 @@ impl Core {
                 cwd: params.cwd.unwrap_or_default(),
                 cols,
                 rows,
+                auth_policy: params.auth_policy,
             };
             if !self.send_holder(hproto::encode_json(hproto::SPAWN, id, &spec)) {
                 st.pending_spawns.remove(&id);
@@ -1336,7 +1407,13 @@ impl Core {
         let (mode, control_epoch, control_changed) =
             pty.control.on_attach(conn.id, params.want_control);
         let mut resized = false;
-        if mode == ControlMode::Control && params.cols > 0 && params.rows > 0 {
+        let has_valid_size = params.cols > 0 && params.rows > 0;
+        let can_initial_readonly_fit = mode == ControlMode::Readonly
+            && params.fit_initial_readonly
+            && pty.control.current().is_none()
+            && !pty.initial_viewport_fitted;
+        if has_valid_size && (mode == ControlMode::Control || can_initial_readonly_fit) {
+            pty.initial_viewport_fitted = true;
             let cols = params.cols.clamp(1, 500);
             let rows = params.rows.clamp(1, 300);
             if (cols, rows) != (pty.cols, pty.rows) {
@@ -1545,6 +1622,7 @@ impl Core {
     }
 
     pub fn viewer_resize(&self, conn: &Arc<Conn>, channel: u32, cols: u16, rows: u16) {
+        let has_valid_size = cols > 0 && rows > 0;
         let cols = cols.clamp(1, 500);
         let rows = rows.clamp(1, 300);
         let mut st = self.lock();
@@ -1558,6 +1636,7 @@ impl Core {
             send_control_denied(conn, pty_id, &reason);
             return;
         }
+        pty.initial_viewport_fitted |= has_valid_size;
         if (pty.cols, pty.rows) == (cols, rows) {
             return;
         }
@@ -1705,6 +1784,7 @@ fn recover_holder(
                 foreground_sampled_at: None,
                 status_coalescer: StatusCoalescer::default(),
                 control: ControlState::default(),
+                initial_viewport_fitted: true,
                 viewers: Vec::new(),
             },
         );

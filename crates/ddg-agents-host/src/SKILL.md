@@ -14,11 +14,21 @@ The PTY gets `DDG_SESSION_ID`, `DDG_ROOM_ID`, `DDG_HOST_ID`, `DDG_HOST_SOCK`, `D
 The following are arguments to `ddg-agents-host`. Responses are JSON by default; do not pass `--json`.
 
 - `host list`: list this host and known peers.
-- `session create [--host <id>] [--room <room_id>] [--cwd <dir>] [--title <title>] [-- <cmd...>]`: start a session (default shell if no command). Without `--room`, it starts hidden in the host's `rm_bg_*` room. Regular rooms use `rm_*` IDs.
+- `session create [--host <id>] [--room <room_id>] [--cwd <dir>] [--name <name>] [--title <title>] [-- <cmd...>]`: start a session (default shell if no command). Without `--room`, it starts hidden in the host's `rm_bg_*` room. Regular rooms use `rm_*` IDs.
 - `session list [--host <id|all>] [--room <room_id>] [--include-hidden]`: discover session IDs and generations. Check the `errors` array for partial failures when querying all hosts; `all` is only valid here.
 - `session move <session_id> [--host <id>] (--room <room_id> | --new-room [name])`: promote a hidden session without restarting it.
 - `session restart <session_id> [--host <id>]`: start a new run, terminating the current run if it is active. `session close <session_id> [--host <id>]`: terminate the session, not just detach. Never close or restart another user's sessions without authorization.
 - `session screen <session_id> [--host <id>] [--lines <n>] [--max-bytes <n>]`: read terminal text. `session write <session_id> [--host <id>] [text | --stdin] [--enter] [--expect-gen <n>]`: send PTY input without taking the interactive control lease. Read the generation and pass `--expect-gen` when a restart could race the write. `--enter` appends a carriage return.
+
+### Naming a new tab
+
+Starting with the release that introduces `tab_create_name_v1`, an authenticated session can set a display alias (`tab.name`) when creating a visible or hidden tab on its own host. For example, `ddg-agents-host session create --name rules-sol -- pi` starts a named hidden session. `--title` can be used alongside `--name`: it sets the initial live terminal title, which the process can change without affecting the alias. This does not allow renaming existing tabs.
+
+The connected host must advertise `tab_create_name_v1`; otherwise an explicit `--name` (even an empty value) fails before any create request is sent. Omit `--host` or use `--host local` or the current host ID for a named create. Cross-host relay rejects named creates before forwarding, even if the local host advertises the feature. Omitting `--name` preserves compatibility with older hosts and existing relay behavior.
+
+For operator scripts, migrate the old room-naming command `ddg run pi --new-room --name lab` to `ddg run pi --new-room --room-name lab` after installing the new CLI. `ddg room create --name` still names the room, and `session move --new-room [name]` still takes an optional destination room name.
+
+**Rollout:** Update Native before or alongside the host. Older Native clients can expose aliases from the new host in OS notifications, including on the lock screen. Updated Native keeps aliases out of OS notifications; in-app toasts are unchanged.
 
 ## Git worktrees (same host only)
 

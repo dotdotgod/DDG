@@ -6,7 +6,7 @@ DDG Agents는 네이티브 터미널을 기반으로 Pi·Claude Code·Codex 같�
 
 ## 구현 완료: D1–D7 (`ddg-terminal-server` · `ddg-agents-host` · `ddg-agents-transport` · `native/` · `docker/`)
 
-[활성 계획](plan/host-sessions/README.md) · [설계 계약](plan/host-sessions/DESIGN.md) · [D1–D7 완료 기록](plan/host-sessions/TASKS.md)
+D1–D7에서 도입한 구성요소와 호스트 계약은 아래에 정리한다. 빌드·실행 방법은 [네이티브 개발 가이드](../native/README.md)를 참조한다.
 
 - **`crates/ddg-agents-proto`**: 4종 9B 바이너리 프레임(`DATA`/`CREDIT`/`CLOSE`/`RESIZE`), JSON-RPC 2.0, `pty.*`·`host.*`·`ext.*` 계약 및 OpenRPC 1.3 스키마 자동 생성([schema/ddg-terminal-server.openrpc.json](../schema/ddg-terminal-server.openrpc.json), [schema/ddg-agents-host.openrpc.json](../schema/ddg-agents-host.openrpc.json)).
 - **`crates/ddg-agents-vt`**: Ghostty VT 1.0.1 C ABI 래퍼(`Vt::paint()`, `continuation`, `snapshot`/`from_snapshot`, `write_until_ground`, `Relay` 쿼리 필터·mode-2048 차단).

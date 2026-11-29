@@ -2,6 +2,14 @@
 
 mod common;
 
+// Seed the host-owned approval store explicitly; no approval RPC exists in I4.
+#[allow(dead_code)]
+#[path = "../src/paths.rs"]
+mod paths;
+#[allow(dead_code)]
+#[path = "../src/plugin_store.rs"]
+mod plugin_store;
+
 use common::{HostSandbox, code, eventually, executor, plain_rpc};
 use ddg_agents_proto::frame::{Frame, FrameKind};
 use ddg_agents_proto::host::RelayFrame;
@@ -105,14 +113,33 @@ fn pinning_tokens_hidden_pty_and_audit_boundaries_are_enforced() {
         );
     }
 
-    let denied = admin
+    let mut operator = sb.connect();
+    wait_for_boundary(&mut operator);
+    let denied = operator
         .call::<Value>(
             "ext.boundary.reverse",
             json!({"method":"pty.kill","params":{"pty_id":runtime["pty_id"]}}),
         )
         .unwrap_err();
-    assert_eq!(code(denied), "permission_denied");
-    let list: Value = admin
+    let missing = operator
+        .call::<Value>(
+            "ext.boundary.reverse",
+            json!({"method":"pty.kill","params":{"pty_id":u32::MAX}}),
+        )
+        .unwrap_err();
+    assert_eq!(denied.data.kind, ErrorKind::NotFound);
+    assert_eq!(json!(denied), json!(missing));
+    let denied_badge = operator
+        .call::<Value>(
+            "ext.boundary.reverse",
+            json!({
+                "method":"host.plugin_badge_set",
+                "params":{"room_id":"missing","key":"test","icon":"info","label":"test"}
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(denied_badge.data.kind, ErrorKind::PermissionDenied);
+    let list: Value = operator
         .call("ext.boundary.reverse", json!({"method":"pty.list"}))
         .unwrap();
     assert_eq!(list["ptys"].as_array().unwrap().len(), 1);
@@ -227,6 +254,7 @@ fn default_remote_rejects_bad_relay_frames_and_revokes_token_bearing_links() {
 #[test]
 fn worktree_bridge_rejects_invalid_revoked_background_plugin_and_operator_requests() {
     let mut sb = HostSandbox::new("worktree-sec");
+    sb.start_core();
     install_plugin(&sb);
     sb.start_hub();
     let mut operator = sb.connect();
@@ -397,6 +425,7 @@ fn cli_errors_never_echo_token_arguments_and_require_environment() {
 #[test]
 fn update_admin_is_private_and_rejects_known_child_pids() {
     let mut sb = HostSandbox::new("admin-sec");
+    sb.start_core();
     install_plugin(&sb);
     sb.start_host();
     let path = sb.run.join("host-admin.sock");
@@ -424,23 +453,46 @@ fn update_admin_is_private_and_rejects_known_child_pids() {
             "public socket accepted {name}"
         );
     }
-    let plugin: Value = client
-        .call("ext.boundary.admin", json!({"path":path}))
-        .unwrap();
-    assert_eq!(plugin["error"]["data"]["code"], "permission_denied");
+    wait_for_boundary(&mut client);
+    let public_plugin_methods = [
+        "host.plugin_list",
+        "host.plugin_badges_get",
+        "host.plugin_subscribe",
+        "host.plugin_action_run",
+        "host.plugin_overlay_close",
+        "host.plugin_overlay_promote",
+    ];
+    for (method, socket) in [
+        ("prepare_reload", path.clone()),
+        ("admin.plugin_inspect_readonly", path.clone()),
+    ].into_iter().chain(public_plugin_methods.map(|method| (method, sb.run.join("host.sock")))) {
+        let plugin: Value = client
+            .call("ext.boundary.admin", json!({"path":socket, "method":method}))
+            .unwrap();
+        assert_eq!(plugin["error"]["data"]["code"], "permission_denied", "{method}");
+    }
+    let allowed = plain_rpc(&path, "admin.plugin_inspect_readonly", json!({"name":"boundary"}));
+    assert_eq!(allowed.result.unwrap()["plugin"]["status"], "running");
+    assert_eq!(client.call::<Value>("admin.plugin_inspect_readonly", json!({"name":"boundary"}))
+        .unwrap_err().data.kind, ErrorKind::NotFound);
+    let error = client.call::<Value>("ext.boundary.reverse",
+        json!({"method":"admin.plugin_revoke","params":{"name":"boundary"}})).unwrap_err();
+    assert_eq!(code(error), "permission_denied");
     let script = sb.root.join("pty-admin.py");
     fs::write(
         &script,
         format!(
             r#"
 import json, socket, time
-s = socket.socket(socket.AF_UNIX)
-s.connect({})
-s.sendall(b'{{"jsonrpc":"2.0","id":1,"method":"prepare_reload","params":{{}}}}\n')
-print(json.loads(s.makefile().readline())["error"]["data"]["code"], flush=True)
+for path, method in [({}, "prepare_reload"), ({}, "admin.plugin_inspect_readonly")] + [({}, m) for m in {}]:
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(path)
+        s.sendall((json.dumps({{"jsonrpc":"2.0","id":1,"method":method,"params":{{"name":"boundary"}}}}) + "\n").encode())
+        code = json.loads(s.makefile().readline())["error"]["data"]["code"]
+        print(method + ":" + code, flush=True)
 time.sleep(30)
 "#,
-            json!(path)
+            json!(path), json!(path), json!(sb.run.join("host.sock")), json!(public_plugin_methods)
         ),
     )
     .unwrap();
@@ -454,10 +506,9 @@ time.sleep(30)
                 json!({"session_id": id, "lines":24,"max_bytes":8192}),
             )
             .ok()?;
-        screen["text"]
-            .as_str()?
-            .contains("permission_denied")
-            .then_some(())
+        let text = screen["text"].as_str()?;
+        ["prepare_reload", "admin.plugin_inspect_readonly"]
+            .into_iter().chain(public_plugin_methods).all(|m| text.contains(&format!("{m}:permission_denied"))).then_some(())
     });
     for method in [
         "prepare_reload",
@@ -525,6 +576,13 @@ fn version_does_not_touch_runtime() {
     assert!(!sandbox.root.join("invalid-restore").exists());
 }
 
+fn wait_for_boundary(client: &mut common::HostClient) {
+    eventually(|| {
+        let doc: Value = client.call("rpc.discover", json!({})).unwrap();
+        doc["methods"].as_array()?.iter().any(|m| m["name"] == "ext.boundary.reverse").then_some(())
+    });
+}
+
 fn install_plugin(sb: &HostSandbox) {
     let dir = sb.root.join("plugins/boundary");
     fs::create_dir_all(&dir).unwrap();
@@ -555,7 +613,7 @@ for line in sys.stdin:
     elif call["method"] == "ext.boundary.admin":
         with socket.socket(socket.AF_UNIX) as sock:
             sock.connect(call["params"]["path"])
-            sock.sendall(b'{"jsonrpc":"2.0","id":1,"method":"prepare_reload","params":{}}\n')
+            sock.sendall((json.dumps({"jsonrpc":"2.0","id":1,"method":call["params"]["method"],"params":{"name":"boundary"}}) + "\n").encode())
             result = {"result": json.loads(sock.makefile().readline())}
     else:
         send({"jsonrpc": "2.0", "id": 99, **call["params"]})
@@ -564,4 +622,5 @@ for line in sys.stdin:
 "#,
     )
     .unwrap();
+    plugin_store::approve_integration_snapshot(&sb.state, &dir);
 }

@@ -143,11 +143,12 @@ fn operator_inventory_remove_and_reclassify_preserve_layout_and_lease() {
         .unwrap()["worktree"]["branch"],
         "feature"
     );
-    let left = value(
-        &mut host,
-        "host.tab_create",
-        scoped(r1, &aid, &ext, "exec cat"),
-    );
+    let mut launch = scoped(r1, &aid, &ext, "exec cat");
+    launch["source_tab_id"] = json!(first.tabs[0].id);
+    launch["default_home_cwd"] = json!(true);
+    launch["name"] = json!("Worktree alias");
+    let left = value(&mut host, "host.tab_create", launch);
+    assert_eq!(left["tab"]["name"], "Worktree alias");
     let other = value(
         &mut host,
         "host.tab_create",

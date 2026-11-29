@@ -15,6 +15,7 @@ use ddg_agents_proto::{
 use ddg_agents_update::{
     ApplyOutcome, UpdateError, UpdateErrorCode as Code,
     integrity::{RELEASE_PUBKEYS, verify_sha256},
+    managed::{DAEMON_TARGETS, check_managed_target},
     manifest::ReleaseManifest,
     rollback::{RollbackRecord, verify_rollback_set},
     state::{
@@ -129,6 +130,9 @@ impl Options {
             || (apply && (options.tag.is_none() || options.staging.is_none()))
         {
             return Err(invalid());
+        }
+        if let Some(managed) = check_managed_target(&options.install, DAEMON_TARGETS)? {
+            return Err(managed.into_error());
         }
         options.install = options.install.canonicalize().map_err(storage)?;
         Ok(options)

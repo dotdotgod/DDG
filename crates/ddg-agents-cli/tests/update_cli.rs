@@ -12,6 +12,11 @@ const DDG: &str = env!("CARGO_BIN_EXE_ddg");
 
 fn command(root: &Path) -> Command {
     let mut cmd = Command::new(DDG);
+    configure_command(&mut cmd, root);
+    cmd
+}
+
+fn configure_command(cmd: &mut Command, root: &Path) {
     cmd.env("HOME", root)
         .env("DDG_CONFIG_DIR", root.join("config"))
         .env("DDG_STATE_DIR", root.join("state"))
@@ -19,7 +24,6 @@ fn command(root: &Path) -> Command {
         .env("DDG_DIST_DIR", root.join("dist"))
         .env_remove("DDG_UPDATE_REPO")
         .stdin(Stdio::null());
-    cmd
 }
 
 fn result(output: Output, code: Option<&str>) -> Value {
@@ -146,6 +150,90 @@ fn local_target_config_consent_and_container_policy() {
         &["rollback", "--yes", "--restart-sessions"],
         Some("rollback_unavailable"),
     );
+}
+
+#[test]
+fn malformed_manifest_digest_never_starts_apply() {
+    let root = tempfile::tempdir().unwrap();
+    for malformed in ["", "abcd", &"g".repeat(64), &"a".repeat(65)] {
+        update(
+            root.path(),
+            &["apply", "--yes", "--expected-manifest-sha256", malformed],
+            Some("manifest_invalid"),
+        );
+    }
+    assert!(!root.path().join("state").exists());
+    assert!(!root.path().join("dist").exists());
+    assert!(!root.path().join("run").exists());
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn managed_local_mutations_fail_offline_without_state_or_prompt() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let managed = path.join("managed");
+    let portable = path.join("portable");
+    fs::create_dir(&managed).unwrap();
+    fs::create_dir(&portable).unwrap();
+    let bin = Path::new(DDG).file_name().unwrap();
+    fs::copy(DDG, managed.join(bin)).unwrap();
+    fs::copy(DDG, portable.join(bin)).unwrap();
+    #[cfg(windows)]
+    fs::write(managed.join(".ddg-msi-managed"), []).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        // A real dpkg claim without mutating any system package or its database.
+        if !Path::new("/usr/bin/dpkg-query").is_file() {
+            return;
+        }
+        std::os::unix::fs::symlink("/usr/bin/dpkg-query", managed.join("ddg-agents-host")).unwrap();
+    }
+    let mut hosts = HostsConfig::default();
+    hosts.hosts.push(HostProfile {
+        id: "remote".into(),
+        label: "SSH".into(),
+        expected_host_id: Some("host_fixture".into()),
+        transport: HostTransport::Ssh {
+            target: "offline.invalid".into(),
+            port: None,
+            identity_file: None,
+            known_hosts_file: None,
+        },
+    });
+    let profiles = path.join("hosts.json");
+    hosts.save(&profiles).unwrap();
+    let trap = TcpListener::bind("127.0.0.1:0").unwrap();
+    trap.set_nonblocking(true).unwrap();
+    let proxy = format!("http://{}", trap.local_addr().unwrap());
+    let launch = |dir: &Path, args: &[&str], bad_repo: bool| {
+        let mut cmd = Command::new(dir.join(bin));
+        configure_command(&mut cmd, path);
+        if bad_repo {
+            cmd.env("DDG_UPDATE_REPO", "not-a-repo");
+        }
+        cmd.args(["--json", "--config"]).arg(&profiles).arg("update").args(args)
+            .env("HTTPS_PROXY", &proxy).env("https_proxy", &proxy)
+            .env("NO_PROXY", "").env("no_proxy", "")
+            .env("DPKG_ADMINDIR", path.join("bogus"))
+            .env("DPKG_ROOT", path.join("bogus"))
+            .output().unwrap()
+    };
+    for sub in ["apply", "rollback"] {
+        for args in [vec![sub], vec![sub, "--yes"]] {
+            let output = launch(&managed, &args, false);
+            assert!(output.stderr.is_empty(), "{output:?}");
+            result(output, Some("managed_by_package_manager"));
+        }
+        result(launch(&managed, &[sub, "-H", "remote"], false), Some("confirmation_required"));
+    }
+    result(launch(&managed, &["check"], true), Some("invalid_repo"));
+    assert!(!path.join("state").exists());
+    assert!(!path.join("dist").exists());
+    assert!(!path.join("run").exists());
+    assert_eq!(trap.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    result(launch(&portable, &["apply"], false), Some("confirmation_required"));
+    assert_eq!(result(launch(&managed, &["status"], false), None)["host"], "local");
 }
 
 #[cfg(target_os = "macos")]

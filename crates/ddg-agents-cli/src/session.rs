@@ -179,7 +179,7 @@ pub async fn run(mut args: Args<'_>, config: &HostsConfig, out: Output) -> Resul
     let id = args.pos.first().copied().unwrap_or_default();
     match args.action {
         SessionCreate => {
-            let (cols, rows) = dimensions(&args)?;
+            let size = dimensions(&args)?;
             let launch = agent::for_create(&mut args, host)?;
             let (client, _events) = connect(host).await?;
             let room = args.string("room");
@@ -197,15 +197,19 @@ pub async fn run(mut args: Args<'_>, config: &HostsConfig, out: Output) -> Resul
             };
             let params = TabCreateParams {
                 worktree_scope,
+                source_tab_id: None,
+                default_home_cwd: false,
                 agent_profile: launch.agent_profile,
                 request_id: None,
                 room_id: room.clone(),
                 background: false,
                 space_cwd: cwd,
+                name: args.string("name"),
                 title: args.string("title"),
                 executor: launch.executor,
-                cols,
-                rows,
+                cols: size.cols,
+                rows: size.rows,
+                default_size: size.default_size,
             };
             let plain = |id: &str| {
                 format!(
@@ -244,7 +248,7 @@ pub async fn run(mut args: Args<'_>, config: &HostsConfig, out: Output) -> Resul
             }
         }
         SessionSplit => {
-            let (cols, rows) = dimensions(&args)?;
+            let size = dimensions(&args)?;
             let axis = if args.has("vertical") {
                 SplitAxis::Vertical
             } else {
@@ -262,8 +266,9 @@ pub async fn run(mut args: Args<'_>, config: &HostsConfig, out: Output) -> Resul
                     space_cwd: launch.cwd,
                     title: args.string("title"),
                     executor: launch.executor,
-                    cols,
-                    rows,
+                    cols: size.cols,
+                    rows: size.rows,
+                    default_size: size.default_size,
                 })
                 .await
                 .map_err(|e| tab_error(e, &host.id))?;
@@ -319,9 +324,11 @@ pub async fn run(mut args: Args<'_>, config: &HostsConfig, out: Output) -> Resul
             })
         }
         SessionRestart => {
-            let (cols, rows) = dimensions(&args)?;
+            let size = dimensions(&args)?;
             let (client, _events) = connect(host).await?;
-            let result = client.tab_restart(id.into(), cols, rows).await?;
+            let result = client
+                .tab_restart_with_default_size(id.into(), size.cols, size.rows, size.default_size)
+                .await?;
             out.show(&result, || {
                 format!(
                     "restarted {} (generation {})\n",

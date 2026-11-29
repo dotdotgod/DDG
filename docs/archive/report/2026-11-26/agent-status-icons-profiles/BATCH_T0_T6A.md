@@ -12,7 +12,7 @@
 
 | 태스크 | 영역 | 상태 | 담당 및 검증 요약 |
 |---|---|---|---|
-| **T0** | 환경 점검 · `docs/spec/requirements.md` §1 갱신 | **DONE** | `pi auth check` (`openai/gpt-6.2-sol`) `ready`, `cargo 1.100.0`, `docker 29.9.3`, `GHOSTTY_VT_LIB_DIR` 확인 및 `requirements.md` §1 갱신 |
+| **T0** | 환경 점검 · `docs/spec/REQUIREMENTS.md` §1 갱신 | **DONE** | `pi auth check` (`openai/gpt-6.2-sol`) `ready`, `cargo 1.100.0`, `docker 29.9.3`, `GHOSTTY_VT_LIB_DIR` 확인 및 `requirements.md` §1 갱신 |
 | **T1** | `ddg-agents-proto` + OpenRPC 1.3 스냅샷 | **DONE** | `AgentState`/`BlockedKind`/`AgentStatus`/`ForegroundHint`/`TabActivity`, `agent_activity_v1`·`fg_pgrp_v1` 협상, `sanitize_display_text` 강화, OpenRPC 스냅샷 일치 (37/37 PASS) |
 | **T2-A** | `ddg-agents-vt` OSC 7501 파서 · FIFO `Relay` | **DONE** | `osc7501.rs` + `relay.rs` FIFO `7501;?` 응답(DA1 선행), 4096B drain-and-discard 0B 비유출, `replay=true` 0B 응답, `OSC 133;A` clear (17/17 PASS) |
 | **T2-B** | `ddg-agents-transport` 공용 설정 · 원격 안전 업그레이드 | **DONE** | `agent.rs`/`programs.rs`/`profile.rs`/`client.rs`/`install.rs` — `agents.json` `flock`+CAS+`0o600`+`.corrupt.<ts>`, 동적 로더 4종/시크릿/예약어 차단, `validate_agent_profile_slug` 정합화, 구버전 `ps` 정확 매칭 안전 업그레이드 (33 unit + 1 local integration PASS) |
@@ -98,7 +98,7 @@
 
 ## 6. 다음 단계 (`T6-B` 사람 GUI 실기 실행 가이드)
 
-격리 환경에서 실제 운영 설정(`~/.config/ddg`)을 건드리지 않고 `H1`·`H2`를 확인하려면 아래 명령으로 앱을 실행한 뒤 [SCENARIOS.md](../../../plan/agent-status-icons-profiles/SCENARIOS.md#사용자-시나리오-h1--사람-gui-실기-2단-사이드바--22px-분할-헤더--0hz-유휴--런처-4지선다--정렬핀peek)의 `H1`·`H2` 체크리스트를 수행하십시오.
+격리 환경에서 실제 운영 설정(`~/.config/ddg`)을 건드리지 않고 `H1`·`H2`를 확인하려면 아래 명령으로 앱을 실행한 뒤 [SCENARIOS.md](../../../plan/agent-status-icons-profiles/SCENARIOS_GUI.md#사용자-시나리오-h1-사람-gui-실기-2단-사이드바-22px-분할-헤더-0hz-유휴-런처-4지선다-정렬핀peek)의 `H1`·`H2` 체크리스트를 수행하십시오.
 
 ```sh
 WORK="$(mktemp -d /tmp/ddg-gui-verify-XXXXXX)"

@@ -1,0 +1,7 @@
+name = "visible_demo"
+version = "0.1.0"
+protocol_version = 2
+command = ["python3", "./watch.py"]
+capabilities = ["host_read"]
+methods = ["ext.visible_demo.state"]
+subscriptions = ["room", "tab", "agent_status"]

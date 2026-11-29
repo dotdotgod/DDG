@@ -5,6 +5,8 @@ use crate::agent_launcher::LaunchTarget;
 use crate::config_watch::{ConfigReloadState, auto_seed_detected_presets, spawn_config_watcher};
 use crate::ui_scale::UiPrefs;
 use crate::worktrees::{WorktreeCommand, WorktreeConnection, WorktreeReply, WorktreeTicket};
+use crate::plugin_ui::{PluginCall, PluginReply};
+use ddg_agents_proto::host::{FEATURE_PLUGINS_V1, PluginStreamEvent};
 use ddg_agents_proto::host::{
     Catalog, ExecutorSpec, FEATURE_AGENT_PRESETS_V1, HostHelloResult, PresetDetectStatus,
     ResetNotice, RoomCreateParams, RoomId, RoomLayout, SessionMoveTarget, SplitAxis, TabActivity,
@@ -16,7 +18,7 @@ use ddg_agents_transport::agent::{AgentsConfig, ResolvedAgent};
 use ddg_agents_transport::programs::ProgramsConfig;
 use ddg_agents_transport::{
     ConnectionState, DialErrorKind, HostClient, HostEvent, HostProfile, HostTransport, HostsConfig,
-    PresetDetectOutcome, TabStreamHandle, dial_and_handshake, discover_docker_containers,
+    InstallProgress, PresetDetectOutcome, TabStreamHandle, dial_and_handshake, discover_docker_containers,
     discover_ssh_config_hosts,
 };
 use std::collections::{HashMap, VecDeque};
@@ -28,8 +30,26 @@ use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 
+// Keep only the newest complete snapshot while one wake-up is queued for the UI.
+#[derive(Clone, Default)]
+pub struct PluginSnapshotQueue(Arc<Mutex<Option<Arc<PluginStreamEvent>>>>);
+
+impl PluginSnapshotQueue {
+    fn publish(&self, next: Arc<PluginStreamEvent>) -> bool {
+        self.0.lock().unwrap().replace(next).is_none()
+    }
+
+    pub fn take(&self) -> Option<Arc<PluginStreamEvent>> {
+        self.0.lock().unwrap().take()
+    }
+}
+
 pub enum BridgeEvent {
     StateChanged(ConnectionState),
+    PluginSnapshot(PluginConnection, PluginSnapshotQueue),
+    PluginStreamFailed(PluginConnection, String),
+    PluginAdminResult(PluginConnection, Result<(), String>),
+    PluginReply(PluginConnection, u64, Result<PluginReply, String>),
     AgentPresetsDetected {
         request_id: u64,
         connection: Option<PresetConnection>,
@@ -110,6 +130,7 @@ pub enum BridgeEvent {
     },
     TabCloseFailed {
         tab_id: TabId,
+        peek_request: Option<String>,
         message: String,
     },
 }
@@ -206,7 +227,7 @@ pub enum BridgeMessage {
     InstallProgress {
         req_id: u64,
         machine_id: Option<String>,
-        stage: String,
+        progress: InstallProgress,
     },
     InstallResult {
         req_id: u64,
@@ -243,6 +264,37 @@ impl PresetConnection {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginConnection {
+    generation: u64,
+    epoch: u64,
+    pub host_id: String,
+    boot: u64,
+    conn_id: u64,
+}
+
+impl PluginConnection {
+    fn from_hello(hello: HostHelloResult, generation: u64, epoch: u64) -> Option<Self> {
+        hello.features.iter().any(|f| f == FEATURE_PLUGINS_V1).then_some(Self {
+            generation, epoch, host_id: hello.host_id, conn_id: hello.conn_id,
+            boot: hello.boot_generation,
+        })
+    }
+
+    fn capture(client: &HostClient, generation: u64, epoch: &AtomicU64) -> Option<Self> {
+        let before = epoch.load(Ordering::Acquire);
+        let hello = client.hello()?;
+        if before != epoch.load(Ordering::Acquire) {
+            return None;
+        }
+        Self::from_hello(hello, generation, before)
+    }
+
+    fn is_live(&self, client: &HostClient, epoch: &AtomicU64) -> bool {
+        Self::capture(client, self.generation, epoch).as_ref() == Some(self)
+    }
+}
+
 struct PresetFlight {
     connection: PresetConnection,
     modal_request: Option<u64>,
@@ -258,6 +310,7 @@ struct ClientState {
     seeded_connection: Option<PresetConnection>,
     preset_epoch: Arc<AtomicU64>,
     catalog: Arc<Mutex<Option<(u64, Catalog)>>>,
+    plugin_refresh: Arc<tokio::sync::Notify>,
 }
 
 fn invalidate_preset_flight(epoch: &AtomicU64, flight: &Mutex<Option<PresetFlight>>) {
@@ -267,6 +320,12 @@ fn invalidate_preset_flight(epoch: &AtomicU64, flight: &Mutex<Option<PresetFligh
     if let Some(old) = flight.take() {
         old.abort.abort();
     }
+}
+
+struct PluginSubscriptionTask(AbortHandle);
+
+impl Drop for PluginSubscriptionTask {
+    fn drop(&mut self) { self.0.abort(); }
 }
 
 impl ClientState {
@@ -301,6 +360,18 @@ impl PeekClaim {
             state.closed = Some((channel, release));
             None
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_acquired() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(PeekClaimState {
+            acquired: true, finished: true, closed: None,
+        })))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_closed(&self) -> Option<(Option<u32>, bool)> {
+        self.0.lock().unwrap().closed
     }
 
     pub fn is_finished(&self) -> bool {
@@ -425,7 +496,9 @@ impl BridgeInbox {
 
 async fn resolve_cross_darwin_daemons(
     platform: ddg_agents_transport::RemotePlatform,
-    progress: Option<mpsc::UnboundedSender<String>>,
+    step_index: u8,
+    total_steps: Option<u8>,
+    progress: Option<mpsc::UnboundedSender<InstallProgress>>,
 ) -> Result<ddg_agents_transport::VerifiedDaemonPair, ddg_agents_transport::DialError> {
     let rt = Handle::current();
     let (tx, rx) = oneshot::channel();
@@ -434,9 +507,11 @@ async fn resolve_cross_darwin_daemons(
         .name("ddg-verified-bootstrap".into())
         .spawn(move || {
             let result = rt.block_on(
-                ddg_agents_update::bootstrap::resolve_verified_darwin_daemons(
+                ddg_agents_update::bootstrap::resolve_verified_darwin_daemons_with_progress(
                     platform.slug(),
                     env!("CARGO_PKG_VERSION"),
+                    step_index,
+                    total_steps,
                     progress.as_ref(),
                 ),
             );
@@ -469,12 +544,36 @@ pub struct HostBridge {
     pub(crate) test_worktrees: Option<TestWorktrees>,
     #[cfg(test)]
     pub(crate) test_terminal_requests: Option<std::cell::RefCell<Vec<TestTerminalRequest>>>,
+    #[cfg(test)]
+    pub(crate) test_attach_requests: Option<std::cell::RefCell<Vec<TestTerminalRequest>>>,
+    #[cfg(test)]
+    pub(crate) test_plugins: Option<TestPlugins>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestPlugins {
+    pub connection: Option<PluginConnection>,
+    pub requests: std::cell::RefCell<Vec<(u64, PluginCall)>>,
+}
+
+#[cfg(test)]
+impl PluginConnection {
+    pub(crate) fn fixture(epoch: u64) -> Self {
+        let hello = serde_json::from_value(serde_json::json!({
+            "protocol_version": 1, "host_id": "test-local", "conn_id": 7, "boot_generation": 3,
+            "features": [FEATURE_PLUGINS_V1],
+        })).unwrap();
+        Self::from_hello(hello, 1, epoch).unwrap()
+    }
 }
 
 #[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TestTerminalRequest {
+    Attach(String, TabId, (u16, u16), bool, bool),
     Claim(String, TabId, bool),
+    Release(String, TabId),
     Resize(String, u32, u16, u16),
     Data(String, u32, Vec<u8>),
 }
@@ -543,6 +642,10 @@ impl HostBridge {
             test_worktrees: None,
             #[cfg(test)]
             test_terminal_requests: None,
+            #[cfg(test)]
+            test_attach_requests: None,
+            #[cfg(test)]
+            test_plugins: None,
         };
         for profile in profiles {
             bridge.add_or_update_machine(profile.clone());
@@ -597,12 +700,62 @@ impl HostBridge {
         let epoch = preset_epoch.clone();
         let catalog = Arc::new(Mutex::new(None));
         let latest = catalog.clone();
+        let plugin_client = Arc::downgrade(&client);
+        let plugin_refresh = Arc::new(tokio::sync::Notify::new());
+        let refresh = plugin_refresh.clone();
         let forward = rt.spawn(async move {
+            let mut plugins: Option<PluginSubscriptionTask> = None;
             while let Some(ev) = ev_rx.recv().await {
                 let mapped = match ev {
                     HostEvent::StateChanged(state) => {
+                        drop(plugins.take());
                         if !matches!(state, ConnectionState::Connected { .. }) {
                             invalidate_preset_flight(&epoch, &flight);
+                        } else if let Some(client) = plugin_client.upgrade()
+                            && let Some(connection) = PluginConnection::capture(&client, generation, &epoch)
+                            && matches!(&state, ConnectionState::Connected { host_id, conn_id, .. }
+                                if *host_id == connection.host_id && *conn_id == connection.conn_id)
+                        {
+                            let out = out_tx.clone();
+                            let host = host_id.clone();
+                            let epoch = epoch.clone();
+                            let refresh = refresh.clone();
+                            let task = tokio::spawn(async move {
+                                let send = |event| out.send(BridgeMessage::Host(host.clone(), Some(generation), event));
+                                let queue = PluginSnapshotQueue::default();
+                                while connection.is_live(&client, &epoch) {
+                                    let failure = match client.plugin_subscribe().await {
+                                        Ok(mut sub) => {
+                                            let mut snapshot = sub.snapshot();
+                                            loop {
+                                                if !connection.is_live(&client, &epoch) {
+                                                    return;
+                                                }
+                                                let Some(current) = snapshot.take() else {
+                                                    break "Plugin snapshot stream disconnected".to_owned();
+                                                };
+                                                if queue.publish(current)
+                                                    && send(BridgeEvent::PluginSnapshot(connection.clone(), queue.clone())).is_err()
+                                                {
+                                                    return;
+                                                }
+                                                snapshot = tokio::select! {
+                                                    next = sub.recv() => next.ok(),
+                                                    _ = refresh.notified() => sub.snapshot(),
+                                                };
+                                            }
+                                        }
+                                        Err(error) => error.message,
+                                    };
+                                    if !connection.is_live(&client, &epoch)
+                                        || send(BridgeEvent::PluginStreamFailed(connection.clone(), failure)).is_err()
+                                    { return; }
+                                    // Only try a replacement after the old stream has closed
+                                    // and the operator explicitly asks to refresh.
+                                    refresh.notified().await;
+                                }
+                            });
+                            plugins = Some(PluginSubscriptionTask(task.abort_handle()));
                         }
                         BridgeEvent::StateChanged(state)
                     }
@@ -776,6 +929,7 @@ impl HostBridge {
             seeded_connection: None,
             preset_epoch,
             catalog,
+            plugin_refresh,
         }
     }
 
@@ -802,6 +956,14 @@ impl HostBridge {
             BridgeMessage::Host(id, generation, BridgeEvent::LayoutSaveFailed { connection, .. }) => {
                 *generation == self.generation(id) && *connection == self.preset_connection(id)
             }
+            BridgeMessage::Host(
+                id, generation,
+                BridgeEvent::PluginSnapshot(connection, _)
+                | BridgeEvent::PluginStreamFailed(connection, _)
+                | BridgeEvent::PluginAdminResult(connection, _)
+                | BridgeEvent::PluginReply(connection, ..),
+            ) => *generation == self.generation(id)
+                && self.plugin_connection(id).as_ref() == Some(connection),
             BridgeMessage::Host(id, generation, _) => *generation == self.generation(id),
             BridgeMessage::TabRenamed { host_id, generation, connection, .. }
             | BridgeMessage::TabRenameFailed { host_id, generation, connection, .. } => {
@@ -873,6 +1035,134 @@ impl HostBridge {
             };
             let _ = tx.send(BridgeMessage::Worktree(ticket, result));
         });
+    }
+
+    pub fn plugin_connection(&self, host: &str) -> Option<PluginConnection> {
+        #[cfg(test)]
+        if host == "local" && let Some(test) = &self.test_plugins {
+            return test.connection.clone();
+        }
+        let state = self.clients.get(host)?;
+        PluginConnection::capture(&state.client, state.generation, &state.preset_epoch)
+    }
+
+    pub fn plugin_refresh(&self, host: &str, connection: PluginConnection) {
+        if let Some(state) = self.clients.get(host)
+            && state.generation == connection.generation
+            && connection.is_live(&state.client, &state.preset_epoch)
+        {
+            state.plugin_refresh.notify_one();
+        }
+    }
+
+    pub fn plugin_admin(&self, host: &str, connection: PluginConnection, name: String, revoke: bool) {
+        let Some(state) = self.clients.get(host).filter(|state| state.generation == connection.generation) else { return };
+        let HostTransport::Local { sock_path } = &state.client.profile().transport else { return };
+        let sock_path = sock_path.clone();
+        let (client, epoch, tx, host) = (state.client.clone(), state.preset_epoch.clone(), self.tx.clone(), host.to_owned());
+        self.rt.spawn_blocking(move || {
+            let live = || connection.is_live(&client, &epoch);
+            if !live() { return; }
+            let result = plugin_admin_local(sock_path, &connection.host_id, &name, revoke, &live);
+            if live() {
+                let _ = tx.send(BridgeMessage::Host(host, Some(connection.generation), BridgeEvent::PluginAdminResult(connection, result)));
+            }
+        });
+    }
+
+    pub fn plugin_call(&self, host: &str, connection: PluginConnection, call: PluginCall) -> Option<u64> {
+        #[cfg(test)]
+        if host == "local" && let Some(test) = &self.test_plugins {
+            if test.connection.as_ref() != Some(&connection) {
+                return None;
+            }
+            let id = self.req_seq.fetch_add(1, Ordering::Relaxed);
+            test.requests.borrow_mut().push((id, call));
+            return Some(id);
+        }
+        let state = self.clients.get(host)?;
+        if state.generation != connection.generation {
+            return None;
+        }
+        let client = state.client.clone();
+        let epoch = state.preset_epoch.clone();
+        let id = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        let host = host.to_owned();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            // Managed reconnect also runs on this single-thread runtime. Each
+            // initial RPC poll captures the active Arc before yielding.
+            let live = || connection.is_live(&client, &epoch);
+            if !live() {
+                return;
+            }
+            let reply = match call {
+                PluginCall::Action { params, view, expected_view } => {
+                    if view.load(Ordering::Acquire) != expected_view {
+                        return;
+                    }
+                    client.plugin_action_run(params).await.map(PluginReply::Action)
+                }
+                PluginCall::Terminate(params) => client.plugin_overlay_close(params).await.map(|_| PluginReply::Terminated),
+                PluginCall::Promote(params) => client.plugin_overlay_promote(params).await.map(PluginReply::Promoted),
+                PluginCall::Attach { tab, grid: (cols, rows) } =>
+                    client.tab_attach_with_fit(tab, false, cols, rows, 2000, false).await.map(PluginReply::Attached),
+                PluginCall::Claim { tab, claim } => {
+                    let result = client.tab_claim_control(tab.clone(), false).await;
+                    if !live() {
+                        return;
+                    }
+                    let closed = {
+                        let mut state = claim.0.lock().unwrap();
+                        state.finished = true;
+                        state.acquired = result.is_ok();
+                        state.closed
+                    };
+                    if let Some((channel, release)) = closed {
+                        if release && result.is_ok() {
+                            let _ = client.tab_release_control(tab).await;
+                        }
+                        if let Some(channel) = channel && live() {
+                            client.detach_channel(channel);
+                        }
+                        Ok(PluginReply::Detached)
+                    } else {
+                        result.map(|_| PluginReply::Claimed)
+                    }
+                }
+                PluginCall::Detach { tab, channel, release } => {
+                    if release {
+                        let _ = client.tab_release_control(tab).await;
+                    }
+                    if !live() { return; }
+                    if let Some(channel) = channel {
+                        client.detach_channel(channel);
+                    }
+                    Ok(PluginReply::Detached)
+                }
+                PluginCall::Input(channel, bytes) => {
+                    client.send_input(channel, &bytes);
+                    return;
+                }
+                PluginCall::Resize(channel, cols, rows) => {
+                    client.send_resize(channel, cols, rows);
+                    return;
+                }
+            }.map_err(|e| e.message);
+            if live() {
+                let channel = match &reply {
+                    Ok(PluginReply::Attached(handle)) => Some(handle.channel),
+                    _ => None,
+                };
+                if tx.send(BridgeMessage::Host(host, Some(connection.generation),
+                    BridgeEvent::PluginReply(connection.clone(), id, reply))).is_err()
+                    && let Some(channel) = channel
+                {
+                    client.detach_channel(channel);
+                }
+            }
+        });
+        Some(id)
     }
 
     pub fn preset_connection(&self, host_id: &str) -> Option<PresetConnection> {
@@ -1080,16 +1370,21 @@ impl HostBridge {
         self.rt.spawn(async move {
             let (progress_tx, mut progress_rx) = mpsc::unbounded_channel();
             let forward_progress = async {
-                while let Some(stage) = progress_rx.recv().await {
-                    let _ = tx.send(BridgeMessage::InstallProgress {
+                while let Some(mut progress) = progress_rx.recv().await {
+                    while let Ok(next) = progress_rx.try_recv() {
+                        progress = next;
+                    }
+                    if tx.send(BridgeMessage::InstallProgress {
                         req_id,
                         machine_id: machine_id.clone(),
-                        stage,
-                    });
+                        progress,
+                    }).is_err() {
+                        break;
+                    }
                 }
             };
             let (result, ()) = tokio::join!(
-                ddg_agents_transport::install_remote_host_with_resolver(
+                ddg_agents_transport::install_remote_host_with_progress(
                     &profile,
                     Some(progress_tx),
                     resolve_cross_darwin_daemons,
@@ -1131,14 +1426,17 @@ impl HostBridge {
         let req_id = self.next_req_id("room-create");
         self.rt.spawn(async move {
             match client
-                .room_create(
-                    None,
-                    None,
-                    ExecutorSpec::DefaultShell,
+                .room_create_with_agent(RoomCreateParams {
+                    default_home_cwd: true,
+                    default_size: false,
+                    agent_profile: None,
+                    request_id: Some(req_id),
+                    name: None,
+                    space_cwd: None,
+                    executor: ExecutorSpec::DefaultShell,
                     cols,
                     rows,
-                    Some(req_id),
-                )
+                })
                 .await
             {
                 Ok(res) => {
@@ -1184,6 +1482,8 @@ impl HostBridge {
             let result = match target {
                 LaunchTarget::Room => client
                     .room_create_with_agent(RoomCreateParams {
+                        default_home_cwd: false,
+                        default_size: false,
                         agent_profile,
                         request_id,
                         name: None,
@@ -1201,6 +1501,7 @@ impl HostBridge {
                     }),
                 LaunchTarget::Split(anchor_tab_id) => client
                     .tab_split_with_agent(TabSplitParams {
+                        default_size: false,
                         agent_profile,
                         request_id,
                         anchor_tab_id,
@@ -1223,11 +1524,15 @@ impl HostBridge {
                     client
                         .tab_create_with_agent(TabCreateParams {
                             worktree_scope: None,
+                            default_home_cwd: false,
+                            source_tab_id: None,
+                            default_size: false,
                             agent_profile,
                             request_id,
                             room_id: room_id.clone(),
                             background,
                             space_cwd,
+                            name: None,
                             title: None,
                             executor,
                             cols,
@@ -1288,7 +1593,11 @@ impl HostBridge {
                 tab_id,
                 true,
             ));
-            return Some(Arc::new(PeekClaim::default()));
+            return Some(Arc::new(PeekClaim(Mutex::new(PeekClaimState {
+                acquired: true,
+                finished: true,
+                closed: None,
+            }))));
         }
         let client = self.client(host)?;
         let generation = self.generation(host);
@@ -1324,6 +1633,15 @@ impl HostBridge {
     }
 
     pub fn close_peek(&self, host: &str, tab_id: TabId, channel: Option<u32>, release: bool) {
+        #[cfg(test)]
+        if let Some(requests) = &self.test_terminal_requests {
+            if release {
+                requests
+                    .borrow_mut()
+                    .push(TestTerminalRequest::Release(host.into(), tab_id));
+            }
+            return;
+        }
         let Some(client) = self.client(host) else {
             return;
         };
@@ -1422,7 +1740,14 @@ impl HostBridge {
         Some(req_id)
     }
 
-    pub fn create_tab(&self, host_id: &str, room_id: RoomId, cols: u16, rows: u16) {
+    pub fn create_tab(
+        &self,
+        host_id: &str,
+        room_id: RoomId,
+        source_tab_id: Option<TabId>,
+        cols: u16,
+        rows: u16,
+    ) {
         let Some(client) = self.client(host_id) else {
             return;
         };
@@ -1432,14 +1757,22 @@ impl HostBridge {
         let req_id = self.next_req_id("tab-create");
         self.rt.spawn(async move {
             match client
-                .tab_create(
-                    room_id.clone(),
-                    None,
-                    ExecutorSpec::DefaultShell,
+                .tab_create_with_agent(TabCreateParams {
+                    worktree_scope: None,
+                    default_home_cwd: true,
+                    source_tab_id,
+                    default_size: false,
+                    agent_profile: None,
+                    request_id: Some(req_id),
+                    room_id: Some(room_id.clone()),
+                    background: false,
+                    space_cwd: None,
+                    name: None,
+                    title: None,
+                    executor: ExecutorSpec::DefaultShell,
                     cols,
                     rows,
-                    Some(req_id),
-                )
+                })
                 .await
             {
                 Ok(res) => {
@@ -1477,6 +1810,7 @@ impl HostBridge {
         self.rt.spawn(async move {
             let message = match client
                 .tab_split(TabSplitParams {
+                    default_size: false,
                     agent_profile: None,
                     request_id: Some(req_id),
                     anchor_tab_id,
@@ -1553,6 +1887,7 @@ impl HostBridge {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn attach_tab(
         &self,
         host_id: &str,
@@ -1561,8 +1896,20 @@ impl HostBridge {
         run_generation: u64,
         (cols, rows): (u16, u16),
         want_control: bool,
+        fit_initial_readonly: bool,
     ) -> u64 {
         let request = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        if let Some(requests) = &self.test_attach_requests {
+            requests.borrow_mut().push(TestTerminalRequest::Attach(
+                host_id.into(),
+                tab_id,
+                (cols, rows),
+                want_control,
+                fit_initial_readonly,
+            ));
+            return request;
+        }
         let client = self.client(host_id);
         let generation = self.generation(host_id);
         let host_id = host_id.to_owned();
@@ -1570,7 +1917,14 @@ impl HostBridge {
         self.rt.spawn(async move {
             let result = match client {
                 Some(client) => client
-                    .tab_attach(tab_id.clone(), want_control, cols, rows, 2000)
+                    .tab_attach_with_fit(
+                        tab_id.clone(),
+                        want_control,
+                        cols,
+                        rows,
+                        2000,
+                        fit_initial_readonly,
+                    )
                     .await
                     .map_err(|e| format!("Failed to attach tab: {}", e.message)),
                 None => Err("No machine connection.".into()),
@@ -1634,26 +1988,47 @@ impl HostBridge {
         });
     }
 
-    pub fn close_tab(&self, host_id: &str, tab_id: TabId) {
-        let Some(client) = self.client(host_id) else {
-            return;
-        };
+    pub fn close_tab(
+        &self,
+        host_id: &str,
+        tab_id: TabId,
+        peek_connection: Option<(&str, u64)>,
+    ) -> Option<String> {
+        let req_id = self.next_req_id("tab-close");
+        #[cfg(test)]
+        if peek_connection.is_some() && self.clients.is_empty() {
+            return Some(req_id);
+        }
+        let client = self.client(host_id)?;
         let generation = self.generation(host_id);
         let host_id = host_id.to_owned();
         let tx = self.tx.clone();
-        let req_id = self.next_req_id("tab-close");
+        let peek_connection = peek_connection.map(|(identity, conn)| (identity.to_owned(), conn));
+        let request = req_id.clone();
         self.rt.spawn(async move {
-            if let Err(e) = client.tab_close(tab_id.clone(), Some(req_id)).await {
-                let _ = tx.send(BridgeMessage::Host(
-                    host_id,
-                    generation,
-                    BridgeEvent::TabCloseFailed {
-                        tab_id,
-                        message: format!("Failed to close tab: {}", e.message),
-                    },
-                ));
-            }
+            let error = if let Some((identity, conn)) = &peek_connection
+                && !matches!(client.state(), ConnectionState::Connected { host_id, conn_id, .. }
+                    if host_id == *identity && conn_id == *conn)
+            {
+                "Connection changed before the session could be ended.".into()
+            } else {
+                match client.tab_close(tab_id.clone(), Some(request.clone())).await {
+                    Ok(_) => return,
+                    Err(e) if peek_connection.is_some() => format!("Failed to end session: {}", e.message),
+                    Err(e) => format!("Failed to close tab: {}", e.message),
+                }
+            };
+            let _ = tx.send(BridgeMessage::Host(
+                host_id,
+                generation,
+                BridgeEvent::TabCloseFailed {
+                    tab_id,
+                    peek_request: peek_connection.map(|_| request),
+                    message: error,
+                },
+            ));
         });
+        Some(req_id)
     }
 
     pub fn restart_tab(&self, host_id: &str, tab_id: TabId, cols: u16, rows: u16) {
@@ -1700,6 +2075,44 @@ impl HostBridge {
             let _ = client.send_resize(channel, cols, rows);
         }
     }
+}
+
+fn plugin_admin_local(
+    sock_path: Option<String>, host_id: &str, name: &str, revoke: bool, live: &impl Fn() -> bool,
+) -> Result<(), String> {
+    use ddg_agents_proto::rpc::{Request, Response, JSONRPC_VERSION};
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    let public = sock_path.map(PathBuf::from).map_or_else(ddg_agents_transport::dial::default_local_host_sock, Ok)
+        .map_err(|e| e.to_string())?;
+    let path = public.with_file_name("host-admin.sock");
+    let socket = ddg_agents_os::ipc::connect(&path).map_err(|e| e.to_string())?;
+    let timeout = Some(std::time::Duration::from_secs(30));
+    socket.set_read_timeout(timeout).map_err(|e| e.to_string())?;
+    socket.set_write_timeout(timeout).map_err(|e| e.to_string())?;
+    let mut socket = BufReader::new(socket);
+    let mut call = |id, method, params| -> Result<serde_json::Value, String> {
+        let mut bytes = serde_json::to_vec(&Request::new(id, method, params)).map_err(|e| e.to_string())?;
+        bytes.push(b'\n');
+        socket.get_mut().write_all(&bytes).map_err(|e| e.to_string())?;
+        let mut line = String::new();
+        (&mut socket).take(4 * 1024 * 1024).read_line(&mut line).map_err(|e| e.to_string())?;
+        let res: Response = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        if !line.ends_with('\n') || res.id != id || res.jsonrpc != JSONRPC_VERSION {
+            return Err("Invalid local plugin admin response".into());
+        }
+        match (res.result, res.error) {
+            (Some(result), None) => Ok(result),
+            (_, Some(error)) => Err(error.message),
+            _ => Err("Missing local plugin admin result".into()),
+        }
+    };
+    let bound = call(1, "plugin_admin_bind", serde_json::json!({"expected_host_id": host_id}))?;
+    if bound["host_id"].as_str() != Some(host_id) || !live() {
+        return Err("Local plugin host changed".into());
+    }
+    let method = if revoke { "admin.plugin_revoke" } else { "admin.plugin_reload" };
+    call(2, method, serde_json::json!({"name": name})).map(|_| ())
 }
 
 #[cfg(test)]
@@ -1768,6 +2181,117 @@ fn peek_layout_and_shortcuts_release_only_its_own_claim() {
     let pending = PeekClaim::default();
     assert_eq!(pending.close(Some(7), true), None);
     assert_eq!(pending.0.lock().unwrap().closed, Some((Some(7), true)));
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn ut08_managed_bridge_refresh_reuses_subscription_and_old_connection_cannot_send() {
+    use ddg_agents_proto::frame::{CONTROL_CHANNEL, Frame, FrameKind, HEADER_LEN, decode_header};
+    use ddg_agents_proto::host::PluginActionRunParams;
+    use ddg_agents_proto::rpc::{Request, Response};
+    use ddg_agents_proto::terminal::PROTOCOL_VERSION;
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{UnixListener, UnixStream};
+    use tokio::time::{Duration, timeout};
+
+    async fn request(peer: &mut BufReader<UnixStream>) -> Request {
+        let mut header = [0; HEADER_LEN];
+        peer.read_exact(&mut header).await.unwrap();
+        let (channel, kind, len) = decode_header(&header).unwrap();
+        assert_eq!((channel, kind), (CONTROL_CHANNEL, FrameKind::Data));
+        let mut data = vec![0; len];
+        peer.read_exact(&mut data).await.unwrap();
+        serde_json::from_slice(&data).unwrap()
+    }
+
+    async fn accept(listener: &UnixListener, rev: u64) -> BufReader<UnixStream> {
+        let (peer, _) = listener.accept().await.unwrap();
+        let mut peer = BufReader::new(peer);
+        let mut line = String::new();
+        peer.read_line(&mut line).await.unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap().method, "hello");
+        let hello = Response::ok(json!(1), json!({
+            "protocol_version": PROTOCOL_VERSION, "host_id": "bridge-fixture", "conn_id": 7,
+            "boot_generation": 3, "features": [FEATURE_PLUGINS_V1],
+        }));
+        peer.get_mut().write_all(format!("{}\n", serde_json::to_string(&hello).unwrap()).as_bytes()).await.unwrap();
+        let mut subscriptions = Vec::new();
+        for _ in 0..2 {
+            let req = request(&mut peer).await;
+            let result = match req.method.as_str() {
+                "host.catalog_subscribe" => json!({"seq": 1, "catalog": Catalog::empty("bridge-fixture"), "channel": 1}),
+                "host.plugin_subscribe" => json!({"plugins_rev": rev, "plugins": [], "badges": [], "channel": 2}),
+                other => panic!("unexpected RPC: {other}"),
+            };
+            subscriptions.push(req.method);
+            let payload = serde_json::to_vec(&Response::ok(req.id, result)).unwrap();
+            peer.get_mut().write_all(&Frame::data(CONTROL_CHANNEL, payload).encode().unwrap()).await.unwrap();
+        }
+        assert_ne!(subscriptions[0], subscriptions[1]);
+        peer
+    }
+
+    async fn snapshot(inbox: &mut BridgeInbox) -> (PluginConnection, u64) {
+        loop {
+            let queued = inbox.recv().await.unwrap();
+            if let BridgeMessage::Host(_, _, BridgeEvent::PluginSnapshot(conn, queue)) = queued.message
+                && let Some(snapshot) = queue.take()
+            {
+                let PluginStreamEvent::Snapshot { plugins_rev, .. } = *snapshot;
+                return (conn, plugins_rev);
+            }
+        }
+    }
+
+    timeout(Duration::from_secs(8), async {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let path = temp.path().join("host.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut bridge = HostBridge::new(&[HostProfile {
+            transport: HostTransport::Local { sock_path: Some(path.into_os_string().into_string().unwrap()) },
+            ..HostProfile::local_default()
+        }]);
+        let mut inbox = bridge.take_inbox();
+        let peer = accept(&listener, 50).await;
+        let (old, rev) = snapshot(&mut inbox).await;
+        assert_eq!(rev, 50);
+        bridge.plugin_refresh("local", old.clone());
+        assert_eq!(snapshot(&mut inbox).await, (old.clone(), 50));
+        // Refresh can emit the cached snapshot before a fake host replies only if
+        // it reuses the existing stream: the fixture does not read a third request.
+        drop(peer);
+
+        let mut peer = accept(&listener, 1).await;
+        let (current, rev) = snapshot(&mut inbox).await;
+        assert_eq!(rev, 1);
+        assert_ne!(current, old); // All wire hello fields were intentionally reused.
+        let action = |id: &str| PluginCall::Action {
+            params: PluginActionRunParams {
+                plugin: "demo".into(), action_id: id.into(), expected_action_rev: 1,
+                scope_room_id: None, scope_tab_id: None, expected_tab_gen: None, cols: None, rows: None,
+            },
+            view: Arc::new(AtomicU64::new(0)), expected_view: 0,
+        };
+        bridge.plugin_call("local", old, action("stale")).unwrap();
+        bridge.plugin_call("local", current.clone(), action("current")).unwrap();
+        let req = request(&mut peer).await;
+        assert_eq!(req.method, "host.plugin_action_run");
+        assert_eq!(req.params["action_id"], "current");
+        let payload = serde_json::to_vec(&Response::ok(req.id, json!({"kind": "rpc", "result": true}))).unwrap();
+        peer.get_mut().write_all(&Frame::data(CONTROL_CHANNEL, payload).encode().unwrap()).await.unwrap();
+
+        let lease = Arc::new(PeekClaim::default());
+        bridge.plugin_call("local", current, PluginCall::Claim { tab: "overlay".into(), claim: lease.clone() }).unwrap();
+        let req = request(&mut peer).await;
+        assert_eq!(req.method, "host.tab_claim_control");
+        assert_eq!(lease.close(None, true), None);
+        let payload = serde_json::to_vec(&Response::ok(req.id, json!({"control_epoch": 1}))).unwrap();
+        peer.get_mut().write_all(&Frame::data(CONTROL_CHANNEL, payload).encode().unwrap()).await.unwrap();
+        let req = request(&mut peer).await;
+        assert_eq!(req.method, "host.tab_release_control");
+        assert_eq!(req.params["tab_id"], "overlay");
+    }).await.expect("isolated bridge fixture timed out");
 }
 
 #[cfg(test)]

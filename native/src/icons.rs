@@ -76,6 +76,7 @@ pub enum Icon {
     Terminal,
     Pin,
     Settings,
+    Bell,
     Spinner,
 }
 
@@ -90,6 +91,7 @@ impl Icon {
         Self::Terminal,
         Self::Pin,
         Self::Settings,
+        Self::Bell,
         Self::Spinner,
     ];
 
@@ -124,6 +126,10 @@ impl Icon {
             Self::Settings => (
                 "icons/settings.svg",
                 include_bytes!("../assets/icons/settings.svg"),
+            ),
+            Self::Bell => (
+                "icons/bell.svg",
+                include_bytes!("../../assets/icons/bell.svg"),
             ),
             Self::Spinner => (
                 "icons/spinner.svg",

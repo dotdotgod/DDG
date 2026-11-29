@@ -8,6 +8,7 @@
       "visibility": "visible",
       "name": "작업",
       "auto_name": "api",
+      "icon": {"sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "mime": "image/png", "width": 24, "height": 16, "bytes": 179},
       "tabs": [
         {
           "id": "ses_00000000000000000000000001",
@@ -30,7 +31,8 @@
           "title": "Web",
           "executor": {"kind": "default_shell"},
           "pty_id": 12,
-          "runtime": {"state": "running", "pty_id": 12, "pid": 4712}
+          "runtime": {"state": "running", "pty_id": 12, "pid": 4712},
+          "plugin_origin": {"kind": "action_tui", "plugin_name": "tools", "source_digest": "abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd", "mode": "tab", "action_id": "viewer", "scope_room_id": "rm_00000000000000000000000001", "scope_tab_id": "ses_00000000000000000000000001"}
         }
       ],
       "layout": {
