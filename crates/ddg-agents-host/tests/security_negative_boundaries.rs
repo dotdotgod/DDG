@@ -258,6 +258,7 @@ fn worktree_bridge_rejects_invalid_revoked_background_plugin_and_operator_reques
     install_plugin(&sb);
     sb.start_hub();
     let mut operator = sb.connect();
+    wait_for_boundary(&mut operator);
     let visible = operator.visible().room;
     let token = sb.get_token(&visible.tabs[0].id).0;
     let mut bridge = sb.connect();

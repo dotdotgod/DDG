@@ -55,11 +55,11 @@ fn ok(index: usize, items: Vec<WorktreeInfo>) -> RepoWorktreesResult {
     }
 }
 
-fn catalog(d: &mut Desktop, record: &RoomRecord) {
+fn catalog(d: &mut Desktop, record: &RoomRecord, cx: &mut gpui::Context<Desktop>) {
     let mut catalog = Catalog::empty("local");
     catalog.rooms.push(record.clone());
     let seq = d.machines[0].catalog_seq.unwrap_or(0) + 1;
-    d.apply_catalog("local", seq, catalog);
+    d.apply_catalog("local", seq, catalog, cx);
 }
 
 fn request(d: &Desktop) -> (WorktreeTicket, WorktreeCommand) {
@@ -115,7 +115,7 @@ fn room_tree_projects_groups_and_restores_the_exact_leaf(cx: &mut TestAppContext
     }
     cx.update(|_, app| {
         view.update(app, |d, cx| {
-            catalog(d, &record);
+            catalog(d, &record, cx);
             cx.notify();
         })
     });
@@ -156,7 +156,7 @@ fn room_tree_projects_groups_and_restores_the_exact_leaf(cx: &mut TestAppContext
     record.layout.as_mut().unwrap().append_tab(b.id.clone());
     cx.update(|_, app| {
         view.update(app, |d, cx| {
-            catalog(d, &record);
+            catalog(d, &record, cx);
             cx.notify();
         })
     });
@@ -223,7 +223,7 @@ fn empty_scopes_create_exact_parameters_and_share_the_room_cap(cx: &mut TestAppC
     cx.update(|_, app| {
         view.update(app, |d, cx| {
             mock(d);
-            catalog(d, &record);
+            catalog(d, &record, cx);
             cx.notify();
         })
     });
@@ -264,7 +264,7 @@ fn empty_scopes_create_exact_parameters_and_share_the_room_cap(cx: &mut TestAppC
     }
     cx.update(|_, app| {
         view.update(app, |d, cx| {
-            catalog(d, &record);
+            catalog(d, &record, cx);
             cx.notify();
         })
     });
@@ -306,7 +306,7 @@ fn inventory_rejects_late_replies_and_distinguishes_errors_from_empty(cx: &mut T
     cx.update(|_, app| {
         view.update(app, |d, cx| {
             mock(d);
-            catalog(d, &record);
+            catalog(d, &record, cx);
             cx.notify();
         })
     });
@@ -319,7 +319,7 @@ fn inventory_rejects_late_replies_and_distinguishes_errors_from_empty(cx: &mut T
             d.machines.push(MachineView::new(remote));
             d.active_host_id = "remote".into();
             d.sync_worktree_context();
-            d.select_sidebar_scope(&stale.key, None, window);
+            d.select_sidebar_scope(&stale.key, None, window, cx);
             assert!(!d.apply_worktree_reply(
                 stale.clone(),
                 Err(RpcError::new(ErrorKind::Unavailable, "late failure", None))
@@ -429,7 +429,7 @@ fn actual_forms_use_typed_actions_and_force_requires_explicit_confirmation(
     cx.update(|_, app| view.update(app, |d, cx| {
         let (ticket, command) = request(d);
         assert!(matches!(command, WorktreeCommand::Attach(RoomAttachRepoParams { path, .. }) if path == WINDOWS_REPO));
-        catalog(d, &record);
+        catalog(d, &record, cx);
         assert!(d.apply_worktree_reply(ticket, Ok(WorktreeReply::Attached)));
         cx.notify();
     }));
@@ -512,7 +512,7 @@ fn actual_forms_use_typed_actions_and_force_requires_explicit_confirmation(
         assert!(d.notice.as_deref().unwrap().contains("do not retry removal"));
         assert!(d.active_overlay.is_none());
         record.tabs.last_mut().unwrap().worktree_scope = None;
-        catalog(d, &record);
+        catalog(d, &record, cx);
         assert_eq!(active(d), None);
         assert_eq!(d.room().unwrap().focused_tab_id(), Some(a.id.as_str()));
         cx.notify();
@@ -546,9 +546,9 @@ fn scoped_layout_edits_keep_inactive_trees_and_closing_a_scope_keeps_the_room(
     layout.append_tab(b.id.clone());
     cx.update(|window, app| view.update(app, |d, cx| {
         mock(d);
-        catalog(d, &record);
+        catalog(d, &record, cx);
         let key = RoomKey { host_id: "local".into(), room_id: record.id.clone() };
-        d.select_sidebar_scope(&key, Some(scope(0, A)), window);
+        d.select_sidebar_scope(&key, Some(scope(0, A)), window, cx);
         d.reorder_scoped_group(1);
         let inactive_split = record.layout.as_ref().unwrap().groups[1].clone();
         let bridge = d.bridge.test_worktrees.as_ref().unwrap();
@@ -559,7 +559,7 @@ fn scoped_layout_edits_keep_inactive_trees_and_closing_a_scope_keeps_the_room(
         assert_eq!(saved.3.groups[2], PaneNode::leaf(record.tabs[0].id.clone()));
         assert!(layout_matches_tabs(&saved.3, &record.tabs));
 
-        d.select_sidebar_scope(&key, None, window);
+        d.select_sidebar_scope(&key, None, window, cx);
         d.room_mut().unwrap().select_tab_by_id(&record.tabs[2].id);
         d.split_focused(SplitAxis::Vertical);
         let (request_ticket, command) = request(d);
@@ -572,7 +572,7 @@ fn scoped_layout_edits_keep_inactive_trees_and_closing_a_scope_keeps_the_room(
         assert!(layout_matches_tabs(&saved, &record.tabs));
         assert_eq!(d.room().unwrap().focused_tab_id(), Some(record.tabs[2].id.as_str()));
 
-        d.select_sidebar_scope(&key, Some(scope(1, B)), window);
+        d.select_sidebar_scope(&key, Some(scope(1, B)), window, cx);
         assert!(!d.apply_worktree_reply(request_ticket, Err(RpcError::new(ErrorKind::Unavailable, "late split", None))));
         d.close_focused_tab(window, cx);
         assert_eq!(d.active_room_id.as_ref(), Some(&record.id));
@@ -582,7 +582,7 @@ fn scoped_layout_edits_keep_inactive_trees_and_closing_a_scope_keeps_the_room(
         assert!(d.room().unwrap().layout.groups.iter().any(|g| g.contains(&b.id)));
         record.tabs.pop();
         record.layout.as_mut().unwrap().remove_tab(&b.id);
-        catalog(d, &record);
+        catalog(d, &record, cx);
         assert_eq!(d.active_room_id.as_ref(), Some(&record.id));
         assert_eq!(active(d), Some(&scope(1, B)));
         assert_eq!(d.room().unwrap().focused_tab_id(), None);

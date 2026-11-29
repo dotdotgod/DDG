@@ -1,20 +1,22 @@
 //! Room/session lifecycle, catalog transactions, and terminal event handling.
 
 use crate::catalog_store::{
-    SESSION_ENV_KEYS, display_name, folder_basename, has_visible_room, is_reserved_env,
-    load_catalog, reconcile_with_live_ptys, save_catalog,
+    SESSION_ENV_KEYS, catalog_bytes, display_name, folder_basename, has_visible_room,
+    is_reserved_env, load_catalog, reconcile_with_live_ptys, save_catalog,
 };
 use crate::hub::{Caller, Relay};
 use crate::paths::{self, Paths};
 use crate::plugin_host::{PluginHost, PluginOutbox, origin_parts};
+use crate::room_icons::{self, PrivateDir, StagedBlob, StagedCatalog, storage_error};
 use crate::term_conn::TermConn;
 use crate::token_store::{AuthenticatedCaller, TokenStore};
 use ddg_agents_proto::frame::{CONTROL_CHANNEL, Frame, FrameKind, encode_frame};
 use ddg_agents_proto::host::*;
 use ddg_agents_proto::id::{
-    background_room_id, decode_base64_bounded, generate_room_id, generate_session_id,
-    sanitize_display_text,
+    background_room_id, decode_base64_bounded, encode_base64, generate_room_id, generate_session_id,
+    sanitize_display_text, validate_room_id,
 };
+use ddg_agents_proto::room_icon::is_room_icon_sha256;
 use ddg_agents_proto::plugin::{
     PluginActivity, PluginBadge, PluginBadgeClearParams, PluginBadgeSetParams, PluginEvent,
     PluginActionScope, PluginEventTopic, PluginInfo, PluginRoomChange, PluginStatus, PluginTabChange,
@@ -37,7 +39,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tokio::sync::{Notify, RwLock, mpsc, watch};
+use tokio::sync::{Notify, RwLock, Semaphore, mpsc, watch};
 
 pub(crate) mod worktrees;
 
@@ -150,6 +152,7 @@ struct VisibleTab {
 struct HostState {
     catalog: Catalog,
     catalog_save_pending: bool,
+    persisted_icon_refs: HashSet<String>,
     activities: HashMap<TabId, TabActivity>,
     seq: u64,
     reset_notice: Option<ResetNotice>,
@@ -171,6 +174,22 @@ pub struct HostService {
     pub stop: Notify,
     pub reload_gate: Arc<RwLock<()>>,
     worktrees: tokio::sync::Mutex<()>,
+    pub icon_ops: Arc<Semaphore>,
+    pub icon_writes: Arc<Semaphore>,
+    pub icon_blob_stage: Arc<tokio::sync::Mutex<()>>,
+}
+
+pub(crate) struct RoomUpdatePlan {
+    seq: u64,
+    catalog: Catalog,
+    notice: Option<ResetNotice>,
+    room: usize,
+}
+
+pub(crate) struct StagedRoomUpdate {
+    plan: RoomUpdatePlan,
+    catalog_file: StagedCatalog,
+    blob: Option<StagedBlob>,
 }
 
 struct PluginLaunch {
@@ -238,10 +257,10 @@ impl CreateTarget {
                 kind: RoomKind::Background,
                 visibility: RoomVisibility::Hidden,
                 name: None,
-                icon: None,
                 auto_name: "Background".into(),
                 tabs: Vec::new(),
                 layout: None,
+                icon: None,
             }),
         }
     }
@@ -262,6 +281,7 @@ impl HostService {
         if !restoring {
             Self::kill_legacy_ptys(&term, &ptys).await?;
         }
+        let persisted_icon_refs = room_icons::refs(&catalog);
         // A cold start has no overlay owner. Never reap a promoted tab or an
         // unrelated PTY, even if the terminal reused a numeric PTY ID.
         let mut ptys = ptys;
@@ -289,6 +309,7 @@ impl HostService {
             relay,
             state: Mutex::new(HostState {
                 catalog,
+                persisted_icon_refs,
                 catalog_save_pending: false,
                 activities: HashMap::new(),
                 seq: 0,
@@ -304,10 +325,13 @@ impl HostService {
             stop: Notify::new(),
             reload_gate: Arc::new(RwLock::new(())),
             worktrees: tokio::sync::Mutex::new(()),
+            icon_ops: Arc::new(Semaphore::new(8)),
+            icon_writes: Arc::new(Semaphore::new(2)),
+            icon_blob_stage: Arc::new(tokio::sync::Mutex::new(())),
         });
         Self::restore_activities(&mut service.lock(), &ptys);
         if !restoring {
-            service.flush_catalog()?;
+            service.flush_startup_catalog()?;
         }
         service.watch_terminal(term, ch, rx);
         Ok(service)
@@ -469,6 +493,13 @@ impl HostService {
         self.save_observed(&mut self.lock())
     }
 
+    pub fn flush_startup_catalog(&self) -> io::Result<()> {
+        let mut st = self.lock();
+        self.save_observed(&mut st)?;
+        room_icons::sweep(&self.paths.state_dir, &st.persisted_icon_refs, true);
+        Ok(())
+    }
+
     pub fn token_snapshot(&self) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
         self.lock().tokens.snapshot()
     }
@@ -489,10 +520,20 @@ impl HostService {
         catalog.validate().map_err(internal)?;
         save_catalog(&self.paths.catalog_file, &catalog, st.reset_notice.as_ref())
             .map_err(internal)?;
+        self.finish_commit(st, catalog);
+        Ok(())
+    }
+
+    fn finish_commit(&self, st: &mut HostState, catalog: Catalog) {
         st.catalog = catalog;
         st.catalog_save_pending = false;
+        self.record_persisted_icons(st);
         self.catalog_changed(st);
-        Ok(())
+    }
+
+    fn record_persisted_icons(&self, st: &mut HostState) {
+        st.persisted_icon_refs = room_icons::refs(&st.catalog);
+        room_icons::sweep(&self.paths.state_dir, &st.persisted_icon_refs, false);
     }
 
     fn save_observed(&self, st: &mut HostState) -> io::Result<()> {
@@ -504,6 +545,8 @@ impl HostService {
         st.catalog_save_pending = result.is_err();
         if st.catalog_save_pending {
             self.audit("catalog_save_failed", "");
+        } else {
+            self.record_persisted_icons(st);
         }
         result
     }
@@ -1457,6 +1500,110 @@ impl HostService {
             request.cache(json!(&result));
         }
         Ok(result)
+    }
+
+    pub(crate) fn plan_room_update(&self, room_id: &str) -> Result<RoomUpdatePlan, RpcError> {
+        let st = self.lock();
+        let room = icon_room(&st.catalog, room_id)?;
+        Ok(RoomUpdatePlan {
+            seq: st.seq,
+            catalog: st.catalog.clone(),
+            notice: st.reset_notice.clone(),
+            room,
+        })
+    }
+
+    pub(crate) fn stage_room_update(
+        &self,
+        mut plan: RoomUpdatePlan,
+        params: &RoomUpdateParams,
+    ) -> Result<StagedRoomUpdate, RpcError> {
+        let room = &mut plan.catalog.rooms[plan.room];
+        if let Some(RoomNamePatch::Set { name }) = &params.name {
+            room.name = display_name(name.clone());
+        }
+        let upload = match &params.icon {
+            Some(RoomIconPatch::Set { mime, data_b64 }) => {
+                let (meta, bytes) = room_icons::decode(mime, data_b64)?;
+                room.icon = Some(meta.clone());
+                Some((meta, bytes))
+            }
+            Some(RoomIconPatch::Clear) => {
+                room.icon = None;
+                None
+            }
+            _ => None,
+        };
+        room_icons::check_quota(&plan.catalog)?;
+        plan.catalog
+            .validate()
+            .map_err(|_| RpcError::invalid_params("invalid updated room"))?;
+        let blob = upload
+            .map(|(meta, bytes)| {
+                PrivateDir::open(&self.paths.state_dir, true)
+                    .map_err(storage_error)?
+                    .stage(&meta, &bytes)
+            })
+            .transpose()?;
+        let bytes = catalog_bytes(&plan.catalog, plan.notice.as_ref()).map_err(storage_error)?;
+        let catalog_file =
+            StagedCatalog::new(&self.paths.catalog_file, &bytes).map_err(storage_error)?;
+        Ok(StagedRoomUpdate { plan, catalog_file, blob })
+    }
+
+    /// The slow preparation is cancellable. Only this final, synchronous
+    /// commit can publish the staged catalog, after checking its live revision.
+    pub(crate) fn finish_room_update(
+        &self,
+        mut staged: StagedRoomUpdate,
+        check_operator: impl Fn() -> Result<(), RpcError>,
+    ) -> Result<Option<RoomUpdateResult>, RpcError> {
+        let mut st = self.lock();
+        check_operator()?;
+        if st.seq != staged.plan.seq {
+            return Ok(None);
+        }
+        let room = staged.plan.catalog.rooms[staged.plan.room].clone();
+        let mut rollback = None;
+        if let Some(blob) = &mut staged.blob {
+            let mut keep = room_icons::refs(&st.catalog);
+            keep.extend(st.persisted_icon_refs.iter().cloned());
+            let installed = blob.install(&self.paths.state_dir)?;
+            if installed && !keep.contains(&room.icon.as_ref().expect("upload metadata").sha256) {
+                rollback = Some(blob);
+            }
+        }
+        let commit = staged.catalog_file.install(&self.paths.state_dir, check_operator);
+        if let Err(error) = commit {
+            if let Some(blob) = rollback {
+                blob.rollback();
+            }
+            return Err(error);
+        }
+        self.finish_commit(&mut st, staged.plan.catalog);
+        self.audit("room_update", &room.id);
+        Ok(Some(RoomUpdateResult { room, catalog_seq: st.seq }))
+    }
+
+    pub(crate) fn room_icon_meta(&self, params: &RoomIconGetParams) -> Result<RoomIconMeta, RpcError> {
+        let st = self.lock();
+        let room = &st.catalog.rooms[icon_room(&st.catalog, &params.room_id)?];
+        if !is_room_icon_sha256(&params.sha256) {
+            return Err(RpcError::invalid_params("invalid room icon digest"));
+        }
+        room.icon
+            .as_ref()
+            .filter(|icon| icon.sha256 == params.sha256)
+            .cloned()
+            .ok_or_else(room_icons::missing)
+    }
+
+    pub(crate) fn room_icon_read(&self, icon: RoomIconMeta) -> Result<RoomIconGetResult, RpcError> {
+        let bytes = PrivateDir::get(&self.paths.state_dir, &icon)?;
+        Ok(RoomIconGetResult {
+            icon,
+            data_b64: encode_base64(&bytes),
+        })
     }
 
     pub fn room_rename(&self, params: RoomRenameParams) -> Result<RoomRenameResult, RpcError> {
@@ -3330,12 +3477,12 @@ fn standard_room(id: String, name: Option<String>, cwd: Option<&str>) -> RoomRec
         kind: RoomKind::Standard,
         visibility: RoomVisibility::Visible,
         name: display_name(name),
-        icon: None,
         auto_name: cwd
             .and_then(folder_basename)
             .unwrap_or_else(|| "Terminal".into()),
         tabs: Vec::new(),
         layout: None,
+        icon: None,
     }
 }
 
@@ -3387,6 +3534,21 @@ fn tab_position(catalog: &Catalog, id: &str) -> Result<(usize, usize), RpcError>
 
 fn busy(ops: &Operations, id: &str) -> bool {
     ops.in_flight_restarts.contains(id) || ops.in_flight_closes.contains(id)
+}
+
+fn icon_room(catalog: &Catalog, id: &str) -> Result<usize, RpcError> {
+    validate_room_id(id).map_err(|_| RpcError::invalid_params("invalid room ID"))?;
+    let index = catalog
+        .rooms
+        .iter()
+        .position(|r| r.id == id)
+        .ok_or_else(room_not_found)?;
+    if catalog.rooms[index].visibility != RoomVisibility::Visible {
+        return Err(RpcError::invalid_params(
+            "background room unavailable to this method",
+        ));
+    }
+    Ok(index)
 }
 
 fn ensure_visible(room: &RoomRecord) -> Result<(), RpcError> {
