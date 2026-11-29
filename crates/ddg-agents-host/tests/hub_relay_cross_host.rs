@@ -185,7 +185,7 @@ fn one_pinned_link_routes_both_directions_and_stops_after_replacement() {
         )
         .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ddg-agents-host"))
+    let output = Command::new(env!("CARGO_BIN_EXE_ddg-host"))
         .args(["session", "list", "--host", "all"])
         .env("DDG_SESSION_TOKEN", &token_b)
         .env("DDG_HOST_SOCK", remote.run.join("host.sock"))

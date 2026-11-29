@@ -34,7 +34,7 @@ case "$arch" in
 esac
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 assets=$repo/assets/linux
-bins=(ddg ddg-agents-host ddg-terminal-server)
+bins=(ddg ddg-host ddg-terminal-server)
 notice=THIRD_PARTY_NOTICES.txt
 for name in "${bins[@]}" "$notice"; do
     [[ -f $bin_dir/$name && ! -L $bin_dir/$name && -s $bin_dir/$name ]] ||
@@ -108,7 +108,7 @@ Homepage: https://github.com/dotdotgod/DDG
 Section: utils
 Priority: optional
 Depends: $depends
-Description: DDG Agents headless CLI and persistent terminal host
+Description: DDG headless CLI and persistent terminal host
  Includes an opt-in systemd user service. Drain active sessions before manually
  restarting: a cold restart invalidates bridge tokens, can end legacy PTYs, and
  does not replace a surviving terminal server.

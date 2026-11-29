@@ -92,8 +92,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry set -eux; \
         set -- --target "$rust_target"; \
         debug_dir="$CARGO_TARGET_DIR/$rust_target/debug"; \
     fi; \
-    cargo build "$@" --bin ddg-terminal-server --bin ddg-agents-host --bin ddg; \
-    install -Dt /debug-bin "$debug_dir/ddg-terminal-server" "$debug_dir/ddg-agents-host" "$debug_dir/ddg"
+    cargo build "$@" --bin ddg-terminal-server --bin ddg-host --bin ddg; \
+    install -Dt /debug-bin "$debug_dir/ddg-terminal-server" "$debug_dir/ddg-host" "$debug_dir/ddg"
 
 FROM rust:1-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends \

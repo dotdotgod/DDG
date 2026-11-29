@@ -47,5 +47,5 @@ while [ ! -S "$DDG_RUN_DIR/terminal.sock" ]; do
     sleep 0.05
 done
 
-# Run ddg-agents-host in foreground under tini (PID 1).
-exec ddg-agents-host serve
+# Run ddg-host in foreground under tini (PID 1).
+exec ddg-host serve

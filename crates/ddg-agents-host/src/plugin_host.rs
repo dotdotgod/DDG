@@ -379,7 +379,7 @@ impl PluginHost {
         let trust = match result {
             Ok(trust) => trust,
             Err(e) => {
-                eprintln!("ddg-agents-host: plugin approvals unavailable: {e}");
+                eprintln!("ddg-host: plugin approvals unavailable: {e}");
                 return;
             }
         };
@@ -390,7 +390,7 @@ impl PluginHost {
                 let host = host.clone();
                 startups.spawn(async move {
                     if let Err(e) = plugins.reload(&name, host).await {
-                        eprintln!("ddg-agents-host: plugin {name:?} not started: {e}");
+                        eprintln!("ddg-host: plugin {name:?} not started: {e}");
                     }
                 });
             }
@@ -483,7 +483,7 @@ impl PluginHost {
                     Ok(Some((manifest, _))) => found.push((dir.path(), manifest)),
                     Ok(None) => {}
                     Err(e) => eprintln!(
-                        "ddg-agents-host: skipping manual plugin in {:?}: {e}",
+                        "ddg-host: skipping manual plugin in {:?}: {e}",
                         dir.path()
                     ),
                 }

@@ -21,12 +21,12 @@ if dpkg-query -W ddg-agents >/dev/null 2>&1; then
 fi
 
 pack=$(dirname -- "${BASH_SOURCE[0]}")/package-linux-deb.sh
-bins=(ddg ddg-agents-host ddg-terminal-server)
+bins=(ddg ddg-host ddg-terminal-server)
 unit=ddg-agents-host.service
 unit_path=/usr/lib/systemd/user/$unit
 doc=/usr/share/doc/ddg-agents
 notice=THIRD_PARTY_NOTICES.txt
-payload=(/usr/bin/ddg /usr/bin/ddg-agents-host /usr/bin/ddg-terminal-server "$unit_path" "$doc/$notice" "$doc/copyright")
+payload=(/usr/bin/ddg /usr/bin/ddg-host /usr/bin/ddg-terminal-server "$unit_path" "$doc/$notice" "$doc/copyright")
 absent() {
     local path
     for path in "$@"; do
@@ -108,7 +108,7 @@ installed() {
     done
     cmp "$source/$notice" "$doc/$notice"
     grep -Fx 'License: Apache-2.0' "$doc/copyright"
-    for name in 'Type=simple' 'ExecStart=/usr/bin/ddg-agents-host serve' 'KillMode=process' \
+    for name in 'Type=simple' 'ExecStart=/usr/bin/ddg-host serve' 'KillMode=process' \
         'Restart=on-failure' 'RestartSec=2' 'WantedBy=default.target'; do
         grep -Fx -- "$name" "$unit_path"
     done

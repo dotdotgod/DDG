@@ -1,4 +1,4 @@
-# Hardened non-root OpenSSH server configuration for ddg-agents-host container.
+# Hardened non-root OpenSSH server configuration for ddg-host container.
 Port 2222
 ListenAddress 0.0.0.0
 PidFile /tmp/ddg-sshd.pid

@@ -1,4 +1,4 @@
-//! Unix socket server for `ddg-agents-host` speaking Plain NDJSON → 9B Binary
+//! Unix socket server for `ddg-host` speaking Plain NDJSON → 9B Binary
 //! Framed mode, with per-client `terminal.sock` links for zero-parse stream
 //! passthrough and native single-controller isolation.
 
@@ -111,7 +111,7 @@ pub fn serve(restoring: bool) -> io::Result<()> {
             admin::ready(&mut output)?;
             drop(output);
             if let Err(e) = host.flush_startup_catalog() {
-                eprintln!("ddg-agents-host: could not flush restored catalog: {e}");
+                eprintln!("ddg-host: could not flush restored catalog: {e}");
             }
             Some(binding)
         };

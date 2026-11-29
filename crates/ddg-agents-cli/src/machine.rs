@@ -371,7 +371,7 @@ pub async fn run(args: &Args<'_>, mut config: HostsConfig, path: &Path, out: Out
                     handshake(&profile, "ddg-cli-add").await.map_err(|e| {
                         if e.kind == DialErrorKind::HostNotInstalled {
                             Error::new("not_installed", format!(
-                                "ddg-agents-host is not installed; re-run with --install or add with --no-test then run ddg machine install {}",
+                                "ddg-host is not installed; re-run with --install or add with --no-test then run ddg machine install {}",
                                 cell(&profile.id)
                             ))
                         } else { e.into() }

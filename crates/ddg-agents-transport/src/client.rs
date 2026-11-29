@@ -1,4 +1,4 @@
-//! Framed async client for `ddg-agents-host` with auto-reconnect, automatic
+//! Framed async client for `ddg-host` with auto-reconnect, automatic
 //! `CREDIT` replenishment, single-controller notifications, and strict input
 //! dropping while disconnected (never queues keystrokes across reconnects).
 

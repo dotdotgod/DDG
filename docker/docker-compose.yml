@@ -3,7 +3,7 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile
-    image: ddg-agents-host:latest
+    image: ddg-host:latest
     container_name: ddg-dev
     init: true
     restart: unless-stopped
