@@ -140,6 +140,17 @@ pub fn spawn_pty(
         cmd.envs(env);
     }
 
+    // Finder-launched macOS services may have no character locale at all.
+    #[cfg(target_os = "macos")]
+    if ["LC_ALL", "LC_CTYPE", "LANG"].iter().all(|&key| {
+        env.get(key).map_or_else(
+            || std::env::var_os(key).is_none_or(|value| value.is_empty()),
+            String::is_empty,
+        )
+    }) {
+        cmd.env("LC_CTYPE", "en_US.UTF-8");
+    }
+
     let slave_raw = slave.as_raw_fd();
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -190,6 +201,25 @@ fn set_cloexec(fd: RawFd) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn zsh_counts_hangul_as_characters_without_a_locale() {
+        use std::io::Read;
+
+        let argv = ["/bin/zsh", "-dfc", "s=한글; print -rn -- ${#s}"].map(String::from);
+        for (lang, expected) in [("", "2"), ("C", "6")] {
+            let env = [("LC_ALL", ""), ("LC_CTYPE", ""), ("LANG", lang)]
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .into();
+            let (pty, mut child) =
+                spawn_pty(&argv, &env, "", 80, 24, SpawnAuthPolicy::SessionBridge).unwrap();
+            let mut output = String::new();
+            pty.reader().unwrap().read_to_string(&mut output).unwrap();
+            assert!(child.wait().unwrap().success());
+            assert_eq!(output, expected);
+        }
+    }
 
     #[test]
     fn env_and_foreground_pgrp() {
