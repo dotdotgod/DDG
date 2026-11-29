@@ -94,6 +94,8 @@ fn outbound_relay_strips_credentials_and_canonicalizes_destination() {
     }
 }
 
+// The host fixture uses a Unix domain socket for its terminal peer.
+#[cfg(unix)]
 #[tokio::test]
 async fn named_remote_create_never_reaches_an_older_relay_peer() {
     use crate::host_service::tests::{Fixture, fixture_catalog};
