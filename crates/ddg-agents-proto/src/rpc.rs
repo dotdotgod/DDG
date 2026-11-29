@@ -24,6 +24,7 @@ pub mod error_code {
     pub const HOST_AUTH_REQUIRED: &str = "host_auth_required";
     pub const HUB_UNAVAILABLE: &str = "hub_unavailable";
     pub const INVALID_PARAMS: &str = "invalid_params";
+    pub const INVALID_LAYOUT_SCOPE: &str = "invalid_layout_scope";
     pub const PROTOCOL_INCOMPATIBLE: &str = "protocol_incompatible";
     pub const MISSING_ENV: &str = "missing_env";
     pub const PERMISSION_DENIED: &str = "permission_denied";
@@ -123,6 +124,7 @@ impl RpcError {
         host_auth_required: AuthRequired, HOST_AUTH_REQUIRED;
         hub_unavailable: Unavailable, HUB_UNAVAILABLE;
         invalid_params: InvalidParams, INVALID_PARAMS;
+        invalid_layout_scope: InvalidParams, INVALID_LAYOUT_SCOPE;
         missing_env: InvalidParams, MISSING_ENV;
         permission_denied: PermissionDenied, PERMISSION_DENIED;
     }

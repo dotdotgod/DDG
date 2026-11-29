@@ -20,7 +20,7 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub(crate) async fn new(catalog: Catalog) -> Self {
-        let root = PathBuf::from(format!("/tmp/ddg-hunit-{}", paths::random_hex()));
+        let root = std::env::temp_dir().join(format!("u{}", &paths::random_hex()[4..16]));
         std::fs::create_dir(&root).unwrap();
         let paths = Paths {
             state_dir: root.clone(),
@@ -91,6 +91,7 @@ impl Fixture {
             next_conn_id: AtomicU64::new(1),
             stop: Notify::new(),
             reload_gate: Arc::new(RwLock::new(())),
+            worktrees: tokio::sync::Mutex::new(()),
             icon_ops: Arc::new(Semaphore::new(8)),
             icon_writes: Arc::new(Semaphore::new(2)),
             icon_blob_stage: Arc::new(tokio::sync::Mutex::new(())),
@@ -243,8 +244,51 @@ pub(crate) fn fixture_catalog() -> Catalog {
     catalog
 }
 
+#[tokio::test]
+async fn worktree_bridge_rejects_a_valid_plugin_origin_pty_token() {
+    let mut catalog = fixture_catalog();
+    catalog.rooms[1].tabs[0].plugin_origin = Some(PluginTabOrigin::ReverseRpc {
+        plugin_name: "test".into(),
+        source_digest: "a".repeat(64),
+    });
+    let f = Fixture::new(catalog).await;
+    let (agent, plugin) = {
+        let mut st = f.host.lock();
+        (
+            st.tokens.issue(PARENT, 1).unwrap(),
+            st.tokens.issue(CHILD, 1).unwrap(),
+        )
+    };
+    let mut p = json!({"room_id": VISIBLE, "session_token": plugin});
+    assert_eq!(f.host.authenticate_local(&p).unwrap().session_id, CHILD);
+    for method in [
+        "host.session_room_attach_repo",
+        "host.session_room_detach_repo",
+        "host.session_worktree_list",
+        "host.session_worktree_create",
+        "host.session_worktree_remove",
+    ] {
+        assert_eq!(
+            f.host.session_rpc(method, p.clone()).await.unwrap_err().data.kind,
+            ErrorKind::PermissionDenied,
+            "{method}"
+        );
+    }
+    p["worktree_scope"] = json!({"repo_id":"repo_0000000000000000","worktree_path":"/tmp"});
+    assert_eq!(
+        f.host.session_rpc("host.session_create", p).await.unwrap_err().data.kind,
+        ErrorKind::PermissionDenied,
+    );
+    let list = f.host.session_rpc(
+        "host.session_worktree_list",
+        json!({"room_id": VISIBLE, "session_token": agent}),
+    ).await.unwrap();
+    assert_eq!(list, json!({"repos": []}));
+}
+
 fn running_tab(id: &str, pty_id: u32, parent: Option<String>) -> TabRecord {
     TabRecord {
+        worktree_scope: None,
         id: id.into(),
         pty_id: Some(pty_id),
         runtime: TabRuntimeState::Running {
@@ -266,6 +310,7 @@ fn running_tab(id: &str, pty_id: u32, parent: Option<String>) -> TabRecord {
 
 fn tab_create(key: &str) -> TabCreateParams {
     TabCreateParams {
+        worktree_scope: None,
         source_tab_id: None,
         default_home_cwd: false,
         default_size: false,

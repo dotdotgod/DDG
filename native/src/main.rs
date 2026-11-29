@@ -23,6 +23,7 @@ mod ui_scale;
 mod update_apply;
 mod update_controller;
 mod update_modal;
+mod worktrees;
 mod find_input;
 
 use agent_launcher::{AgentLauncher, LaunchTarget};
@@ -33,9 +34,9 @@ use agent_list::{
 use agent_modal::{AgentSettingsModal, PresetDetectionState};
 use ddg_agents_proto::frame::MAX_PENDING;
 use ddg_agents_proto::host::{
-    Catalog, ExecutorSpec, MAX_TABS_PER_ROOM, PaneNode, ResetNotice, RoomIconMeta, RoomId,
+    AttachedRepoRecord, Catalog, ExecutorSpec, MAX_TABS_PER_ROOM, PaneNode, ResetNotice, RoomIconMeta, RoomId,
     RoomKind, RoomLayout, RoomRecord, RoomVisibility, SessionMoveTarget, SplitAxis, TabActivity,
-    TabId, TabRecord, TabRuntimeState,
+    TabCreateParams, TabId, TabRecord, TabRuntimeState, TabSplitParams, WorktreeScope,
 };
 use ddg_agents_proto::id::{parse_session_id, sanitize_display_text};
 use ddg_agents_proto::process_name::strip_bare_backup_title;
@@ -60,6 +61,7 @@ use host_bridge::{
     BridgeEvent, BridgeInbox, BridgeMessage, HostBridge, PresetConnection, QueuedMessage, TabFrame,
 };
 use icons::{AppAssets, Icon, icon};
+use worktrees::{WorktreeCommand, WorktreeModal, WorktreeState};
 use layout::{
     DividerHit, NavDir, PANE_DIVIDER, PaneRect, SplitPath, compute_layout, navigate_direction,
     pane_grid, ratio_at, ratio_bp_from_cursor, set_ratio_at,
@@ -183,6 +185,7 @@ const REMOTE_INSTALL_MISSING: &str = "ddg-agents-host is not installed on the re
 
 struct TabView {
     id: TabId,
+    worktree_scope: Option<WorktreeScope>,
     agent_profile: Option<String>,
     parent: Option<(Option<String>, String)>,
     argv0: Option<String>,
@@ -213,6 +216,7 @@ impl TabView {
     fn from_record(rec: &TabRecord, default_size: (u16, u16)) -> Self {
         Self {
             id: rec.id.clone(),
+            worktree_scope: rec.worktree_scope.clone(),
             agent_profile: rec.agent_profile.clone(),
             parent: rec
                 .parent_session_id
@@ -267,6 +271,7 @@ impl TabView {
     fn metadata_copy(&self) -> Self {
         Self {
             id: self.id.clone(),
+            worktree_scope: self.worktree_scope.clone(),
             agent_profile: self.agent_profile.clone(),
             parent: self.parent.clone(),
             argv0: self.argv0.clone(),
@@ -376,6 +381,9 @@ fn accept_tab_attach(tab: Option<&mut TabView>, handle: &TabStreamHandle) -> Opt
 
 struct RoomView {
     id: RoomId,
+    repos: Vec<AttachedRepoRecord>,
+    active_scope: Option<WorktreeScope>,
+    last_focused_tab: Vec<(Option<WorktreeScope>, TabId)>,
     tabs: Vec<TabView>,
     layout: RoomLayout,
     server_layout: RoomLayout,
@@ -423,6 +431,9 @@ impl RoomView {
         Self {
             id: rec.id.clone(),
             tabs,
+            repos: rec.repos.clone(),
+            active_scope: None,
+            last_focused_tab: Vec::new(),
             server_layout: layout.clone(),
             layout,
             selected_group: 0,
@@ -436,7 +447,40 @@ impl RoomView {
     }
 
     fn active_group(&self) -> Option<&PaneNode> {
-        self.layout.groups.get(self.selected_group)
+        self.layout.groups.get(self.selected_group).filter(|group| self.in_active_scope(group))
+    }
+
+    fn in_active_scope(&self, group: &PaneNode) -> bool {
+        self.tabs.iter().find(|tab| tab.id == first_leaf(group))
+            .is_some_and(|tab| tab.worktree_scope == self.active_scope)
+    }
+
+    fn remember_focus(&mut self) {
+        if let Some(id) = self.focused_tab_id().map(str::to_owned) {
+            self.last_focused_tab.retain(|(scope, _)| *scope != self.active_scope);
+            self.last_focused_tab.push((self.active_scope.clone(), id));
+        }
+    }
+
+    fn select_scope(&mut self, scope: Option<WorktreeScope>) {
+        if self.active_scope != scope {
+            self.remember_focus();
+            self.active_scope = scope;
+            self.selected_group = 0;
+            self.focused_tab_id = None;
+            self.zoomed_tab_id = None;
+            if let Some(id) = self.last_focused_tab.iter()
+                .find(|(scope, _)| *scope == self.active_scope).map(|(_, id)| id.clone())
+            {
+                self.select_tab_in_scope(&id);
+            }
+        }
+        self.ensure_selectable_focus();
+    }
+
+    fn select_tab_in_scope(&mut self, id: &str) -> bool {
+        self.tabs.iter().any(|tab| tab.id == id && tab.worktree_scope == self.active_scope)
+            && self.select_tab_by_id(id)
     }
 
     fn is_tab_closing(&self, tab_id: &str) -> bool {
@@ -449,7 +493,8 @@ impl RoomView {
 
     fn projected_groups(&self) -> Vec<(usize, PaneNode)> {
         self.layout.groups.iter().enumerate().filter_map(|(index, node)| {
-            prune_closing_node(node, &self.tabs).map(|node| (index, node))
+            self.in_active_scope(node).then(|| prune_closing_node(node, &self.tabs))
+                .flatten().map(|node| (index, node))
         }).collect()
     }
 
@@ -459,8 +504,10 @@ impl RoomView {
 
     fn select_projected_group(&mut self, projected_index: usize) -> bool {
         if let Some((raw_index, _)) = self.projected_groups().get(projected_index) {
-            self.focused_tab_id = None;
-            self.select_group(*raw_index);
+            if self.selected_group != *raw_index {
+                self.focused_tab_id = None;
+                self.select_group(*raw_index);
+            }
             true
         } else {
             false
@@ -523,6 +570,13 @@ impl RoomView {
         else {
             return false;
         };
+        let Some(scope) = self.tabs.iter().find(|tab| tab.id == tab_id).map(|tab| tab.worktree_scope.clone()) else {
+            return false;
+        };
+        if self.active_scope != scope {
+            self.remember_focus();
+            self.active_scope = scope;
+        }
         self.selected_group = index;
         self.focused_tab_id = Some(tab_id.to_owned());
         self.repair_selection();
@@ -543,8 +597,20 @@ impl RoomView {
 
     fn preserve_selection(&mut self, previous: &Self, focus: Option<&str>, siblings: &[TabId]) {
         self.selected_group = previous.selected_group;
-        if !focus.is_some_and(|id| self.select_tab_by_id(id))
-            && !siblings.iter().any(|id| self.select_tab_by_id(id))
+        self.last_focused_tab = previous.last_focused_tab.iter().filter(|(scope, id)| {
+            self.tabs.iter().any(|tab| tab.id == *id && tab.worktree_scope == *scope)
+        }).cloned().collect();
+        self.active_scope = previous.active_scope.clone().filter(|scope| {
+            self.repos.iter().any(|repo| repo.id == scope.repo_id)
+        });
+        if previous.active_scope.is_some()
+            && focus.is_some_and(|id| self.tabs.iter().any(|tab| tab.id == id && tab.worktree_scope.is_none()))
+        {
+            self.active_scope = None;
+        }
+        self.focused_tab_id = None;
+        if !focus.is_some_and(|id| self.select_tab_in_scope(id))
+            && !siblings.iter().any(|id| self.select_tab_in_scope(id))
         {
             self.ensure_selectable_focus();
         }
@@ -559,7 +625,7 @@ impl RoomView {
     fn restore_server_layout(&mut self) {
         let focus = self.focused_tab_id().map(str::to_owned);
         self.layout.clone_from(&self.server_layout);
-        if !focus.is_some_and(|id| self.select_tab_by_id(&id)) {
+        if !focus.is_some_and(|id| self.select_tab_in_scope(&id)) {
             self.ensure_selectable_focus();
         }
     }
@@ -749,7 +815,7 @@ fn reset_backup_label(notice: &ResetNotice) -> String {
     sanitize_display_text(basename, 128)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct RoomKey {
     host_id: String,
     room_id: RoomId,
@@ -956,6 +1022,7 @@ enum ActiveOverlay {
     PeekEnd(Box<PeekEndState>),
     MachineModal(Box<MachineModal>),
     RenameModal(RenameModalState),
+    Worktree(Box<WorktreeModal>),
     TabAddMenu(TabAddMenu),
     AgentLauncher(AgentLauncher),
     PluginCommandPalette(PluginPalette),
@@ -1295,6 +1362,7 @@ struct Desktop {
     find: Option<FindSession>,
     find_frame: Option<FindFrame>,
     rename_input: Option<Entity<ModalTextInput>>,
+    worktrees: WorktreeState,
     next_rename_modal_id: u64,
     room_icons: RoomIcons,
     terminal_mouse: Option<TerminalMouseState>,
@@ -1619,6 +1687,7 @@ fn sync_machine_rooms(
                             }
                         }
                     }
+                    tab.worktree_scope.clone_from(&rec.worktree_scope);
                     tab
                 })
                 .collect();
@@ -1801,6 +1870,7 @@ impl Desktop {
             find: None,
             find_frame: None,
             rename_input: None,
+            worktrees: WorktreeState::default(),
             next_rename_modal_id: 0,
             room_icons: RoomIcons::default(),
             terminal_mouse: None,
@@ -2654,6 +2724,8 @@ impl Desktop {
             }
             let room_id = room.id.clone();
             let source_tab_id = room.focused_tab_id().map(str::to_owned);
+            let scoped = !room.repos.is_empty();
+            let scope = room.active_scope.clone();
             #[cfg(test)]
             self.test_launch_requests.push(TestLaunchRequest::ShellTab(
                 hid.clone(),
@@ -2661,8 +2733,29 @@ impl Desktop {
                 source_tab_id.clone(),
                 (cols, rows),
             ));
-            self.bridge
-                .create_tab(&hid, room_id, source_tab_id, cols, rows);
+            if scoped {
+                if scope.is_some() && !self.bridge.supports_git_worktrees(&hid) {
+                    return;
+                }
+                self.start_scoped_tab(WorktreeCommand::Tab(TabCreateParams {
+                    space_cwd: scope.as_ref().map(|scope| scope.worktree_path.clone()),
+                    source_tab_id: source_tab_id.filter(|_| scope.is_none()),
+                    default_home_cwd: scope.is_none(),
+                    default_size: false,
+                    name: None,
+                    worktree_scope: scope,
+                    agent_profile: None,
+                    request_id: None,
+                    room_id: Some(room_id),
+                    background: false,
+                    title: None,
+                    executor: ExecutorSpec::DefaultShell,
+                    cols,
+                    rows,
+                }));
+            } else {
+                self.bridge.create_tab(&hid, room_id, source_tab_id, cols, rows);
+            }
         } else {
             #[cfg(test)]
             self.test_launch_requests.push(TestLaunchRequest::ShellRoom(hid.clone(), (cols, rows)));
@@ -2694,7 +2787,8 @@ impl Desktop {
             leaves[index + 1..].iter().chain(leaves[..index].iter().rev())
                 .any(|id| room.select_tab_by_id(id));
         }
-        if !room.ensure_selectable_focus() {
+        room.ensure_selectable_focus();
+        if !room.has_selectable_tabs() {
             let next = self.active_machine().and_then(|machine| {
                 machine.rooms.iter().find(|room| room.has_selectable_tabs())
             });
@@ -2753,13 +2847,14 @@ impl Desktop {
     fn can_split(&self) -> bool {
         self.peek.is_none()
             && self.is_active_connected()
+            && self.active_scope_available()
             && self.room().is_some_and(|room| {
                 room.tabs.len() < MAX_TABS_PER_ROOM
                     && room.focused_tab().is_some_and(|tab| !tab.closing)
             })
     }
 
-    fn split_focused(&self, axis: SplitAxis) {
+    fn split_focused(&mut self, axis: SplitAxis) {
         if !self.can_split() {
             return;
         }
@@ -2787,12 +2882,27 @@ impl Desktop {
             font_h,
             self.ui_scale,
         );
-        self.bridge
-            .split_tab(&self.active_host_id, anchor.to_owned(), axis, cols, rows);
+        if !room.repos.is_empty() {
+            self.start_scoped_tab(WorktreeCommand::Split(TabSplitParams {
+                agent_profile: None,
+                request_id: None,
+                anchor_tab_id: anchor.to_owned(),
+                default_size: false,
+                axis,
+                ratio_bp: None,
+                space_cwd: None,
+                title: None,
+                executor: ExecutorSpec::DefaultShell,
+                cols,
+                rows,
+            }));
+        } else {
+            self.bridge.split_tab(&self.active_host_id, anchor.to_owned(), axis, cols, rows);
+        }
     }
 
     fn unsplit_focused(&mut self) {
-        if !self.is_active_connected() {
+        if !self.is_active_connected() || !self.active_scope_available() {
             return;
         }
         let Some(room) = self.room_mut() else {
@@ -2810,8 +2920,9 @@ impl Desktop {
         if room.layout.unsplit_tab(&id) {
             room.select_tab_by_id(&id);
             let (room_id, layout) = (room.id.clone(), room.layout.clone());
-            self.bridge
-                .set_room_layout(&self.active_host_id, room_id, Some(layout));
+            self.bridge.set_room_layout(
+                &self.active_host_id, room_id, self.active_machine().and_then(|m| m.catalog_seq), layout,
+            );
         }
     }
 
@@ -2959,6 +3070,9 @@ impl Desktop {
     }
 
     fn begin_pane_drag(&mut self, hit: &DividerHit, position: Point<Pixels>) {
+        if !self.active_scope_available() {
+            return;
+        }
         if !self.is_active_connected() || hit.parent_extent <= 0. {
             return;
         }
@@ -3029,7 +3143,7 @@ impl Desktop {
                 .and_then(|machine| machine.rooms.iter().find(|room| room.id == drag.room_id))
         {
             self.bridge
-                .set_room_layout(&drag.host_id, drag.room_id, Some(room.layout.clone()));
+                .set_room_layout(&drag.host_id, drag.room_id, self.machine(&drag.host_id).and_then(|m| m.catalog_seq), room.layout.clone());
         }
         true
     }
@@ -3162,6 +3276,11 @@ impl Desktop {
         };
         self.active_host_id.clone_from(&target.host_id);
         self.active_room_id = Some(target.room_id);
+        if let Some(room) = self.room_mut() {
+            room.select_scope(None);
+        }
+        self.leave_worktree_keyboard();
+        self.sync_worktree_context();
         self.dismiss_unavailable_tab_rename();
         self.sync_terminal_interaction(Some(window), cx);
         if let Some(machine) = self.machine_mut(&target.host_id) {
@@ -3191,6 +3310,7 @@ impl Desktop {
         machine.collapsed = false;
         self.active_host_id.clone_from(&key.host_id);
         self.active_room_id = Some(key.room_id.clone());
+        self.sync_worktree_context();
         self.observe_plugin_view();
         self.dismiss_unavailable_tab_rename();
         self.schedule_room_icons();
@@ -3331,6 +3451,8 @@ impl Desktop {
         {
             self.pending_select = Some((key, tab_id));
         }
+        self.sync_worktree_context();
+        self.finish_scoped_tab_selection();
         self.dismiss_unavailable_tab_rename();
         self.schedule_room_icons();
         self.resolve_plugin_tab();
@@ -3733,7 +3855,7 @@ impl Desktop {
                 }
             }
             BridgeEvent::TabStream { .. } => unreachable!("stream frames are dispatched by drain"),
-            BridgeEvent::LayoutSaveFailed { room_id, attempted } => {
+            BridgeEvent::LayoutSaveFailed { room_id, attempted, message, .. } => {
                 let dragging = self
                     .pane_drag
                     .as_ref()
@@ -3742,10 +3864,14 @@ impl Desktop {
                     && let Some(room) = self.machine_mut(host_id).and_then(|machine| {
                         machine.rooms.iter_mut().find(|room| room.id == room_id)
                     })
-                    && attempted.as_ref() == Some(&room.layout)
+                    && attempted == room.layout
+                    && attempted != room.server_layout
                 {
                     room.restore_server_layout();
-                    self.ensure_selected_attached();
+                    if self.active_host_id == host_id && self.active_room_id.as_ref() == Some(&room_id) {
+                        self.notice = Some(format!("Failed to save layout: {message}"));
+                        self.ensure_selected_attached();
+                    }
                 }
             }
             BridgeEvent::TabCloseFailed { tab_id, peek_request, message } => {
@@ -3914,7 +4040,11 @@ impl Desktop {
                         stream_changed |= self.handle_tab_frame(&host, &tab_id, channel, frame)
                             && self.tab_is_visible(&host, &tab_id);
                     }
-                    event => metadata_changed |= self.apply_bridge_message(event, inbox, cx),
+                    event => {
+                        self.sync_worktree_context();
+                        metadata_changed |= self.apply_bridge_message(event, inbox, cx);
+                        self.sync_worktree_context();
+                    }
                 }
                 self.observe_plugin_view();
                 self.restore_pending_plugin_focus(window);
@@ -3957,6 +4087,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> bool {
         match event {
+            BridgeMessage::Worktree(ticket, result) => return self.apply_worktree_reply(ticket, result),
             BridgeMessage::UpdateResult {
                 req_id,
                 machine_id,
@@ -5142,12 +5273,14 @@ impl Desktop {
             host_id: host_id.to_owned(),
             room_id: room.id.clone(),
         };
-        let is_active =
-            self.active_host_id == host_id && self.active_room_id.as_ref() == Some(&room.id);
+        let is_active = self.active_host_id == host_id
+            && self.active_room_id.as_ref() == Some(&room.id)
+            && room.active_scope.is_none();
         let is_hovered = self.hovered_room.as_ref() == Some(&key);
         let parts = [host_id, room.id.as_str()];
         let key_hover = key.clone();
         let key_edit = key.clone();
+        let chevron = self.room_worktree_chevron(&key, room, cx);
         let key_click = key;
 
         div()
@@ -5174,6 +5307,7 @@ impl Desktop {
             .cursor_pointer()
             .when(is_active, |row| row.bg(rgb(0x373737)))
             .hover(|s| s.bg(rgb(if is_active { 0x373737 } else { 0x262626 })))
+            .children(chevron)
             .child(room_badge(scale, room.id.as_str(), &room.label(), self.room_badge_image(host_id, room), false)
                 .debug_selector(|| format!("room-icon:{}:{}", parts[0], parts[1])))
             .child(div().flex_1().min_w_0().truncate().child(room.label()))
@@ -5205,14 +5339,8 @@ impl Desktop {
                     }),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.active_host_id = key_click.host_id.clone();
-                this.close_peek(false);
-                this.active_room_id = Some(key_click.room_id.clone());
-                this.dismiss_rename(true, cx);
-                this.active_overlay = None;
-                this.schedule_room_icons();
-                this.ensure_selected_attached();
-                this.focus.focus(window);
+                this.leave_worktree_keyboard();
+                this.select_sidebar_scope(&key_click, None, window, cx);
                 cx.notify();
             }))
     }
@@ -5249,10 +5377,7 @@ impl Desktop {
             let mut items = Vec::new();
             if let Some(m) = self.machines.first() {
                 for room in m.rooms.iter().filter(|room| room.has_selectable_tabs()) {
-                    items.push(
-                        self.render_room_row(&m.profile.id, room, false, compact, cx)
-                            .into_any_element(),
-                    );
+                    items.push(self.render_room_tree(m, room, false, compact, cx));
                 }
             }
             items
@@ -5391,10 +5516,7 @@ impl Desktop {
                 sections.push(section_header.into_any_element());
                 if !m.collapsed && !m.is_security_blocked() {
                     for room in m.rooms.iter().filter(|room| room.has_selectable_tabs()) {
-                        sections.push(
-                            self.render_room_row(&m.profile.id, room, true, compact, cx)
-                                .into_any_element(),
-                        );
+                        sections.push(self.render_room_tree(m, room, true, compact, cx));
                     }
                 }
             }
@@ -6400,7 +6522,7 @@ impl Desktop {
     fn launch_target(&self, host: &str, location: usize) -> Option<LaunchTarget> {
         match location {
             0 | 1 if host == self.active_host_id => {
-                let room = self.room().filter(|r| r.tabs.len() < MAX_TABS_PER_ROOM)?;
+                let room = self.room().filter(|r| r.tabs.len() < MAX_TABS_PER_ROOM && self.active_scope_available())?;
                 if location == 0 {
                     Some(LaunchTarget::Tab(room.id.clone()))
                 } else if self.peek.is_none() && self.can_split() {
@@ -6430,17 +6552,48 @@ impl Desktop {
             return;
         };
         let remote = !matches!(machine.profile.transport, HostTransport::Local { .. });
-        let resolved = profile.resolve_executor(Some(host), &[], None, remote);
+        let scoped_room = self.room().filter(|room| host == self.active_host_id && !room.repos.is_empty());
+        let scope = scoped_room.and_then(|room| room.active_scope.clone());
+        let scoped = scoped_room.is_some();
+        let cwd = scope.as_ref().filter(|_| matches!(target, LaunchTarget::Tab(_) | LaunchTarget::Split(_)))
+            .map(|scope| scope.worktree_path.as_str());
+        let resolved = profile.resolve_executor(Some(host), &[], cwd, remote);
         let profile_id = profile.id.clone();
         #[cfg(test)]
         self.test_launch_requests.push(TestLaunchRequest::Agent(host.into(), target.clone(), profile_id.clone(), resolved.clone()));
-        self.bridge.launch_agent(
-            host,
-            target,
-            profile_id,
-            resolved,
-            self.viewport_grid,
-        );
+        let (cols, rows) = self.viewport_grid;
+        match target {
+            LaunchTarget::Tab(room_id) if scoped => self.start_scoped_tab(WorktreeCommand::Tab(TabCreateParams {
+                worktree_scope: scope,
+                source_tab_id: None,
+                default_home_cwd: false,
+                default_size: false,
+                name: None,
+                agent_profile: Some(profile_id),
+                request_id: None,
+                room_id: Some(room_id),
+                background: false,
+                space_cwd: resolved.cwd,
+                title: None,
+                executor: resolved.executor,
+                cols,
+                rows,
+            })),
+            LaunchTarget::Split(anchor_tab_id) if scoped => self.start_scoped_tab(WorktreeCommand::Split(TabSplitParams {
+                agent_profile: Some(profile_id),
+                request_id: None,
+                anchor_tab_id,
+                default_size: false,
+                axis: SplitAxis::Horizontal,
+                ratio_bp: None,
+                space_cwd: resolved.cwd,
+                title: None,
+                executor: resolved.executor,
+                cols,
+                rows,
+            })),
+            _ => self.bridge.launch_agent(host, target, profile_id, resolved, (cols, rows)),
+        }
         self.active_overlay = None;
     }
 
@@ -6463,6 +6616,8 @@ impl Desktop {
         let host = self.active_host_id.clone();
         let location = if self.launch_target(&host, location).is_some() {
             location
+        } else if location == 0 && self.room().is_some_and(|room| !room.repos.is_empty()) {
+            return;
         } else {
             2
         };
@@ -7766,7 +7921,7 @@ impl Desktop {
         let mut rows = menu_rows(
             &self.agents,
             self.agent_error.is_some(),
-            self.is_active_connected(),
+            self.is_active_connected() && self.active_scope_available(),
             self.room().map_or(0, |room| room.tabs.len()),
         );
         rows.insert(rows.len() - 1, TabAddMenuRow { id: TabAddMenuItemId::PluginCommands, enabled: true, digit: None });
@@ -7947,8 +8102,11 @@ impl Desktop {
         };
         let profile_count = menu.presented_rows.len() - 4;
         let connected = self.is_active_connected();
+        let scope_available = self.active_scope_available();
         let unavailable = if !connected {
             "Offline"
+        } else if !scope_available {
+            "Host update required"
         } else {
             "Full (16/16)"
         };
@@ -7958,7 +8116,9 @@ impl Desktop {
             Some(("No saved agents", 0x8a8f98, header_h))
         } else if !menu.presented_rows[0].enabled {
             Some((
-                if connected {
+                if connected && !scope_available {
+                    "Host update required — use More launch options…"
+                } else if connected {
                     "Room full (16/16) — use More launch options…"
                 } else {
                     "Offline — use More launch options…"
@@ -8297,7 +8457,7 @@ impl Desktop {
                                 .layout
                                 .groups
                                 .iter()
-                                .position(|group| group.contains(&primary))
+                                .position(|group| room.in_active_scope(group) && group.contains(&primary))
                         {
                             if room.selected_group == index {
                                 this.open_tab_rename(window, cx);
@@ -8331,7 +8491,9 @@ impl Desktop {
                         .overflow_x_scroll()
                         .children(tabs),
                 )
-                .child(self.tab_add_button(cx)),
+                .child(self.tab_add_button(cx))
+                .children(self.scoped_tab_reorder_controls(cx))
+                .children(self.worktree_room_controls(cx)),
         )
     }
 
@@ -9039,6 +9201,9 @@ impl Desktop {
         let key = &event.keystroke;
         if matches!(self.active_overlay, Some(ActiveOverlay::PluginCommandPalette(_))) {
             self.plugin_palette_key(event, window, cx);
+            return;
+        }
+        if self.worktree_key(event, window, cx) {
             return;
         }
         if matches!(self.active_overlay, Some(ActiveOverlay::TabAddMenu(_))) {
@@ -10890,6 +11055,8 @@ impl Render for Desktop {
         self.observe_plugin_view();
         self.restore_pending_plugin_focus(window);
         perf(|p| p.desktop_renders += 1);
+        self.sync_worktree_context();
+        self.sync_worktree_inventory();
         self.sync_terminal_interaction(Some(window), cx);
         self.spinner_slots.borrow_mut().clear();
         self.sync_spinner(cx);
@@ -11075,7 +11242,8 @@ impl Render for Desktop {
                     )
                 })
         });
-        let terminal = (peeking || blocked_msg.is_none() && !show_empty && !show_closing)
+        let empty_scope = show_tabs && self.room().is_some_and(|room| room.focused_tab_id().is_none());
+        let terminal = (peeking || blocked_msg.is_none() && !show_empty && !show_closing && !empty_scope)
             .then(|| self.render_terminal_panes(window, cx));
 
         div()
@@ -11458,9 +11626,11 @@ impl Render for Desktop {
                                 ),
                         )
                     })
+                    .when(empty_scope, |pane| pane.child(self.empty_scope_view(cx)))
                     .children(terminal)
                     .children(self.notification_toasts(cx)),
             )
+            .children(self.worktree_modal_view(cx))
             .children(self.rename_modal(cx))
             .children(self.peek_end_modal(cx))
             .children(self.machine_modal_view(cx))
@@ -11697,6 +11867,7 @@ mod tests {
 
     pub(crate) fn tab_rec(id: u32, running: bool) -> TabRecord {
         TabRecord {
+            worktree_scope: None,
             id: format!("ses_{id:026}"),
             run_generation: 1,
             parent_session_id: None,
@@ -11785,6 +11956,7 @@ mod tests {
 
     pub(crate) fn room_rec(id: u32, tabs: Vec<TabRecord>) -> RoomRecord {
         RoomRecord {
+            repos: Vec::new(),
             id: format!("rm_{id:026}"),
             kind: RoomKind::Standard,
             visibility: RoomVisibility::Visible,
@@ -13246,7 +13418,7 @@ mod tests {
             }
         }
 
-        fn click_settings_control(cx: &mut VisualTestContext, id: &'static str) {
+        pub(crate) fn click_settings_control(cx: &mut VisualTestContext, id: &'static str) {
             let bounds = cx.debug_bounds(id).unwrap_or_else(|| panic!("missing {id}"));
             cx.simulate_click(bounds.center(), gpui::Modifiers::none());
             cx.run_until_parked();
@@ -20943,7 +21115,7 @@ mod tests {
         assert_eq!(room, Some(first.id));
     }
 
-    fn split_room_rec() -> RoomRecord {
+    pub(super) fn split_room_rec() -> RoomRecord {
         let mut room = room_rec(
             1,
             vec![tab_rec(1, true), tab_rec(2, true), tab_rec(3, true)],

@@ -41,7 +41,7 @@ fn caller_session_token(
     }
 }
 
-/// Returns None for no same-host credential, or an invalid credential on an unnamed create.
+/// Only unnamed, unscoped creates may fall back after token rejection.
 pub(crate) async fn create_with_parent(
     client: &HostClient,
     params: &TabCreateParams,
@@ -54,6 +54,7 @@ pub(crate) async fn create_with_parent(
     };
     match client
         .session_create(SessionCreateParams {
+            worktree_scope: params.worktree_scope.clone(),
             agent_profile: params.agent_profile.clone(),
             room_id: params.room_id.clone(),
             host_id: None,
@@ -70,7 +71,7 @@ pub(crate) async fn create_with_parent(
     {
         Ok(result) => Ok(Some(result.session)),
         Err(error) => match error.data.code.as_deref() {
-            Some(TOKEN_INVALID) if params.name.is_none() => Ok(None),
+            Some(TOKEN_INVALID) if params.name.is_none() && params.worktree_scope.is_none() => Ok(None),
             Some(TOKEN_INVALID) => Err(Error::new(
                 TOKEN_INVALID,
                 "invalid session token; rerun from an operator shell",
@@ -119,6 +120,7 @@ pub async fn run(args: &Args<'_>, out: Output) -> Result {
     let room_name = args.string("room-name");
     let in_new_room = !background && room_id.is_none();
     let params = TabCreateParams {
+        worktree_scope: None,
         source_tab_id: None,
         default_home_cwd: false,
         agent_profile: launch.agent_profile,
