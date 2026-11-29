@@ -9,6 +9,7 @@ name = "ddg"
 path = "src/main.rs"
 
 [dependencies]
+ddg-room-image = { path = "../ddg-room-image" }
 ddg-agents-os = { path = "../ddg-agents-os" }
 ddg-agents-update = { path = "../ddg-agents-update" }
 ddg-agents-proto = { path = "../ddg-agents-proto" }
