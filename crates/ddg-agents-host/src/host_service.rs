@@ -2502,7 +2502,7 @@ impl HostService {
                         }
                         return Ok(PluginActionRunResult::Tui {
                             room_id: room.id.clone(),
-                            tab: tab.clone(),
+                            tab: Box::new(tab.clone()),
                             mode,
                         });
                     }
@@ -2546,7 +2546,7 @@ impl HostService {
         ).await?;
         Ok(PluginActionRunResult::Tui {
             room_id: room.id,
-            tab: room.tabs.pop().expect("created tab"),
+            tab: Box::new(room.tabs.pop().expect("created tab")),
             mode,
         })
     }
