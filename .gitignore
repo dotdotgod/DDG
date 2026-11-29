@@ -1,6 +1,6 @@
 /target/
 /native/target/
-/.dotdotgod/
+.dotdotgod
 .DS_Store
 __pycache__/
 *.pyc
