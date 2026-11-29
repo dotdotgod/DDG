@@ -108,6 +108,7 @@ pub struct Row {
     pub entry: AgentEntry,
     pub section: AgentSection,
     pub depth: usize,
+    /// Whether this row belongs to the Pinned section, including inherited pins.
     pub pinned: bool,
     pub has_children: bool,
     pub descendant_urgent: Option<StatusGroup>,
@@ -115,19 +116,7 @@ pub struct Row {
     pub is_last_sibling: bool,
 }
 
-pub fn build_agent_tree(entries: Vec<AgentEntry>, prefs: &UiPrefs) -> Vec<Row> {
-    let (pinned, unpinned) = entries
-        .into_iter()
-        .partition(|e| prefs.pinned_agents.contains(&e.key));
-    let mut rows = build_partition(pinned, true);
-    rows.extend(build_partition(unpinned, false));
-    rows
-}
-
-fn build_partition(mut entries: Vec<AgentEntry>, is_pinned: bool) -> Vec<Row> {
-    if entries.is_empty() {
-        return Vec::new();
-    }
+pub fn build_agent_tree(mut entries: Vec<AgentEntry>, prefs: &UiPrefs) -> Vec<Row> {
     entries.sort_by(|a, b| {
         a.priority()
             .cmp(&b.priority())
@@ -166,22 +155,25 @@ fn build_partition(mut entries: Vec<AgentEntry>, is_pinned: bool) -> Vec<Row> {
         subtree[i] = own.min(descendants[i].unwrap_or(own));
     }
 
-    if !is_pinned {
-        roots.sort_by_key(|&i| subtree[i]); // Stable: retain sibling sort within each section.
-    }
-    let mut stack: Vec<_> = roots
-        .iter()
-        .enumerate()
-        .rev()
-        .map(|(n, &i)| {
-            let section = if is_pinned {
+    let mut roots: Vec<_> = roots
+        .into_iter()
+        .map(|i| {
+            let entry = &entries[i];
+            let section = if entry.parent.is_none() && prefs.pinned_agents.contains(&entry.key) {
                 AgentSection::Pinned
             } else {
                 AgentSection::Status(subtree[i])
             };
-            let last = roots
-                .get(n + 1)
-                .is_none_or(|&j| !is_pinned && subtree[j] != subtree[i]);
+            (i, section)
+        })
+        .collect();
+    roots.sort_by_key(|&(_, section)| section); // Stable: retain root sort within each section.
+    let mut stack: Vec<_> = roots
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(n, &(i, section))| {
+            let last = roots.get(n + 1).is_none_or(|&(_, next)| next != section);
             (i, section, Vec::new(), last)
         })
         .collect();
@@ -191,7 +183,7 @@ fn build_partition(mut entries: Vec<AgentEntry>, is_pinned: bool) -> Vec<Row> {
             entry: entries[i].clone(),
             section,
             depth: ancestors.len(),
-            pinned: is_pinned,
+            pinned: section == AgentSection::Pinned,
             has_children: !children[i].is_empty(),
             descendant_urgent: descendants[i],
             ancestor_has_next: ancestors.clone(),
@@ -466,95 +458,62 @@ mod tests {
     }
 
     #[test]
-    fn mixed_family_pinning_partitions_explicitly_pinned_rows_and_restores_tree_on_unpin() {
+    fn pinning_a_root_moves_its_family_without_breaking_the_tree() {
         use AgentSection::{Pinned, Status};
-        use StatusGroup::{Done, Idle, NeedsAttention, Working};
-        let entries = vec![
-            entry("R", AgentState::Working, None),
-            entry("C", AgentState::Blocked, Some("R")),
-            entry("G", AgentState::Done, Some("C")),
-            entry("S", AgentState::Idle, Some("R")),
+        use AgentState::*;
+        use StatusGroup::NeedsAttention;
+        let mut entries = vec![
+            entry("R", Working, None),
+            entry("C", Blocked, Some("R")),
+            entry("G", Done, Some("C")),
+            entry("S", Idle, Some("R")),
+            entry("T", Blocked, None),
         ];
         let mut prefs = UiPrefs::default();
-        let leaf = |key, section| (key, section, false, None, &[][..], true);
-        let original = [
-            (
-                "R",
-                Status(NeedsAttention),
-                true,
-                Some(NeedsAttention),
-                &[][..],
-                true,
-            ),
+        let family = [
+            ("R", None, true, Some(NeedsAttention), &[][..], true),
             (
                 "C",
-                Status(NeedsAttention),
+                Some("R"),
                 true,
-                Some(Done),
+                Some(StatusGroup::Done),
                 &[false][..],
                 false,
             ),
-            (
-                "G",
-                Status(NeedsAttention),
-                false,
-                None,
-                &[false, true][..],
-                true,
-            ),
-            ("S", Status(NeedsAttention), false, None, &[false][..], true),
+            ("G", Some("C"), false, None, &[false, true][..], true),
+            ("S", Some("R"), false, None, &[false][..], true),
         ];
-        let child_only = [
-            leaf("C", Pinned),
-            ("R", Status(Working), true, Some(Idle), &[][..], true),
-            ("S", Status(Working), false, None, &[false][..], true),
-            leaf("G", Status(Done)),
-        ];
-        let cases = [
-            (&[][..], original),
-            (&["C"][..], child_only),
-            (
-                &["R"][..],
-                [
-                    leaf("R", Pinned),
-                    ("C", Status(NeedsAttention), true, Some(Done), &[][..], true),
-                    ("G", Status(NeedsAttention), false, None, &[false][..], true),
-                    leaf("S", Status(Idle)),
-                ],
-            ),
-            (
-                &["R", "C"][..],
-                [
-                    ("R", Pinned, true, Some(NeedsAttention), &[][..], true),
-                    ("C", Pinned, false, None, &[false][..], true),
-                    leaf("G", Status(Done)),
-                    leaf("S", Status(Idle)),
-                ],
-            ),
-            (
-                &["R", "G"][..],
-                [
-                    ("R", Pinned, false, None, &[][..], false),
-                    leaf("G", Pinned),
-                    leaf("C", Status(NeedsAttention)),
-                    leaf("S", Status(Idle)),
-                ],
-            ),
-            (&["C"][..], child_only),
-            (&[][..], original),
-        ];
-        for (pins, expected) in cases {
+        for (pins, pinned) in [
+            (&[][..], false),
+            (&["C", "G"][..], false),
+            (&["R"][..], true),
+            (&["R", "C", "G"][..], true),
+            (&["C", "G"][..], false),
+        ] {
             prefs.pinned_agents = pins.iter().map(|s| (*s).into()).collect();
             let rows = build_agent_tree(entries.clone(), &prefs);
-            assert_eq!(rows.len(), expected.len());
-            for (row, (key, section, children, urgent, guides, last)) in rows.iter().zip(expected) {
+            let (family_rows, other) = if pinned {
+                assert_eq!(keys(&rows), ["R", "C", "G", "S", "T"]);
+                (&rows[..4], &rows[4])
+            } else {
+                assert_eq!(keys(&rows), ["T", "R", "C", "G", "S"]);
+                (&rows[1..], &rows[0])
+            };
+            assert_eq!(other.section, Status(NeedsAttention));
+            assert!(!other.pinned);
+            assert_eq!(other.is_last_sibling, pinned);
+            let section = if pinned {
+                Pinned
+            } else {
+                Status(NeedsAttention)
+            };
+            for (row, (key, parent, children, urgent, guides, last)) in
+                family_rows.iter().zip(family)
+            {
                 assert_eq!(row.entry.key, key);
-                assert_eq!(
-                    row.entry.parent,
-                    entries.iter().find(|e| e.key == key).unwrap().parent
-                );
+                assert_eq!(row.entry.parent.as_deref(), parent);
                 assert_eq!(row.section, section, "{pins:?}: {key}");
-                assert_eq!(row.pinned, pins.contains(&key));
+                assert_eq!(row.pinned, pinned);
                 assert_eq!(row.depth, guides.len());
                 assert_eq!(row.ancestor_has_next, guides);
                 assert_eq!(row.is_last_sibling, last);
@@ -562,8 +521,15 @@ mod tests {
                 assert_eq!(row.descendant_urgent, urgent);
             }
         }
-        prefs.pinned_agents = vec!["R".into(), "C".into()];
+
+        prefs.pinned_agents = vec!["R".into()];
+        entries.push(entry("late", Error, Some("R")));
         let rows = build_agent_tree(entries, &prefs);
+        assert_eq!(keys(&rows), ["R", "C", "G", "late", "S", "T"]);
+        assert_eq!(
+            (rows[3].section, rows[3].pinned, rows[3].depth),
+            (Pinned, true, 1)
+        );
         let visible = |sections, parents| {
             visible_agent_items(&rows, &sections, &parents)
                 .into_iter()
@@ -575,15 +541,15 @@ mod tests {
         };
         assert_eq!(
             visible(BTreeSet::new(), HashSet::from(["R".into()])),
-            ["R", "G", "S"]
-        );
-        assert_eq!(
-            visible(BTreeSet::from(["status:done".into()]), HashSet::new()),
-            ["R", "C", "S"]
+            ["R", "T"]
         );
         assert_eq!(
             visible(BTreeSet::from(["section:pinned".into()]), HashSet::new()),
-            ["G", "S"]
+            ["T"]
+        );
+        assert_eq!(
+            visible(BTreeSet::new(), HashSet::new()),
+            ["R", "C", "G", "late", "S", "T"]
         );
     }
 
@@ -631,10 +597,10 @@ mod tests {
         );
         prefs.pinned_agents.push("b".into());
         let rows = build_agent_tree(entries, &prefs);
-        assert_eq!(keys(&rows), ["b", "e", "w", "d", "c", "i"]);
-        assert_eq!(rows[0].section, AgentSection::Pinned);
-        assert_eq!(rows[4].entry.parent.as_deref(), Some("b"));
-        prefs.pinned_agents.clear();
+        assert_eq!(keys(&rows), ["b", "c", "e", "w", "d", "i"]);
+        assert_eq!(rows[1].section, AgentSection::Pinned);
+        assert_eq!(rows[1].entry.parent.as_deref(), Some("b"));
+        prefs.pinned_agents = ["a", "b", "orphan"].map(str::to_owned).into();
         let rows = build_agent_tree(
             vec![
                 entry("a", Idle, Some("b")),
@@ -644,6 +610,8 @@ mod tests {
             &prefs,
         );
         assert_eq!(keys(&rows), ["a", "b", "orphan"]);
-        assert!(rows.iter().all(|r| r.depth == 0));
+        assert!(rows.iter().all(|r| r.depth == 0
+            && !r.pinned
+            && r.section == AgentSection::Status(StatusGroup::Idle)));
     }
 }
