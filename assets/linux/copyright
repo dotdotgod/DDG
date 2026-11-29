@@ -1,0 +1,9 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: DDG Agents
+Source: https://github.com/dotdotgod/DDG
+
+Files: *
+Copyright: DDG Agents contributors
+License: Apache-2.0
+ See /usr/share/common-licenses/Apache-2.0 for the full license text.
+ See THIRD_PARTY_NOTICES.txt alongside this file for bundled third-party notices.

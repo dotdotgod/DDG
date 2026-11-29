@@ -1,0 +1,12 @@
+[Unit]
+Description=DDG Agents Host
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ddg-agents-host serve
+KillMode=process
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
