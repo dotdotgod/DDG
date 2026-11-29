@@ -19,7 +19,7 @@ use std::io::{self, Write};
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.as_slice() == ["--version"] {
-        println!("ddg-agents-host {}", env!("CARGO_PKG_VERSION"));
+        println!("ddg-host {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     if matches!(
@@ -40,7 +40,7 @@ fn main() {
         _ => cli::run(&args),
     };
     if let Err(e) = res {
-        let _ = writeln!(io::stderr(), "ddg-agents-host: {e}");
+        let _ = writeln!(io::stderr(), "ddg-host: {e}");
         std::process::exit(1);
     }
 }

@@ -312,7 +312,7 @@ impl Desktop {
             OsPermissionState::Denied => ("Disabled in macOS", 0xff9292),
             OsPermissionState::Allowed => ("Allowed", 0x8ad3a6),
             OsPermissionState::UnavailableUnbundled => {
-                ("Requires packaged DDG Agents.app", 0xc6cbd2)
+                ("Requires packaged DDG.app", 0xc6cbd2)
             }
             OsPermissionState::UnavailableSystem => ("Notification Center unavailable", 0xf2ca80),
             OsPermissionState::UnsupportedPlatform => ("Not supported on this platform", 0xc6cbd2),
@@ -383,7 +383,7 @@ impl Desktop {
                 cx,
                 "settings-notif-os-toggle",
                 "macOS Local Notifications",
-                "Send Notification Center alerts when the DDG Agents window is inactive.",
+                "Send Notification Center alerts when the DDG window is inactive.",
                 prefs.background_os,
                 |p, value| p.background_os = value,
             ))
@@ -425,7 +425,7 @@ impl Desktop {
                 cx,
                 "settings-notif-inapp-toggle",
                 "In-App Notifications",
-                "Show clickable alerts for other tabs while DDG Agents is focused.",
+                "Show clickable alerts for other tabs while DDG is focused.",
                 prefs.foreground_in_app,
                 |p, value| p.foreground_in_app = value,
             ))

@@ -10,7 +10,7 @@ use std::{fs, process::Command};
 #[test]
 fn skill_flags_work_without_session_environment_and_reject_tokens() {
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_ddg-agents-host"))
+        Command::new(env!("CARGO_BIN_EXE_ddg-host"))
             .args(args)
             .env_remove("DDG_SESSION_TOKEN")
             .env_remove("DDG_HOST_SOCK")
@@ -46,7 +46,7 @@ fn named_bridge_create_does_not_send_rpc_to_an_older_host() {
     let socket = sb.run.join("old.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ddg-agents-host"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ddg-host"));
     sb.configure(&mut command);
     let child = command
         .args(["session", "create", "--name="])
@@ -129,7 +129,7 @@ echo ok > "$OUT/done"
             json!({
                 "cols": 80, "rows": 24,
                 "executor": {"kind":"command", "argv":["/bin/sh", "-c", script],
-                    "env": {"BRIDGE":env!("CARGO_BIN_EXE_ddg-agents-host"), "OUT":sb.space}},
+                    "env": {"BRIDGE":env!("CARGO_BIN_EXE_ddg-host"), "OUT":sb.space}},
             }),
         )
         .unwrap();
@@ -200,7 +200,7 @@ echo ok > "$OUT/done"
 "#;
     let made: RoomCreateResult = host.call("host.room_create", json!({"cols":80,"rows":24,
         "executor":{"kind":"command","argv":["/bin/sh","-c",script],"env":{
-            "BRIDGE":env!("CARGO_BIN_EXE_ddg-agents-host"),"OUT":root,"REPO":repo,"WORKTREE":worktree,
+            "BRIDGE":env!("CARGO_BIN_EXE_ddg-host"),"OUT":root,"REPO":repo,"WORKTREE":worktree,
         }}})).unwrap();
     let status = eventually(|| {
         fs::read_to_string(root.join("done"))

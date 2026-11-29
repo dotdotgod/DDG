@@ -79,21 +79,21 @@ extern "C" __declspec(dllexport) UINT WINAPI CheckFiles(MSIHANDLE session) {
         !Property(session, L"REBOOT", reboot) || reboot != L"ReallySuppress" ||
         !Property(session, L"MSIRESTARTMANAGERCONTROL", rm) || rm != L"DisableShutdown" ||
         !Property(session, L"UILevel", level) ||
-        !Same(Normalize(target), Normalize(local) + L"\\Programs\\DDG Agents")) {
-        return Fail(session, L"DDG Agents requires its default per-user installation folder and no-reboot settings.");
+        !Same(Normalize(target), Normalize(local) + L"\\Programs\\DDG")) {
+        return Fail(session, L"DDG requires its default per-user installation folder and no-reboot settings.");
     }
     const auto directory = Normalize(target);
     if (MsiSetPropertyW(session, L"INSTALLFOLDER_WITHOUT_SLASH", directory.c_str()) != ERROR_SUCCESS)
         return ERROR_INSTALL_FAILURE;
 
-    const wchar_t* files[] = {L"ddg.exe", L"ddg-agents-host.exe", L"ddg-terminal-server.exe", L"ddg-agents-native.exe"};
+    const wchar_t* files[] = {L"ddg.exe", L"ddg-host.exe", L"ddg-terminal-server.exe", L"ddg-native.exe"};
     for (;;) {
         std::wstring locked;
         for (const auto file : files) {
             if (InUse(directory + L"\\" + file)) locked += L"\n" + std::wstring(file);
         }
         if (locked.empty()) return ERROR_SUCCESS;
-        const auto prompt = L"DDG Agents setup cannot replace or remove files in use or inaccessible:" + locked +
+        const auto prompt = L"DDG setup cannot replace or remove files in use or inaccessible:" + locked +
                             L"\n\nClose these programs and drain active sessions (including the terminal holder), then retry. No programs will be stopped by setup.";
         if (wcstol(level.c_str(), nullptr, 10) < INSTALLUILEVEL_BASIC) return Fail(session, prompt);
         const int result = Message(session, static_cast<INSTALLMESSAGE>(INSTALLMESSAGE_ERROR | MB_RETRYCANCEL | MB_ICONWARNING), prompt);
@@ -111,7 +111,7 @@ extern "C" __declspec(dllexport) UINT WINAPI SelectPath(MSIHANDLE session) {
     if (RegOpenCurrentUser(KEY_READ, &user) != ERROR_SUCCESS) return Fail(session, L"Cannot read the user PATH.");
     DWORD marker = 0, size = sizeof(marker);
     HKEY components{};
-    auto owner = RegOpenKeyExW(user, L"Software\\DotDotGod\\DDG Agents\\Components", 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &components);
+    auto owner = RegOpenKeyExW(user, L"Software\\DotDotGod\\DDG\\Components", 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &components);
     if (owner == ERROR_SUCCESS) {
         owner = RegGetValueW(components, nullptr, L"UserPath", RRF_RT_REG_DWORD, nullptr, &marker, &size);
         RegCloseKey(components);

@@ -53,15 +53,15 @@ connect)
     ;;
 --version)
     if [ "$(cat "$HOME/post")" = bad-smoke ]; then
-        echo 'ddg-agents-host 8.0.0'
+        echo 'ddg-host 8.0.0'
     else
-        echo 'ddg-agents-host 2.0.0'
+        echo 'ddg-host 2.0.0'
     fi
     ;;
 __apply-daemon-swap)
     [ "$#" = 9 ] && [ "$2" = --install-dir ] && [ "$3" = "$HOME/.local/bin" ] && [ "$4" = --staging-dir ]
     case "$5" in "$HOME"/.local/state/ddg/update/staging/*) ;; *) exit 1 ;; esac
-    [ "$0" = "$5/bin/ddg-agents-host" ] && [ -x "$5/bin/ddg-terminal-server" ]
+    [ "$0" = "$5/bin/ddg-host" ] && [ -x "$5/bin/ddg-terminal-server" ]
     [ "$6" = --version ] && [ "$7" = v2.0.0 ] && [ "$8" = --manifest-sha256 ]
     [ "$9" = "$(cat "$HOME/manifest-sha256")" ] && [ -f "$5/manifest.json" ]
     echo apply >> "$HOME/swaps"
@@ -74,7 +74,7 @@ __apply-daemon-swap)
     ;;
 __rollback-daemon-swap)
     [ "$#" = 4 ] && [ "$2" = --install-dir ] && [ "$3" = "$HOME/.local/bin" ] && [ "$4" = --restart-sessions ]
-    [ "$0" = "$HOME/.local/bin/ddg-agents-host" ]
+    [ "$0" = "$HOME/.local/bin/ddg-host" ]
     if [ -f "$HOME/reject-rollback" ]; then
         printf 'helper diagnostic\n{"code":"rollback_verification_failed","message":"fixture rollback refused"}\n' >&2
         exit 1
@@ -159,7 +159,7 @@ async fn exercise(root: &Path) {
     let stage = root.join("verified release");
     let remote_stages = remote.join(".local/state/ddg/update/staging");
     let terminal = "#!/bin/sh\nexit 0\n";
-    let host = "ddg-agents-host";
+    let host = "ddg-host";
     let term = "ddg-terminal-server";
     let container = HostProfile {
         transport: HostTransport::ContainerSsh {

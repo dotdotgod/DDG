@@ -1,8 +1,8 @@
 //! Live end-to-end Docker integration test (run with `--ignored --nocapture`
-//! after building `ddg-agents-host:test` from `docker/Dockerfile`).
+//! after building `ddg-host:test` from `docker/Dockerfile`).
 //!
 //! Verifies:
-//! 1. `HostTransport::DockerExec` (`docker exec -i <ctr> ddg-agents-host connect`)
+//! 1. `HostTransport::DockerExec` (`docker exec -i <ctr> ddg-host connect`)
 //!    with 2 simultaneous clients, shared catalog, single-controller takeover,
 //!    and detach/reattach preserving the exact same shell PID & VT screen.
 //! 2. `HostTransport::ContainerSsh` (`ssh -T -p <port> ddg@127.0.0.1 ...`)
@@ -133,7 +133,7 @@ impl DockerSandbox {
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
             let status = Command::new("docker")
-                .args(["exec", &self.ctr_name, "ddg-agents-host", "health"])
+                .args(["exec", &self.ctr_name, "ddg-host", "health"])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
@@ -231,9 +231,9 @@ async fn collect_until(
 }
 
 #[tokio::test]
-#[ignore = "requires built ddg-agents-host:test Docker image"]
+#[ignore = "requires built ddg-host:test Docker image"]
 async fn live_docker_exec_sshd_control_takeover_and_restart_restore() {
-    let image = std::env::var("DDG_DOCKER_IMAGE").unwrap_or_else(|_| "ddg-agents-host:test".into());
+    let image = std::env::var("DDG_DOCKER_IMAGE").unwrap_or_else(|_| "ddg-host:test".into());
     let sb = DockerSandbox::start(&image);
 
     // 1. Two simultaneous clients over `docker exec -i` sharing rooms & single-controller.
@@ -311,7 +311,7 @@ async fn live_docker_exec_sshd_control_takeover_and_restart_restore() {
     c1.close();
     c2.close();
 
-    // 2. Connect via Container SSHD (`ssh -T -p <port> ddg@127.0.0.1 "exec ddg-agents-host connect"`).
+    // 2. Connect via Container SSHD (`ssh -T -p <port> ddg@127.0.0.1 "exec ddg-host connect"`).
     let (ssh_c, mut ssh_ev) = HostClient::connect_once(
         sb.container_ssh_profile(&sb.known_hosts_good, &sb.good_key),
         "ssh-1",

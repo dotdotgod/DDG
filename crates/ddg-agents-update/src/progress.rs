@@ -231,7 +231,7 @@ impl InstallProgress {
                 let item = match item {
                     TransferItem::ReleaseArchive => "release archive",
                     TransferItem::TerminalServer => "ddg-terminal-server",
-                    TransferItem::HostDaemon => "ddg-agents-host",
+                    TransferItem::HostDaemon => "ddg-host",
                 };
                 let item = match item_index {
                     Some((i, n)) if compact => format!("{i}/{n}"),
@@ -342,7 +342,7 @@ mod tests {
         };
         assert_eq!(
             progress.format_full(),
-            "[4/6] Uploading ddg-agents-host (2/2) · 42% (420 B / 1 KB)"
+            "[4/6] Uploading ddg-host (2/2) · 42% (420 B / 1 KB)"
         );
         assert_eq!(progress.format_compact(), "[4/6] Uploading 2/2 · 42%");
         let InstallProgressDetail::Bytes { finalizing, .. } = &mut progress.detail else {

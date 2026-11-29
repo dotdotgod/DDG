@@ -58,14 +58,14 @@
 
 ## 7. 운영자·에이전트 CLI와 업데이트
 
-- `ddg`는 머신·룸·세션 관리, 에이전트 프로필 및 실행, 세션 간 메시징을 제공한다. 관리 PTY 안의 메시징은 주입된 인증 정보를 사용하며, 전체 세션 브리지는 `ddg-agents-host`가 제공한다.
+- `ddg`는 머신·룸·세션 관리, 에이전트 프로필 및 실행, 세션 간 메시징을 제공한다. 관리 PTY 안의 메시징은 주입된 인증 정보를 사용하며, 전체 세션 브리지는 `ddg-host`가 제공한다.
 - `ddg --version`은 네트워크 접속 없이 CLI 버전을 출력한다. `ddg update status|check|apply|rollback|config`는 GitHub 릴리스의 상태·확인·적용·복원·설정을 제공한다. 기본 대상은 설정된 기본 머신과 무관하게 `local`이다. 상태·확인만 `-H all`을 허용하고, 설정은 `-H`를 받지 않는다.
 - 적용·복원은 로컬 및 ID가 고정된 SSH 호스트로 제한하며, 컨테이너에는 이미지 교체만 안내한다. 비대화형 변경에는 `--yes`, 적용 시 다운그레이드에는 `--allow-downgrade`, 활성 PTY에 영향이 있는 Holder 재시작에는 별도 `--restart-sessions`가 필요하다. 커스텀 소스는 경고를 표시하고 동일한 무결성·서명 검증을 적용한다.
 - 업데이트의 `--json`은 성공·실패 모두 stdout에 JSON 객체 하나를 출력하며, 진단의 비밀값은 가린다. 다른 CLI 명령에서는 업데이트 알림이나 업데이트 네트워크 요청을 발생시키지 않는다.
 
 ## 8. 첫 버전 범위와 미결정 사항
 
-- **현재 실행 경로:** 단일 호스트 최소 터미널 서버 `ddg-terminal-server`(Holder + Core 3-Tier, libghostty-vt 1.0.1, 단일 제어권·Credit 흐름 제어)와 표준 진입점 `ddg-agents-host`(룸·탭 카탈로그 `catalog.json`, 스페이스 `cwd`·실행기 실행, 재부팅 후 목록 복원, `ext.<name>.*` 커스텀 백엔드 플러그인)가 PTY와 세션을 소유한다. 공식 GPUI 클라이언트(`native/`, `ddg-agents-native`)는 `ddg-agents-transport`(로컬 Unix 소켓 · 원격 OpenSSH · `docker exec -i` · 컨테이너 SSHD)를 통해 호스트에 접속한다. 창 닫기/`⌘+Q`/연결 단절은 detach이며 PTY는 유지되고, 탭 `×`/`⌘+W`는 `ddg-terminal-server`의 프로세스 종료·`reap` 확인 후 제거한다. 재부팅/컨테이너 재시작 뒤에는 카탈로그 목록만 `stopped_after_reboot`로 복원하고 명령을 자동 재실행하지 않는다. 최소 베이스 Docker 런타임(`docker/`)도 제공된다.
+- **현재 실행 경로:** 단일 호스트 최소 터미널 서버 `ddg-terminal-server`(Holder + Core 3-Tier, libghostty-vt 1.0.1, 단일 제어권·Credit 흐름 제어)와 표준 진입점 `ddg-host`(룸·탭 카탈로그 `catalog.json`, 스페이스 `cwd`·실행기 실행, 재부팅 후 목록 복원, `ext.<name>.*` 커스텀 백엔드 플러그인)가 PTY와 세션을 소유한다. 공식 GPUI 클라이언트(`native/`, `ddg-native`)는 `ddg-agents-transport`(로컬 Unix 소켓 · 원격 OpenSSH · `docker exec -i` · 컨테이너 SSHD)를 통해 호스트에 접속한다. 창 닫기/`⌘+Q`/연결 단절은 detach이며 PTY는 유지되고, 탭 `×`/`⌘+W`는 `ddg-terminal-server`의 프로세스 종료·`reap` 확인 후 제거한다. 재부팅/컨테이너 재시작 뒤에는 카탈로그 목록만 `stopped_after_reboot`로 복원하고 명령을 자동 재실행하지 않는다. 최소 베이스 Docker 런타임(`docker/`)도 제공된다.
 - **초기 실행 범위:** 자식 세션과 호출된 팀은 호출자와 같은 스페이스에서 실행한다. 명시적인 순차 흐름과 한도가 있는 루프부터 지원한다. 스킬 개선 및 임시 정의의 영구 등록은 사람이 검토한다.
 - **미결정:** Pi 외 실행기별 고수준 어댑터 연동 방식, 터미널 메시지의 구조화 전송 형식, 상시 대기 중 프로세스 유지 여부, 툴·파일 접근 제한을 런타임에서 강제하는 방식.
 - **장기 보류 (향후 검토):** GUI 3D 렌더링 지원 및 렌더링 라이브러리 선정.

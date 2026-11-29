@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "ddg-native"
+path = "src/main.rs"
+
 [dependencies]
 ddg-agents-os = { path = "../crates/ddg-agents-os" }
 ddg-agents-proto = { path = "../crates/ddg-agents-proto" }

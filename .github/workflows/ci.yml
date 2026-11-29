@@ -18,6 +18,14 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 799d2192ef77435a5543149dc055fe15d6ec5711
+          path: legacy-preview
+          persist-credentials: false
+          sparse-checkout: |
+            assets/windows
+            scripts/release
       - uses: ilammy/msvc-dev-cmd@a102174a2b586eec2ea151a69e6fd14404a8ce7c # v1.13.0
         with:
           arch: x64
@@ -41,7 +49,7 @@ jobs:
             & $wix extension add WixToolset.UI.wixext/5.0.2
             $ui = Join-Path $tools '.wix/extensions/WixToolset.UI.wixext/5.0.2/wixext5/WixToolset.UI.wixext.dll'
           } finally { Pop-Location }
-          & ./scripts/release/test-package-windows-msi.ps1 -DisposableProfile -WixPath $wix -WixUiExtension $ui
+          & ./scripts/release/test-package-windows-msi.ps1 -DisposableProfile -WixPath $wix -WixUiExtension $ui -LegacyProducer (Resolve-Path './legacy-preview/scripts/release/package-windows-msi.ps1').Path
 
   desktop:
     name: ${{ matrix.platform }}
@@ -91,7 +99,7 @@ jobs:
       - name: Verify and package thin Intel binaries
         run: |
           bin_dir=target/x86_64-apple-darwin/release
-          for name in ddg ddg-agents-host ddg-terminal-server ddg-agents-native; do
+          for name in ddg ddg-host ddg-terminal-server ddg-native; do
             bin="$bin_dir/$name"
             file "$bin"
             [[ $(lipo -archs "$bin") == x86_64 ]]
@@ -122,7 +130,7 @@ jobs:
         run: |
           docker run --rm --platform linux/amd64 \
             -v "$GITHUB_WORKSPACE:/work" -v "$RUNNER_TEMP/ghostty-vt:/vt:ro" -w /work \
-            -e GHOSTTY_VT_LIB_DIR=/vt -e CARGO_TERM_COLOR \
+            -e GHOSTTY_VT_LIB_DIR=/vt -e CARGO_TERM_COLOR -e CARGO_PROFILE_TEST_DEBUG=0 -e RUST_BACKTRACE=1 \
             rust:1-bookworm bash -euxo pipefail -c '
               apt-get update
               apt-get install -y --no-install-recommends clang cmake pkg-config
@@ -157,9 +165,9 @@ jobs:
               for version in 0.1.0 0.1.1 0.1.1-beta.1; do
                 sed -i "/^\[workspace.package\]/,+1 s/^version = .*/version = \"$version\"/" Cargo.toml
                 cargo update --workspace
-                cargo build --locked --bin ddg --bin ddg-agents-host --bin ddg-terminal-server
+                cargo build --locked --bin ddg --bin ddg-host --bin ddg-terminal-server
                 mkdir "/fixtures/$version"
-                for bin in ddg ddg-agents-host ddg-terminal-server; do
+                for bin in ddg ddg-host ddg-terminal-server; do
                   [[ $("target/debug/$bin" --version) == "$bin $version" ]]
                   install -m 0755 "target/debug/$bin" "/fixtures/$version/$bin"
                 done

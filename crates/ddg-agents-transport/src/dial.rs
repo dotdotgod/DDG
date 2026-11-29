@@ -1,7 +1,7 @@
 //! Multi-host transport dialer:
-//! 1. Local Unix socket (auto-starts local `ddg-agents-host serve` when default)
+//! 1. Local Unix socket (auto-starts local `ddg-host serve` when default)
 //! 2. Remote OpenSSH (`ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes ...`)
-//! 3. `docker exec -i <ctr> ddg-agents-host connect` (never `-t`, optional SSH jump)
+//! 3. `docker exec -i <ctr> ddg-host connect` (never `-t`, optional SSH jump)
 //! 4. Container internal SSHD (`ssh -T -p <port> ... <user>@<host>`, same remote lookup)
 
 use crate::profile::{HostProfile, HostTransport};
@@ -22,7 +22,7 @@ use tokio::process::{Child, Command};
 
 const MAX_BANNER_LINES: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
-const REMOTE_CONNECT_COMMAND: &str = r#"sh -c 'PATH="$HOME/.local/bin:$PATH"; p=$(command -v ddg-agents-host 2>/dev/null) || p="$HOME/.local/bin/ddg-agents-host"; [ -x "$p" ] || { echo "DDG_HOST_NOT_INSTALLED" >&2; exit 127; }; exec "$p" connect'"#;
+const REMOTE_CONNECT_COMMAND: &str = r#"sh -c 'PATH="$HOME/.local/bin:$PATH"; p=$(command -v ddg-host 2>/dev/null) || p="$HOME/.local/bin/ddg-host"; [ -x "$p" ] || { echo "DDG_HOST_NOT_INSTALLED" >&2; exit 127; }; exec "$p" connect'"#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialPolicy {
@@ -131,8 +131,8 @@ pub fn sanitize_dial_error(err: &str) -> String {
             "attempt key:",
             "load key",
             "local socket",
-            "start local ddg-agents-host",
-            "local ddg-agents-host did not listen",
+            "start local ddg-host",
+            "local ddg-host did not listen",
             "authenticating to",
             " user ",
         ]
@@ -168,7 +168,7 @@ pub fn classify_ssh_stderr(stderr: &str) -> Option<DialErrorKind> {
         return Some(DialErrorKind::AuthRequired);
     }
     if stderr.contains("DDG_HOST_NOT_INSTALLED")
-        || (lower.contains("ddg-agents-host")
+        || (lower.contains("ddg-host")
             && (lower.contains("not found") || lower.contains("no such file or directory")))
     {
         return Some(DialErrorKind::HostNotInstalled);
@@ -235,19 +235,19 @@ fn find_local_host_bin() -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let sibling = dir.join(format!("ddg-agents-host{}", std::env::consts::EXE_SUFFIX));
+        let sibling = dir.join(format!("ddg-host{}", std::env::consts::EXE_SUFFIX));
         if sibling.is_file() {
             return sibling;
         }
     }
     #[cfg(windows)]
     if let Ok(dir) = ddg_agents_os::paths::bin_dir() {
-        let candidate = dir.join("ddg-agents-host.exe");
+        let candidate = dir.join("ddg-host.exe");
         if candidate.is_file() {
             return candidate;
         }
     }
-    PathBuf::from("ddg-agents-host")
+    PathBuf::from("ddg-host")
 }
 
 async fn ensure_local_host_running(sock_path: &Path) -> Result<AsyncStream, DialError> {
@@ -264,7 +264,7 @@ async fn ensure_local_host_running(sock_path: &Path) -> Result<AsyncStream, Dial
         DialError::new(
             DialErrorKind::Unavailable,
             format!(
-                "failed to start local ddg-agents-host ({}): {e}",
+                "failed to start local ddg-host ({}): {e}",
                 bin.display()
             ),
         )
@@ -280,7 +280,7 @@ async fn ensure_local_host_running(sock_path: &Path) -> Result<AsyncStream, Dial
     Err(DialError::new(
         DialErrorKind::Unavailable,
         format!(
-            "local ddg-agents-host did not listen within 5s at {}",
+            "local ddg-host did not listen within 5s at {}",
             sock_path.display()
         ),
     ))
@@ -488,7 +488,7 @@ pub async fn dial_with_policy(
                 None => {
                     let mut c = Command::new("docker");
                     // Strictly `-i` only, NEVER `-t`!
-                    c.args(["exec", "-i", container, "ddg-agents-host", "connect"])
+                    c.args(["exec", "-i", container, "ddg-host", "connect"])
                         .stdin(Stdio::piped())
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped())
@@ -500,7 +500,7 @@ pub async fn dial_with_policy(
                     known_hosts_file,
                     identity_file,
                     host,
-                    &format!("exec docker exec -i {container} ddg-agents-host connect"),
+                    &format!("exec docker exec -i {container} ddg-host connect"),
                 ),
             };
             spawn_stdio_command(cmd).await?
@@ -803,8 +803,8 @@ mod tests {
     fn detects_missing_host_after_security_diagnostics() {
         for stderr in [
             "DDG_HOST_NOT_INSTALLED",
-            "sh: ddg-agents-host: not found",
-            "ddg-agents-host: No such file or directory",
+            "sh: ddg-host: not found",
+            "ddg-host: No such file or directory",
         ] {
             assert_eq!(
                 classify_ssh_stderr(stderr),
