@@ -29,6 +29,7 @@ update_codes!(
     NotarizationInvalid,
     AppTranslocated,
     InstallDirNotWritable,
+    ManagedByPackageManager,
     InsufficientDiskSpace,
     ArchiveUnsafe,
     LockBusy,
