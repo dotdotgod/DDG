@@ -4,11 +4,6 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
-    inputs:
-      draft:
-        description: Keep the release in draft (select an existing v* tag)
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -16,11 +11,24 @@ permissions:
 concurrency:
   group: release-${{ github.ref }}
 
+env:
+  TAG: ${{ github.ref_name }}
+  INSTALLER_ED25519_KEY_ID: ${{ vars.INSTALLER_ED25519_KEY_ID }}
+  INSTALLER_ED25519_PUBLIC_KEY: ${{ vars.INSTALLER_ED25519_PUBLIC_KEY }}
+  INSTALLER_GPG_PUBLIC_KEY: ${{ vars.INSTALLER_GPG_PUBLIC_KEY }}
+  # Independent K1 pins: primary certificate identity and the exact key/subkey that signs SUMS.
+  INSTALLER_GPG_FINGERPRINT: ${{ vars.INSTALLER_GPG_FINGERPRINT }}
+  INSTALLER_GPG_SIGNING_FINGERPRINT: ${{ vars.INSTALLER_GPG_SIGNING_FINGERPRINT }}
+  WINDOWS_PUBLISHER_SUBJECT: ${{ vars.WINDOWS_PUBLISHER_SUBJECT }}
+  WINDOWS_ISSUER_SHA256: ${{ vars.WINDOWS_ISSUER_SHA256 }}
+
 jobs:
   prepare:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
+      channel: ${{ steps.version.outputs.channel }}
+      commit: ${{ steps.version.outputs.commit }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -31,15 +39,29 @@ jobs:
         run: |
           test "$GITHUB_REF_TYPE" = tag
           python3 - <<'PY'
-          import os, re, tomllib
+          import os, re, runpy, tempfile, tomllib
+          from pathlib import Path
+          verifier = runpy.run_path('scripts/release/verify-installer-release.py')
           tag = os.environ['RELEASE_TAG']
+          channel, _, _ = verifier['layout'](tag, True)
           with open('Cargo.toml', 'rb') as f:
               version = tomllib.load(f)['workspace']['package']['version']
-          if tag != 'v' + version or not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?', tag):
-              raise SystemExit('Release ref must be a v-prefixed tag matching the workspace version (no build metadata)')
+          if tag != 'v' + version:
+              raise SystemExit('Release tag must match the workspace version')
+          with tempfile.TemporaryDirectory() as directory:
+              verifier['verify_embedded_pin'](Path('scripts/release/install.sh').read_text(), os.environ['INSTALLER_ED25519_KEY_ID'],
+                                              os.environ['INSTALLER_ED25519_PUBLIC_KEY'], Path(directory))
+          if not all(os.environ[k].strip() for k in ('INSTALLER_GPG_PUBLIC_KEY', 'WINDOWS_PUBLISHER_SUBJECT')):
+              raise SystemExit('K1 independent public installer trust has not been provisioned')
+          for key, pattern in [('WINDOWS_ISSUER_SHA256', '[0-9A-F]{64}'),
+                               ('INSTALLER_GPG_SIGNING_FINGERPRINT', '[0-9A-F]{40}|[0-9A-F]{64}'),
+                               ('INSTALLER_GPG_FINGERPRINT', '[0-9A-F]{40}|[0-9A-F]{64}')]:
+              if not re.fullmatch(pattern, os.environ[key]):
+                  raise SystemExit(f'K1 requires an independently approved {key}')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
-              print(f'version={version}', file=f)
+              print(f'version={version}\nchannel={channel}', file=f)
           PY
+          printf 'commit=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   macos:
     name: ${{ matrix.platform }}
@@ -72,13 +94,11 @@ jobs:
           APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
           APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
-          DRAFT: ${{ github.event_name != 'workflow_dispatch' || inputs.draft }}
         run: |
           : "${APPLE_CERTIFICATE_P12_BASE64:?}" "${APPLE_CERTIFICATE_PASSWORD:?}" "${APPLE_NOTARY_KEY_P8_BASE64:?}"
-          if [[ "$DRAFT" == false ]]; then
-            grep -Fqx "pub const EXPECTED_APPLE_TEAM_ID: &str = \"${APPLE_TEAM_ID:?}\";" crates/ddg-agents-update/src/macos.rs \
-              || { echo 'Updater does not trust the configured Apple Team ID' >&2; exit 1; }
-          fi
+          [[ "${APPLE_TEAM_ID:?}" =~ ^[A-Z0-9]{10}$ ]]
+          grep -Fqx "pub const EXPECTED_APPLE_TEAM_ID: &str = \"$APPLE_TEAM_ID\";" crates/ddg-agents-update/src/macos.rs \
+            || { echo 'Updater does not trust the configured Apple Team ID' >&2; exit 1; }
           umask 077
           dir=$(mktemp -d "$RUNNER_TEMP/ddg-sign.XXXXXX")
           keychain="$dir/signing.keychain-db"
@@ -131,6 +151,7 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       PLATFORM: ${{ matrix.platform }}
       ARCH: ${{ matrix.arch }}
+      CHANNEL: ${{ needs.prepare.outputs.channel }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -138,6 +159,7 @@ jobs:
       - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
       - name: Build and package Bookworm binaries
         run: |
+          set -euo pipefail
           bins="$RUNNER_TEMP/release-binaries"
           docker buildx build --target release-binaries --platform "linux/$ARCH" \
             --output "type=local,dest=$bins" -f docker/Dockerfile .
@@ -148,16 +170,22 @@ jobs:
           LC_ALL=C tar --format=ustar --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$bins" \
             -cf - THIRD_PARTY_NOTICES.txt ddg ddg-agents-host ddg-terminal-server \
             | gzip -n -9 > "dist/ddg-agents-$VERSION-$PLATFORM.tar.gz"
+          if [[ "$CHANNEL" == stable ]]; then
+            scripts/release/package-linux-deb.sh --bin-dir "$bins" --arch "$ARCH" --version "$VERSION" --out-dir dist
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-${{ matrix.platform }}
-          path: dist/*.tar.gz
+          path: dist/
           if-no-files-found: error
           compression-level: 0
 
-  windows-x86_64:
+  windows-build:
     needs: prepare
-    runs-on: windows-latest
+    runs-on: windows-2022
+    outputs:
+      artifact: ${{ steps.handoff.outputs.artifact-id }}
+      sha256: ${{ steps.payload.outputs.sha256 }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
@@ -170,94 +198,363 @@ jobs:
       - run: scripts/release/setup-windows.ps1
       - run: rustup update stable --no-self-update
       - run: cargo +stable build --locked --release --bins
-      - name: Smoke test and package Windows binaries
+      - name: Validate exact Windows names, versions and hashes
+        id: payload
         shell: pwsh
         run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          $bins = Join-Path $env:RUNNER_TEMP 'release-binaries'
-          New-Item -ItemType Directory -Path $bins, dist | Out-Null
+          $bins = Join-Path $env:RUNNER_TEMP 'unsigned'
+          New-Item -ItemType Directory -Path $bins | Out-Null
+          $hashes = [ordered]@{}
           foreach ($name in @('ddg', 'ddg-agents-host', 'ddg-terminal-server', 'ddg-agents-native')) {
-            $binary = "target/release/$name.exe"
-            & $binary --version
-            Copy-Item -LiteralPath $binary -Destination $bins
+            $file = "$name.exe"
+            Copy-Item -LiteralPath "target/release/$file" -Destination $bins
+            $staged = Join-Path $bins $file
+            $hash = (Get-FileHash -LiteralPath $staged).Hash
+            $line = @(& $staged --version 2>&1)
+            if ($LASTEXITCODE -ne 0 -or $line.Count -ne 1 -or $line[0] -cne "$name $env:VERSION" -or
+                (Get-FileHash -LiteralPath $staged).Hash -cne $hash) {
+              throw "Invalid version output or modified build input: $file"
+            }
+            $hashes[$file] = $hash
           }
-          Copy-Item -LiteralPath THIRD_PARTY_NOTICES.txt -Destination $bins
-          Compress-Archive -Path "$bins/*" -DestinationPath "dist/ddg-agents-$env:VERSION-windows-x86_64.zip"
+          $notice = 'THIRD_PARTY_NOTICES.txt'
+          Copy-Item -LiteralPath $notice -Destination $bins
+          $hashes[$notice] = (Get-FileHash -LiteralPath (Join-Path $bins $notice)).Hash
+          "sha256=$($hashes | ConvertTo-Json -Compress)" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: handoff
         with:
-          name: release-windows-x86_64
-          path: dist/*.zip
+          name: windows-unsigned-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/unsigned/
           if-no-files-found: error
           compression-level: 0
 
-  publish:
-    needs: [prepare, macos, linux, windows-x86_64]
-    runs-on: ubuntu-24.04
+  windows-sign:
+    environment: release-signing
+    needs: [prepare, windows-build]
+    runs-on: windows-2022
     permissions:
-      contents: write
+      contents: read
+      id-token: write
+    outputs:
+      artifact: ${{ steps.signed.outputs.artifact-id }}
+      receipt_sha256: ${{ steps.windows-receipt.outputs.sha256 }}
     env:
-      TAG: ${{ github.ref_name }}
-      DRAFT: ${{ github.event_name != 'workflow_dispatch' || inputs.draft }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      CHANNEL: ${{ needs.prepare.outputs.channel }}
+      RELEASE_COMMIT: ${{ needs.prepare.outputs.commit }}
+      SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+      SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+      SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
+      - name: Require unsigned build artifact ID
+        shell: pwsh
+        env:
+          ARTIFACT_ID: ${{ needs.windows-build.outputs.artifact }}
+        run: |
+          if ($env:ARTIFACT_ID -cnotmatch '\A[1-9][0-9]*\z') { throw 'Missing or invalid unsigned build artifact ID.' }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.windows-build.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/unsigned
+      - name: Recheck immutable handoff without executing it
+        shell: pwsh
+        env:
+          EXPECTED_SHA256: ${{ needs.windows-build.outputs.sha256 }}
+        run: |
+          $bins = Join-Path $env:RUNNER_TEMP 'unsigned'
+          $files = @('ddg.exe', 'ddg-agents-host.exe', 'ddg-terminal-server.exe', 'ddg-agents-native.exe', 'THIRD_PARTY_NOTICES.txt')
+          $expected = ConvertFrom-Json -InputObject $env:EXPECTED_SHA256 -AsHashtable
+          $actual = @(Get-ChildItem -LiteralPath $bins -Force)
+          if ($expected.Count -ne $files.Count -or $actual.Count -ne $files.Count) { throw 'Unexpected handoff file set.' }
+          foreach ($file in $actual) {
+            if ($file.Name -cnotin $files -or $file -isnot [IO.FileInfo] -or
+                ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                $expected[$file.Name] -cnotmatch '\A[0-9A-F]{64}\z' -or
+                (Get-FileHash -LiteralPath $file.FullName).Hash -cne $expected[$file.Name]) {
+              throw "Unapproved Windows input: $($file.Name)"
+            }
+          }
+      - uses: ilammy/msvc-dev-cmd@a102174a2b586eec2ea151a69e6fd14404a8ce7c # v1.13.0
+        with:
+          arch: x64
+      - name: Provision pinned x64 signing and MSI tools
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tools = Join-Path $env:RUNNER_TEMP 'ddg-tools'
+          "AZURE_CONFIG_DIR=$env:RUNNER_TEMP/ddg-azure" >> $env:GITHUB_ENV
+          New-Item -ItemType Directory $tools | Out-Null
+          function Install-Zip([string]$Uri, [string]$Sha256, [string]$Destination) {
+            $zip = Join-Path $tools 'download.zip'
+            Invoke-WebRequest -Uri $Uri -OutFile $zip
+            if ((Get-FileHash -LiteralPath $zip).Hash -ine $Sha256) { throw 'Pinned signing tool digest mismatch.' }
+            Expand-Archive -LiteralPath $zip -DestinationPath $Destination
+            Remove-Item -LiteralPath $zip
+          }
+          $nuget = 'https://api.nuget.org/v3-flatcontainer'
+          Install-Zip "$nuget/microsoft.windows.sdk.buildtools/10.0.26100.3916/microsoft.windows.sdk.buildtools.10.0.26100.3916.nupkg" `
+            '9cb064e5815cd3f3ae89ee223c82f7091be0caa07507e38b871137e4ea3d5d33' "$tools/sdk"
+          Install-Zip "$nuget/microsoft.trusted.signing.client/1.0.95/microsoft.trusted.signing.client.1.0.95.nupkg" `
+            '3bfcf1e0a3cb42af1692f0a8ed45c15de070c2de86f28a59b2795d904d8a920f' "$tools/azure"
+          Install-Zip 'https://azcliprod.blob.core.windows.net/zip/azure-cli-2.80.0-x64.zip' `
+            '197c5d2e5b110dcd023181db1a27f92da83bc52f0209f8f8e9e7d4729d44de22' "$tools/azcli"
+          if (-not (Test-Path -LiteralPath "$tools/azcli/bin/az.cmd" -PathType Leaf)) { throw 'Missing pinned Azure CLI.' }
+          "$tools/azcli/bin" >> $env:GITHUB_PATH
+          if ($env:CHANNEL -ceq 'stable') {
+            $env:DOTNET_CLI_HOME = Join-Path $tools 'dotnet-home'
+            $env:NUGET_PACKAGES = Join-Path $tools 'nuget'
+            Push-Location $tools
+            try {
+              dotnet tool install wix --version 5.0.2 --tool-path $tools --allow-roll-forward
+              & "$tools/wix.exe" extension add WixToolset.UI.wixext/5.0.2
+            } finally { Pop-Location }
+          }
+      - uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5 # v2.3.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        env:
+          AZURE_CORE_OUTPUT: none
+      - name: Sign and verify exact ZIP payload and stable MSI
+        id: windows-receipt
+        shell: pwsh
+        run: |
+          if ($PSVersionTable.PSVersion -lt [version]'7.4' -or $PSHOME -ine "$env:ProgramFiles\PowerShell\7") {
+            throw 'Use standalone x64 PowerShell 7.4+.'
+          }
+          $tools = Join-Path $env:RUNNER_TEMP 'ddg-tools'
+          $stage = Join-Path $env:RUNNER_TEMP 'signed-stage'
+          $native = Join-Path $env:RUNNER_TEMP 'msi'
+          $dist = Join-Path $env:RUNNER_TEMP 'signed'
+          New-Item -ItemType Directory $dist | Out-Null
+          $package = './scripts/release/package-windows-msi.ps1'
+          $verify = @{
+            Sign = $true; SignToolPath = "$tools/sdk/bin/10.0.26100.0/x64/signtool.exe"
+            PublisherSubject = $env:WINDOWS_PUBLISHER_SUBJECT; IssuerSha256 = $env:WINDOWS_ISSUER_SHA256
+          }
+          $azure = @{
+            AzureDlib = "$tools/azure/bin/x64/Azure.CodeSigning.Dlib.dll"
+            SigningEndpoint = $env:SIGNING_ENDPOINT; SigningAccount = $env:SIGNING_ACCOUNT; SigningProfile = $env:SIGNING_PROFILE
+          }
+          & $package -Stage Payload -Version $env:VERSION -InputDirectory "$env:RUNNER_TEMP/unsigned" -OutputDirectory $stage @verify @azure
+          $zip = Join-Path $dist "ddg-agents-$env:VERSION-windows-x86_64.zip"
+          Compress-Archive -Path "$stage/payload/*" -DestinationPath $zip
+          $msiHash = $null
+          if ($env:CHANNEL -ceq 'stable') {
+            $wix = "$tools/wix.exe"
+            $ui = "$tools/.wix/extensions/WixToolset.UI.wixext/5.0.2/wixext5/WixToolset.UI.wixext.dll"
+            & $package -Stage Msi -Version $env:VERSION -InputDirectory $stage -OutputDirectory $native -WixPath $wix -WixUiExtension $ui @verify @azure
+            $msi = Join-Path $dist "ddg-agents-$env:VERSION-windows-x86_64.msi"
+            Move-Item -LiteralPath (Join-Path $native (Split-Path -Leaf $msi)) -Destination $msi
+            $msiHash = (Get-FileHash -LiteralPath $msi).Hash.ToLowerInvariant()
+            & $package -Stage Verify -Version $env:VERSION -InputDirectory $stage -MsiPath $msi -WixPath $wix @verify
+            if ((Get-FileHash -LiteralPath $msi).Hash.ToLowerInvariant() -cne $msiHash) { throw 'MSI changed during verification.' }
+          }
+          $payload = Get-Content -Raw -LiteralPath "$stage/payload.sha256.json" | ConvertFrom-Json -AsHashtable
+          if ($payload.mode -cne 'sign' -or $payload.version -cne $env:VERSION) { throw 'Wrong signed payload receipt.' }
+          $hashes = @{}
+          foreach ($name in $payload.sha256.Keys) { $hashes[$name] = $payload.sha256[$name].ToLowerInvariant() }
+          @{
+            schema = 'ddg-windows-release-v1'; tag = $env:TAG; commit = $env:RELEASE_COMMIT
+            run_id = $env:GITHUB_RUN_ID; run_attempt = $env:GITHUB_RUN_ATTEMPT
+            publisher = $env:WINDOWS_PUBLISHER_SUBJECT; issuer_sha256 = $env:WINDOWS_ISSUER_SHA256
+            timestamp_policy = 'verified-rfc3161-sha256'; sha256 = $hashes
+            zip_sha256 = (Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant(); msi_sha256 = $msiHash
+          } | ConvertTo-Json -Depth 3 | Set-Content -Encoding utf8 -LiteralPath "$dist/windows-verification.json"
+          $receiptHash = (Get-FileHash -LiteralPath "$dist/windows-verification.json").Hash.ToLowerInvariant()
+          "sha256=$receiptHash" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: signed
+        with:
+          name: signed-windows-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/signed/
+          if-no-files-found: error
+          compression-level: 0
+
+  collect:
+    needs: [prepare, macos, linux, windows-sign]
+    environment: release-metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      artifact: ${{ steps.candidate.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - name: Require signed Windows artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.windows-sign.outputs.artifact }}
+        run: |
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || { echo 'Missing or invalid signed Windows artifact ID.' >&2; exit 1; }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: release-*
-          path: dist
+          path: ${{ runner.temp }}/inputs
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.windows-sign.outputs.artifact }}
           merge-multiple: true
-      - name: Generate manifest, checksums and Phase 2 signature
+          path: ${{ runner.temp }}/inputs/windows
+      - name: Collect exact producer assets and sign final metadata
         env:
           RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
           RELEASE_ED25519_KEY_ID: ${{ vars.RELEASE_ED25519_KEY_ID }}
+          INSTALLER_ED25519_PRIVATE_KEY: ${{ secrets.INSTALLER_ED25519_PRIVATE_KEY }}
+          INSTALLER_GPG_PRIVATE_KEY: ${{ secrets.INSTALLER_GPG_PRIVATE_KEY }}
+          INSTALLER_GPG_PASSPHRASE: ${{ secrets.INSTALLER_GPG_PASSPHRASE }}
         run: |
-          scripts/release/generate-manifest.py --artifacts-dir dist --tag "$TAG" --require-all \
-            --release-notes-summary "DDG Agents $TAG"
-      - name: Verify Phase 2 signature with the updater's embedded keys
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/candidate/dist"
+          python3 - <<'PY'
+          import os, runpy, shutil
+          from pathlib import Path
+          verifier = runpy.run_path('scripts/release/verify-installer-release.py')
+          channel, archives, sidecars = verifier['layout'](os.environ['TAG'], True)
+          root = Path(os.environ['RUNNER_TEMP'])
+          inputs, dist = root / 'inputs', root / 'candidate/dist'
+          expected = {}
+          for platform, name in archives.items():
+              group = 'windows' if platform == 'windows-x86_64' else 'release-' + platform
+              expected[group] = [name]
+          expected['windows'].append('windows-verification.json')
+          if channel == 'stable':
+              expected['windows'].append(sidecars[1])
+              expected['release-linux-x86_64'].append(sidecars[2])
+              expected['release-linux-aarch64'].append(sidecars[3])
+          if {p.name for p in inputs.iterdir()} != expected.keys():
+              raise SystemExit('unexpected producer artifact groups')
+          for group, names in expected.items():
+              path = inputs / group
+              if path.is_symlink() or {p.name for p in path.iterdir()} != set(names):
+                  raise SystemExit('unexpected producer artifact names')
+              for name in names:
+                  dest = dist if name != 'windows-verification.json' else dist.parent
+                  shutil.copyfile(verifier['regular'](path / name), dest / name)
+          shutil.copyfile('scripts/release/install.sh', dist / sidecars[0])
+          PY
+          dist="$RUNNER_TEMP/candidate/dist"
+          scripts/release/generate-manifest.py --artifacts-dir "$dist" --tag "$TAG" --require-all --require-installers \
+            --sums-ed25519-key-env --release-notes-summary "DDG Agents $TAG"
+          : "${INSTALLER_GPG_PRIVATE_KEY:?}" "${INSTALLER_GPG_PASSPHRASE:?}" "${INSTALLER_GPG_SIGNING_FINGERPRINT:?}"
+          umask 077
+          export GNUPGHOME
+          GNUPGHOME=$(mktemp -d "$RUNNER_TEMP/installer-gpg.XXXXXX")
+          trap 'gpgconf --kill all || true; rm -rf "$GNUPGHOME"' EXIT
+          printf '%s\n' "$INSTALLER_GPG_PRIVATE_KEY" | gpg --no-options --batch --import
+          printf '%s\n' "$INSTALLER_GPG_PASSPHRASE" | gpg --no-options --batch --pinentry-mode loopback --passphrase-fd 0 \
+            --local-user "$INSTALLER_GPG_SIGNING_FINGERPRINT!" --armor --detach-sign --output "$dist/SHA256SUMS.asc" "$dist/SHA256SUMS"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: candidate
+        with:
+          name: candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate/
+          if-no-files-found: error
+          compression-level: 0
+
+  verify:
+    needs: [prepare, collect, windows-sign]
+    runs-on: ubuntu-24.04
+    outputs:
+      seal: ${{ steps.verify.outputs.seal }}
+    env:
+      RELEASE_COMMIT: ${{ needs.prepare.outputs.commit }}
+      WINDOWS_RECEIPT_SHA256: ${{ needs.windows-sign.outputs.receipt_sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - name: Require collected candidate artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.collect.outputs.artifact }}
         run: |
-          [[ -f dist/manifest.json.sig ]] || exit 0
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || { echo 'Missing or invalid candidate artifact ID.' >&2; exit 1; }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.collect.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/candidate
+      - name: Verify installer trust, Authenticode receipt, and all final bytes
+        id: verify
+        run: |
+          candidate="$RUNNER_TEMP/candidate"
+          seal=$(python3 scripts/release/verify-installer-release.py "$candidate/dist" "$TAG" --receipt "$candidate/windows-verification.json")
+          printf 'seal=%s\n' "$seal" >> "$GITHUB_OUTPUT"
+      - name: Verify v1 manifest with the updater's embedded signing policy
+        env:
+          DIST: ${{ runner.temp }}/candidate/dist
+        run: |
           smoke=$(mktemp -d "$RUNNER_TEMP/verify-manifest.XXXXXX")
           trap 'rm -rf "$smoke"' EXIT
           mkdir "$smoke/src"
+          printf '%s\n' "$INSTALLER_ED25519_PUBLIC_KEY" | openssl pkey -pubin -pubout -outform DER -out "$smoke/installer.der"
           cp Cargo.lock "$smoke/"
           printf '%s\n' '[package]' 'name = "verify-release-manifest"' 'version = "0.0.0"' 'edition = "2024"' \
             '[dependencies]' "ddg-agents-update = { path = '$PWD/crates/ddg-agents-update', features = ['network'] }" \
             > "$smoke/Cargo.toml"
           cat > "$smoke/src/main.rs" <<'RS'
-          use ddg_agents_update::{integrity::verify_manifest, version::ReleaseTag};
-          use std::fs;
+          use ddg_agents_update::{integrity::{RELEASE_PUBKEYS, verify_manifest}, version::ReleaseTag};
+          use std::{fs, io::ErrorKind, path::PathBuf};
           fn main() -> Result<(), Box<dyn std::error::Error>> {
               let tag = ReleaseTag::parse(&std::env::var("TAG")?)?;
-              verify_manifest(&fs::read("dist/manifest.json")?, Some(&fs::read("dist/manifest.json.sig")?), &tag)?;
+              let dir = PathBuf::from(std::env::var("DIST")?);
+              let detached = match fs::read(dir.join("manifest.json.sig")) {
+                  Ok(bytes) => Some(bytes),
+                  Err(err) if err.kind() == ErrorKind::NotFound => None,
+                  Err(err) => return Err(err.into()),
+              };
+              if detached.is_some() == RELEASE_PUBKEYS.is_empty() {
+                  return Err("unexpected manifest signature presence for the updater signing phase".into());
+              }
+              let installer = include_bytes!("../installer.der");
+              if RELEASE_PUBKEYS.iter().any(|(_, key)| key[..] == installer[12..]) {
+                  return Err("installer Ed25519 pin must not reuse an updater key".into());
+              }
+              verify_manifest(&fs::read(dir.join("manifest.json"))?, detached.as_deref(), &tag)?;
               Ok(())
           }
           RS
           rustup toolchain install stable --profile minimal
           cargo +stable run --quiet --manifest-path "$smoke/Cargo.toml"
-      - name: Upload release assets before making the release visible
-        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+
+  publish:
+    needs: [prepare, collect, verify, windows-sign]
+    # K3 is a separate approval on the verified draft. This workflow has no public transition.
+    environment: release-publication
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      RELEASE_COMMIT: ${{ needs.prepare.outputs.commit }}
+      VERIFIED_ASSET_SEAL: ${{ needs.verify.outputs.seal }}
+      WINDOWS_RECEIPT_SHA256: ${{ needs.windows-sign.outputs.receipt_sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          script: |
-            const fs = require('node:fs');
-            const { TAG, DRAFT } = process.env;
-            const repo = context.repo;
-            const manifest = JSON.parse(fs.readFileSync('dist/manifest.json', 'utf8'));
-            const assets = [...manifest.artifacts.map(a => a.name), 'manifest.json', 'SHA256SUMS'];
-            if (fs.existsSync('dist/manifest.json.sig')) assets.push('manifest.json.sig');
-            for await (const page of github.paginate.iterator(github.rest.repos.listReleases, repo)) {
-              if (page.data.some(release => release.tag_name === TAG)) {
-                throw new Error(`A release for ${TAG} already exists; reconcile it before re-running`);
-              }
-            }
-            const { data: release } = await github.rest.repos.createRelease({
-              ...repo, tag_name: TAG, draft: true, prerelease: manifest.channel === 'prerelease', generate_release_notes: true,
-            });
-            for (const name of assets) {
-              await github.rest.repos.uploadReleaseAsset({
-                ...repo, release_id: release.id, name, data: fs.readFileSync(`dist/${name}`),
-              });
-            }
-            if (DRAFT === 'false') {
-              await github.rest.repos.updateRelease({ ...repo, release_id: release.id, draft: false });
-            }
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - name: Require collected candidate artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.collect.outputs.artifact }}
+        run: |
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || { echo 'Missing or invalid candidate artifact ID.' >&2; exit 1; }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.collect.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/candidate
+      - name: Create draft for the existing reviewed tag and upload the verified allowlist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: '1'
+        run: |
+          candidate="$RUNNER_TEMP/candidate"
+          python3 scripts/release/verify-installer-release.py "$candidate/dist" "$TAG" --receipt "$candidate/windows-verification.json" --create-draft

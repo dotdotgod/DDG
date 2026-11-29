@@ -1,6 +1,23 @@
 use std::{env, fs, path::PathBuf};
 
 fn main() {
+    // The build script runs on the host, but this framework links into the target.
+    #[cfg(target_os = "macos")]
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=src/macos_notify.m");
+        cc::Build::new()
+            .file("src/macos_notify.m")
+            .flag("-fobjc-arc")
+            .compile("ddg_macos_notify");
+        println!("cargo:rerun-if-changed=src/macos_ime.m");
+        cc::Build::new()
+            .file("src/macos_ime.m")
+            .flag("-fobjc-arc")
+            .compile("ddg_macos_ime");
+        for framework in ["UserNotifications", "AppKit", "Foundation", "Carbon"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+    }
     let dir = "assets/icons/programs";
     println!("cargo:rerun-if-changed={dir}");
     let mut paths: Vec<_> = fs::read_dir(dir)

@@ -7,8 +7,8 @@ pub const HELP: &str = "Usage: ddg [--json] [-H|--host <id>] [--config <path>] <
 Commands:
   ls | status                                      Overview (defaults to all hosts)
   skill [install [--dir <path>]]                    Print or install the agent manual
-  run [agent] [--room <room_id> | --new-room [--name <name>] | --bg | --background]
-              [--cwd <dir>] [--title <title>] [--cols <n>] [--rows <n>] [-- <args...>]
+  run [agent] [--room <room_id> | --new-room [--room-name <room>] | --bg | --background]
+              [--cwd <dir>] [--name <alias>] [--title <title>] [--cols <n>] [--rows <n>] [-- <args...>]
   agent (a) ls | show <id> [--reveal-env]
   agent presets [--no-detect]                      List built-in presets for one host
   agent add --preset <id> [--label <label>] [--icon <icon>] [--cwd <dir>]
@@ -32,7 +32,7 @@ Commands:
   room rename <room_id> (<name> | --clear)
   room close <room_id> [--yes]                       --yes required for multiple tabs
   session (s) ls [--room <room_id>] [--include-hidden]
-  session create [--room <room_id> | --background] [--title <title>]
+  session create [--room <room_id> | --background] [--name <alias>] [--title <title>]
                  [--agent <id>] [--cwd <dir>] [--cols <n>] [--rows <n>] [-- <cmd-or-args...>]
   session split <session_id> [--horizontal | --vertical] [--ratio <15..85>]
                  [--agent <id>] [--cwd <dir>] [--title <title>] [--cols <n>] [--rows <n>] [-- <cmd-or-args...>]
@@ -46,8 +46,17 @@ Commands:
   msg (inbox) send (<session_id> | --to <session_id>) (text | --stdin)
   msg recv [--max <n>] [--wait-ms <ms>]              Current session inbox only
   msg subscribe                                    Stream the current session inbox
+  plugin ls [-H <id>|all]
+  plugin inspect <name> [-H <id>]
+  plugin call <ext.name.method> [--params <json> | --stdin] [-H <id>]
+  plugin reload <name> [-H <id>]
+  plugin install <owner/repo[@tag]> [-H <id>]
+  plugin trust|revoke|uninstall <name> [-H <id>]
+  plugin link <dir> | unlink <name>                Local only
+  Plugin management requires a TTY; no automatic approval.
   update status | check                           Defaults to local; accepts -H <id> or -H all
   update apply [--channel <stable|prerelease>] [--version <tag>]
+               [--expected-manifest-sha256 <hex64>]
                [--allow-downgrade] [--restart-sessions] [--force] [--yes]
   update rollback [--restart-sessions] [--yes]
   update config [--auto-check <on|off>] [--channel <stable|prerelease>]
@@ -55,10 +64,15 @@ Commands:
     Apply/rollback default to local and require one target; config does not accept -H.
 
 Global options may appear before or after subcommands. --host all works with
-ls, status, room ls, session ls, update status and update check. Non-update host
+ls, status, room ls, session ls, plugin ls, update status and update check. Non-update host
 queries otherwise use the configured default.
 Attach sends TTY input; Ctrl-] detaches. With --json, attach emits newline-delimited
 JSON records with base64 terminal data. Use -h/--help or -V/--version.
+
+Tab naming (release introducing tab_create_name_v1): run --name sets the tab
+alias in any placement; --title remains the initial live title. --room-name
+requires --new-room. Replace the old 'ddg run pi --new-room --name lab' with
+'ddg run pi --new-room --room-name lab'. Add --name first-tab to name both.
 
 Agent? Run: ddg --skill
 ";
@@ -102,6 +116,16 @@ pub enum Action {
     MsgSend,
     MsgRecv,
     MsgSubscribe,
+    PluginLs,
+    PluginInspect,
+    PluginCall,
+    PluginReload,
+    PluginLink,
+    PluginUnlink,
+    PluginTrust,
+    PluginRevoke,
+    PluginInstall,
+    PluginUninstall,
     UpdateStatus,
     UpdateCheck,
     UpdateApply,
@@ -209,6 +233,22 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
             ["skill", "install", rest @ ..] => (SkillInstall, rest),
             ["ls" | "status", rest @ ..] => (Overview, rest),
             ["run", rest @ ..] => (Run, rest),
+            ["plugin", sub, rest @ ..] => (
+                match *sub {
+                    "ls" => PluginLs,
+                    "inspect" => PluginInspect,
+                    "call" => PluginCall,
+                    "reload" => PluginReload,
+                    "link" => PluginLink,
+                    "unlink" => PluginUnlink,
+                    "trust" => PluginTrust,
+                    "revoke" => PluginRevoke,
+                    "install" => PluginInstall,
+                    "uninstall" => PluginUninstall,
+                    _ => return Err(Error::usage("unknown plugin command; see ddg --help")),
+                },
+                rest,
+            ),
             ["update", sub, rest @ ..] => (
                 match *sub {
                     "status" => UpdateStatus,
@@ -289,18 +329,25 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
     if host.is_some_and(|id| id.trim().eq_ignore_ascii_case("all"))
         && !matches!(
             action,
-            Overview | RoomLs | SessionLs | UpdateStatus | UpdateCheck | Help | Version | Skill
+            Overview | RoomLs | SessionLs | PluginLs | PluginReload | PluginLink | PluginUnlink
+                | PluginTrust | PluginRevoke | PluginInstall | PluginUninstall
+                | UpdateStatus | UpdateCheck | Help | Version | Skill
         )
     {
         return Err(Error::usage(
-            "--host all is only supported on ls, status, room ls, session ls, update status and update check",
+            "--host all is only supported on ls, status, room ls, session ls, plugin ls, update status and update check",
         ));
     }
 
     let (values, switches, min, max): (&[&str], &[&str], usize, usize) = match action {
         SkillInstall => (&["dir"], &[], 0, 0),
+        PluginCall => (&["params"], &["stdin"], 1, 1),
+        PluginInspect | PluginReload | PluginLink | PluginUnlink | PluginTrust | PluginRevoke
+        | PluginInstall | PluginUninstall => {
+            (&[], &[], 1, 1)
+        }
         UpdateApply => (
-            &["channel", "version"],
+            &["channel", "version", "expected-manifest-sha256"],
             &["allow-downgrade", "restart-sessions", "force", "yes"],
             0,
             0,
@@ -314,7 +361,7 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
             0,
         ),
         Run => (
-            &["room", "name", "cwd", "title", "cols", "rows"],
+            &["room", "name", "room-name", "cwd", "title", "cols", "rows"],
             &["new-room", "bg"],
             0,
             1,
@@ -363,7 +410,7 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
         RoomClose => (&[], &["yes"], 1, 1),
         SessionLs => (&["room"], &["include-hidden"], 0, 0),
         SessionCreate => (
-            &["room", "cwd", "title", "cols", "rows", "agent"],
+            &["room", "cwd", "name", "title", "cols", "rows", "agent"],
             &["background"],
             0,
             0,
@@ -445,7 +492,7 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
             return Err(Error::usage("unknown option; see ddg --help"));
         } else if action == Run && args.has("new-room") {
             return Err(Error::usage(
-                "put the agent ID before --new-room; use --name to name the room",
+                "put the agent ID before --new-room; use --room-name to name the room",
             ));
         } else {
             args.pos.push(arg);
@@ -519,7 +566,7 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
         {
             Some("specify at most one of --room, --new-room, or --bg")
         }
-        Run if has("name") && !has("new-room") => Some("--name requires --new-room"),
+        Run if has("room-name") && !has("new-room") => Some("--room-name requires --new-room"),
         AgentSet if has("preset") || has("detected") => {
             Some("--preset and --detected are only supported by agent add")
         }
@@ -565,6 +612,7 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
         {
             Some("--ratio must be in 15..=85")
         }
+        PluginCall if has("stdin") && has("params") => Some("use --params or --stdin, not both"),
         SessionSend if has("stdin") && args.pos.len() == 2 => Some("use text or --stdin, not both"),
         SessionWait if args.value("output") == Some("") => Some("--output must not be empty"),
         SessionWait if args.number::<u64>("timeout")? == Some(0) => {
@@ -724,14 +772,77 @@ mod tests {
             assert_eq!(args.value("agent"), Some("pi"));
             assert_eq!(args.argv, ["--fast"]);
         }
-        let raw = ["run", "--new-room", "--name=dev"].map(str::to_owned);
-        assert!(parse(&raw).unwrap().pos.is_empty());
+        let raw = [
+            "run",
+            "--new-room",
+            "--room-name=lab",
+            "--name=dev",
+            "--",
+            "--room-name=literal",
+        ]
+        .map(str::to_owned);
+        let args = parse(&raw).unwrap();
+        assert!(args.pos.is_empty());
+        assert_eq!(args.value("name"), Some("dev"));
+        assert_eq!(args.value("room-name"), Some("lab"));
+        assert_eq!(args.argv, ["--room-name=literal"]);
+        for raw in [
+            "run --name=dev",
+            "run --bg --name=dev",
+            "run --room id --name=dev",
+        ] {
+            let argv = raw
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert_eq!(parse(&argv).unwrap().value("name"), Some("dev"));
+        }
+        let raw = [
+            "session",
+            "create",
+            "--name=",
+            "--",
+            "cmd",
+            "--name=literal",
+        ]
+        .map(str::to_owned);
+        let args = parse(&raw).unwrap();
+        assert_eq!(args.value("name"), Some(""));
+        assert_eq!(args.argv, ["cmd", "--name=literal"]);
+
+        for (raw, message) in [
+            ("run --room-name lab", "--room-name requires --new-room"),
+            (
+                "run --bg --room-name lab",
+                "--room-name requires --new-room",
+            ),
+            (
+                "run --room id --room-name lab",
+                "--room-name requires --new-room",
+            ),
+            (
+                "run pi --new-room dev",
+                "put the agent ID before --new-room; use --room-name to name the room",
+            ),
+            (
+                "run --new-room dev",
+                "put the agent ID before --new-room; use --room-name to name the room",
+            ),
+            ("run --new-room --room-name", "--room-name requires a value"),
+            ("run --name", "--name requires a value"),
+            ("session create --name", "--name requires a value"),
+        ] {
+            let argv = raw
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let error = parse(&argv).expect_err(raw);
+            assert_eq!(error.code, "invalid_params");
+            assert_eq!(error.message, message);
+        }
 
         for raw in [
-            "run pi --new-room dev",
-            "run --new-room dev",
             "run pi --new-room=dev",
-            "run pi --name dev",
             "run pi --room room --new-room",
             "run pi --room room --background",
             "run pi --new-room --bg",

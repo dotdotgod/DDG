@@ -1,15 +1,114 @@
 use crate::{UpdateError, UpdateErrorCode as Code};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 #[cfg(unix)]
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
-    io::{self, Read, Seek},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
 };
+use unicase::UniCase;
+use unicode_normalization::UnicodeNormalization;
 
 pub const MAX_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_ENTRIES: usize = 2_048;
+
+#[derive(Clone, Copy)]
+pub struct ExtractPolicy {
+    max_bytes: u64,
+    max_entries: usize,
+    plugin: bool,
+}
+
+impl ExtractPolicy {
+    pub const fn updater() -> Self {
+        Self {
+            max_bytes: MAX_UNCOMPRESSED_BYTES,
+            max_entries: MAX_ENTRIES,
+            plugin: false,
+        }
+    }
+
+    pub const fn plugin() -> Self {
+        Self {
+            max_bytes: 128 * 1024 * 1024,
+            max_entries: 1024,
+            plugin: true,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PackageTree {
+    pub package_tree_sha256: String,
+    pub metadata: PackageTreeMetadata,
+}
+
+/// Store outside the hashed tree in `meta/<package_tree_sha256>.json`.
+/// The host adds source provenance and owns the write/permissions of that sidecar.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageTreeMetadata {
+    pub file_count: usize,
+    pub exec_bits: BTreeMap<String, bool>,
+}
+
+struct FileDigest {
+    exec: bool,
+    len: u64,
+    sha256: [u8; 32],
+}
+
+fn package_tree(files: BTreeMap<String, FileDigest>) -> PackageTree {
+    let mut digest = Sha256::new();
+    let mut exec_bits = BTreeMap::new();
+    for (name, file) in files {
+        digest.update(b"F\0");
+        digest.update(name.as_bytes());
+        digest.update([0, if file.exec { b'1' } else { b'0' }, 0]);
+        digest.update(file.len.to_be_bytes());
+        digest.update(file.sha256);
+        exec_bits.insert(name, file.exec);
+    }
+    PackageTree {
+        package_tree_sha256: digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+        metadata: PackageTreeMetadata {
+            file_count: exec_bits.len(),
+            exec_bits,
+        },
+    }
+}
+
+fn copy_and_hash(
+    mut reader: impl Read,
+    mut writer: impl Write,
+    exec: bool,
+) -> io::Result<FileDigest> {
+    let mut hash = Sha256::new();
+    let mut len = 0;
+    let mut buf = [0; 8192];
+    loop {
+        let n = match reader.read(&mut buf) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if n == 0 {
+            return Ok(FileDigest {
+                exec,
+                len,
+                sha256: hash.finalize().into(),
+            });
+        }
+        writer.write_all(&buf[..n])?;
+        hash.update(&buf[..n]);
+        len += n as u64;
+    }
+}
 
 fn unsafe_archive(message: impl AsRef<str>) -> UpdateError {
     UpdateError::new(Code::ArchiveUnsafe, message)
@@ -101,6 +200,51 @@ fn archive_path(name: &str) -> Result<PathBuf, UpdateError> {
     Ok(path)
 }
 
+fn plugin_path(path: &Path) -> Result<String, UpdateError> {
+    let mut name = String::new();
+    for part in path {
+        let part = part
+            .to_str()
+            .ok_or_else(|| unsafe_archive("Non-UTF-8 package path"))?;
+        if !valid_component(part) || part.bytes().any(|b| b < 32) {
+            return Err(unsafe_archive("Disallowed package path component"));
+        }
+        if !name.is_empty() {
+            name.push('/');
+        }
+        name.push_str(part);
+    }
+    Ok(name)
+}
+
+fn index_package_path(
+    names: &mut HashSet<String>,
+    name: &str,
+    limit: usize,
+) -> Result<(), UpdateError> {
+    if names.len() >= limit {
+        return Err(unsafe_archive("Too many package entries"));
+    }
+    // Keep the original UTF-8 bytes for hashing; NFC and case fold detect aliases only.
+    let nfc: String = name.nfc().collect();
+    let folded = UniCase::unicode(nfc).to_folded_case().nfc().collect();
+    if !names.insert(folded) {
+        return Err(unsafe_archive(
+            "Unicode normalization or case collision in package paths",
+        ));
+    }
+    Ok(())
+}
+
+fn reject_special_mode(mode: u32) -> Result<(), UpdateError> {
+    if mode & 0o7000 != 0 {
+        return Err(unsafe_archive(
+            "Special permission bits are disallowed in packages",
+        ));
+    }
+    Ok(())
+}
+
 fn link_parts(target: &str) -> Result<VecDeque<&str>, UpdateError> {
     if target.is_empty() || target.starts_with('/') {
         return Err(unsafe_archive("Symlink target must be relative"));
@@ -130,11 +274,14 @@ struct Staging<'a> {
     dir: &'a Path,
     explicit: HashSet<PathBuf>,
     nodes: HashMap<PathBuf, Node>,
+    policy: ExtractPolicy,
+    names: HashSet<String>,
+    files: BTreeMap<String, FileDigest>,
     complete: bool,
 }
 
 impl<'a> Staging<'a> {
-    fn new(dir: &'a Path) -> Result<Self, UpdateError> {
+    fn new(dir: &'a Path, policy: ExtractPolicy) -> Result<Self, UpdateError> {
         #[cfg(unix)]
         let created = fs::DirBuilder::new().mode(0o700).create(dir);
         #[cfg(not(unix))]
@@ -144,12 +291,19 @@ impl<'a> Staging<'a> {
             dir,
             explicit: HashSet::new(),
             nodes: HashMap::new(),
+            policy,
+            names: HashSet::new(),
+            files: BTreeMap::new(),
             complete: false,
         })
     }
 
     fn add(&mut self, path: &Path, node: Node) -> Result<(), UpdateError> {
-        if self.explicit.len() >= MAX_ENTRIES || !self.explicit.insert(path.to_owned()) {
+        if self.policy.plugin && matches!(node, Node::Link(_)) {
+            return Err(unsafe_archive("Links are disallowed in packages"));
+        }
+        if self.explicit.len() >= self.policy.max_entries || !self.explicit.insert(path.to_owned())
+        {
             return Err(unsafe_archive(
                 "Too many archive entries or duplicate normalized path",
             ));
@@ -168,8 +322,23 @@ impl<'a> Staging<'a> {
         }
         if matches!(node, Node::Directory) {
             self.directory(path)?;
-        } else if self.nodes.insert(path.to_owned(), node).is_some() {
-            return Err(unsafe_archive("Conflicting archive paths"));
+        } else {
+            if self.nodes.contains_key(path) {
+                return Err(unsafe_archive("Conflicting archive paths"));
+            }
+            self.index(path)?;
+            self.nodes.insert(path.to_owned(), node);
+        }
+        Ok(())
+    }
+
+    fn index(&mut self, path: &Path) -> Result<(), UpdateError> {
+        if self.policy.plugin {
+            index_package_path(
+                &mut self.names,
+                &plugin_path(path)?,
+                self.policy.max_entries,
+            )?;
         }
         Ok(())
     }
@@ -179,6 +348,7 @@ impl<'a> Staging<'a> {
             Some(Node::Directory) => Ok(()),
             Some(_) => Err(unsafe_archive("Archive entry traverses a file or symlink")),
             None => {
+                self.index(path)?;
                 fs::create_dir(self.dir.join(path)).map_err(archive_error)?;
                 self.nodes.insert(path.to_owned(), Node::Directory);
                 Ok(())
@@ -196,7 +366,15 @@ impl<'a> Staging<'a> {
             options.mode(0o600);
         }
         let mut file = options.open(self.dir.join(path)).map_err(archive_error)?;
-        let written = io::copy(&mut reader, &mut file).map_err(archive_error)?;
+        let written = if self.policy.plugin {
+            let digest =
+                copy_and_hash(reader, &mut file, mode & 0o111 != 0).map_err(archive_error)?;
+            let len = digest.len;
+            self.files.insert(plugin_path(path)?, digest);
+            len
+        } else {
+            io::copy(&mut reader, &mut file).map_err(archive_error)?
+        };
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -251,7 +429,7 @@ impl<'a> Staging<'a> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<(), UpdateError> {
+    fn finish(mut self) -> Result<Option<PackageTree>, UpdateError> {
         for (path, node) in &self.nodes {
             if let Node::Link(target) = node {
                 self.validate_link(path, target)?;
@@ -274,7 +452,10 @@ impl<'a> Staging<'a> {
             ));
         }
         self.complete = true;
-        Ok(())
+        Ok(self
+            .policy
+            .plugin
+            .then(|| package_tree(std::mem::take(&mut self.files))))
     }
 }
 
@@ -305,16 +486,19 @@ impl<R: Read> Read for Bounded<R> {
 
 /// Extract into a nonexistent directory under a caller-owned private parent.
 pub fn extract_zip(reader: impl Read + Seek, dir: &Path) -> Result<(), UpdateError> {
-    extract_zip_bounded(reader, dir, MAX_UNCOMPRESSED_BYTES)
+    extract_zip_with_policy(reader, dir, ExtractPolicy::updater()).map(|_| ())
 }
 
-fn extract_zip_bounded(
+/// Extract under a private parent. Plugin policy also returns the canonical tree and
+/// sidecar metadata, computed from archive modes rather than the destination filesystem.
+pub fn extract_zip_with_policy(
     reader: impl Read + Seek,
     dir: &Path,
-    mut remaining: u64,
-) -> Result<(), UpdateError> {
+    policy: ExtractPolicy,
+) -> Result<Option<PackageTree>, UpdateError> {
+    let mut remaining = policy.max_bytes;
     let mut archive = zip::ZipArchive::new(reader).map_err(archive_error)?;
-    if archive.len() > MAX_ENTRIES || archive.metadata().has_duplicate_names() {
+    if archive.len() > policy.max_entries || archive.metadata().has_duplicate_names() {
         return Err(unsafe_archive(
             "Too many archive entries or duplicate ZIP names",
         ));
@@ -322,19 +506,33 @@ fn extract_zip_bounded(
     archive
         .validate_header_consistency()
         .map_err(archive_error)?;
-    let mut staging = Staging::new(dir)?;
+    let mut staging = Staging::new(dir, policy)?;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(archive_error)?;
-        let name = entry.name().map_err(archive_error)?;
+        let name = if policy.plugin {
+            std::str::from_utf8(entry.name_raw())
+                .map_err(archive_error)?
+                .into()
+        } else {
+            entry.name().map_err(archive_error)?
+        };
         let path = archive_path(&name)?;
-        let mode = entry.unix_mode().unwrap_or_default();
+        let mut mode = entry.unix_mode().unwrap_or_default();
+        if policy.plugin {
+            // zip::unix_mode masks special bits and can synthesize DOS permissions.
+            let posix = entry.external_attributes() >> 16;
+            reject_special_mode(posix)?;
+            if posix != 0 {
+                mode = posix;
+            }
+        }
         let is_dir = entry.is_dir();
         let mut input = Bounded {
             reader: &mut entry,
             remaining,
         };
         match mode & 0o170000 {
-            0o120000 if !is_dir => {
+            0o120000 if !policy.plugin && !is_dir => {
                 let mut target = String::new();
                 (&mut input)
                     .take(4097)
@@ -367,11 +565,20 @@ fn extract_zip_bounded(
 
 /// Extract into a nonexistent directory under a caller-owned private parent.
 pub fn extract_tar_gz(reader: impl Read, dir: &Path) -> Result<(), UpdateError> {
-    let mut staging = Staging::new(dir)?;
+    extract_tar_gz_with_policy(reader, dir, ExtractPolicy::updater()).map(|_| ())
+}
+
+/// Tar counterpart of [`extract_zip_with_policy`]. The byte cap includes tar framing.
+pub fn extract_tar_gz_with_policy(
+    reader: impl Read,
+    dir: &Path,
+    policy: ExtractPolicy,
+) -> Result<Option<PackageTree>, UpdateError> {
+    let mut staging = Staging::new(dir, policy)?;
     let gz = flate2::read::MultiGzDecoder::new(reader);
     let mut archive = tar::Archive::new(Bounded {
         reader: gz,
-        remaining: MAX_UNCOMPRESSED_BYTES,
+        remaining: policy.max_bytes,
     });
     // Read raw members so metadata entries cannot hide extra members from the cap.
     // shortcut: only direct tar headers; add bounded PAX/GNU extensions if release paths need them.
@@ -380,6 +587,9 @@ pub fn extract_tar_gz(reader: impl Read, dir: &Path) -> Result<(), UpdateError> 
         let name = entry.path_bytes();
         let path = archive_path(std::str::from_utf8(&name).map_err(archive_error)?)?;
         let kind = entry.header().entry_type();
+        if policy.plugin {
+            reject_special_mode(entry.header().mode().map_err(archive_error)?)?;
+        }
         if kind.is_file() {
             let size = entry.size();
             let mode = entry.header().mode().map_err(archive_error)?;
@@ -388,7 +598,7 @@ pub fn extract_tar_gz(reader: impl Read, dir: &Path) -> Result<(), UpdateError> 
             }
         } else if kind.is_dir() && entry.size() == 0 {
             staging.add(&path, Node::Directory)?;
-        } else if kind.is_symlink() && entry.size() == 0 {
+        } else if !policy.plugin && kind.is_symlink() && entry.size() == 0 {
             let target = entry
                 .link_name_bytes()
                 .ok_or_else(|| unsafe_archive("Missing symlink target"))?;
@@ -413,6 +623,177 @@ pub fn extract_tar_gz(reader: impl Read, dir: &Path) -> Result<(), UpdateError> 
         }
     }
     staging.finish()
+}
+
+#[cfg(any(windows, test))]
+fn windows_exec_bit(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["exe", "cmd", "bat", "ps1", "com"]
+                .iter()
+                .any(|x| ext.eq_ignore_ascii_case(x))
+        })
+}
+
+fn validate_disk_entry(metadata: &fs::Metadata) -> Result<(), UpdateError> {
+    if !metadata.is_file() && !metadata.is_dir() {
+        return Err(unsafe_archive("Package contains a link or special file"));
+    }
+    #[cfg(unix)]
+    reject_special_mode(metadata.mode())?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(unsafe_archive("Package contains a reparse point"));
+        }
+    }
+    Ok(())
+}
+
+fn open_package_file(path: &Path) -> Result<(fs::File, fs::Metadata), UpdateError> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+    }
+    .map_err(archive_error)?;
+    #[cfg(windows)]
+    let file = ddg_agents_os::fs::open_regular(path).map_err(archive_error)?;
+    let metadata = file.metadata().map_err(archive_error)?;
+    validate_disk_entry(&metadata)?;
+    if !metadata.is_file() {
+        return Err(unsafe_archive("Expected a regular package file"));
+    }
+    #[cfg(unix)]
+    let links = metadata.nlink();
+    #[cfg(windows)]
+    let links = {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: file is open and info is writable, and is read only on success.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(archive_error(io::Error::last_os_error()));
+        }
+        info.nNumberOfLinks
+    };
+    if links != 1 {
+        return Err(unsafe_archive("Hardlinks are disallowed in packages"));
+    }
+    Ok((file, metadata))
+}
+
+fn walk_package(
+    root: &Path,
+    mut visit: impl FnMut(&Path, String, bool) -> Result<(), UpdateError>,
+) -> Result<(), UpdateError> {
+    let root: PathBuf = root.components().collect();
+    let metadata = fs::symlink_metadata(&root).map_err(archive_error)?;
+    validate_disk_entry(&metadata)?;
+    if !metadata.is_dir() {
+        return Err(unsafe_archive("Expected a package directory"));
+    }
+    let mut dirs = vec![PathBuf::new()];
+    let mut names = HashSet::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(root.join(&dir)).map_err(archive_error)? {
+            let entry = entry.map_err(archive_error)?;
+            let path = dir.join(entry.file_name());
+            let name = plugin_path(&path)?;
+            index_package_path(&mut names, &name, ExtractPolicy::plugin().max_entries)?;
+            let metadata = entry.metadata().map_err(archive_error)?;
+            validate_disk_entry(&metadata)?;
+            let directory = metadata.is_dir();
+            visit(&path, name, directory)?;
+            if directory {
+                dirs.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Freeze a manual package without following links. The caller owns the private
+/// parent of the nonexistent `dest`, which must be outside `source`. The caller
+/// also owns the trust boundary: this is not isolation from another same-UID writer.
+pub fn copy_manual_snapshot(source: &Path, dest: &Path) -> Result<PackageTree, UpdateError> {
+    let policy = ExtractPolicy::plugin();
+    let mut stage = Staging::new(dest, policy)?;
+    let mut remaining = policy.max_bytes;
+    walk_package(source, |path, _, directory| {
+        if directory {
+            return stage.add(path, Node::Directory);
+        }
+        let (file, _metadata) = open_package_file(&source.join(path))?;
+        #[cfg(unix)]
+        let mode = _metadata.mode();
+        #[cfg(windows)]
+        let mode = if windows_exec_bit(path) { 0o111 } else { 0 };
+        let mut input = Bounded {
+            reader: file,
+            remaining,
+        };
+        stage.file(path, mode, &mut input)?;
+        remaining = input.remaining;
+        Ok(())
+    })?;
+    // Manual snapshots always use plugin policy, so they always collect a tree.
+    Ok(stage
+        .finish()?
+        .expect("plugin policy collects package metadata"))
+}
+
+/// Rehash the stored regular files with the sidecar's canonical exec bits and
+/// compare to the approved digest. Only Unix can cross-check the POSIX mode.
+pub fn verify_package_tree(
+    root: &Path,
+    expected_sha256: &str,
+    metadata: &PackageTreeMetadata,
+) -> Result<(), UpdateError> {
+    let mismatch = || {
+        UpdateError::new(
+            Code::ChecksumMismatch,
+            "Package does not match approved tree metadata or digest",
+        )
+    };
+    if metadata.file_count != metadata.exec_bits.len() {
+        return Err(mismatch());
+    }
+    let mut files = BTreeMap::new();
+    let mut remaining = ExtractPolicy::plugin().max_bytes;
+    walk_package(root, |path, name, directory| {
+        if directory {
+            return Ok(());
+        }
+        let exec = *metadata.exec_bits.get(&name).ok_or_else(mismatch)?;
+        let (file, _metadata) = open_package_file(&root.join(path))?;
+        #[cfg(unix)]
+        if exec != (_metadata.mode() & 0o111 != 0) {
+            return Err(mismatch());
+        }
+        let mut input = Bounded {
+            reader: file,
+            remaining,
+        };
+        let file = copy_and_hash(&mut input, io::sink(), exec).map_err(archive_error)?;
+        remaining = input.remaining;
+        files.insert(name, file);
+        Ok(())
+    })?;
+    if files.len() != metadata.file_count
+        || package_tree(files).package_tree_sha256 != expected_sha256
+    {
+        return Err(mismatch());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

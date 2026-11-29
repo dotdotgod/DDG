@@ -96,6 +96,77 @@
               }
             ]
           },
+          "PluginTabOrigin": {
+            "oneOf": [
+              {
+                "properties": {
+                  "action_id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "action_tui",
+                    "type": "string"
+                  },
+                  "mode": {
+                    "$ref": "#/$defs/PluginTuiMode"
+                  },
+                  "plugin_name": {
+                    "type": "string"
+                  },
+                  "scope_room_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "scope_tab_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "source_digest": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "plugin_name",
+                  "source_digest",
+                  "action_id",
+                  "mode"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "reverse_rpc",
+                    "type": "string"
+                  },
+                  "plugin_name": {
+                    "type": "string"
+                  },
+                  "source_digest": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "plugin_name",
+                  "source_digest"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "PluginTuiMode": {
+            "enum": [
+              "overlay",
+              "tab"
+            ],
+            "type": "string"
+          },
           "RoomIconMeta": {
             "additionalProperties": false,
             "properties": {
@@ -271,6 +342,16 @@
                 "type": [
                   "string",
                   "null"
+                ]
+              },
+              "plugin_origin": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PluginTabOrigin"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "pty_id": {
@@ -820,6 +901,225 @@
         ],
         "title": "HostEvent"
       },
+      "PluginEvent": {
+        "$defs": {
+          "AgentState": {
+            "enum": [
+              "idle",
+              "working",
+              "blocked",
+              "done",
+              "error"
+            ],
+            "type": "string"
+          },
+          "PluginResyncReason": {
+            "enum": [
+              "initial",
+              "overflow"
+            ],
+            "type": "string"
+          },
+          "PluginRoomChange": {
+            "enum": [
+              "created",
+              "renamed",
+              "removed"
+            ],
+            "type": "string"
+          },
+          "PluginTabChange": {
+            "enum": [
+              "created",
+              "renamed",
+              "moved",
+              "restarted",
+              "closed",
+              "hidden"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Params of the v2-only stdio `plugin.event` notification.",
+        "oneOf": [
+          {
+            "properties": {
+              "event_seq": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "host_id": {
+                "type": "string"
+              },
+              "instance_gen": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "$ref": "#/$defs/PluginRoomChange"
+              },
+              "room_id": {
+                "type": "string"
+              },
+              "type": {
+                "const": "room_changed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "instance_gen",
+              "event_seq",
+              "host_id",
+              "room_id",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "event_seq": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "host_id": {
+                "type": "string"
+              },
+              "instance_gen": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "$ref": "#/$defs/PluginTabChange"
+              },
+              "room_id": {
+                "type": "string"
+              },
+              "run_generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "tab_id": {
+                "type": "string"
+              },
+              "type": {
+                "const": "tab_changed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "instance_gen",
+              "event_seq",
+              "host_id",
+              "room_id",
+              "tab_id",
+              "run_generation",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "activity_seq": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "event_seq": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "host_id": {
+                "type": "string"
+              },
+              "instance_gen": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "room_id": {
+                "type": "string"
+              },
+              "run_generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "seen_seq": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "state": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AgentState"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "tab_id": {
+                "type": "string"
+              },
+              "type": {
+                "const": "agent_status_changed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "instance_gen",
+              "event_seq",
+              "host_id",
+              "room_id",
+              "tab_id",
+              "run_generation",
+              "activity_seq",
+              "seen_seq"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "event_seq": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "instance_gen": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "reason": {
+                "$ref": "#/$defs/PluginResyncReason"
+              },
+              "type": {
+                "const": "state_resync_required",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "instance_gen",
+              "event_seq",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ],
+        "title": "PluginEvent"
+      },
       "PluginHelloResult": {
         "$defs": {
           "PluginMethodSpec": {
@@ -874,18 +1174,131 @@
       },
       "PluginManifest": {
         "$defs": {
+          "PluginActionScope": {
+            "enum": [
+              "host",
+              "room",
+              "tab"
+            ],
+            "type": "string"
+          },
+          "PluginActionSpec": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "default_params": true,
+                  "default_shortcut": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "rpc",
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  },
+                  "method": {
+                    "type": "string"
+                  },
+                  "scope": {
+                    "$ref": "#/$defs/PluginActionScope"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id",
+                  "label",
+                  "scope",
+                  "method"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "argv": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "default_shortcut": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "tui",
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  },
+                  "mode": {
+                    "$ref": "#/$defs/PluginTuiMode"
+                  },
+                  "scope": {
+                    "$ref": "#/$defs/PluginActionScope"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id",
+                  "label",
+                  "scope",
+                  "argv",
+                  "mode"
+                ],
+                "type": "object"
+              }
+            ]
+          },
           "PluginCapability": {
             "enum": [
               "host_read",
               "host_write",
               "pty_observe",
-              "pty_control"
+              "pty_control",
+              "ui_badge"
+            ],
+            "type": "string"
+          },
+          "PluginEventTopic": {
+            "enum": [
+              "room",
+              "tab",
+              "agent_status"
+            ],
+            "type": "string"
+          },
+          "PluginTuiMode": {
+            "enum": [
+              "overlay",
+              "tab"
             ],
             "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
         "properties": {
+          "actions": {
+            "items": {
+              "$ref": "#/$defs/PluginActionSpec"
+            },
+            "type": "array"
+          },
           "capabilities": {
             "default": [],
             "items": {
@@ -899,8 +1312,28 @@
             },
             "type": "array"
           },
+          "methods": {
+            "description": "v2 method names; detailed schemas are supplied in plugin.hello.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "name": {
             "type": "string"
+          },
+          "protocol_version": {
+            "default": 1,
+            "format": "uint32",
+            "maximum": 2,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "subscriptions": {
+            "items": {
+              "$ref": "#/$defs/PluginEventTopic"
+            },
+            "type": "array"
           },
           "timeout_ms": {
             "default": 10000,
@@ -919,6 +1352,353 @@
         ],
         "title": "PluginManifest",
         "type": "object"
+      },
+      "PluginStreamEvent": {
+        "$defs": {
+          "PluginActionScope": {
+            "enum": [
+              "host",
+              "room",
+              "tab"
+            ],
+            "type": "string"
+          },
+          "PluginActionSpec": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "default_params": true,
+                  "default_shortcut": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "rpc",
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  },
+                  "method": {
+                    "type": "string"
+                  },
+                  "scope": {
+                    "$ref": "#/$defs/PluginActionScope"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id",
+                  "label",
+                  "scope",
+                  "method"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "argv": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "default_shortcut": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "tui",
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  },
+                  "mode": {
+                    "$ref": "#/$defs/PluginTuiMode"
+                  },
+                  "scope": {
+                    "$ref": "#/$defs/PluginActionScope"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id",
+                  "label",
+                  "scope",
+                  "argv",
+                  "mode"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "PluginBadge": {
+            "properties": {
+              "detail": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "icon": {
+                "type": "string"
+              },
+              "key": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "plugin_name": {
+                "type": "string"
+              },
+              "room_id": {
+                "type": "string"
+              },
+              "tab_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "plugin_name",
+              "key",
+              "room_id",
+              "icon",
+              "label"
+            ],
+            "type": "object"
+          },
+          "PluginCapability": {
+            "enum": [
+              "host_read",
+              "host_write",
+              "pty_observe",
+              "pty_control",
+              "ui_badge"
+            ],
+            "type": "string"
+          },
+          "PluginInfo": {
+            "properties": {
+              "action_rev": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "actions": {
+                "items": {
+                  "$ref": "#/$defs/PluginActionSpec"
+                },
+                "type": "array"
+              },
+              "capabilities": {
+                "items": {
+                  "$ref": "#/$defs/PluginCapability"
+                },
+                "type": "array"
+              },
+              "error": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "methods": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "source": {
+                "$ref": "#/$defs/PluginSource"
+              },
+              "status": {
+                "$ref": "#/$defs/PluginStatus"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "source",
+              "status",
+              "capabilities",
+              "methods",
+              "actions"
+            ],
+            "type": "object"
+          },
+          "PluginSource": {
+            "oneOf": [
+              {
+                "description": "A discovered manual placement, not a trusted snapshot.",
+                "properties": {
+                  "dir": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "manual",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "dir"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "canonical_dir": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "local_link",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "canonical_dir"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "manual_snapshot",
+                    "type": "string"
+                  },
+                  "package_tree_sha256": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "package_tree_sha256"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "asset_name": {
+                    "type": "string"
+                  },
+                  "asset_sha256": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "release",
+                    "type": "string"
+                  },
+                  "package_tree_sha256": {
+                    "type": "string"
+                  },
+                  "release_id": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "tag": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "release_id",
+                  "tag",
+                  "asset_name",
+                  "asset_sha256",
+                  "package_tree_sha256"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "PluginStatus": {
+            "enum": [
+              "running",
+              "unapproved",
+              "failed",
+              "stopped",
+              "revoked",
+              "integrity_error"
+            ],
+            "type": "string"
+          },
+          "PluginTuiMode": {
+            "enum": [
+              "overlay",
+              "tab"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Sent only on the explicitly subscribed plugin stream, never on the catalog stream.",
+        "oneOf": [
+          {
+            "properties": {
+              "badges": {
+                "items": {
+                  "$ref": "#/$defs/PluginBadge"
+                },
+                "type": "array"
+              },
+              "plugins": {
+                "items": {
+                  "$ref": "#/$defs/PluginInfo"
+                },
+                "type": "array"
+              },
+              "plugins_rev": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": {
+                "const": "snapshot",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "plugins_rev",
+              "plugins",
+              "badges"
+            ],
+            "type": "object"
+          }
+        ],
+        "title": "PluginStreamEvent"
       },
       "RelayEnvelope": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1702,6 +2482,77 @@
                 }
               ]
             },
+            "PluginTabOrigin": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "action_id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "action_tui",
+                      "type": "string"
+                    },
+                    "mode": {
+                      "$ref": "#/$defs/PluginTuiMode"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "scope_room_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "scope_tab_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest",
+                    "action_id",
+                    "mode"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "reverse_rpc",
+                      "type": "string"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginTuiMode": {
+              "enum": [
+                "overlay",
+                "tab"
+              ],
+              "type": "string"
+            },
             "ResetNotice": {
               "properties": {
                 "backup_file": {
@@ -1942,6 +2793,16 @@
                   "type": [
                     "string",
                     "null"
+                  ]
+                },
+                "plugin_origin": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/PluginTabOrigin"
+                    },
+                    {
+                      "type": "null"
+                    }
                   ]
                 },
                 "pty_id": {
@@ -2207,6 +3068,15 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "default_home_cwd": {
+                "default": false,
+                "description": "Use the host home when no other CWD is available.",
+                "type": "boolean"
+              },
+              "default_size": {
+                "default": false,
+                "type": "boolean"
+              },
               "executor": {
                 "$ref": "#/$defs/ExecutorSpec",
                 "default": {
@@ -2343,6 +3213,77 @@
                   "type": "object"
                 }
               ]
+            },
+            "PluginTabOrigin": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "action_id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "action_tui",
+                      "type": "string"
+                    },
+                    "mode": {
+                      "$ref": "#/$defs/PluginTuiMode"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "scope_room_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "scope_tab_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest",
+                    "action_id",
+                    "mode"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "reverse_rpc",
+                      "type": "string"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginTuiMode": {
+              "enum": [
+                "overlay",
+                "tab"
+              ],
+              "type": "string"
             },
             "RoomIconMeta": {
               "additionalProperties": false,
@@ -2519,6 +3460,16 @@
                   "type": [
                     "string",
                     "null"
+                  ]
+                },
+                "plugin_origin": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/PluginTabOrigin"
+                    },
+                    {
+                      "type": "null"
+                    }
                   ]
                 },
                 "pty_id": {
@@ -2752,6 +3703,77 @@
                 }
               ]
             },
+            "PluginTabOrigin": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "action_id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "action_tui",
+                      "type": "string"
+                    },
+                    "mode": {
+                      "$ref": "#/$defs/PluginTuiMode"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "scope_room_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "scope_tab_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest",
+                    "action_id",
+                    "mode"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "reverse_rpc",
+                      "type": "string"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginTuiMode": {
+              "enum": [
+                "overlay",
+                "tab"
+              ],
+              "type": "string"
+            },
             "RoomIconMeta": {
               "additionalProperties": false,
               "properties": {
@@ -2927,6 +3949,16 @@
                   "type": [
                     "string",
                     "null"
+                  ]
+                },
+                "plugin_origin": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/PluginTabOrigin"
+                    },
+                    {
+                      "type": "null"
+                    }
                   ]
                 },
                 "pty_id": {
@@ -3259,6 +4291,77 @@
                 }
               ]
             },
+            "PluginTabOrigin": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "action_id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "action_tui",
+                      "type": "string"
+                    },
+                    "mode": {
+                      "$ref": "#/$defs/PluginTuiMode"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "scope_room_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "scope_tab_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest",
+                    "action_id",
+                    "mode"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "reverse_rpc",
+                      "type": "string"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginTuiMode": {
+              "enum": [
+                "overlay",
+                "tab"
+              ],
+              "type": "string"
+            },
             "RoomIconMeta": {
               "additionalProperties": false,
               "properties": {
@@ -3434,6 +4537,16 @@
                   "type": [
                     "string",
                     "null"
+                  ]
+                },
+                "plugin_origin": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/PluginTabOrigin"
+                    },
+                    {
+                      "type": "null"
+                    }
                   ]
                 },
                 "pty_id": {
@@ -3712,6 +4825,77 @@
                 }
               ]
             },
+            "PluginTabOrigin": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "action_id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "action_tui",
+                      "type": "string"
+                    },
+                    "mode": {
+                      "$ref": "#/$defs/PluginTuiMode"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "scope_room_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "scope_tab_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest",
+                    "action_id",
+                    "mode"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "reverse_rpc",
+                      "type": "string"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginTuiMode": {
+              "enum": [
+                "overlay",
+                "tab"
+              ],
+              "type": "string"
+            },
             "TabRecord": {
               "properties": {
                 "agent_profile": {
@@ -3751,6 +4935,16 @@
                   "type": [
                     "string",
                     "null"
+                  ]
+                },
+                "plugin_origin": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/PluginTabOrigin"
+                    },
+                    {
+                      "type": "null"
+                    }
                   ]
                 },
                 "pty_id": {
@@ -4074,6 +5268,77 @@
                 }
               ]
             },
+            "PluginTabOrigin": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "action_id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "action_tui",
+                      "type": "string"
+                    },
+                    "mode": {
+                      "$ref": "#/$defs/PluginTuiMode"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "scope_room_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "scope_tab_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest",
+                    "action_id",
+                    "mode"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "reverse_rpc",
+                      "type": "string"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginTuiMode": {
+              "enum": [
+                "overlay",
+                "tab"
+              ],
+              "type": "string"
+            },
             "RoomIconMeta": {
               "additionalProperties": false,
               "properties": {
@@ -4249,6 +5514,16 @@
                   "type": [
                     "string",
                     "null"
+                  ]
+                },
+                "plugin_origin": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/PluginTabOrigin"
+                    },
+                    {
+                      "type": "null"
+                    }
                   ]
                 },
                 "pty_id": {
@@ -4444,6 +5719,10 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "default_size": {
+                "default": false,
+                "type": "boolean"
+              },
               "executor": {
                 "$ref": "#/$defs/ExecutorSpec",
                 "default": {
@@ -4592,6 +5871,77 @@
                   "type": "object"
                 }
               ]
+            },
+            "PluginTabOrigin": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "action_id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "action_tui",
+                      "type": "string"
+                    },
+                    "mode": {
+                      "$ref": "#/$defs/PluginTuiMode"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "scope_room_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "scope_tab_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest",
+                    "action_id",
+                    "mode"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "reverse_rpc",
+                      "type": "string"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginTuiMode": {
+              "enum": [
+                "overlay",
+                "tab"
+              ],
+              "type": "string"
             },
             "RoomIconMeta": {
               "additionalProperties": false,
@@ -4768,6 +6118,16 @@
                   "type": [
                     "string",
                     "null"
+                  ]
+                },
+                "plugin_origin": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/PluginTabOrigin"
+                    },
+                    {
+                      "type": "null"
+                    }
                   ]
                 },
                 "pty_id": {
@@ -4951,11 +6311,26 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "default_home_cwd": {
+                "default": false,
+                "description": "Use the host home when no other CWD is available.",
+                "type": "boolean"
+              },
+              "default_size": {
+                "default": false,
+                "type": "boolean"
+              },
               "executor": {
                 "$ref": "#/$defs/ExecutorSpec",
                 "default": {
                   "kind": "default_shell"
                 }
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "request_id": {
                 "type": [
@@ -4975,6 +6350,13 @@
                 "maximum": 65535,
                 "minimum": 0,
                 "type": "integer"
+              },
+              "source_tab_id": {
+                "description": "Inherit CWD from this tab in the target visible room.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "space_cwd": {
                 "type": [
@@ -5043,6 +6425,77 @@
                 }
               ]
             },
+            "PluginTabOrigin": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "action_id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "action_tui",
+                      "type": "string"
+                    },
+                    "mode": {
+                      "$ref": "#/$defs/PluginTuiMode"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "scope_room_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "scope_tab_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest",
+                    "action_id",
+                    "mode"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "reverse_rpc",
+                      "type": "string"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginTuiMode": {
+              "enum": [
+                "overlay",
+                "tab"
+              ],
+              "type": "string"
+            },
             "TabRecord": {
               "properties": {
                 "agent_profile": {
@@ -5082,6 +6535,16 @@
                   "type": [
                     "string",
                     "null"
+                  ]
+                },
+                "plugin_origin": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/PluginTabOrigin"
+                    },
+                    {
+                      "type": "null"
+                    }
                   ]
                 },
                 "pty_id": {
@@ -5659,6 +7122,10 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "fit_initial_readonly": {
+                "default": false,
+                "type": "boolean"
+              },
               "history_lines": {
                 "default": 2000,
                 "format": "uint32",
@@ -5956,6 +7423,10 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "default_size": {
+                "default": false,
+                "type": "boolean"
+              },
               "rows": {
                 "format": "uint16",
                 "maximum": 65535,
@@ -6021,6 +7492,77 @@
                 }
               ]
             },
+            "PluginTabOrigin": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "action_id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "action_tui",
+                      "type": "string"
+                    },
+                    "mode": {
+                      "$ref": "#/$defs/PluginTuiMode"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "scope_room_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "scope_tab_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest",
+                    "action_id",
+                    "mode"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "reverse_rpc",
+                      "type": "string"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginTuiMode": {
+              "enum": [
+                "overlay",
+                "tab"
+              ],
+              "type": "string"
+            },
             "TabRecord": {
               "properties": {
                 "agent_profile": {
@@ -6060,6 +7602,16 @@
                   "type": [
                     "string",
                     "null"
+                  ]
+                },
+                "plugin_origin": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/PluginTabOrigin"
+                    },
+                    {
+                      "type": "null"
+                    }
                   ]
                 },
                 "pty_id": {
@@ -6259,6 +7811,12 @@
                 ]
               },
               "idempotency_key": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
                 "type": [
                   "string",
                   "null"
@@ -7633,7 +9191,3718 @@
         }
       },
       "summary": "Attach one bidirectional relay channel; requests and responses use the same Credit stream."
+    },
+    {
+      "name": "host.plugin_list",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "title": "PluginListParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "PluginActionScope": {
+              "enum": [
+                "host",
+                "room",
+                "tab"
+              ],
+              "type": "string"
+            },
+            "PluginActionSpec": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "default_params": true,
+                    "default_shortcut": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "rpc",
+                      "type": "string"
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "method": {
+                      "type": "string"
+                    },
+                    "scope": {
+                      "$ref": "#/$defs/PluginActionScope"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "id",
+                    "label",
+                    "scope",
+                    "method"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "argv": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "default_shortcut": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "tui",
+                      "type": "string"
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "mode": {
+                      "$ref": "#/$defs/PluginTuiMode"
+                    },
+                    "scope": {
+                      "$ref": "#/$defs/PluginActionScope"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "id",
+                    "label",
+                    "scope",
+                    "argv",
+                    "mode"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginCapability": {
+              "enum": [
+                "host_read",
+                "host_write",
+                "pty_observe",
+                "pty_control",
+                "ui_badge"
+              ],
+              "type": "string"
+            },
+            "PluginInfo": {
+              "properties": {
+                "action_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "actions": {
+                  "items": {
+                    "$ref": "#/$defs/PluginActionSpec"
+                  },
+                  "type": "array"
+                },
+                "capabilities": {
+                  "items": {
+                    "$ref": "#/$defs/PluginCapability"
+                  },
+                  "type": "array"
+                },
+                "error": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "methods": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "source": {
+                  "$ref": "#/$defs/PluginSource"
+                },
+                "status": {
+                  "$ref": "#/$defs/PluginStatus"
+                },
+                "version": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "version",
+                "source",
+                "status",
+                "capabilities",
+                "methods",
+                "actions"
+              ],
+              "type": "object"
+            },
+            "PluginSource": {
+              "oneOf": [
+                {
+                  "description": "A discovered manual placement, not a trusted snapshot.",
+                  "properties": {
+                    "dir": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "manual",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "dir"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "canonical_dir": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "local_link",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "canonical_dir"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "manual_snapshot",
+                      "type": "string"
+                    },
+                    "package_tree_sha256": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "package_tree_sha256"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "asset_name": {
+                      "type": "string"
+                    },
+                    "asset_sha256": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "release",
+                      "type": "string"
+                    },
+                    "package_tree_sha256": {
+                      "type": "string"
+                    },
+                    "release_id": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "repo": {
+                      "type": "string"
+                    },
+                    "tag": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "repo",
+                    "release_id",
+                    "tag",
+                    "asset_name",
+                    "asset_sha256",
+                    "package_tree_sha256"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginStatus": {
+              "enum": [
+                "running",
+                "unapproved",
+                "failed",
+                "stopped",
+                "revoked",
+                "integrity_error"
+              ],
+              "type": "string"
+            },
+            "PluginTuiMode": {
+              "enum": [
+                "overlay",
+                "tab"
+              ],
+              "type": "string"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "plugins": {
+              "items": {
+                "$ref": "#/$defs/PluginInfo"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "plugins"
+          ],
+          "title": "PluginListResult",
+          "type": "object"
+        }
+      },
+      "summary": "List plugin installations and runtime status."
+    },
+    {
+      "name": "host.plugin_inspect",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "PluginInspectParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "PluginActionScope": {
+              "enum": [
+                "host",
+                "room",
+                "tab"
+              ],
+              "type": "string"
+            },
+            "PluginActionSpec": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "default_params": true,
+                    "default_shortcut": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "rpc",
+                      "type": "string"
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "method": {
+                      "type": "string"
+                    },
+                    "scope": {
+                      "$ref": "#/$defs/PluginActionScope"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "id",
+                    "label",
+                    "scope",
+                    "method"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "argv": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "default_shortcut": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "tui",
+                      "type": "string"
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "mode": {
+                      "$ref": "#/$defs/PluginTuiMode"
+                    },
+                    "scope": {
+                      "$ref": "#/$defs/PluginActionScope"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "id",
+                    "label",
+                    "scope",
+                    "argv",
+                    "mode"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginCapability": {
+              "enum": [
+                "host_read",
+                "host_write",
+                "pty_observe",
+                "pty_control",
+                "ui_badge"
+              ],
+              "type": "string"
+            },
+            "PluginInfo": {
+              "properties": {
+                "action_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "actions": {
+                  "items": {
+                    "$ref": "#/$defs/PluginActionSpec"
+                  },
+                  "type": "array"
+                },
+                "capabilities": {
+                  "items": {
+                    "$ref": "#/$defs/PluginCapability"
+                  },
+                  "type": "array"
+                },
+                "error": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "methods": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "source": {
+                  "$ref": "#/$defs/PluginSource"
+                },
+                "status": {
+                  "$ref": "#/$defs/PluginStatus"
+                },
+                "version": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "version",
+                "source",
+                "status",
+                "capabilities",
+                "methods",
+                "actions"
+              ],
+              "type": "object"
+            },
+            "PluginSource": {
+              "oneOf": [
+                {
+                  "description": "A discovered manual placement, not a trusted snapshot.",
+                  "properties": {
+                    "dir": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "manual",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "dir"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "canonical_dir": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "local_link",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "canonical_dir"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "manual_snapshot",
+                      "type": "string"
+                    },
+                    "package_tree_sha256": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "package_tree_sha256"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "asset_name": {
+                      "type": "string"
+                    },
+                    "asset_sha256": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "release",
+                      "type": "string"
+                    },
+                    "package_tree_sha256": {
+                      "type": "string"
+                    },
+                    "release_id": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "repo": {
+                      "type": "string"
+                    },
+                    "tag": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "repo",
+                    "release_id",
+                    "tag",
+                    "asset_name",
+                    "asset_sha256",
+                    "package_tree_sha256"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginStatus": {
+              "enum": [
+                "running",
+                "unapproved",
+                "failed",
+                "stopped",
+                "revoked",
+                "integrity_error"
+              ],
+              "type": "string"
+            },
+            "PluginTuiMode": {
+              "enum": [
+                "overlay",
+                "tab"
+              ],
+              "type": "string"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "plugin": {
+              "$ref": "#/$defs/PluginInfo"
+            }
+          },
+          "required": [
+            "plugin"
+          ],
+          "title": "PluginInspectResult",
+          "type": "object"
+        }
+      },
+      "summary": "Inspect one plugin installation."
+    },
+    {
+      "name": "host.plugin_badges_get",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "title": "PluginBadgesGetParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "PluginBadge": {
+              "properties": {
+                "detail": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "icon": {
+                  "type": "string"
+                },
+                "key": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "plugin_name": {
+                  "type": "string"
+                },
+                "room_id": {
+                  "type": "string"
+                },
+                "tab_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "plugin_name",
+                "key",
+                "room_id",
+                "icon",
+                "label"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "badges": {
+              "items": {
+                "$ref": "#/$defs/PluginBadge"
+              },
+              "type": "array"
+            },
+            "plugins_rev": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "plugins_rev",
+            "badges"
+          ],
+          "title": "PluginBadgesGetResult",
+          "type": "object"
+        }
+      },
+      "summary": "Fetch current visible plugin badges."
+    },
+    {
+      "name": "host.plugin_subscribe",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "title": "PluginSubscribeParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "PluginActionScope": {
+              "enum": [
+                "host",
+                "room",
+                "tab"
+              ],
+              "type": "string"
+            },
+            "PluginActionSpec": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "default_params": true,
+                    "default_shortcut": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "rpc",
+                      "type": "string"
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "method": {
+                      "type": "string"
+                    },
+                    "scope": {
+                      "$ref": "#/$defs/PluginActionScope"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "id",
+                    "label",
+                    "scope",
+                    "method"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "argv": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "default_shortcut": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "tui",
+                      "type": "string"
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "mode": {
+                      "$ref": "#/$defs/PluginTuiMode"
+                    },
+                    "scope": {
+                      "$ref": "#/$defs/PluginActionScope"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "id",
+                    "label",
+                    "scope",
+                    "argv",
+                    "mode"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginBadge": {
+              "properties": {
+                "detail": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "icon": {
+                  "type": "string"
+                },
+                "key": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "plugin_name": {
+                  "type": "string"
+                },
+                "room_id": {
+                  "type": "string"
+                },
+                "tab_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "plugin_name",
+                "key",
+                "room_id",
+                "icon",
+                "label"
+              ],
+              "type": "object"
+            },
+            "PluginCapability": {
+              "enum": [
+                "host_read",
+                "host_write",
+                "pty_observe",
+                "pty_control",
+                "ui_badge"
+              ],
+              "type": "string"
+            },
+            "PluginInfo": {
+              "properties": {
+                "action_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "actions": {
+                  "items": {
+                    "$ref": "#/$defs/PluginActionSpec"
+                  },
+                  "type": "array"
+                },
+                "capabilities": {
+                  "items": {
+                    "$ref": "#/$defs/PluginCapability"
+                  },
+                  "type": "array"
+                },
+                "error": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "methods": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "source": {
+                  "$ref": "#/$defs/PluginSource"
+                },
+                "status": {
+                  "$ref": "#/$defs/PluginStatus"
+                },
+                "version": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "version",
+                "source",
+                "status",
+                "capabilities",
+                "methods",
+                "actions"
+              ],
+              "type": "object"
+            },
+            "PluginSource": {
+              "oneOf": [
+                {
+                  "description": "A discovered manual placement, not a trusted snapshot.",
+                  "properties": {
+                    "dir": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "manual",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "dir"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "canonical_dir": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "local_link",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "canonical_dir"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "manual_snapshot",
+                      "type": "string"
+                    },
+                    "package_tree_sha256": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "package_tree_sha256"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "asset_name": {
+                      "type": "string"
+                    },
+                    "asset_sha256": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "release",
+                      "type": "string"
+                    },
+                    "package_tree_sha256": {
+                      "type": "string"
+                    },
+                    "release_id": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "repo": {
+                      "type": "string"
+                    },
+                    "tag": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "repo",
+                    "release_id",
+                    "tag",
+                    "asset_name",
+                    "asset_sha256",
+                    "package_tree_sha256"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginStatus": {
+              "enum": [
+                "running",
+                "unapproved",
+                "failed",
+                "stopped",
+                "revoked",
+                "integrity_error"
+              ],
+              "type": "string"
+            },
+            "PluginTuiMode": {
+              "enum": [
+                "overlay",
+                "tab"
+              ],
+              "type": "string"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "badges": {
+              "items": {
+                "$ref": "#/$defs/PluginBadge"
+              },
+              "type": "array"
+            },
+            "channel": {
+              "description": "Nonzero framed channel reserved for plugin snapshots.",
+              "format": "uint32",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "plugins": {
+              "items": {
+                "$ref": "#/$defs/PluginInfo"
+              },
+              "type": "array"
+            },
+            "plugins_rev": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "plugins_rev",
+            "plugins",
+            "badges",
+            "channel"
+          ],
+          "title": "PluginSubscribeResult",
+          "type": "object"
+        }
+      },
+      "summary": "As a local operator, fetch approved plugin state and subscribe on a separate framed channel. Each DATA frame carries a complete PluginStreamEvent snapshot; acknowledge its byte length with CREDIT to receive the next snapshot."
+    },
+    {
+      "name": "host.plugin_action_run",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "action_id": {
+                "type": "string"
+              },
+              "cols": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "expected_action_rev": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "expected_tab_gen": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "plugin": {
+                "type": "string"
+              },
+              "rows": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "scope_room_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "scope_tab_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "plugin",
+              "action_id",
+              "expected_action_rev"
+            ],
+            "title": "PluginActionRunParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "ExecutorSpec": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "default_shell",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "argv": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "env": {
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "type": "object"
+                    },
+                    "kind": {
+                      "const": "command",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "argv"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginTabOrigin": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "action_id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "action_tui",
+                      "type": "string"
+                    },
+                    "mode": {
+                      "$ref": "#/$defs/PluginTuiMode"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "scope_room_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "scope_tab_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest",
+                    "action_id",
+                    "mode"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "reverse_rpc",
+                      "type": "string"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginTuiMode": {
+              "enum": [
+                "overlay",
+                "tab"
+              ],
+              "type": "string"
+            },
+            "TabRecord": {
+              "properties": {
+                "agent_profile": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "executor": {
+                  "$ref": "#/$defs/ExecutorSpec",
+                  "default": {
+                    "kind": "default_shell"
+                  }
+                },
+                "id": {
+                  "type": "string"
+                },
+                "last_cwd": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "parent_host_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "parent_session_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "plugin_origin": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/PluginTabOrigin"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "pty_id": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "run_generation": {
+                  "format": "uint64",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "runtime": {
+                  "$ref": "#/$defs/TabRuntimeState"
+                },
+                "space_cwd": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "title": {
+                  "default": "",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "run_generation",
+                "runtime"
+              ],
+              "type": "object"
+            },
+            "TabRuntimeState": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "pid": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "pty_id": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "state": {
+                      "const": "running",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "pty_id",
+                    "pid"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "state": {
+                      "const": "exited",
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "status"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "state": {
+                      "const": "stopped_after_reboot",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state"
+                  ],
+                  "type": "object"
+                }
+              ]
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "oneOf": [
+            {
+              "properties": {
+                "kind": {
+                  "const": "rpc",
+                  "type": "string"
+                },
+                "result": true
+              },
+              "required": [
+                "kind",
+                "result"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "tui",
+                  "type": "string"
+                },
+                "mode": {
+                  "$ref": "#/$defs/PluginTuiMode"
+                },
+                "room_id": {
+                  "type": "string"
+                },
+                "tab": {
+                  "$ref": "#/$defs/TabRecord"
+                }
+              },
+              "required": [
+                "kind",
+                "room_id",
+                "tab",
+                "mode"
+              ],
+              "type": "object"
+            }
+          ],
+          "title": "PluginActionRunResult"
+        }
+      },
+      "summary": "Run a declared action after checking scope and expected revisions."
+    },
+    {
+      "name": "host.plugin_overlay_close",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "expected_run_generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "tab_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "tab_id",
+              "expected_run_generation"
+            ],
+            "title": "PluginOverlayCloseParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "removed_room": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "removed_room"
+          ],
+          "title": "TabCloseResult",
+          "type": "object"
+        }
+      },
+      "summary": "End an overlay PTY if its generation and overlay ownership match."
+    },
+    {
+      "name": "host.plugin_overlay_promote",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "expected_run_generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "tab_id": {
+                "type": "string"
+              },
+              "target_room_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "tab_id",
+              "target_room_id",
+              "expected_run_generation"
+            ],
+            "title": "PluginOverlayPromoteParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "ExecutorSpec": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "default_shell",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "argv": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "env": {
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "type": "object"
+                    },
+                    "kind": {
+                      "const": "command",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "argv"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginTabOrigin": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "action_id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "action_tui",
+                      "type": "string"
+                    },
+                    "mode": {
+                      "$ref": "#/$defs/PluginTuiMode"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "scope_room_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "scope_tab_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest",
+                    "action_id",
+                    "mode"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "reverse_rpc",
+                      "type": "string"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginTuiMode": {
+              "enum": [
+                "overlay",
+                "tab"
+              ],
+              "type": "string"
+            },
+            "TabRecord": {
+              "properties": {
+                "agent_profile": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "executor": {
+                  "$ref": "#/$defs/ExecutorSpec",
+                  "default": {
+                    "kind": "default_shell"
+                  }
+                },
+                "id": {
+                  "type": "string"
+                },
+                "last_cwd": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "parent_host_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "parent_session_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "plugin_origin": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/PluginTabOrigin"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "pty_id": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "run_generation": {
+                  "format": "uint64",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "runtime": {
+                  "$ref": "#/$defs/TabRuntimeState"
+                },
+                "space_cwd": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "title": {
+                  "default": "",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "run_generation",
+                "runtime"
+              ],
+              "type": "object"
+            },
+            "TabRuntimeState": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "pid": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "pty_id": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "state": {
+                      "const": "running",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "pty_id",
+                    "pid"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "state": {
+                      "const": "exited",
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "status"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "state": {
+                      "const": "stopped_after_reboot",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state"
+                  ],
+                  "type": "object"
+                }
+              ]
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "room_id": {
+              "type": "string"
+            },
+            "tab": {
+              "$ref": "#/$defs/TabRecord"
+            }
+          },
+          "required": [
+            "room_id",
+            "tab"
+          ],
+          "title": "PluginOverlayPromoteResult",
+          "type": "object"
+        }
+      },
+      "summary": "Promote an overlay PTY to a visible tab if its generation and overlay ownership match."
     }
   ],
-  "openrpc": "1.3.2"
+  "openrpc": "1.3.2",
+  "x-host-admin-methods": [
+    {
+      "name": "admin.plugin_release_install",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$defs": {
+              "ExpectedOldState": {
+                "description": "CAS compares only the named installation, including previously deleted names.",
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "absent",
+                        "type": "string"
+                      },
+                      "last_tombstone_revision": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "entry_revision": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "kind": {
+                        "const": "present",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "entry_revision"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
+              "ReleaseMeta": {
+                "additionalProperties": false,
+                "properties": {
+                  "plugin_name": {
+                    "type": "string"
+                  },
+                  "release_id": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "tag": {
+                    "type": "string"
+                  },
+                  "version": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "repo",
+                  "release_id",
+                  "tag",
+                  "plugin_name",
+                  "version"
+                ],
+                "type": "object"
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "description": "A bounded binary body follows the JSON header; it is not JSON/base64.",
+            "properties": {
+              "asset_name": {
+                "type": "string"
+              },
+              "asset_size": {
+                "format": "uint64",
+                "maximum": 67108864,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "expected_asset_sha256": {
+                "type": "string"
+              },
+              "expected_host_id": {
+                "type": "string"
+              },
+              "expected_old_state": {
+                "$ref": "#/$defs/ExpectedOldState"
+              },
+              "expected_release_meta": {
+                "$ref": "#/$defs/ReleaseMeta"
+              },
+              "expected_tree_sha256": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "expected_host_id",
+              "expected_release_meta",
+              "asset_name",
+              "expected_asset_sha256",
+              "expected_tree_sha256",
+              "expected_old_state",
+              "asset_size"
+            ],
+            "title": "ReleaseInstallParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "ok": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "ok"
+          ],
+          "title": "AckResult",
+          "type": "object"
+        }
+      },
+      "summary": "Validate the following length-delimited binary package against the approved digests, release metadata and prior revision."
+    },
+    {
+      "name": "admin.plugin_trust_prepare",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "NameParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "ExpectedOldState": {
+              "description": "CAS compares only the named installation, including previously deleted names.",
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "absent",
+                      "type": "string"
+                    },
+                    "last_tombstone_revision": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "entry_revision": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "kind": {
+                      "const": "present",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "entry_revision"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginActionScope": {
+              "enum": [
+                "host",
+                "room",
+                "tab"
+              ],
+              "type": "string"
+            },
+            "PluginActionSpec": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "default_params": true,
+                    "default_shortcut": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "rpc",
+                      "type": "string"
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "method": {
+                      "type": "string"
+                    },
+                    "scope": {
+                      "$ref": "#/$defs/PluginActionScope"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "id",
+                    "label",
+                    "scope",
+                    "method"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "argv": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "default_shortcut": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "tui",
+                      "type": "string"
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "mode": {
+                      "$ref": "#/$defs/PluginTuiMode"
+                    },
+                    "scope": {
+                      "$ref": "#/$defs/PluginActionScope"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "id",
+                    "label",
+                    "scope",
+                    "argv",
+                    "mode"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginCapability": {
+              "enum": [
+                "host_read",
+                "host_write",
+                "pty_observe",
+                "pty_control",
+                "ui_badge"
+              ],
+              "type": "string"
+            },
+            "PluginEventTopic": {
+              "enum": [
+                "room",
+                "tab",
+                "agent_status"
+              ],
+              "type": "string"
+            },
+            "PluginManifest": {
+              "additionalProperties": false,
+              "properties": {
+                "actions": {
+                  "items": {
+                    "$ref": "#/$defs/PluginActionSpec"
+                  },
+                  "type": "array"
+                },
+                "capabilities": {
+                  "default": [],
+                  "items": {
+                    "$ref": "#/$defs/PluginCapability"
+                  },
+                  "type": "array"
+                },
+                "command": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "methods": {
+                  "description": "v2 method names; detailed schemas are supplied in plugin.hello.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "protocol_version": {
+                  "default": 1,
+                  "format": "uint32",
+                  "maximum": 2,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "subscriptions": {
+                  "items": {
+                    "$ref": "#/$defs/PluginEventTopic"
+                  },
+                  "type": "array"
+                },
+                "timeout_ms": {
+                  "default": 10000,
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "version": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "version",
+                "command"
+              ],
+              "type": "object"
+            },
+            "PluginTuiMode": {
+              "enum": [
+                "overlay",
+                "tab"
+              ],
+              "type": "string"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "manifest": {
+              "$ref": "#/$defs/PluginManifest"
+            },
+            "old_state": {
+              "$ref": "#/$defs/ExpectedOldState"
+            },
+            "package_tree_sha256": {
+              "type": "string"
+            },
+            "stage_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "stage_id",
+            "package_tree_sha256",
+            "manifest",
+            "old_state"
+          ],
+          "title": "TrustPrepareResult",
+          "type": "object"
+        }
+      },
+      "summary": "Freeze a manual package for review."
+    },
+    {
+      "name": "admin.plugin_trust_commit",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$defs": {
+              "ExpectedOldState": {
+                "description": "CAS compares only the named installation, including previously deleted names.",
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "absent",
+                        "type": "string"
+                      },
+                      "last_tombstone_revision": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "entry_revision": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "kind": {
+                        "const": "present",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "entry_revision"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "expected_old_state": {
+                "$ref": "#/$defs/ExpectedOldState"
+              },
+              "expected_tree_sha256": {
+                "type": "string"
+              },
+              "stage_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "stage_id",
+              "expected_tree_sha256",
+              "expected_old_state"
+            ],
+            "title": "TrustCommitParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "ok": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "ok"
+          ],
+          "title": "AckResult",
+          "type": "object"
+        }
+      },
+      "summary": "Commit the exact frozen package after approval and CAS."
+    },
+    {
+      "name": "admin.plugin_link_prepare",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "dir": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "dir"
+            ],
+            "title": "LinkPrepareParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "ExpectedOldState": {
+              "description": "CAS compares only the named installation, including previously deleted names.",
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "absent",
+                      "type": "string"
+                    },
+                    "last_tombstone_revision": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "entry_revision": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "kind": {
+                      "const": "present",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "entry_revision"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginActionScope": {
+              "enum": [
+                "host",
+                "room",
+                "tab"
+              ],
+              "type": "string"
+            },
+            "PluginActionSpec": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "default_params": true,
+                    "default_shortcut": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "rpc",
+                      "type": "string"
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "method": {
+                      "type": "string"
+                    },
+                    "scope": {
+                      "$ref": "#/$defs/PluginActionScope"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "id",
+                    "label",
+                    "scope",
+                    "method"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "argv": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "default_shortcut": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "tui",
+                      "type": "string"
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "mode": {
+                      "$ref": "#/$defs/PluginTuiMode"
+                    },
+                    "scope": {
+                      "$ref": "#/$defs/PluginActionScope"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "id",
+                    "label",
+                    "scope",
+                    "argv",
+                    "mode"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginCapability": {
+              "enum": [
+                "host_read",
+                "host_write",
+                "pty_observe",
+                "pty_control",
+                "ui_badge"
+              ],
+              "type": "string"
+            },
+            "PluginEventTopic": {
+              "enum": [
+                "room",
+                "tab",
+                "agent_status"
+              ],
+              "type": "string"
+            },
+            "PluginManifest": {
+              "additionalProperties": false,
+              "properties": {
+                "actions": {
+                  "items": {
+                    "$ref": "#/$defs/PluginActionSpec"
+                  },
+                  "type": "array"
+                },
+                "capabilities": {
+                  "default": [],
+                  "items": {
+                    "$ref": "#/$defs/PluginCapability"
+                  },
+                  "type": "array"
+                },
+                "command": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "methods": {
+                  "description": "v2 method names; detailed schemas are supplied in plugin.hello.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "protocol_version": {
+                  "default": 1,
+                  "format": "uint32",
+                  "maximum": 2,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "subscriptions": {
+                  "items": {
+                    "$ref": "#/$defs/PluginEventTopic"
+                  },
+                  "type": "array"
+                },
+                "timeout_ms": {
+                  "default": 10000,
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "version": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "version",
+                "command"
+              ],
+              "type": "object"
+            },
+            "PluginTuiMode": {
+              "enum": [
+                "overlay",
+                "tab"
+              ],
+              "type": "string"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "canonical_dir": {
+              "type": "string"
+            },
+            "manifest": {
+              "$ref": "#/$defs/PluginManifest"
+            },
+            "manifest_sha256": {
+              "type": "string"
+            },
+            "old_state": {
+              "$ref": "#/$defs/ExpectedOldState"
+            }
+          },
+          "required": [
+            "canonical_dir",
+            "manifest_sha256",
+            "manifest",
+            "old_state"
+          ],
+          "title": "LinkPrepareResult",
+          "type": "object"
+        }
+      },
+      "summary": "Read a local development manifest for approval."
+    },
+    {
+      "name": "admin.plugin_link_commit",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$defs": {
+              "ExpectedOldState": {
+                "description": "CAS compares only the named installation, including previously deleted names.",
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "absent",
+                        "type": "string"
+                      },
+                      "last_tombstone_revision": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "entry_revision": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "kind": {
+                        "const": "present",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "entry_revision"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "canonical_dir": {
+                "type": "string"
+              },
+              "expected_manifest_sha256": {
+                "type": "string"
+              },
+              "expected_old_state": {
+                "$ref": "#/$defs/ExpectedOldState"
+              }
+            },
+            "required": [
+              "canonical_dir",
+              "expected_manifest_sha256",
+              "expected_old_state"
+            ],
+            "title": "LinkCommitParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "ok": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "ok"
+          ],
+          "title": "AckResult",
+          "type": "object"
+        }
+      },
+      "summary": "Commit a local development link after digest and CAS checks."
+    },
+    {
+      "name": "admin.plugin_stage_abort",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "stage_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "stage_id"
+            ],
+            "title": "StageAbortParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "ok": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "ok"
+          ],
+          "title": "AckResult",
+          "type": "object"
+        }
+      },
+      "summary": "Discard an uncommitted stage."
+    },
+    {
+      "name": "admin.plugin_unlink",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "NameParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "ok": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "ok"
+          ],
+          "title": "AckResult",
+          "type": "object"
+        }
+      },
+      "summary": "Remove a local link without deleting its source."
+    },
+    {
+      "name": "admin.plugin_reload",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "NameParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "ok": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "ok"
+          ],
+          "title": "AckResult",
+          "type": "object"
+        }
+      },
+      "summary": "Reload one approved installation."
+    },
+    {
+      "name": "admin.plugin_revoke",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "NameParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "ok": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "ok"
+          ],
+          "title": "AckResult",
+          "type": "object"
+        }
+      },
+      "summary": "Revoke approval for one installation."
+    },
+    {
+      "name": "admin.plugin_uninstall",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "NameParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "ok": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "ok"
+          ],
+          "title": "AckResult",
+          "type": "object"
+        }
+      },
+      "summary": "Uninstall one plugin."
+    }
+  ],
+  "x-plugin-stdio-methods": [
+    {
+      "name": "plugin.hello",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$defs": {
+              "PluginCapability": {
+                "enum": [
+                  "host_read",
+                  "host_write",
+                  "pty_observe",
+                  "pty_control",
+                  "ui_badge"
+                ],
+                "type": "string"
+              },
+              "PluginEventTopic": {
+                "enum": [
+                  "room",
+                  "tab",
+                  "agent_status"
+                ],
+                "type": "string"
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "properties": {
+              "capabilities": {
+                "items": {
+                  "$ref": "#/$defs/PluginCapability"
+                },
+                "type": "array"
+              },
+              "instance_gen": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "plugin": {
+                "type": "string"
+              },
+              "protocol_version": {
+                "format": "uint32",
+                "maximum": 2,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "subscribed_topics": {
+                "items": {
+                  "$ref": "#/$defs/PluginEventTopic"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "protocol_version",
+              "plugin",
+              "capabilities"
+            ],
+            "title": "PluginHelloParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "PluginMethodSpec": {
+              "properties": {
+                "description": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": "string"
+                },
+                "params_schema": true,
+                "result_schema": true
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "events": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "methods": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/PluginMethodSpec"
+              },
+              "type": "array"
+            },
+            "name": {
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "version"
+          ],
+          "title": "PluginHelloResult",
+          "type": "object"
+        }
+      },
+      "summary": "Negotiate the plugin stdio contract."
+    },
+    {
+      "name": "host.visible_state_get",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "title": "PluginVisibleStateGetParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "AgentState": {
+              "enum": [
+                "idle",
+                "working",
+                "blocked",
+                "done",
+                "error"
+              ],
+              "type": "string"
+            },
+            "Catalog": {
+              "properties": {
+                "host_id": {
+                  "type": "string"
+                },
+                "rooms": {
+                  "items": {
+                    "$ref": "#/$defs/RoomRecord"
+                  },
+                  "type": "array"
+                },
+                "schema_version": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "schema_version",
+                "host_id",
+                "rooms"
+              ],
+              "type": "object"
+            },
+            "ExecutorSpec": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "default_shell",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "argv": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "env": {
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "type": "object"
+                    },
+                    "kind": {
+                      "const": "command",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "argv"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PaneNode": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "leaf",
+                      "type": "string"
+                    },
+                    "tab_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "tab_id"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "axis": {
+                      "$ref": "#/$defs/SplitAxis"
+                    },
+                    "first": {
+                      "$ref": "#/$defs/PaneNode"
+                    },
+                    "kind": {
+                      "const": "split",
+                      "type": "string"
+                    },
+                    "ratio_bp": {
+                      "description": "Share of the first pane, in basis points.",
+                      "format": "uint16",
+                      "maximum": 8500,
+                      "minimum": 1500,
+                      "type": "integer"
+                    },
+                    "second": {
+                      "$ref": "#/$defs/PaneNode"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "axis",
+                    "ratio_bp",
+                    "first",
+                    "second"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginActivity": {
+              "properties": {
+                "activity_seq": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "room_id": {
+                  "type": "string"
+                },
+                "run_generation": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "seen_seq": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "state": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/AgentState"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "tab_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "tab_id",
+                "room_id",
+                "run_generation",
+                "activity_seq",
+                "seen_seq"
+              ],
+              "type": "object"
+            },
+            "PluginTabOrigin": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "action_id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "action_tui",
+                      "type": "string"
+                    },
+                    "mode": {
+                      "$ref": "#/$defs/PluginTuiMode"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "scope_room_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "scope_tab_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest",
+                    "action_id",
+                    "mode"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "reverse_rpc",
+                      "type": "string"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginTuiMode": {
+              "enum": [
+                "overlay",
+                "tab"
+              ],
+              "type": "string"
+            },
+            "RoomIconMeta": {
+              "additionalProperties": false,
+              "properties": {
+                "bytes": {
+                  "format": "uint32",
+                  "maximum": 131072,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "height": {
+                  "format": "uint16",
+                  "maximum": 256,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "mime": {
+                  "type": "string"
+                },
+                "sha256": {
+                  "type": "string"
+                },
+                "width": {
+                  "format": "uint16",
+                  "maximum": 256,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "sha256",
+                "mime",
+                "width",
+                "height",
+                "bytes"
+              ],
+              "type": "object"
+            },
+            "RoomKind": {
+              "enum": [
+                "standard",
+                "background"
+              ],
+              "type": "string"
+            },
+            "RoomLayout": {
+              "additionalProperties": false,
+              "properties": {
+                "groups": {
+                  "items": {
+                    "$ref": "#/$defs/PaneNode"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "groups"
+              ],
+              "type": "object"
+            },
+            "RoomRecord": {
+              "properties": {
+                "auto_name": {
+                  "type": "string"
+                },
+                "icon": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RoomIconMeta"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "$ref": "#/$defs/RoomKind"
+                },
+                "layout": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RoomLayout"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "tabs": {
+                  "items": {
+                    "$ref": "#/$defs/TabRecord"
+                  },
+                  "type": "array"
+                },
+                "visibility": {
+                  "$ref": "#/$defs/RoomVisibility"
+                }
+              },
+              "required": [
+                "id",
+                "kind",
+                "visibility",
+                "auto_name",
+                "tabs"
+              ],
+              "type": "object"
+            },
+            "RoomVisibility": {
+              "enum": [
+                "visible",
+                "hidden"
+              ],
+              "type": "string"
+            },
+            "SplitAxis": {
+              "oneOf": [
+                {
+                  "const": "horizontal",
+                  "description": "Side by side: first on the left, second on the right.",
+                  "type": "string"
+                },
+                {
+                  "const": "vertical",
+                  "description": "Stacked: first on top, second on the bottom.",
+                  "type": "string"
+                }
+              ]
+            },
+            "TabRecord": {
+              "properties": {
+                "agent_profile": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "executor": {
+                  "$ref": "#/$defs/ExecutorSpec",
+                  "default": {
+                    "kind": "default_shell"
+                  }
+                },
+                "id": {
+                  "type": "string"
+                },
+                "last_cwd": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "parent_host_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "parent_session_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "plugin_origin": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/PluginTabOrigin"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "pty_id": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "run_generation": {
+                  "format": "uint64",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "runtime": {
+                  "$ref": "#/$defs/TabRuntimeState"
+                },
+                "space_cwd": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "title": {
+                  "default": "",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "run_generation",
+                "runtime"
+              ],
+              "type": "object"
+            },
+            "TabRuntimeState": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "pid": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "pty_id": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "state": {
+                      "const": "running",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "pty_id",
+                    "pid"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "state": {
+                      "const": "exited",
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "status"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "state": {
+                      "const": "stopped_after_reboot",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state"
+                  ],
+                  "type": "object"
+                }
+              ]
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "activities": {
+              "items": {
+                "$ref": "#/$defs/PluginActivity"
+              },
+              "type": "array"
+            },
+            "catalog": {
+              "$ref": "#/$defs/Catalog"
+            },
+            "event_seq": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "instance_gen": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "instance_gen",
+            "event_seq",
+            "catalog",
+            "activities"
+          ],
+          "title": "PluginVisibleStateGetResult",
+          "type": "object"
+        }
+      },
+      "summary": "Fetch a plugin's projected visible state and event watermark."
+    },
+    {
+      "name": "host.plugin_badge_set",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "description": "Badge writes derive the owner from the authenticated plugin, not the request.",
+            "properties": {
+              "detail": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "icon": {
+                "type": "string"
+              },
+              "key": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "room_id": {
+                "type": "string"
+              },
+              "tab_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "key",
+              "room_id",
+              "icon",
+              "label"
+            ],
+            "title": "PluginBadgeSetParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "ok": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "ok"
+          ],
+          "title": "AckResult",
+          "type": "object"
+        }
+      },
+      "summary": "Set a badge owned by the calling plugin."
+    },
+    {
+      "name": "host.plugin_badge_clear",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "room_id": {
+                "type": "string"
+              },
+              "tab_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "key",
+              "room_id"
+            ],
+            "title": "PluginBadgeClearParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "ok": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "ok"
+          ],
+          "title": "AckResult",
+          "type": "object"
+        }
+      },
+      "summary": "Remove a badge owned by the calling plugin."
+    }
+  ]
 }

@@ -20,6 +20,14 @@ pub const UPDATE_BANNER_HEIGHT: f32 = 27.;
 const AMBER: u32 = 0xe5c07b;
 const BLUE: u32 = 0x8db7ff;
 
+struct UpdateBannerState<'a> {
+    slot: Banner,
+    remote: Option<&'a MachineView>,
+    skew: Option<String>,
+    remote_rolled_back: bool,
+    progress: bool,
+}
+
 #[derive(Clone, Debug)]
 struct Confirmation {
     target: Option<String>,
@@ -444,7 +452,7 @@ impl Desktop {
         }
     }
 
-    pub(crate) fn update_banner_view(&self, blocked: bool, cx: &mut Context<Self>) -> Option<Div> {
+    fn update_banner_state(&self) -> Option<UpdateBannerState<'_>> {
         let remote = self
             .active_machine()
             .filter(|m| !matches!(m.profile.transport, HostTransport::Local { .. }));
@@ -463,7 +471,31 @@ impl Desktop {
         });
         let progress =
             remote.is_some_and(|m| m.remote_update.req_id.is_some()) || remote_rolled_back;
+        let blocked = self
+            .active_machine()
+            .is_some_and(|m| matches!(m.conn_state, ConnectionState::ProtocolIncompatible { .. }));
         let slot = self.update.banner(progress || skew.is_some(), blocked)?;
+        Some(UpdateBannerState {
+            slot,
+            remote,
+            skew,
+            remote_rolled_back,
+            progress,
+        })
+    }
+
+    pub(crate) fn show_update_banner(&self) -> bool {
+        self.update_banner_state().is_some()
+    }
+
+    pub(crate) fn update_banner_view(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let UpdateBannerState {
+            slot,
+            remote,
+            skew,
+            remote_rolled_back,
+            progress,
+        } = self.update_banner_state()?;
         let text = if slot == Banner::Remote {
             let machine = remote?;
             let status = match &machine.remote_update.phase {

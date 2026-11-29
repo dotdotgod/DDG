@@ -3,12 +3,17 @@ mod agent_list;
 mod agent_modal;
 mod config_watch;
 mod host_bridge;
+mod plugin_ui;
+use plugin_ui::{PluginCall, PluginPalette, PluginTuiOverlay, PluginUi};
 mod icons;
 mod layout;
 mod machine_modal;
 mod modal_input;
 mod room_icon;
 mod room_icon_ui;
+mod notifications;
+mod platform_ime;
+mod platform_notify;
 mod settings_modal;
 mod tab_add_menu;
 mod terminal_canvas;
@@ -18,11 +23,12 @@ mod ui_scale;
 mod update_apply;
 mod update_controller;
 mod update_modal;
+mod find_input;
 
 use agent_launcher::{AgentLauncher, LaunchTarget};
 use agent_list::{
-    AgentEntry, AgentSection, Row, StatusGroup, VisibleAgentItem, build_agent_tree,
-    format_relative_age, move_subtree, visible_agent_items,
+    AgentEntry, Row, StatusGroup, VisibleAgentItem, build_agent_tree, format_relative_age,
+    visible_agent_items,
 };
 use agent_modal::{AgentSettingsModal, PresetDetectionState};
 use ddg_agents_proto::frame::MAX_PENDING;
@@ -35,7 +41,8 @@ use ddg_agents_proto::id::{parse_session_id, sanitize_display_text};
 use ddg_agents_proto::process_name::strip_bare_backup_title;
 use ddg_agents_proto::terminal::{AgentState, CloseReason, ControlMode};
 use ddg_agents_transport::{
-    ConnectionState, DialErrorKind, HostProfile, HostTransport, HostsConfig, TabStreamHandle,
+    ConnectionState, DialErrorKind, HostProfile, HostTransport, HostsConfig, InstallProgress,
+    TabStreamHandle,
 };
 use ddg_agents_transport::{
     agent::AgentsConfig,
@@ -46,7 +53,9 @@ use ddg_agents_transport::{
     },
 };
 use ddg_agents_vt::{self as vt, Vt};
+use find_input::{FindTarget, FindTextInput};
 use gpui::{prelude::*, *};
+use vt::terminal::{SearchHighlight, SearchStatus};
 use host_bridge::{
     BridgeEvent, BridgeInbox, BridgeMessage, HostBridge, PresetConnection, QueuedMessage, TabFrame,
 };
@@ -58,6 +67,14 @@ use layout::{
 use machine_modal::{MachineModal, MachineTab, ModalField, TestState};
 use modal_input::ModalTextInput;
 use room_icon_ui::{RoomEdit, RoomIcons, release_preview, room_badge};
+use notifications::{
+    InAppNotifications, NotificationEffect, NotificationTab, NotificationTarget, NotificationTracker,
+    catalog_is_newer, route_notification, status_label, toast_duration,
+};
+use platform_notify::{
+    AlertSoundSink, OsNotificationSink, OsPermissionState, PlatformAlertSound, PlatformEvent,
+    PlatformNotifications,
+};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -72,7 +89,9 @@ use terminal_canvas::{BodyOptions, FontGrid, PaneCache};
 use terminal_interaction::{
     InputTarget, MouseTarget, PendingPaste, ScrollAccumulator, TerminalMouseState, TerminalShortcut,
 };
-use ui_scale::{AgentSortMode, BASE_REM_PX, BASE_TERM_FONT_PX, UI_SCALE_DEFAULT, UiPrefs, UiScale};
+use ui_scale::{
+    BASE_REM_PX, BASE_TERM_FONT_PX, NotificationPrefs, UI_SCALE_DEFAULT, UiPrefs, UiScale,
+};
 
 use update_controller::{Change, RemoteMachineUpdateState, UpdateController, UpdatePhase};
 use settings_modal::{SettingsModal, SettingsTab};
@@ -80,6 +99,10 @@ use update_modal::{BlockedCard, UPDATE_BANNER_HEIGHT, UpdateModal};
 
 const SIDEBAR_MIN: f32 = 136.;
 const SIDEBAR_MAX: f32 = 357.;
+const SIDEBAR_SPLIT_DEFAULT_RATIO: f32 = 0.6;
+const SIDEBAR_PANE_MIN_HEIGHT: f32 = 48.;
+const SIDEBAR_SPLIT_FALLBACK_MIN_RATIO: f32 = 0.1;
+const SIDEBAR_SPLIT_FALLBACK_MAX_RATIO: f32 = 0.9;
 const DIVIDER_WIDTH: f32 = 5.;
 const TAB_BAR_HEIGHT_REM: f32 = 2.;
 const RESET_BANNER_HEIGHT: f32 = 27.;
@@ -183,6 +206,10 @@ struct TabView {
 }
 
 impl TabView {
+    fn record_name(rec: &TabRecord) -> Option<String> {
+        rec.name.as_deref().and_then(|raw| short_name(raw, 80))
+    }
+
     fn from_record(rec: &TabRecord, default_size: (u16, u16)) -> Self {
         Self {
             id: rec.id.clone(),
@@ -197,7 +224,7 @@ impl TabView {
             },
             activity: None,
             pending_seen_seq: 0,
-            name: rec.name.clone(),
+            name: Self::record_name(rec),
             title: rec.title.clone(),
             run_generation: rec.run_generation,
             runtime: rec.runtime.clone(),
@@ -215,11 +242,10 @@ impl TabView {
         }
     }
 
-    fn display_title(&self) -> Option<&str> {
-        self.name
-            .as_deref()
-            .filter(|name| !name.is_empty())
-            .or_else(|| self.automatic_title())
+    fn display_title(&self, automatic_limit: usize) -> String {
+        self.name.clone().unwrap_or_else(|| {
+            sanitize_display_text(self.automatic_title().unwrap_or(&self.id), automatic_limit)
+        })
     }
 
     fn automatic_title(&self) -> Option<&str> {
@@ -549,7 +575,7 @@ impl RoomView {
 struct MachineView {
     profile: HostProfile,
     conn_state: ConnectionState,
-    installing_stage: Option<String>,
+    installing_progress: Option<InstallProgress>,
     install_req_id: Option<u64>,
     remote_update: RemoteMachineUpdateState,
     connected_host_id: Option<String>,
@@ -567,7 +593,7 @@ impl MachineView {
         Self {
             profile,
             conn_state: ConnectionState::Connecting,
-            installing_stage: None,
+            installing_progress: None,
             install_req_id: None,
             remote_update: RemoteMachineUpdateState::default(),
             connected_host_id: None,
@@ -583,6 +609,22 @@ impl MachineView {
 
     fn is_connected(&self) -> bool {
         matches!(self.conn_state, ConnectionState::Connected { .. })
+    }
+
+    fn notification_tab(&self, id: &str) -> Option<(&str, Option<&str>, &TabView, bool)> {
+        self.rooms
+            .iter()
+            .find_map(|room| {
+                let tab = room.tabs.iter().find(|tab| tab.id == id)?;
+                Some((room.id.as_str(), room.name.as_deref(), tab, false))
+            })
+            .or_else(|| {
+                let (room, tab) = self
+                    .background
+                    .iter()
+                    .find(|(_, tab)| tab.id == id && tab.is_running())?;
+                Some((room.as_str(), None, tab, true))
+            })
     }
 
     fn lacks_activity(&self) -> bool {
@@ -713,6 +755,49 @@ struct RoomKey {
     room_id: RoomId,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SidebarSplitDrag {
+    grab_offset: f32,
+    start_y: f32,
+    moved: bool,
+}
+
+fn usable_sidebar_split_height(split: Option<Bounds<Pixels>>, divider: Option<Bounds<Pixels>>) -> f32 {
+    match (split, divider) {
+        (Some(split), Some(divider)) => f32::from(split.size.height - divider.size.height).max(0.),
+        _ => 0.,
+    }
+}
+
+fn sidebar_split_bounds_ratio(usable_height: f32, min_pane_px: f32) -> (f32, f32) {
+    if !usable_height.is_finite() || usable_height <= 0. {
+        return (
+            SIDEBAR_SPLIT_FALLBACK_MIN_RATIO,
+            SIDEBAR_SPLIT_FALLBACK_MAX_RATIO,
+        );
+    }
+    let min_px = if min_pane_px.is_finite() {
+        min_pane_px.max(0.)
+    } else {
+        0.
+    };
+    if usable_height <= 2. * min_px {
+        return (0.5, 0.5);
+    }
+    let min = (min_px / usable_height).clamp(0., 0.5);
+    (min, 1. - min)
+}
+
+fn effective_sidebar_split_ratio(stored_ratio: f32, usable_height: f32, min_pane_px: f32) -> f32 {
+    let ratio = if stored_ratio.is_finite() {
+        stored_ratio
+    } else {
+        SIDEBAR_SPLIT_DEFAULT_RATIO
+    };
+    let (min, max) = sidebar_split_bounds_ratio(usable_height, min_pane_px);
+    ratio.clamp(min, max)
+}
+
 struct PaneDrag {
     host_id: String,
     room_id: RoomId,
@@ -834,40 +919,61 @@ struct RenameModalState {
     saving: bool,
     pending_req_id: Option<u64>,
     error: Option<String>,
-    return_focus_zone: KeyboardFocusZone,
     room_edit: Option<Box<RoomEdit>>,
 }
 
 impl RenameModalState {
-    fn new(target: RenameTarget, return_focus_zone: KeyboardFocusZone) -> Self {
-        Self { target, saving: false, pending_req_id: None, error: None, return_focus_zone, room_edit: None }
+    fn new(target: RenameTarget) -> Self {
+        Self { target, saving: false, pending_req_id: None, error: None, room_edit: None }
+    }
+}
+
+struct PeekEndState {
+    host: String,
+    identity: String,
+    conn_id: u64,
+    room: RoomId,
+    tab_id: TabId,
+    run_generation: u64,
+    title: String,
+    host_label: String,
+    keep_focus: FocusHandle,
+    end_focus: FocusHandle,
+    request: Option<String>,
+    error: Option<String>,
+}
+
+impl PeekEndState {
+    fn matches(&self, peek: &PeekState) -> bool {
+        self.host == peek.host
+            && self.room == peek.room
+            && self.tab_id == peek.tab.id
+            && self.run_generation == peek.tab.run_generation
     }
 }
 
 enum ActiveOverlay {
+    PeekEnd(Box<PeekEndState>),
     MachineModal(Box<MachineModal>),
     RenameModal(RenameModalState),
     TabAddMenu(TabAddMenu),
     AgentLauncher(AgentLauncher),
+    PluginCommandPalette(PluginPalette),
     SettingsModal(Box<SettingsModal>),
-}
-
-#[derive(Clone, Copy, Default)]
-enum KeyboardFocusZone {
-    #[default]
-    Terminal,
-    AgentList,
 }
 
 struct AgentTooltip(String, f32);
 impl Render for AgentTooltip {
     fn render(&mut self, _window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let tooltip = div()
             .px_1()
             .py_0p5()
             .rounded_sm()
             .max_w(px(self.1))
-            .debug_selector(|| "agent-tooltip".into())
+            .debug_selector(|| "agent-tooltip".into());
+        #[cfg(test)]
+        let tooltip = tooltip.debug_selector(|| format!("agent-tooltip:{}", self.0));
+        tooltip
             .bg(rgb(0x313740))
             .text_color(rgb(0xf2f2f2))
             .text_xs()
@@ -1139,10 +1245,23 @@ enum TestTabRequest {
 #[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 enum TestLaunchRequest {
-    ShellTab(String, RoomId, (u16, u16)),
+    ShellTab(String, RoomId, Option<TabId>, (u16, u16)),
     ShellRoom(String, (u16, u16)),
     Agent(String, LaunchTarget, String, ddg_agents_transport::agent::ResolvedAgent),
 }
+
+struct FindSession {
+    target: FindTarget,
+    input: Entity<FindTextInput>,
+    focus: FocusHandle,
+    highlights: Option<Rc<[SearchHighlight]>>,
+    status: String,
+    auto_select: bool,
+    pending_navigation: Option<bool>,
+    scheduled: bool,
+}
+
+type FindFrame = Rc<Cell<Option<tokio::sync::oneshot::Sender<()>>>>;
 
 struct Desktop {
     #[cfg(test)]
@@ -1154,15 +1273,27 @@ struct Desktop {
     ui_scale: UiScale,
     pending_ui_scale: Option<UiScale>,
     ui_prefs: UiPrefs,
+    os_notification_sink: Box<dyn OsNotificationSink>,
+    alert_sound_sink: Box<dyn AlertSoundSink>,
+    os_permission_state: OsPermissionState,
+    os_permission_in_flight: bool,
+    os_permission_requested: bool,
+    request_on_permission_refresh: bool,
+    _platform_notification_task: Option<Task<()>>,
+    notification_tracker: NotificationTracker,
+    in_app_notifications: InAppNotifications,
     assets: AppAssets,
     agents: AgentsConfig,
     agent_error: Option<String>,
     programs: ProgramsConfig,
     programs_warned: bool,
     peek: Option<PeekState>,
+    plugin_tui_overlay: Option<PluginTuiOverlay>,
+    plugins: PluginUi,
     window_active: bool,
-    focus_zone: KeyboardFocusZone,
     terminal_input: Option<Entity<terminal_input::TerminalInput>>,
+    find: Option<FindSession>,
+    find_frame: Option<FindFrame>,
     rename_input: Option<Entity<ModalTextInput>>,
     next_rename_modal_id: u64,
     room_icons: RoomIcons,
@@ -1171,9 +1302,7 @@ struct Desktop {
     terminal_autoscroll: Option<Task<()>>,
     pending_paste: Option<PendingPaste>,
     swallow_paste_enter_repeat: bool,
-    agent_cursor: usize,
     hovered_agent: Option<String>,
-    keyboard_group: Option<AgentSection>,
     collapsed_agent_parents: HashSet<String>,
     agent_age_task: Option<Task<()>>,
     agent_ui: AgentUiCache,
@@ -1198,7 +1327,7 @@ struct Desktop {
     tab_add_agent_scroll: ScrollHandle,
     tab_add_panel_scroll: ScrollHandle,
     tab_add_scroll_selected: bool,
-    tab_add_repeat: HashSet<String>,
+    input_owner_repeat: HashSet<String>,
     #[cfg(test)]
     test_agents_path: Option<PathBuf>,
     preset_control: Option<PresetControl>,
@@ -1214,9 +1343,14 @@ struct Desktop {
     focus: FocusHandle,
     sidebar_base: f32,
     sidebar_drag: Option<f32>,
+    sidebar_split_ratio: f32,
+    sidebar_split_drag: Option<SidebarSplitDrag>,
+    sidebar_split_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    sidebar_divider_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pane_drag: Option<PaneDrag>,
     canvas: PaneRect,
     viewport_grid: (u16, u16),
+    viewport_measured: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1295,14 +1429,22 @@ enum RoomNavDir {
     Next,
 }
 
+fn nav_modifiers(m: Modifiers, mac: bool) -> bool {
+    m.platform == mac && m.control != mac && m.shift && !m.alt && !m.function
+}
+
 fn room_nav_action(key: &str, m: Modifiers, mac: bool) -> Option<RoomNavDir> {
-    let primary = m.platform == mac && m.control != mac;
-    if !primary || !m.alt || m.shift || m.function {
-        return None;
+    match (key, nav_modifiers(m, mac)) {
+        ("left", true) => Some(RoomNavDir::Previous),
+        ("right", true) => Some(RoomNavDir::Next),
+        _ => None,
     }
-    match key {
-        "[" => Some(RoomNavDir::Previous),
-        "]" => Some(RoomNavDir::Next),
+}
+
+fn agent_nav_action(key: &str, m: Modifiers, mac: bool) -> Option<RoomNavDir> {
+    match (key, nav_modifiers(m, mac)) {
+        ("up", true) => Some(RoomNavDir::Previous),
+        ("down", true) => Some(RoomNavDir::Next),
         _ => None,
     }
 }
@@ -1413,7 +1555,11 @@ fn running_background_tabs(catalog: &Catalog) -> impl Iterator<Item = (&RoomId, 
         .iter()
         .filter(|room| room.id.starts_with("rm_bg_") && room.visibility == RoomVisibility::Hidden)
         .flat_map(|room| room.tabs.iter().map(move |tab| (&room.id, tab)))
-        .filter(|(_, tab)| matches!(tab.runtime, TabRuntimeState::Running { .. }))
+        .filter(|(_, tab)| matches!(tab.runtime, TabRuntimeState::Running { .. }) && !matches!(
+            &tab.plugin_origin, Some(ddg_agents_proto::plugin::PluginTabOrigin::ActionTui {
+                mode: ddg_agents_proto::plugin::PluginTuiMode::Overlay, ..
+            })
+        ))
 }
 
 fn sync_machine_rooms(
@@ -1462,7 +1608,7 @@ fn sync_machine_rooms(
                         fresh.early_bytes = tab.early_bytes;
                         tab = fresh;
                     } else if rec.run_generation == tab.run_generation {
-                        tab.name.clone_from(&rec.name);
+                        tab.name = TabView::record_name(rec);
                         tab.title.clone_from(&rec.title);
                         tab.runtime.clone_from(&rec.runtime);
                         if !tab.is_running() {
@@ -1617,16 +1763,24 @@ impl Desktop {
             this.window_active = window.is_window_active();
             if !this.window_active {
                 this.spinner_task = None;
+                this.sidebar_split_drag = None;
                 this.cancel_terminal_mouse();
                 this.pending_paste = None;
                 this.terminal_input = None;
+            } else {
+                this.refresh_os_permission();
             }
             this.mark_active_seen();
             notify(cx, "activation");
         })
         .detach();
-        cx.observe_window_bounds(window, |this, _, _| this.cancel_terminal_mouse())
-            .detach();
+        cx.observe_window_bounds(window, |this, _, cx| {
+            this.cancel_terminal_mouse();
+            if this.finish_sidebar_split_drag() {
+                cx.notify();
+            }
+        })
+        .detach();
         let this = Self {
             #[cfg(test)]
             test_input_sink: None,
@@ -1640,9 +1794,12 @@ impl Desktop {
             programs: BUILTIN_PROGRAMS.clone(),
             programs_warned: false,
             peek: None,
+            plugin_tui_overlay: None,
+            plugins: PluginUi::load(),
             window_active: window.is_window_active(),
-            focus_zone: KeyboardFocusZone::Terminal,
             terminal_input: None,
+            find: None,
+            find_frame: None,
             rename_input: None,
             next_rename_modal_id: 0,
             room_icons: RoomIcons::default(),
@@ -1651,9 +1808,7 @@ impl Desktop {
             terminal_autoscroll: None,
             pending_paste: None,
             swallow_paste_enter_repeat: false,
-            agent_cursor: 0,
             hovered_agent: None,
-            keyboard_group: None,
             collapsed_agent_parents: HashSet::new(),
             agent_age_task: None,
             agent_ui: AgentUiCache::default(),
@@ -1667,6 +1822,15 @@ impl Desktop {
             ui_scale,
             pending_ui_scale: None,
             ui_prefs: prefs,
+            os_notification_sink: Box::<PlatformNotifications>::default(),
+            alert_sound_sink: Box::new(PlatformAlertSound),
+            os_permission_state: OsPermissionState::default(),
+            os_permission_in_flight: false,
+            os_permission_requested: false,
+            request_on_permission_refresh: false,
+            _platform_notification_task: None,
+            notification_tracker: NotificationTracker::default(),
+            in_app_notifications: InAppNotifications::default(),
             ui_prefs_path,
             zoom_indicator: None,
             icon: Arc::new(Image::from_bytes(
@@ -1684,7 +1848,7 @@ impl Desktop {
             tab_add_agent_scroll: ScrollHandle::new(),
             tab_add_panel_scroll: ScrollHandle::new(),
             tab_add_scroll_selected: false,
-            tab_add_repeat: HashSet::new(),
+            input_owner_repeat: HashSet::new(),
             #[cfg(test)]
             test_agents_path: None,
             preset_control: None,
@@ -1700,6 +1864,10 @@ impl Desktop {
             focus: cx.focus_handle(),
             sidebar_base: 190.,
             sidebar_drag: None,
+            sidebar_split_ratio: SIDEBAR_SPLIT_DEFAULT_RATIO,
+            sidebar_split_drag: None,
+            sidebar_split_bounds: Rc::default(),
+            sidebar_divider_bounds: Rc::default(),
             pane_drag: None,
             canvas: PaneRect {
                 x: 0.,
@@ -1708,6 +1876,7 @@ impl Desktop {
                 h: 1.,
             },
             viewport_grid: (80, 24),
+            viewport_measured: false,
         };
         this.focus.focus(window);
         this
@@ -1741,7 +1910,7 @@ impl Desktop {
                 }
                 if !matches!(cx.update(|window, app| desktop.update(app, |this, cx| {
                     let was_renaming = matches!(this.active_overlay, Some(ActiveOverlay::RenameModal(_)));
-                    this.drain(first, &mut inbox, cx);
+                    this.drain(first, &mut inbox, window, cx);
                     if was_renaming && this.active_overlay.is_none() {
                         this.focus.focus(window);
                     }
@@ -1867,6 +2036,7 @@ impl Desktop {
             self.ui_scale = scale;
             self.cancel_terminal_mouse();
             self.sidebar_drag = None;
+            self.sidebar_split_drag = None;
             self.finish_pane_drag();
             window.set_rem_size(px(scale.rem_px()));
             self.font_grid = font_grid(window, scale);
@@ -1919,10 +2089,14 @@ impl Desktop {
         });
         for id in changes.removed {
             self.forget_room_icon_connection(&id);
+            self.plugins.invalidate_host(&id);
+            self.notification_tracker.forget_host(&id);
             self.bridge.remove_machine(&id);
         }
         for profile in changes.reconnect {
             self.forget_room_icon_connection(&profile.id);
+            self.plugins.invalidate_host(&profile.id);
+            self.notification_tracker.suspend_host(&profile.id);
             self.bridge.add_or_update_machine(profile);
         }
         self.schedule_room_icons();
@@ -2009,9 +2183,15 @@ impl Desktop {
     }
 
     fn mark_active_seen(&mut self) {
-        if !self.window_active || !matches!(self.focus_zone, KeyboardFocusZone::Terminal) {
+        if !self.window_active {
             return;
         }
+        let mut cards = std::mem::take(&mut self.in_app_notifications.cards);
+        cards.retain(|card| {
+            let target = &card.payload.target;
+            !self.tab_is_visible(&target.host_id, &target.tab_id)
+        });
+        self.in_app_notifications.cards = cards;
         let Some((host, tab)) = self.active_terminal_target() else {
             return;
         };
@@ -2052,10 +2232,224 @@ impl Desktop {
         self.mark_active_seen();
     }
 
+    fn start_platform_notifications(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let (sink, state, mut events) = PlatformNotifications::initialize();
+        self.os_notification_sink = Box::new(sink);
+        self.os_permission_state = state;
+        self.request_on_permission_refresh = self.ui_prefs.notifications.background_os;
+        self.refresh_os_permission();
+        self._platform_notification_task = Some(cx.spawn_in(window, async move |desktop, cx| {
+            while let Some(event) = events.recv().await {
+                if !matches!(
+                    cx.update(|window, app| desktop.update(app, |this, cx| {
+                        this.on_platform_notification(event, window, cx);
+                    })),
+                    Ok(Ok(()))
+                ) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn refresh_os_permission(&mut self) {
+        if !self.os_permission_in_flight {
+            self.os_permission_in_flight = self.os_notification_sink.refresh_permission();
+        }
+    }
+
+    fn request_os_permission(&mut self) {
+        if self.os_permission_state == OsPermissionState::NotDetermined
+            && self.ui_prefs.notifications.background_os
+            && !self.os_permission_in_flight
+            && !self.os_permission_requested
+            && self.os_notification_sink.request_permission()
+        {
+            self.os_permission_in_flight = true;
+            self.os_permission_requested = true;
+        }
+    }
+
+    fn on_platform_notification(
+        &mut self,
+        event: PlatformEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            PlatformEvent::Clicked(target) => {
+                cx.activate(true);
+                window.activate_window();
+                self.navigate_to_notification_target(&target, window, cx);
+            }
+            PlatformEvent::Permission(state) => {
+                self.os_permission_state = state;
+                self.os_permission_in_flight = false;
+                if std::mem::take(&mut self.request_on_permission_refresh) {
+                    self.request_os_permission();
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn notification_identity<'a>(&self, machine: &'a MachineView) -> Option<&'a str> {
+        let ConnectionState::Connected { host_id, .. } = &machine.conn_state else {
+            return None;
+        };
+        (machine.catalog_seq.is_some()
+            && self
+                .notification_tracker
+                .is_subscribed(&machine.profile.id, host_id))
+        .then_some(host_id)
+    }
+
+    fn deliver_live_notification(
+        &mut self,
+        host: &str,
+        activity: &TabActivity,
+        cx: &mut Context<Self>,
+    ) {
+        // Catalog metadata, not Peek copies or OSC titles, establishes the target and labels.
+        let Some(machine) = self.machines.iter().find(|m| m.profile.id == host) else {
+            return;
+        };
+        let ConnectionState::Connected {
+            host_id: identity, ..
+        } = &machine.conn_state
+        else {
+            return;
+        };
+        let Some((_, room_label, tab, background)) = machine.notification_tab(&activity.tab_id)
+        else {
+            return;
+        };
+        if machine.catalog_seq.is_none()
+            || tab.closing
+            || tab.run_generation != activity.run_generation
+        {
+            return;
+        }
+        let agent = tab
+            .agent_profile
+            .as_deref()
+            .and_then(|id| self.agents.find(id));
+        let meta = NotificationTab {
+            has_agent_profile: tab.agent_profile.is_some(),
+            profile_label: agent.map(|p| p.label.as_str()),
+            alias: tab.name.as_deref(),
+            host_label: &machine.profile.label,
+            room_label,
+            background,
+        };
+        let visible = self.tab_is_visible(host, &activity.tab_id);
+        let Some(candidate) = self
+            .notification_tracker
+            .on_activity_changed(host, identity, meta, activity)
+        else {
+            return;
+        };
+        match route_notification(
+            candidate,
+            self.window_active,
+            visible,
+            self.ui_prefs.notifications,
+        ) {
+            NotificationEffect::None => {}
+            NotificationEffect::Os(payload) => {
+                if self.os_permission_state == OsPermissionState::Allowed {
+                    self.os_notification_sink.post(&payload);
+                }
+            }
+            NotificationEffect::InApp { toast, play_sound } => {
+                let target = toast.target.clone();
+                let duration = toast_duration(toast.state);
+                let token = self.in_app_notifications.insert(toast);
+                cx.spawn(async move |desktop, cx| {
+                    cx.background_executor().timer(duration).await;
+                    let _ = desktop.update(cx, |this, cx| {
+                        if this.in_app_notifications.dismiss(&target, token) {
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+                if play_sound && self.alert_sound_sink.supported() {
+                    self.alert_sound_sink.play();
+                }
+            }
+        }
+    }
+
+    fn navigate_to_notification_target(
+        &mut self,
+        target: &NotificationTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .any_machine_modal()
+            .is_some_and(MachineModal::is_installing)
+        {
+            self.notice =
+                Some("Finish the machine installation before opening the notification.".into());
+            return;
+        }
+        let destination = self.machine(&target.host_id).and_then(|machine| {
+            if self.notification_identity(machine) != Some(target.host_identity.as_str())
+                || !self.notification_tracker.contains_target(target)
+            {
+                return None;
+            }
+            let (room, _, tab, background) = machine.notification_tab(&target.tab_id)?;
+            (!tab.closing && tab.run_generation == target.run_generation)
+                .then(|| (room.to_owned(), background))
+        });
+        let Some((room, background)) = destination else {
+            self.notice = Some("This notification's session is no longer available.".into());
+            return;
+        };
+        self.dismiss_rename(false, cx);
+        self.close_settings_modal(window, cx);
+        self.active_overlay = None;
+        self.cancel_terminal_mouse();
+        self.pending_paste = None;
+        self.focus.focus(window);
+        if background {
+            if !self.peek.as_ref().is_some_and(|peek| {
+                peek.host == target.host_id
+                    && peek.tab.id == target.tab_id
+                    && peek.tab.run_generation == target.run_generation
+            }) {
+                self.close_peek(false);
+                self.open_background_peek(&target.host_id, &room, &target.tab_id, window);
+            }
+        } else {
+            self.close_peek(false);
+            self.select_room_and_tab(
+                &RoomKey {
+                    host_id: target.host_id.clone(),
+                    room_id: room,
+                },
+                &target.tab_id,
+            );
+            self.ensure_selected_attached();
+        }
+        self.mark_active_seen();
+    }
+
     fn close_peek(&mut self, promoted: bool) {
         let Some(peek) = self.peek.take() else {
             return;
         };
+        self.observe_plugin_view();
+        if matches!(self.active_overlay, Some(ActiveOverlay::PeekEnd(_))) {
+            self.active_overlay = None;
+        }
+        if self.plugin_tui_overlay.is_some() {
+            self.detach_plugin_peek(peek);
+            return;
+        }
         let release = peek_release_allowed(promoted, peek.tab.is_running());
         let channel = peek.tab.channel;
         let release = match peek.claim {
@@ -2069,8 +2463,92 @@ impl Desktop {
             .close_peek(&peek.host, peek.tab.id, channel, release);
     }
 
+    fn peek_end_connection(&self, peek: &PeekState) -> Option<(&str, u64)> {
+        if self.plugin_tui_overlay.is_some() || !peek.tab.is_running() {
+            return None;
+        }
+        let machine = self.machine(&peek.host)?;
+        let ConnectionState::Connected { host_id, conn_id, .. } = &machine.conn_state else {
+            return None;
+        };
+        (machine.catalog_seq.is_some()
+            && machine.background.iter().any(|(room, tab)| {
+                room == &peek.room
+                    && tab.id == peek.tab.id
+                    && tab.run_generation == peek.tab.run_generation
+                    && tab.is_running()
+            }))
+        .then_some((host_id.as_str(), *conn_id))
+    }
+
+    fn peek_end_is_current(&self, state: &PeekEndState) -> bool {
+        self.peek.as_ref()
+            .filter(|peek| state.matches(peek))
+            .and_then(|peek| self.peek_end_connection(peek))
+            == Some((state.identity.as_str(), state.conn_id))
+    }
+
+    fn open_peek_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_overlay.is_some() {
+            return;
+        }
+        let Some(peek) = &self.peek else {
+            return;
+        };
+        let Some((identity, conn_id)) = self.peek_end_connection(peek) else {
+            return;
+        };
+        let state = PeekEndState {
+            host: peek.host.clone(),
+            identity: identity.to_owned(),
+            conn_id,
+            room: peek.room.clone(),
+            tab_id: peek.tab.id.clone(),
+            run_generation: peek.tab.run_generation,
+            title: peek.tab.display_title(80),
+            host_label: self.machine(&peek.host).unwrap().profile.label.clone(),
+            keep_focus: cx.focus_handle(),
+            end_focus: cx.focus_handle(),
+            request: None,
+            error: None,
+        };
+        self.close_find(window);
+        state.keep_focus.focus(window);
+        self.active_overlay = Some(ActiveOverlay::PeekEnd(Box::new(state)));
+        self.sync_terminal_interaction(Some(window), cx);
+    }
+
+    fn finish_peek_end(&mut self, end: bool, window: &mut Window) {
+        let Some(ActiveOverlay::PeekEnd(state)) = &self.active_overlay else {
+            return;
+        };
+        if state.request.is_some() {
+            return;
+        }
+        if !end {
+            self.active_overlay = None;
+            self.focus.focus(window);
+            return;
+        }
+        if !self.peek_end_is_current(state) {
+            return;
+        }
+        let request = self.bridge.close_tab(
+            &state.host,
+            state.tab_id.clone(),
+            Some((&state.identity, state.conn_id)),
+        );
+        #[cfg(test)]
+        if request.is_some() {
+            self.test_tab_requests.push(TestTabRequest::Close(state.host.clone(), state.tab_id.clone()));
+        }
+        if let Some(ActiveOverlay::PeekEnd(state)) = &mut self.active_overlay {
+            state.error = request.is_none().then(|| "Could not reach the host. Try again.".into());
+            state.request = request;
+        }
+    }
+
     fn select_agent(&mut self, entry: &AgentEntry, window: &mut Window) {
-        self.focus_zone = KeyboardFocusZone::Terminal;
         self.focus.focus(window);
         if self
             .peek
@@ -2081,30 +2559,9 @@ impl Desktop {
         }
         self.close_peek(false);
         if entry.background {
-            let Some(mut tab) = self
-                .machine(&entry.host)
-                .and_then(|m| m.background.iter().find(|(_, tab)| tab.id == entry.tab))
-                .map(|(_, tab)| tab.metadata_copy())
-            else {
-                return;
-            };
-            if !tab.begin_attach() {
+            if !self.open_background_peek(&entry.host, &entry.room, &entry.tab, window) {
                 return;
             }
-            tab.attach_request = Some(self.bridge.attach_tab(
-                &entry.host,
-                entry.room.clone(),
-                tab.id.clone(),
-                tab.run_generation,
-                self.viewport_grid,
-                false,
-            ));
-            self.peek = Some(PeekState {
-                host: entry.host.clone(),
-                room: entry.room.clone(),
-                tab,
-                claim: None,
-            });
         } else {
             self.select_room_and_tab(
                 &RoomKey {
@@ -2116,6 +2573,45 @@ impl Desktop {
             self.ensure_selected_attached();
         }
         self.mark_active_seen();
+    }
+
+    fn open_background_peek(
+        &mut self,
+        host: &str,
+        room: &str,
+        tab_id: &str,
+        window: &Window,
+    ) -> bool {
+        let Some(mut tab) = self
+            .machine(host)
+            .and_then(|m| m.background.iter().find(|(_, tab)| tab.id == tab_id))
+            .map(|(_, tab)| tab.metadata_copy())
+        else {
+            return false;
+        };
+        if !tab.begin_attach() {
+            return false;
+        }
+        let viewport = window.viewport_size();
+        (self.canvas, self.viewport_grid, self.viewport_measured) =
+            self.viewport_layout(viewport, Some(host), self.show_update_banner());
+        tab.attach_request = Some(self.bridge.attach_tab(
+            host,
+            room.to_owned(),
+            tab.id.clone(),
+            tab.run_generation,
+            self.viewport_grid,
+            false,
+            self.viewport_measured,
+        ));
+        self.peek = Some(PeekState {
+            host: host.to_owned(),
+            room: room.to_owned(),
+            tab,
+            claim: None,
+        });
+        self.observe_plugin_view();
+        true
     }
 
     fn is_active_connected(&self) -> bool {
@@ -2157,9 +2653,16 @@ impl Desktop {
                 return;
             }
             let room_id = room.id.clone();
+            let source_tab_id = room.focused_tab_id().map(str::to_owned);
             #[cfg(test)]
-            self.test_launch_requests.push(TestLaunchRequest::ShellTab(hid.clone(), room_id.clone(), (cols, rows)));
-            self.bridge.create_tab(&hid, room_id, cols, rows);
+            self.test_launch_requests.push(TestLaunchRequest::ShellTab(
+                hid.clone(),
+                room_id.clone(),
+                source_tab_id.clone(),
+                (cols, rows),
+            ));
+            self.bridge
+                .create_tab(&hid, room_id, source_tab_id, cols, rows);
         } else {
             #[cfg(test)]
             self.test_launch_requests.push(TestLaunchRequest::ShellRoom(hid.clone(), (cols, rows)));
@@ -2167,7 +2670,7 @@ impl Desktop {
         }
     }
 
-    fn close_focused_tab(&mut self, window: &Window, cx: &App) {
+    fn close_focused_tab(&mut self, window: &mut Window, cx: &App) {
         if !self.is_active_connected() {
             return;
         }
@@ -2206,11 +2709,12 @@ impl Desktop {
             self.pending_select = None;
         }
         self.agent_ui.invalidate();
+        self.observe_plugin_view();
         self.sync_terminal_interaction(Some(window), cx);
         self.dismiss_unavailable_tab_rename();
         #[cfg(test)]
         self.test_tab_requests.push(TestTabRequest::Close(hid.clone(), tab_id.clone()));
-        self.bridge.close_tab(&hid, tab_id);
+        let _ = self.bridge.close_tab(&hid, tab_id, None);
     }
 
     fn canvas_bounds(&self) -> PaneRect {
@@ -2331,10 +2835,15 @@ impl Desktop {
                 navigate_direction(&compute_layout(&group, bounds, divider).0, id, dir)
         {
             room.select_tab_by_id(&target);
+            self.observe_plugin_view();
         }
     }
 
     fn ensure_selected_attached(&mut self) {
+        self.observe_plugin_view();
+        if self.plugin_tui_overlay.is_some() {
+            return;
+        }
         if let Some(peek) = &mut self.peek {
             if self
                 .machines
@@ -2349,6 +2858,7 @@ impl Desktop {
                     peek.tab.run_generation,
                     self.viewport_grid,
                     false,
+                    self.viewport_measured,
                 ));
             }
             self.mark_active_seen();
@@ -2389,6 +2899,7 @@ impl Desktop {
                 generation,
                 size,
                 true,
+                false,
             );
             if let Some(tab) = self.find_tab_mut(&hid, &tab_id) {
                 tab.attach_request = Some(request);
@@ -2407,7 +2918,6 @@ impl Desktop {
     }
 
     fn focus_pane(&mut self, tab_id: &str, window: &mut Window) -> bool {
-        self.focus_zone = KeyboardFocusZone::Terminal;
         if self.peek.as_ref().is_some_and(|peek| peek.tab.id == tab_id) {
             self.focus.focus(window);
             self.mark_active_seen();
@@ -2420,7 +2930,12 @@ impl Desktop {
             return false;
         }
         self.ensure_selected_attached();
-        self.focus.focus(window);
+        self.invalidate_find_if_stale(window);
+        if let Some(find) = &self.find {
+            find.focus.focus(window);
+        } else {
+            self.focus.focus(window);
+        }
         true
     }
 
@@ -2431,7 +2946,10 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.file_drop_blocked() || !self.focus_pane(tab_id, window) {
+        if self.find.as_ref().is_some_and(|find| find.target.tab == tab_id)
+            || self.file_drop_blocked()
+            || !self.focus_pane(tab_id, window)
+        {
             return;
         }
         if let Some(target) = self.drop_target(tab_id) {
@@ -2516,6 +3034,57 @@ impl Desktop {
         true
     }
 
+    fn begin_sidebar_split_drag(&mut self, position: Point<Pixels>) {
+        if self.active_overlay.is_some() {
+            return;
+        }
+        let Some(divider) = self.sidebar_divider_bounds.get() else {
+            return;
+        };
+        let usable = usable_sidebar_split_height(self.sidebar_split_bounds.get(), Some(divider));
+        if usable <= 2. * self.ui_scale.px(SIDEBAR_PANE_MIN_HEIGHT) {
+            return;
+        }
+        self.cancel_terminal_mouse();
+        self.sidebar_drag = None;
+        self.finish_pane_drag();
+        let y = f32::from(position.y);
+        self.sidebar_split_drag = Some(SidebarSplitDrag {
+            grab_offset: y - f32::from(divider.top()),
+            start_y: y,
+            moved: false,
+        });
+    }
+
+    fn move_sidebar_split_divider(&mut self, position: Point<Pixels>) -> bool {
+        let (Some(mut drag), Some(split)) =
+            (self.sidebar_split_drag, self.sidebar_split_bounds.get())
+        else {
+            return false;
+        };
+        let usable = usable_sidebar_split_height(Some(split), self.sidebar_divider_bounds.get());
+        let min_pane_px = self.ui_scale.px(SIDEBAR_PANE_MIN_HEIGHT);
+        let y = f32::from(position.y);
+        if usable <= 2. * min_pane_px || !drag.moved && (y - drag.start_y).abs() < 0.5 {
+            return false;
+        }
+        drag.moved = true;
+        self.sidebar_split_drag = Some(drag);
+        let prev_effective =
+            effective_sidebar_split_ratio(self.sidebar_split_ratio, usable, min_pane_px);
+        let new_rooms_h = y - drag.grab_offset - f32::from(split.top());
+        let next = effective_sidebar_split_ratio(new_rooms_h / usable, usable, min_pane_px);
+        if (next - prev_effective).abs() < 1e-6 {
+            return false;
+        }
+        self.sidebar_split_ratio = next;
+        true
+    }
+
+    fn finish_sidebar_split_drag(&mut self) -> bool {
+        self.sidebar_split_drag.take().is_some()
+    }
+
     fn end_resize_drag(
         &mut self,
         event: &MouseUpEvent,
@@ -2525,7 +3094,8 @@ impl Desktop {
         self.terminal_mouse_up(event, window, cx);
         if event.button == MouseButton::Left {
             self.sidebar_drag = None;
-            if self.finish_pane_drag() {
+            let split_ended = self.finish_sidebar_split_drag();
+            if self.finish_pane_drag() || split_ended {
                 cx.notify();
             }
         }
@@ -2587,9 +3157,6 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.pane_drag.is_some() {
-            return false;
-        }
         let Some(target) = self.next_room_target(dir) else {
             return false;
         };
@@ -2597,9 +3164,6 @@ impl Desktop {
         self.active_room_id = Some(target.room_id);
         self.dismiss_unavailable_tab_rename();
         self.sync_terminal_interaction(Some(window), cx);
-        if self.section_collapsed("section:rooms") {
-            self.toggle_section("section:rooms");
-        }
         if let Some(machine) = self.machine_mut(&target.host_id) {
             machine.collapsed = false;
         }
@@ -2627,17 +3191,29 @@ impl Desktop {
         machine.collapsed = false;
         self.active_host_id.clone_from(&key.host_id);
         self.active_room_id = Some(key.room_id.clone());
+        self.observe_plugin_view();
         self.dismiss_unavailable_tab_rename();
         self.schedule_room_icons();
         true
     }
 
     fn apply_catalog(&mut self, host_id: &str, seq: u64, mut catalog: Catalog, cx: &mut Context<Self>) {
+        let hold_empty_view = self.hold_empty_view_for_plugin(host_id, &catalog);
         let Some(machine) = self.machines.iter_mut().find(|m| m.profile.id == host_id) else {
             return;
         };
-        if machine.catalog_seq.is_some_and(|current| seq <= current) {
+        if !catalog_is_newer(machine.catalog_seq, seq) {
             return;
+        }
+        if let ConnectionState::Connected {
+            host_id: identity, ..
+        } = &machine.conn_state
+            && catalog.host_id == *identity
+        {
+            self.notification_tracker
+                .reconcile_catalog(host_id, identity, &catalog);
+        } else {
+            self.notification_tracker.suspend_host(host_id);
         }
         machine.catalog_seq = Some(seq);
         let newer_acks: HashMap<_, _> = machine.rooms.iter().filter(|room| room.icon_ack_seq > seq)
@@ -2667,13 +3243,6 @@ impl Desktop {
                 (room.clone(), tab)
             })
             .collect();
-        if let Some(peek) = self.peek.as_mut().filter(|peek| peek.host == host_id)
-            && let Some(rec) = catalog.rooms.iter().flat_map(|room| &room.tabs)
-                .find(|rec| rec.id == peek.tab.id)
-        {
-            peek.tab.name.clone_from(&rec.name);
-            peek.tab.title.clone_from(&rec.title);
-        }
         let promoted = self
             .peek
             .as_ref()
@@ -2685,20 +3254,31 @@ impl Desktop {
                     .filter(|room| room.visibility != RoomVisibility::Hidden)
                     .any(|room| room.tabs.iter().any(|tab| tab.id == peek.tab.id))
             });
-        if !promoted
-            && let Some(peek) = self
-                .peek
-                .as_mut()
-                .filter(|peek| peek.host == host_id && peek.tab.is_running())
-            && !machine.background.iter().any(|(_, tab)| {
-                tab.id == peek.tab.id && tab.run_generation == peek.tab.run_generation
-            })
-        {
-            peek.tab.runtime = TabRuntimeState::Exited {
-                status: "Exited".into(),
+        if !promoted && let Some(peek) = self.peek.as_mut().filter(|peek| peek.host == host_id) {
+            let background = machine.background.iter().find(|(_, tab)| tab.id == peek.tab.id);
+            if let Some((_, tab)) = background {
+                peek.tab.name.clone_from(&tab.name);
+                peek.tab.title.clone_from(&tab.title);
+            } else if let Some(rec) = catalog.rooms.iter().flat_map(|room| &room.tabs)
+                .find(|rec| rec.id == peek.tab.id)
+            {
+                peek.tab.name = TabView::record_name(rec);
+                peek.tab.title.clone_from(&rec.title);
+            }
+            let running = if self.plugin_tui_overlay.is_some() {
+                catalog.rooms.iter().flat_map(|room| &room.tabs).any(|rec| rec.id == peek.tab.id
+                    && rec.run_generation == peek.tab.run_generation
+                    && matches!(rec.runtime, TabRuntimeState::Running { .. }))
+            } else {
+                background.is_some_and(|(_, tab)| tab.run_generation == peek.tab.run_generation)
             };
-            peek.tab.status = "Background session exited".into();
-            peek.tab.mode = ControlMode::Readonly;
+            if peek.tab.is_running() && !running {
+                peek.tab.runtime = TabRuntimeState::Exited {
+                    status: "Exited".into(),
+                };
+                peek.tab.status = "Background session exited".into();
+                peek.tab.mode = ControlMode::Readonly;
+            }
         }
         for ch in sync_machine_rooms(
             machine,
@@ -2717,6 +3297,9 @@ impl Desktop {
                 room.icon_ack_seq = *ack_seq;
             }
         }
+        if hold_empty_view {
+            self.active_room_id = None;
+        }
         for tab in machine.rooms.iter_mut().flat_map(|room| &mut room.tabs) {
             if let Some(old) = prev
                 .remove(&tab.id)
@@ -2732,7 +3315,14 @@ impl Desktop {
             self.hovered_room = None;
         }
         self.dismiss_unavailable_room_rename(cx);
-        if promoted {
+        let ended = matches!(&self.active_overlay, Some(ActiveOverlay::PeekEnd(state))
+            if state.host == host_id && state.identity == catalog.host_id
+                && (state.request.is_some() || state.error.is_some())
+                && self.peek.as_ref().is_some_and(|peek| state.matches(peek))
+                && !catalog.rooms.iter().flat_map(|room| &room.tabs).any(|tab| tab.id == state.tab_id));
+        if ended {
+            self.close_peek(false);
+        } else if promoted && self.plugin_tui_overlay.as_ref().is_none_or(|state| state.pending.is_none()) {
             self.close_peek(true);
         }
         if let Some((key, tab_id)) = self.pending_select.take()
@@ -2743,6 +3333,7 @@ impl Desktop {
         }
         self.dismiss_unavailable_tab_rename();
         self.schedule_room_icons();
+        self.resolve_plugin_tab();
         self.ensure_selected_attached();
     }
 
@@ -2773,11 +3364,55 @@ impl Desktop {
                     machine.remote_update.version = version;
                 }
             }
+            BridgeEvent::PluginAdminResult(_, result) => self.plugins.admin_result(host_id, result),
+            BridgeEvent::PluginSnapshot(connection, queue) => {
+                if let Some(snapshot) = queue.take() {
+                    self.plugins.snapshot(host_id, connection, snapshot);
+                }
+            }
+            BridgeEvent::PluginStreamFailed(connection, message) => self.plugins.unavailable(host_id, connection, message),
+            BridgeEvent::PluginReply(connection, req_id, reply) => {
+                self.plugin_event(host_id, connection, req_id, reply, generation, inbox);
+            }
             BridgeEvent::StateChanged(state) => {
+                self.plugins.invalidate_host(host_id);
                 self.agent_ui.invalidate();
                 let lost_conn = !matches!(state, ConnectionState::Connected { .. });
+                let new_connection = self.machine(host_id).is_some_and(|machine| {
+                    match (&machine.conn_state, &state) {
+                        (
+                            ConnectionState::Connected {
+                                host_id: old_id,
+                                conn_id: old_conn,
+                                ..
+                            },
+                            ConnectionState::Connected {
+                                host_id: new_id,
+                                conn_id: new_conn,
+                                ..
+                            },
+                        ) => old_id != new_id || old_conn != new_conn,
+                        (_, ConnectionState::Connected { .. }) => true,
+                        _ => false,
+                    }
+                });
+                if let ConnectionState::Connected {
+                    host_id: identity, ..
+                } = &state
+                    && self
+                        .machine(host_id)
+                        .and_then(|m| m.connected_host_id.as_deref())
+                        .is_some_and(|old| old != identity)
+                {
+                    self.notification_tracker.forget_host(host_id);
+                } else if lost_conn || new_connection {
+                    self.notification_tracker.suspend_host(host_id);
+                }
                 if let Some(machine) = self.machine_mut(host_id) {
                     if let ConnectionState::Connected { host_id, .. } = &state {
+                        if new_connection {
+                            machine.catalog_seq = None;
+                        }
                         machine.connected_host_id = Some(host_id.clone());
                     } else {
                         machine.remote_update.version = update_controller::VersionInfo::default();
@@ -2809,6 +3444,12 @@ impl Desktop {
                     machine.conn_state = state;
                 }
                 self.dismiss_unavailable_room_rename(cx);
+                if (lost_conn || new_connection)
+                    && let Some(ActiveOverlay::PeekEnd(end)) = &mut self.active_overlay
+                    && end.host == host_id && end.request.take().is_some()
+                {
+                    end.error = Some("Connection changed before the host confirmed removal. Reconnect and reopen the confirmation to check the session.".into());
+                }
                 if lost_conn {
                     self.forget_room_icon_connection(host_id);
                     self.dismiss_unavailable_tab_rename();
@@ -2865,18 +3506,45 @@ impl Desktop {
                 if let Some(machine) = self.machine_mut(host_id) {
                     machine.update_reset_notice(reset_notice);
                 }
+                if let Some(machine) = self.machines.iter().find(|m| m.profile.id == host_id)
+                    && let ConnectionState::Connected {
+                        host_id: identity, ..
+                    } = &machine.conn_state
+                    && catalog.host_id == *identity
+                {
+                    self.notification_tracker.seed_subscription(
+                        host_id,
+                        identity,
+                        &catalog,
+                        &activities,
+                    );
+                }
                 self.apply_catalog(host_id, seq, catalog, cx);
                 for activity in activities {
                     self.apply_activity(host_id, activity);
                 }
             }
-            BridgeEvent::TabActivityChanged(activity) => self.apply_activity(host_id, activity),
+            BridgeEvent::TabActivityChanged(activity) => {
+                self.deliver_live_notification(host_id, &activity, cx);
+                self.apply_activity(host_id, activity);
+            }
             BridgeEvent::TabSeenChanged {
                 tab_id,
                 run_generation,
                 seen_seq,
                 completed,
             } => {
+                if self
+                    .machine(host_id)
+                    .is_some_and(|m| self.notification_identity(m).is_some())
+                {
+                    self.notification_tracker.on_seen_changed(
+                        host_id,
+                        &tab_id,
+                        run_generation,
+                        seen_seq,
+                    );
+                }
                 if let Some(tab) = self
                     .find_tab_mut(host_id, &tab_id)
                     .filter(|t| t.run_generation == run_generation)
@@ -3080,7 +3748,17 @@ impl Desktop {
                     self.ensure_selected_attached();
                 }
             }
-            BridgeEvent::TabCloseFailed { tab_id, message } => {
+            BridgeEvent::TabCloseFailed { tab_id, peek_request, message } => {
+                if let Some(request) = peek_request {
+                    if let Some(ActiveOverlay::PeekEnd(state)) = &mut self.active_overlay
+                        && state.host == host_id && state.tab_id == tab_id
+                        && state.request.as_ref() == Some(&request)
+                    {
+                        state.request = None;
+                        state.error = Some(sanitize_display_text(&message, 240));
+                    }
+                    return;
+                }
                 self.notice = Some(message.clone());
                 let restore_focus =
                     self.active_host_id == host_id && !self.has_selectable_active_room();
@@ -3136,7 +3814,7 @@ impl Desktop {
                 drop(bytes); // Return stream credit only after applying the payload.
                 let replies = vt.replies();
                 if !replies.is_empty() && tab.mode == ControlMode::Control && !tab.closing {
-                    self.bridge.send_input(host_id, channel, &replies);
+                    self.send_terminal_bytes(host_id, channel, &replies);
                 }
             }
             TabFrame::Resize(cols, rows) => {
@@ -3187,13 +3865,21 @@ impl Desktop {
         true
     }
 
-    fn drain(&mut self, first: QueuedMessage, inbox: &mut BridgeInbox, cx: &mut Context<Self>) {
+    fn drain(
+        &mut self,
+        first: QueuedMessage,
+        inbox: &mut BridgeInbox,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let started = Instant::now();
         let mut bytes = 0;
         let mut messages = 0;
         let mut depth = 0;
         let mut stream_changed = false;
         let mut metadata_changed = false;
+        let peek_end_focused = matches!(&self.active_overlay, Some(ActiveOverlay::PeekEnd(state))
+            if state.keep_focus.is_focused(window) || state.end_focus.is_focused(window));
         let mut first = Some(first);
         loop {
             if perf_enabled() {
@@ -3230,7 +3916,9 @@ impl Desktop {
                     }
                     event => metadata_changed |= self.apply_bridge_message(event, inbox, cx),
                 }
-                metadata_changed |= self.sync_terminal_interaction(None, cx);
+                self.observe_plugin_view();
+                self.restore_pending_plugin_focus(window);
+                metadata_changed |= self.sync_terminal_interaction(Some(window), cx);
             }
             if bytes > BRIDGE_BYTE_BUDGET - ddg_agents_proto::frame::DATA_CHUNK
                 || messages >= BRIDGE_MESSAGE_BUDGET
@@ -3247,6 +3935,9 @@ impl Desktop {
             p.data_bytes += bytes as u64;
             p.queue_depth_max = p.queue_depth_max.max(depth);
         });
+        if peek_end_focused && self.active_overlay.is_none() {
+            self.focus.focus(window);
+        }
         if stream_changed || metadata_changed {
             notify(
                 cx,
@@ -3272,23 +3963,7 @@ impl Desktop {
                 result,
             } => self.finish_update(req_id, machine_id, result, cx),
             BridgeMessage::HostsConfigReloaded(cfg) => return self.apply_hosts_config(cfg, cx),
-            BridgeMessage::UiPrefsReloaded(prefs) => {
-                let scale = UiScale::from_percent(prefs.ui_scale_pct);
-                self.pending_ui_scale = (scale != self.ui_scale).then_some(scale);
-                if self.ui_prefs.agent_sort != prefs.agent_sort
-                    || self.ui_prefs.pinned_agents != prefs.pinned_agents
-                    || self.ui_prefs.manual_agent_order != prefs.manual_agent_order
-                {
-                    self.agent_ui.invalidate();
-                }
-                let changed = self.ui_prefs != prefs || self.pending_ui_scale.is_some();
-                let rooms_were_collapsed = self.section_collapsed("section:rooms");
-                self.ui_prefs = prefs;
-                if rooms_were_collapsed && !self.section_collapsed("section:rooms") {
-                    self.schedule_room_icons();
-                }
-                return changed;
-            }
+            BridgeMessage::UiPrefsReloaded(prefs) => return self.apply_ui_prefs(prefs),
             BridgeMessage::AgentsReloaded(Ok(cfg)) => {
                 if self.agents != cfg
                     && let Some(modal) = self.any_agent_modal_mut().filter(|m| !m.blocked)
@@ -3322,16 +3997,17 @@ impl Desktop {
                 if !self.rename_request_matches(&host_id, req_id) {
                     return false;
                 }
+                let name = TabView::record_name(&tab);
                 if let Some(machine) = self.machine_mut(&host_id) {
                     for current in machine.rooms.iter_mut().flat_map(|room| &mut room.tabs)
                         .chain(machine.background.iter_mut().map(|(_, tab)| tab))
                         .filter(|current| current.id == tab.id)
                     {
-                        current.name.clone_from(&tab.name);
+                        current.name.clone_from(&name);
                     }
                 }
                 if let Some(peek) = self.peek.as_mut().filter(|p| p.host == host_id && p.tab.id == tab.id) {
-                    peek.tab.name = tab.name;
+                    peek.tab.name = name;
                 }
                 self.agent_ui.invalidate();
                 self.dismiss_rename(false, cx);
@@ -3361,18 +4037,18 @@ impl Desktop {
             BridgeMessage::InstallProgress {
                 req_id,
                 machine_id,
-                stage,
+                progress,
             } => {
                 if let Some(mid) = machine_id {
                     if let Some(machine) = self.machine_mut(&mid)
                         && machine.install_req_id == Some(req_id)
                     {
-                        machine.installing_stage = Some(stage);
+                        machine.installing_progress = Some(progress);
                     }
                 } else if let Some(modal) = self.any_machine_modal_mut()
                     && matches!(modal.test_state, TestState::Installing { req_id: r, .. } if r == req_id)
                 {
-                    modal.test_state = TestState::Installing { req_id, stage };
+                    modal.test_state = TestState::Installing { req_id, progress };
                 }
             }
             BridgeMessage::InstallResult {
@@ -3411,6 +4087,41 @@ impl Desktop {
         true
     }
 
+    fn apply_ui_prefs(&mut self, prefs: UiPrefs) -> bool {
+        let scale = UiScale::from_percent(prefs.ui_scale_pct);
+        self.pending_ui_scale = (scale != self.ui_scale).then_some(scale);
+        if self.ui_prefs.pinned_agents != prefs.pinned_agents {
+            self.agent_ui.invalidate();
+        }
+        let changed = self.ui_prefs != prefs || self.pending_ui_scale.is_some();
+        self.ui_prefs = prefs;
+        changed
+    }
+
+    fn update_notification_prefs(
+        &mut self,
+        enable_os: bool,
+        mutate: impl FnOnce(&mut NotificationPrefs),
+    ) {
+        match UiPrefs::update_notifications(self.ui_prefs_path.as_deref(), mutate) {
+            Ok(prefs) => {
+                self.apply_ui_prefs(prefs);
+                self.notice = None;
+                if enable_os {
+                    if self.os_permission_state == OsPermissionState::NotDetermined
+                        && !self.os_permission_in_flight
+                    {
+                        self.request_os_permission();
+                    } else {
+                        self.request_on_permission_refresh = true;
+                        self.refresh_os_permission();
+                    }
+                }
+            }
+            Err(err) => self.notice = Some(format!("Failed to save notification settings: {err}")),
+        }
+    }
+
     fn save_ui_prefs(&mut self) {
         if let Some(path) = &self.ui_prefs_path
             && let Err(err) = self.ui_prefs.save(path)
@@ -3419,6 +4130,7 @@ impl Desktop {
         }
     }
 
+    #[cfg(test)]
     fn section_collapsed(&self, key: &str) -> bool {
         self.ui_prefs.collapsed_sections.contains(key)
     }
@@ -3449,8 +4161,8 @@ impl Desktop {
 
     fn resolve_tab_identity(&self, machine: &MachineView, tab: &TabView) -> TabIdentity {
         let mut identity = self.automatic_tab_identity(machine, tab);
-        if let Some(alias) = tab.name.as_deref().and_then(|s| short_name(s, DISPLAY_TEXT_LIMIT)) {
-            identity.name = alias.into();
+        if let Some(alias) = &tab.name {
+            identity.name = alias.clone().into();
         }
         identity
     }
@@ -3691,6 +4403,21 @@ impl Desktop {
     }
 
     fn build_agent_rows(&self) -> Vec<Row> {
+        let parent_key = |host: &str, tab: &TabView| {
+            let (parent_host, parent) = tab.parent.as_ref()?;
+            let profile = match parent_host {
+                None => host,
+                Some(id) => self
+                    .machines
+                    .iter()
+                    .find(|m| m.is_connected() && m.connected_host_id.as_ref() == Some(id))?
+                    .profile
+                    .id
+                    .as_str(),
+            };
+            Some(format!("{profile}:{parent}"))
+        };
+        let mut catalog = HashMap::new();
         let mut entries = Vec::new();
         for machine in self.machines.iter().filter(|m| m.is_connected()) {
             let host = &machine.profile.id;
@@ -3698,10 +4425,10 @@ impl Desktop {
                 .rooms
                 .iter()
                 .flat_map(|room| {
+                    let label = room.label();
                     room.tabs
                         .iter()
-                        .filter(|tab| tab.is_selectable())
-                        .map(move |tab| (&room.id, room.label(), tab, false))
+                        .map(move |tab| (&room.id, label.clone(), tab, false))
                 })
                 .chain(
                     machine
@@ -3710,40 +4437,40 @@ impl Desktop {
                         .map(|(room, tab)| (room, "Background".into(), tab, true)),
                 );
             for (room, label, tab, background) in rows {
+                let key = format!("{host}:{}", tab.id);
+                let parent = parent_key(host, tab);
+                let visible_label = (!background).then(|| {
+                    if label.is_empty() { "Terminal".into() } else { label.clone() }
+                });
+                catalog.insert(key.clone(), (visible_label.clone(), parent.clone()));
+
                 let activity = tab.activity.as_ref();
                 let status = activity.and_then(|a| a.agent_status.as_ref());
                 if background && !tab.is_running()
-                    || status.is_none() && tab.agent_profile.is_none() && !background
+                    || !background
+                        && (!tab.is_selectable() || status.is_none() && tab.agent_profile.is_none())
                 {
                     continue;
                 }
-                let parent = tab.parent.as_ref().and_then(|(parent_host, parent)| {
-                    let profile = match parent_host {
-                        None => host.as_str(),
-                        Some(id) => self
-                            .machines
-                            .iter()
-                            .find(|m| m.connected_host_id.as_deref() == Some(id.as_str()))?
-                            .profile
-                            .id
-                            .as_str(),
-                    };
-                    Some(format!("{profile}:{parent}"))
+                let title = tab.name.clone().unwrap_or_else(|| {
+                    let title = status
+                        .and_then(|s| s.title.as_deref())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| tab.automatic_title())
+                        .or(tab.agent_profile.as_deref())
+                        .unwrap_or(&tab.id);
+                    sanitize_display_text(title, DISPLAY_TEXT_LIMIT)
                 });
-                let title = tab.name.as_deref()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| status.and_then(|s| s.title.as_deref()).filter(|s| !s.is_empty()))
-                    .or_else(|| tab.automatic_title())
-                    .or(tab.agent_profile.as_deref())
-                    .unwrap_or(&tab.id);
                 entries.push(AgentEntry {
-                    key: format!("{host}:{}", tab.id),
+                    key,
                     host: host.clone(),
                     room: room.clone(),
                     tab: tab.id.clone(),
                     parent,
-                    title: sanitize_display_text(title, DISPLAY_TEXT_LIMIT),
+                    name: tab.name.clone(),
+                    title,
                     location: format!("{label} · {}", machine.profile.label),
+                    room_label: visible_label.unwrap_or(label),
                     message: status
                         .and_then(|s| s.msg.as_ref())
                         .map(|s| sanitize_display_text(s, 240)),
@@ -3763,13 +4490,24 @@ impl Desktop {
                 });
             }
         }
+        for entry in entries.iter_mut().filter(|entry| entry.background) {
+            let mut seen = HashSet::from([entry.key.as_str()]);
+            let mut parent = entry.parent.as_deref();
+            while let Some(key) = parent.filter(|key| seen.insert(*key)) {
+                let Some((label, next)) = catalog.get(key) else {
+                    break;
+                };
+                if let Some(label) = label {
+                    entry.room_label.clone_from(label);
+                    break;
+                }
+                parent = next.as_deref();
+            }
+        }
         build_agent_tree(entries, &self.ui_prefs)
     }
 
     fn visible_agent_items<'a>(&self, rows: &'a [Row]) -> Vec<VisibleAgentItem<'a>> {
-        if self.section_collapsed("section:agents") {
-            return Vec::new();
-        }
         visible_agent_items(
             rows,
             &self.ui_prefs.collapsed_sections,
@@ -3975,50 +4713,64 @@ impl Desktop {
             })
     }
 
-    fn toggle_agent_group(&mut self, section: AgentSection) {
-        self.toggle_section(section.section_key());
-        self.keyboard_group = self.section_collapsed(section.section_key()).then_some(section);
-    }
-
     fn toggle_agent_parent(&mut self, key: &str) {
         if !self.collapsed_agent_parents.remove(key) {
             self.collapsed_agent_parents.insert(key.to_owned());
         }
-        self.keyboard_group = None;
-        self.focus_agent_row(key);
     }
 
-    fn agent_sidebar(&self, sidebar: f32, height: f32, cx: &mut Context<Self>) -> Div {
-        let collapsed = self.section_collapsed("section:agents");
+    fn sidebar_pane(id: &'static str, grow: f32) -> Div {
+        let mut pane = div()
+            .debug_selector(move || id.into())
+            .min_h_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap_1();
+        let style = pane.style();
+        style.flex_grow = Some(grow);
+        style.flex_shrink = Some(1.);
+        style.flex_basis = Some(px(0.).into());
+        pane
+    }
+
+    fn sidebar_heading(&self) -> Div {
+        div()
+            .flex()
+            .flex_none()
+            .min_h(px(self.ui_scale.px(17.)))
+            .items_center()
+            .justify_center()
+    }
+
+    fn sidebar_label(&self, id: &'static str, label: &'static str) -> Div {
+        div()
+            .debug_selector(move || id.into())
+            .min_w_0()
+            .text_size(px(self.ui_scale.px(10.)))
+            .font_weight(FontWeight::NORMAL)
+            .text_color(rgb(0x7c828b))
+            .whitespace_nowrap()
+            .truncate()
+            .child(label)
+    }
+
+    fn agent_sidebar(&self, sidebar: f32, grow: f32, cx: &mut Context<Self>) -> Div {
         let tooltip_width = self.ui_scale.px(306.);
         let compact = sidebar <= self.ui_scale.px(SIDEBAR_COMPACT_MAX);
         let rows = self.agent_rows();
-        let heading = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(
-                Self::action_button(cx, "agents-section", "Agents", |this, _, _| {
-                    this.toggle_section("section:agents");
-                })
-                .debug_selector(|| "agents-section".into()),
-            );
+        let heading = self
+            .sidebar_heading()
+            .child(self.sidebar_label("agents-section", "Agents"));
         let mut list = div()
             .id("agents-scroll")
+            .debug_selector(|| "agents-scroll".into())
             .min_h_0()
             .overflow_y_scroll()
             .flex_1();
         let target = self.active_terminal_target();
         let now = Self::agent_now_ms();
         let items = self.visible_agent_items(&rows);
-        let cursor_index = self.agent_cursor.min(
-            items
-                .iter()
-                .filter(|item| matches!(item, VisibleAgentItem::Agent(_)))
-                .count()
-                .saturating_sub(1),
-        );
-        let mut visible_index = 0;
         for item in items {
             let row = match item {
                 VisibleAgentItem::Agent(row) => row,
@@ -4042,7 +4794,7 @@ impl Desktop {
                                     rgb(0xa0a5af),
                                 ))
                                 .child(section.label()),
-                            move |this, _, _| this.toggle_agent_group(section),
+                            move |this, _, _| this.toggle_section(key),
                         )
                         .mt_1()
                         .text_color(rgb(0xb6bbc1))
@@ -4052,11 +4804,8 @@ impl Desktop {
                 }
             };
             let entry = row.entry.clone();
-            let cursor = matches!(self.focus_zone, KeyboardFocusZone::AgentList)
-                && cursor_index == visible_index;
             let active =
                 target.is_some_and(|(host, tab)| host == entry.host && tab.id == entry.tab);
-            visible_index += 1;
             let icon_style = self
                 .agent_ui
                 .tab_labels
@@ -4120,6 +4869,14 @@ impl Desktop {
                         )
                     })
                 });
+            let label = entry.sidebar_label();
+            let text = div()
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .text_color(rgb(if active { 0xffffff } else { 0xd4d7dd }));
+            #[cfg(test)]
+            let text = text.debug_selector(|| format!("agent-row-text:{}:{label}", entry.key));
             let mut title = div()
                 .flex()
                 .h_full()
@@ -4138,15 +4895,8 @@ impl Desktop {
                 .when(row.pinned, |d| {
                     d.child(icon(Icon::Pin, self.ui_scale.px(10.), rgb(0xe5c07b)))
                 })
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .text_color(rgb(if active { 0xffffff } else { 0xd4d7dd }))
-                        .child(entry.title.clone()),
-                );
-            if !compact && (self.hovered_agent.as_deref() == Some(&entry.key) || cursor) {
+                .child(text.child(label));
+            if !compact && self.hovered_agent.as_deref() == Some(&entry.key) {
                 let pin = entry.key.clone();
                 let pin_sel = pin.clone();
                 let pinned = row.pinned;
@@ -4170,26 +4920,6 @@ impl Desktop {
                         .into()
                     }),
                 );
-                for (down, glyph, label) in [(false, "↑", "Move Up"), (true, "↓", "Move Down")]
-                {
-                    let key = entry.key.clone();
-                    let key_sel = key.clone();
-                    title = title.child(
-                        Self::action_button(
-                            cx,
-                            stable_elem_id("agent-move", &[&key, glyph]),
-                            glyph,
-                            move |this, _, _| this.move_agent(&key, down),
-                        )
-                        .px_0p5()
-                        .debug_selector(move || {
-                            format!("agent-move:{key_sel}:{}", if down { "down" } else { "up" })
-                        })
-                        .tooltip(move |_, cx| {
-                            cx.new(|_| AgentTooltip(label.into(), tooltip_width)).into()
-                        }),
-                    );
-                }
             }
             if row.has_children {
                 let collapsed = self.collapsed_agent_parents.contains(&entry.key);
@@ -4248,7 +4978,8 @@ impl Desktop {
                         .child(age.clone()),
                 );
             }
-            title = title.child(self.agent_sidebar_status_icon(entry.state, entry.unread));
+            title = title.child(self.agent_sidebar_status_icon(entry.state, entry.unread))
+                .children(self.plugin_badge_slot(&entry.host, &entry.room, &entry.tab));
             let key: SharedString = entry.key.clone().into();
             let hover_key = entry.key.clone();
             let selector = format!("agent-row:{}", entry.key);
@@ -4275,11 +5006,8 @@ impl Desktop {
                     .flex_col()
                     .justify_center()
                     .overflow_hidden()
-                    .border_1()
-                    .border_color(rgba(0))
                     .when(active, |s| s.bg(rgb(0x2a2d33)))
-                    .when(cursor, |s| s.bg(rgb(0x273652)).border_color(rgb(0x92b6ff)))
-                    .when(!active && !cursor, |s| s.hover(|s| s.bg(rgb(0x24272c))))
+                    .when(!active, |s| s.hover(|s| s.bg(rgb(0x24272c))))
                     .child(title)
                     .tooltip({
                         let state = match entry.state {
@@ -4312,29 +5040,7 @@ impl Desktop {
                     })),
             );
         }
-        div()
-            .flex()
-            .flex_col()
-            .min_h_0()
-            .child(heading)
-            .when(!collapsed, |d| {
-                d.when(!self.section_collapsed("section:rooms"), |d| {
-                    d.max_h(px(height * 0.45))
-                })
-                .when(self.section_collapsed("section:rooms"), |d| d.flex_1())
-                .child(list)
-            })
-    }
-
-    fn move_agent(&mut self, key: &str, down: bool) {
-        let rows = self.agent_rows();
-        if let Some(index) = rows.iter().position(|r| r.entry.key == key)
-            && move_subtree(&rows, index, down, &mut self.ui_prefs)
-        {
-            self.agent_ui.invalidate();
-            self.save_ui_prefs();
-            self.focus_agent_row(key);
-        }
+        Self::sidebar_pane("agents-pane", grow).child(heading).child(list)
     }
 
     fn toggle_agent_pin(&mut self, key: &str) {
@@ -4349,23 +5055,14 @@ impl Desktop {
         self.agent_ui.invalidate();
         let rows = self.agent_rows();
         if let Some(row_index) = rows.iter().position(|r| r.entry.key == key) {
-            self.reveal_agent_row(&rows, row_index, false);
+            self.reveal_agent_row(&rows, row_index);
         }
-        self.keyboard_group = None;
         self.save_ui_prefs();
-        self.focus_agent_row(key);
     }
 
-    fn reveal_agent_row(
-        &mut self,
-        rows: &[Row],
-        row_index: usize,
-        expand_agents_section: bool,
-    ) -> bool {
+    fn reveal_agent_row(&mut self, rows: &[Row], row_index: usize) -> bool {
         let row = &rows[row_index];
-        let mut changed =
-            expand_agents_section && self.ui_prefs.collapsed_sections.remove("section:agents");
-        changed |= self.ui_prefs.collapsed_sections.remove(row.section.section_key());
+        let changed = self.ui_prefs.collapsed_sections.remove(row.section.section_key());
         let mut depth = row.depth;
         for ancestor in rows[..row_index].iter().rev() {
             if depth == 0 {
@@ -4377,26 +5074,6 @@ impl Desktop {
             }
         }
         changed
-    }
-
-    fn focus_agent_row(&mut self, key: &str) {
-        let index = self
-            .visible_agent_rows(&self.agent_rows())
-            .position(|r| r.entry.key == key)
-            .unwrap_or(0);
-        self.agent_cursor = index;
-    }
-
-    fn cycle_agent_sort(&mut self) {
-        self.keyboard_group = None;
-        self.ui_prefs.agent_sort = match self.ui_prefs.agent_sort {
-            AgentSortMode::Priority => AgentSortMode::Grouped,
-            AgentSortMode::Grouped => AgentSortMode::Manual,
-            AgentSortMode::Manual => AgentSortMode::Priority,
-        };
-        self.agent_cursor = 0;
-        self.agent_ui.invalidate();
-        self.save_ui_prefs();
     }
 
     fn aggregate_badge_entries<'a>(tabs: impl Iterator<Item = &'a TabView>) -> Vec<(u32, String)> {
@@ -4475,6 +5152,8 @@ impl Desktop {
 
         div()
             .id(stable_elem_id("room", &parts))
+            .debug_selector(move || format!("room-row:{host_id}:{}", room.id))
+            .flex_none()
             .flex()
             .items_center()
             .gap_1()
@@ -4528,37 +5207,32 @@ impl Desktop {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.active_host_id = key_click.host_id.clone();
                 this.close_peek(false);
-                this.focus_zone = KeyboardFocusZone::Terminal;
                 this.active_room_id = Some(key_click.room_id.clone());
                 this.dismiss_rename(true, cx);
                 this.active_overlay = None;
                 this.schedule_room_icons();
-                this.focus_zone = KeyboardFocusZone::Terminal;
                 this.ensure_selected_attached();
                 this.focus.focus(window);
                 cx.notify();
             }))
     }
 
-    fn room_sidebar(&self, sidebar: f32, cx: &mut Context<Self>) -> Div {
+    fn room_sidebar(&self, sidebar: f32, grow: f32, cx: &mut Context<Self>) -> Div {
         let scale = self.ui_scale;
         let compact = sidebar <= scale.px(SIDEBAR_COMPACT_MAX);
         let grouped = self.show_machine_sections();
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                Self::action_button(cx, "rooms-section", "Rooms", |this, _, _| {
-                    this.toggle_section("section:rooms");
-                    this.schedule_room_icons();
-                })
-                .debug_selector(|| "rooms-section".into()),
-            )
-            .when(!grouped, |el| {
-                el.child(
-                    icon_box(px(scale.px(17.)))
+        let control_size = px(scale.px(17.));
+        let label = self.sidebar_label("rooms-section", "Rooms");
+        let header = if grouped {
+            self.sidebar_heading().child(label)
+        } else {
+            self.sidebar_heading()
+                .child(div().w(control_size).flex_none())
+                .child(div().flex_1().min_w_0().flex().justify_center().child(label))
+                .child(
+                    icon_box(control_size)
                         .id("add-room")
+                        .debug_selector(|| "add-room".into())
                         .group(ICON_HOVER_GROUP)
                         .rounded_sm()
                         .cursor_pointer()
@@ -4569,12 +5243,9 @@ impl Desktop {
                             cx.notify();
                         })),
                 )
-            });
+        };
 
-        if self.section_collapsed("section:rooms") {
-            return header;
-        }
-        let list = if !grouped {
+        let items = if !grouped {
             let mut items = Vec::new();
             if let Some(m) = self.machines.first() {
                 for room in m.rooms.iter().filter(|room| room.has_selectable_tabs()) {
@@ -4584,15 +5255,7 @@ impl Desktop {
                     );
                 }
             }
-            div()
-                .id("rooms")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap(px(scale.px(2.)))
-                .children(items)
+            items
         } else {
             let mut sections = Vec::new();
             for m in &self.machines {
@@ -4607,7 +5270,6 @@ impl Desktop {
                 } else {
                     Icon::ChevronDown
                 };
-                let control_size = px(scale.px(17.));
                 let label = sanitize_display_text(&m.profile.label, DISPLAY_TEXT_LIMIT);
                 let is_active_empty = m.rooms.is_empty() && self.active_host_id == hid;
                 let is_remote = !matches!(m.profile.transport, HostTransport::Local { .. });
@@ -4633,6 +5295,7 @@ impl Desktop {
                 let section_header =
                     div()
                         .id(stable_elem_id("machine-hdr", &[&hid]))
+                        .flex_none()
                         .group(MACHINE_HEADER_GROUP)
                         .flex()
                         .items_center()
@@ -4675,6 +5338,7 @@ impl Desktop {
                                 .child(
                                     icon_box(control_size)
                                         .id(stable_elem_id("machine-add", &[&hid]))
+                                        .debug_selector(|| format!("machine-add:{hid}"))
                                         .group(ICON_HOVER_GROUP)
                                         .rounded_sm()
                                         .cursor_pointer()
@@ -4715,6 +5379,7 @@ impl Desktop {
                                 if machine.rooms.is_empty() {
                                     this.active_host_id.clone_from(&hid_toggle);
                                     this.active_room_id = None;
+                                    this.observe_plugin_view();
                                     this.dismiss_rename(true, cx);
                                     this.active_overlay = None;
                                 }
@@ -4733,25 +5398,19 @@ impl Desktop {
                     }
                 }
             }
+            sections
+        };
+
+        Self::sidebar_pane("rooms-pane", grow).child(header).child(
             div()
                 .id("rooms")
+                .debug_selector(|| "rooms-scroll".into())
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap(px(scale.px(2.)))
-                .children(sections)
-        };
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(header)
-            .child(list)
+                // Keep the rows' natural height inside the scroll viewport.
+                .child(div().flex().flex_col().gap(px(scale.px(2.))).children(items)),
+        )
     }
 
     fn save_hosts_config(&mut self) -> bool {
@@ -4843,7 +5502,7 @@ impl Desktop {
         let state = if install {
             TestState::Installing {
                 req_id: self.bridge.install_remote_host(profile, None),
-                stage: "Preparing installation...".into(),
+                progress: InstallProgress::preparing(),
             }
         } else {
             TestState::Running { req_id: self.bridge.test_connection(profile) }
@@ -4878,7 +5537,7 @@ impl Desktop {
         if let Some(machine) = self.machine_mut(host_id) {
             machine.update_confirm = false;
             machine.install_req_id = Some(req_id);
-            machine.installing_stage = Some("Preparing installation...".into());
+            machine.installing_progress = Some(InstallProgress::preparing());
         }
         cx.notify();
     }
@@ -4896,7 +5555,7 @@ impl Desktop {
             return;
         };
         machine.install_req_id = None;
-        machine.installing_stage = None;
+        machine.installing_progress = None;
         match result {
             Ok(remote_host_id) => {
                 machine
@@ -5116,6 +5775,24 @@ impl Desktop {
                         .child(self.machine_form_body(modal, false, cx)),
                 ),
         ))
+    }
+
+    fn render_determinate_progress_bar(pct: u8, width_px: Option<f32>, scale: UiScale) -> Div {
+        let track = div()
+            .h(px(scale.px(4.0)))
+            .rounded_full()
+            .bg(rgb(0x4a3d28))
+            .overflow_hidden();
+        match width_px {
+            Some(width) => track.w(px(scale.px(width))).flex_shrink_0(),
+            None => track.w_full(),
+        }
+        .child(
+            div()
+                .h_full()
+                .bg(rgb(0xe5c07b))
+                .w(relative(pct as f32 / 100.0)),
+        )
     }
 
     pub(crate) fn machine_form_body(&self, modal: &MachineModal, inline: bool, cx: &mut Context<Self>) -> Div {
@@ -5435,8 +6112,9 @@ impl Desktop {
                     .child("Checking connection...")
                     .into_any_element(),
             ),
-            TestState::Installing { stage, .. } => Some(
+            TestState::Installing { progress, .. } => Some(
                 div()
+                    .debug_selector(move || if inline { "inline-install-progress".into() } else { "overlay-install-progress".into() })
                     .p_1()
                     .rounded_sm()
                     .bg(rgb(0x2d2415))
@@ -5448,7 +6126,11 @@ impl Desktop {
                     .text_xs()
                     .text_color(rgb(0xe5c07b))
                     .child("Installing on the remote host...")
-                    .child(div().text_color(rgb(0xe1d4b8)).child(stage.clone()))
+                    .child(div().text_color(rgb(0xe1d4b8)).child(progress.format_full()))
+                    .when_some(progress.percent(), |card, pct| {
+                        card.child(Self::render_determinate_progress_bar(pct, None, self.ui_scale)
+                            .debug_selector(move || if inline { "inline-install-bar".into() } else { "overlay-install-bar".into() }))
+                    })
                     .into_any_element(),
             ),
             TestState::Success { host_id } => {
@@ -5760,7 +6442,6 @@ impl Desktop {
             self.viewport_grid,
         );
         self.active_overlay = None;
-        self.focus_zone = KeyboardFocusZone::Terminal;
     }
 
     fn launch_from_picker(&mut self, index: usize) {
@@ -5838,7 +6519,13 @@ impl Desktop {
                                 cx,
                                 "close-agent-overlay",
                                 icon(Icon::X, self.ui_scale.px(12.), rgb(0xe9e9e9)),
-                                |this, _, _| this.active_overlay = None,
+                                |this, window, _| {
+                                    if matches!(this.active_overlay, Some(ActiveOverlay::PluginCommandPalette(_))) {
+                                        this.close_plugin_palette(window);
+                                    } else {
+                                        this.active_overlay = None;
+                                    }
+                                },
                             )),
                     )
                     .child(content),
@@ -5990,7 +6677,9 @@ impl Desktop {
         Some(self.overlay_panel(
             "Launch Agent",
             429.,
-            content.child(Self::action_button(
+            content.child(Self::action_button(cx, "launcher-plugin-commands", "Plugin Commands…",
+                |this, window, cx| this.open_plugin_palette(window, cx),
+            )).child(Self::action_button(
                 cx,
                 "launcher-settings",
                 "Agent Settings…",
@@ -6747,7 +7436,7 @@ impl Desktop {
         self.dismiss_rename(false, cx);
         let desktop = cx.weak_entity();
         self.rename_input = Some(cx.new(|_| ModalTextInput::new(desktop, &draft)));
-        let mut state = RenameModalState::new(target, self.focus_zone);
+        let mut state = RenameModalState::new(target);
         if let RenameTarget::Room(key) = &state.target {
             self.next_rename_modal_id += 1;
             let initial = self.machine(&key.host_id).and_then(|m| m.rooms.iter().find(|r| r.id == key.room_id))
@@ -6785,7 +7474,6 @@ impl Desktop {
         if matches!(self.active_overlay, Some(ActiveOverlay::RenameModal(_)))
             && let Some(ActiveOverlay::RenameModal(state)) = self.active_overlay.take()
         {
-            self.focus_zone = state.return_focus_zone;
             if target_lost && state.saving {
                 let message = match &state.target {
                     RenameTarget::Tab(_) => "Stopped waiting for tab rename: tab no longer available.",
@@ -6810,7 +7498,6 @@ impl Desktop {
                 room.id == key.room_id && room.tabs.iter().any(|tab| tab.id == key.tab_id && !tab.closing)
             })
         }) {
-            self.focus_zone = state.return_focus_zone;
             if state.saving {
                 self.notice = Some("Stopped waiting for tab rename: tab no longer available.".into());
             }
@@ -6987,6 +7674,10 @@ impl Desktop {
         if self.pane_drag.is_some() {
             return;
         }
+        let had_find = self.find.is_some();
+        if had_find && !matches!(action, TabAction::ToggleZoom) {
+            self.close_find(window);
+        }
         match action {
             TabAction::NewRoom => self.new_room(window, cx),
             TabAction::Add => self.add_tab(),
@@ -7009,7 +7700,9 @@ impl Desktop {
             }
         }
         self.ensure_selected_attached();
-        self.focus.focus(window);
+        if !had_find {
+            self.focus.focus(window);
+        }
     }
 
     fn tab_bar_button(
@@ -7045,7 +7738,11 @@ impl Desktop {
     }
 
     fn show_tab_controls(&self) -> bool {
-        self.peek.is_none()
+        self.show_tab_controls_for(self.peek.is_some())
+    }
+
+    fn show_tab_controls_for(&self, peeking: bool) -> bool {
+        !peeking
             && self.active_machine().is_none_or(|m| {
                 !matches!(
                     m.conn_state,
@@ -7066,12 +7763,14 @@ impl Desktop {
     }
 
     fn tab_add_rows(&self) -> Vec<TabAddMenuRow> {
-        menu_rows(
+        let mut rows = menu_rows(
             &self.agents,
             self.agent_error.is_some(),
             self.is_active_connected(),
             self.room().map_or(0, |room| room.tabs.len()),
-        )
+        );
+        rows.insert(rows.len() - 1, TabAddMenuRow { id: TabAddMenuItemId::PluginCommands, enabled: true, digit: None });
+        rows
     }
 
     fn open_tab_add_menu(&mut self, window: &mut Window, cx: &App) {
@@ -7095,7 +7794,6 @@ impl Desktop {
 
     fn close_tab_add_menu(&mut self, window: &mut Window) {
         self.active_overlay = None;
-        self.focus_zone = KeyboardFocusZone::Terminal;
         self.focus.focus(window);
     }
 
@@ -7124,6 +7822,7 @@ impl Desktop {
             TabAddMenuItemId::Agent(id) => self.launch_profile(&host, 0, &id),
             TabAddMenuItemId::MoreLaunchOptions => self.open_launcher(),
             TabAddMenuItemId::AgentSettings => self.open_agent_settings(window, cx),
+            TabAddMenuItemId::PluginCommands => self.open_plugin_palette(window, cx),
         }
     }
 
@@ -7149,6 +7848,8 @@ impl Desktop {
             Activate(TabAddMenuItemId::Terminal)
         } else if !event.is_held && primary && m.shift && !m.alt && !m.function && key.key == "p" {
             Activate(TabAddMenuItemId::MoreLaunchOptions)
+        } else if !event.is_held && plugin_ui::palette_chord(key, mac) {
+            Activate(TabAddMenuItemId::PluginCommands)
         } else if !event.is_held && settings_key(&key.key, m, mac) {
             Activate(TabAddMenuItemId::AgentSettings)
         } else {
@@ -7244,7 +7945,7 @@ impl Desktop {
                 .my(px(rule_margin))
                 .bg(rgb(0x383c42))
         };
-        let profile_count = menu.presented_rows.len() - 3;
+        let profile_count = menu.presented_rows.len() - 4;
         let connected = self.is_active_connected();
         let unavailable = if !connected {
             "Offline"
@@ -7270,7 +7971,7 @@ impl Desktop {
         };
         let note_h = note.map_or(0., |(_, _, height)| height);
         let fixed_h =
-            3. * row_h + header_h + note_h + 2. * (1. + 2. * rule_margin) + 2. * (1. + pad);
+            4. * row_h + header_h + note_h + 2. * (1. + 2. * rule_margin) + 2. * (1. + pad);
         let layout = compute_popover_origin(
             self.tab_add_anchor.get(),
             window.viewport_size(),
@@ -7286,9 +7987,8 @@ impl Desktop {
                 Some(MoreLaunchOptions) => self
                     .tab_add_panel_scroll
                     .scroll_to_item(5 + usize::from(note.is_some())),
-                Some(AgentSettings) => self
-                    .tab_add_panel_scroll
-                    .scroll_to_item(6 + usize::from(note.is_some())),
+                Some(PluginCommands) => self.tab_add_panel_scroll.scroll_to_item(6 + usize::from(note.is_some())),
+                Some(AgentSettings) => self.tab_add_panel_scroll.scroll_to_item(7 + usize::from(note.is_some())),
                 Some(id @ Agent(_)) => {
                     if let Some(index) = menu.presented_rows.iter().position(|row| &row.id == id) {
                         self.tab_add_panel_scroll
@@ -7348,6 +8048,10 @@ impl Desktop {
                     glyph(Icon::Server),
                     if mac { "⌘⇧P" } else { "Ctrl+Shift+P" }.into(),
                     false,
+                ),
+                PluginCommands => (
+                    "tab-add-plugins".into(), "Plugin Commands…".into(), glyph(Icon::Terminal),
+                    if mac { "⌘⇧K" } else { "Ctrl+Shift+K" }.into(), false,
                 ),
                 AgentSettings => (
                     "tab-add-settings".into(),
@@ -7430,6 +8134,7 @@ impl Desktop {
             .track_scroll(&self.tab_add_agent_scroll)
             .children(items.by_ref().take(profile_count).map(&mut render_row));
         let more = render_row(items.next()?);
+        let plugins = render_row(items.next()?);
         let settings = render_row(items.next()?);
         let header = div()
             .flex()
@@ -7504,6 +8209,7 @@ impl Desktop {
                         .child(agents)
                         .child(rule())
                         .child(more)
+                        .child(plugins)
                         .child(settings),
                 ),
         )
@@ -7572,7 +8278,8 @@ impl Desktop {
                     .tooltip(move |_, cx| {
                         cx.new(|_| AgentTooltip(name.to_string(), scale.px(280.))).into()
                     })
-                    .children(tab_status)
+                    .children(tab_status.map(|badge| div().flex_none().debug_selector(|| "tab-built-in-status".into()).child(badge)))
+                    .children(tab.and_then(|tab| self.plugin_badge_slot(&self.active_host_id, &room.id, &tab.id)))
                     .when(active, |el| {
                         el.child(self.tab_bar_button(
                             "close-tab",
@@ -7597,7 +8304,6 @@ impl Desktop {
                                 return;
                             }
                             room.select_group(index);
-                            this.focus_zone = KeyboardFocusZone::Terminal;
                             this.ensure_selected_attached();
                             this.focus.focus(window);
                             cx.notify();
@@ -7642,18 +8348,21 @@ impl Desktop {
     }
 
     fn peek_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.plugin_tui_overlay.is_some() {
+            return self.plugin_overlay_banner(cx);
+        }
         let peek = self.peek.as_ref()?;
         let machine = self.machine(&peek.host);
         let connected = machine.is_some_and(MachineView::is_connected);
         let running = peek.tab.is_running();
         let control = peek.tab.mode == ControlMode::Control;
         let busy = peek.claim.as_ref().is_some_and(|c| !c.is_finished());
-        let title = peek.tab.display_title().unwrap_or(&peek.tab.id);
+        let title = peek.tab.display_title(80);
         let label = match (running, connected, control) {
             (false, _, _) => peek.tab.status.clone(),
             (_, false, _) => "Disconnected".into(),
             (_, _, true) => "Temporary control · Esc: Terminal".into(),
-            _ => "Read-only · Esc: Close".into(),
+            _ => "Read-only · Esc: Close preview".into(),
         };
         let current_room = self
             .room()
@@ -7672,8 +8381,7 @@ impl Desktop {
                 )
             }))
             .child(div().flex_1().min_w_0().truncate().child(format!(
-                "{} · {}",
-                sanitize_display_text(title, 80),
+                "{title} · {}",
                 machine.map_or(peek.host.as_str(), |m| &m.profile.label)
             )))
             .children(peek.tab.activity.as_ref().and_then(|a| {
@@ -7684,6 +8392,7 @@ impl Desktop {
             .child(
                 div()
                     .text_xs()
+                    .min_w_0()
                     .truncate()
                     .text_color(rgb(0xd0d6df))
                     .child(label),
@@ -7716,7 +8425,7 @@ impl Desktop {
                 ));
             }
             if let Some(room_id) = current_room {
-                actions = actions.child(Self::action_button(
+                let move_button = Self::action_button(
                     cx,
                     "peek-move",
                     "Move to Current Room",
@@ -7731,9 +8440,10 @@ impl Desktop {
                             );
                         }
                     },
-                ));
+                );
+                actions = actions.child(move_button.debug_selector(|| "peek-move".into()));
             }
-            actions = actions.child(Self::action_button(
+            let promote_button = Self::action_button(
                 cx,
                 "peek-promote",
                 "Promote to New Room",
@@ -7746,17 +8456,18 @@ impl Desktop {
                         );
                     }
                 },
-            ));
+            );
+            actions = actions.child(promote_button.debug_selector(|| "peek-promote".into()));
         }
-        top = top.child(Self::action_button(
-            cx,
-            "peek-close",
-            "Close",
-            |this, _, _| {
+        top = top
+            .child(Self::action_button(cx, "peek-close", "Close preview", |this, _, _| {
                 this.close_peek(false);
                 this.ensure_selected_attached();
-            },
-        ));
+            }).flex_none().debug_selector(|| "peek-close".into()))
+            .when(self.peek_end_connection(peek).is_some(), |top| {
+                top.child(Self::action_button(cx, "peek-end", "End session…", Self::open_peek_end)
+                    .flex_none().debug_selector(|| "peek-end".into()))
+            });
         Some(
             div()
                 .flex()
@@ -7773,13 +8484,89 @@ impl Desktop {
         )
     }
 
+    fn peek_end_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let Some(ActiveOverlay::PeekEnd(state)) = &self.active_overlay else {
+            return None;
+        };
+        let pending = state.request.is_some();
+        let current = self.peek_end_is_current(state);
+        let short_id = state.tab_id.get(state.tab_id.len().saturating_sub(6)..).unwrap_or(&state.tab_id);
+        let error = state.error.as_deref().or((!current && !pending).then_some(
+            "The session or connection changed. Close this confirmation before trying again.",
+        ));
+        let button = |cx: &mut Context<Self>, end, focus: &FocusHandle, enabled, id: &'static str, label| {
+            Self::action_button_with_style(cx, id, label, enabled, |b| {
+                b.track_focus(focus)
+                    .border_1()
+                    .border_color(rgba(0x00000000))
+                    .focus(|b| b.border_color(rgb(0x8db7ff)))
+                    .text_color(rgb(match (enabled, end) {
+                        (false, _) => 0x9a9a9a,
+                        (true, true) => 0xffadb5,
+                        (true, false) => 0xf2f2f2,
+                    }))
+                    .when(enabled, |b| b.hover(|b| b.bg(rgb(if end { 0x562e34 } else { 0x394354 }))))
+            }, move |this, window, _| this.finish_peek_end(end, window))
+            .debug_selector(move || id.into())
+        };
+        Some(deferred(
+            div()
+                .absolute().top_0().left_0().size_full()
+                .flex().items_center().justify_center()
+                .bg(rgba(0x00000099)).occlude().p_2()
+                .child(
+                    div()
+                        .id("peek-end-dialog")
+                        .w(px(self.ui_scale.px(340.))).max_w_full().max_h_full().min_h_0()
+                        .overflow_y_scroll()
+                        .p_3().rounded_md().border_1().border_color(rgb(0x505050)).bg(rgb(0x252525))
+                        .flex().flex_col().gap_2()
+                        .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child("End session?"))
+                        .child(div().truncate().child(state.title.clone()))
+                        .child(div().flex().gap_1().text_xs().text_color(rgb(0xbcbcbc))
+                            .child(div().min_w_0().truncate().child(sanitize_display_text(&state.host_label, 80)))
+                            .child(div().flex_none().child(format!("· …{short_id}"))))
+                        .child(div().text_xs().text_color(rgb(0xbcbcbc)).child(
+                            if pending { "Waiting for the host to remove this session…" }
+                            else { "This stops the session and any work running in it." },
+                        ))
+                        .children(error.map(|error| {
+                            div().debug_selector(|| "peek-end-error".into())
+                                .text_xs().text_color(rgb(0xffadb5)).child(error.to_owned())
+                        }))
+                        .child(div().flex().flex_wrap().justify_end().gap_2()
+                            .child(button(cx, false, &state.keep_focus, !pending, "peek-keep-session", "Keep session"))
+                            .child(button(cx, true, &state.end_focus, !pending && current, "peek-confirm-end",
+                                if pending { "Ending…" } else if error.is_some() && current { "Retry end session" } else { "End session" },
+                            ))),
+                ),
+        ))
+    }
+
+    fn old_host_banner_machine(&self, peek_host: Option<&str>) -> Option<&MachineView> {
+        self.machine(peek_host.unwrap_or(&self.active_host_id))
+            .filter(|m| {
+                m.lacks_activity()
+                    || (m.installing_progress.is_some()
+                        && !matches!(
+                            m.conn_state,
+                            ConnectionState::HostNotInstalled(_)
+                                | ConnectionState::HostKeyMismatch(_)
+                                | ConnectionState::AuthRequired(_)
+                                | ConnectionState::ProtocolIncompatible { .. }
+                        ))
+            })
+    }
+
+    fn reset_banner_machine(&self, peeking: bool) -> Option<&MachineView> {
+        self.active_machine()
+            .filter(|m| !peeking && m.reset_notice.is_some())
+    }
+
     fn old_host_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let host = self
-            .peek
-            .as_ref()
-            .map_or(self.active_host_id.as_str(), |p| &p.host);
-        let machine = self.machine(host).filter(|m| m.lacks_activity())?;
-        let id = host.to_owned();
+        let machine = self.old_host_banner_machine(self.peek.as_ref().map(|p| p.host.as_str()))?;
+        let host = &machine.profile.id;
+        let id = host.clone();
         let mut banner = div()
             .flex()
             .items_center()
@@ -7792,17 +8579,25 @@ impl Desktop {
             .text_xs()
             .bg(rgb(0x3a3020))
             .text_color(rgb(0xf0d5a4))
-            .child(div().min_w_0().truncate().child(if matches!(machine.profile.transport, HostTransport::Local { .. }) {
+            .child(div().flex_1().min_w_0().truncate().child(if matches!(machine.profile.transport, HostTransport::Local { .. }) {
                 "Older local daemon: Process names & agent status unavailable · Restart ddg-agents-host and ddg-terminal-server"
             } else if machine.update_confirm {
                 "Update the remote host and keep the same Host ID?"
+            } else if machine.installing_progress.is_some() {
+                "Updating remote host"
             } else if matches!(machine.profile.transport, HostTransport::DockerExec { .. }) {
                 "Older host: Agent status unavailable · Update the container manually"
             } else {
                 "Older host: Agent status unavailable"
             }));
-        if let Some(stage) = &machine.installing_stage {
-            banner = banner.child(div().truncate().child(stage.clone()));
+        if let Some(progress) = &machine.installing_progress {
+            banner = banner.child(
+                div().flex().items_center().gap_2().min_w_0()
+                    .when_some(progress.percent(), |row, pct| {
+                        row.child(Self::render_determinate_progress_bar(pct, Some(64.0), self.ui_scale))
+                    })
+                    .child(div().min_w_0().truncate().child(progress.format_compact())),
+            );
         } else if matches!(
             machine.profile.transport,
             HostTransport::Ssh { .. } | HostTransport::ContainerSsh { .. }
@@ -7857,9 +8652,12 @@ impl Desktop {
             .is_some_and(MachineView::is_connected);
         let show_cursor = self.focus.is_focused(window)
             && self.window_active
-            && matches!(self.focus_zone, KeyboardFocusZone::Terminal)
             && self.active_overlay.is_none();
-        let input = self.prepare_terminal_input(window, cx);
+        let input = if self.find.is_none() {
+            self.prepare_terminal_input(window, cx)
+        } else {
+            None
+        };
         let focus = self.focus.clone();
         let is_split = panes.len() > 1;
         let header_h = pane_header_height(scale, is_split);
@@ -7899,12 +8697,7 @@ impl Desktop {
                                     &self.top_tab_label(machine, tab).icon,
                                     scale.px(12.),
                                 ))
-                                .child(div().flex_1().min_w_0().truncate().child(
-                                    sanitize_display_text(
-                                        tab.display_title().unwrap_or(&tab.id),
-                                        100,
-                                    ),
-                                ))
+                                .child(div().flex_1().min_w_0().truncate().child(tab.display_title(100)))
                                 .children(tab.activity.as_ref().and_then(|a| {
                                     a.agent_status.as_ref().map(|s| {
                                         self.tab_status_badge(s.state, a.activity_seq > a.seen_seq)
@@ -7928,6 +8721,10 @@ impl Desktop {
                     },
                 ) as Box<dyn Fn(&MouseMoveEvent, &mut Window, &mut App)>
             });
+            let find_open = self.find.as_ref().is_some_and(|find| find.target.tab == tab_id && find.target.host == host_id);
+            let search = self.find.as_ref().filter(|_| find_open).and_then(|find| find.highlights.clone());
+            let badge_offset = px(if find_open { self.find_bar_height() } else { 0. });
+            let resize_allowed = self.plugin_terminal_input_allowed();
             let Some(tab) = self.find_tab_mut(&host_id, &tab_id) else {
                 continue;
             };
@@ -7937,6 +8734,7 @@ impl Desktop {
             let status = tab.status.clone();
             let mut resize = None;
             if connected
+                && resize_allowed
                 && running
                 && !tab.closing
                 && tab.mode == ControlMode::Control
@@ -7958,6 +8756,8 @@ impl Desktop {
                     terminal_canvas::prepare(&mut surface.cache, vt, grid, window, surface.id)
                 })
                 .unwrap_or_default();
+            let search_pending = find_open && tab.vt.as_ref().is_some_and(|vt| vt.search_status() != Ok(SearchStatus::Complete));
+            let search_dirty = find_open && tab.vt.as_ref().is_some_and(Vt::search_viewport_dirty);
             let body = terminal_canvas::body(
                 frame,
                 BodyOptions {
@@ -7972,12 +8772,22 @@ impl Desktop {
                     ime_bounds: surface.ime_bounds.clone(),
                     capture_move,
                     local_scroll_from_bottom: surface.local_scroll_from_bottom,
+                    search: if search_dirty { None } else { search },
+                    scroll_badge_top_offset: badge_offset,
                 },
             );
+            if search_pending {
+                self.schedule_find_step(window, cx);
+            }
             if let Some(ch) = resize {
-                self.bridge.send_resize(&host_id, ch, size.0, size.1);
+                if let Some(connection) = self.plugin_overlay_connection(&host_id, ch) {
+                    self.bridge.plugin_call(&host_id, connection, PluginCall::Resize(ch, size.0, size.1));
+                } else {
+                    self.bridge.send_resize(&host_id, ch, size.0, size.1);
+                }
             }
 
+            let find_bar = find_open.then(|| self.render_find_bar(search_dirty, cx)).flatten();
             let click_id = tab_id.clone();
             let drop_id = tab_id.clone();
             let button_id = tab_id.clone();
@@ -8081,10 +8891,12 @@ impl Desktop {
                         }))
                         .child(
                             self.terminal_body_events(&host_id, &tab_id, cx)
+                                .relative()
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_hidden()
-                                .child(body),
+                                .child(body)
+                                .children(find_bar),
                         ),
                 );
             terminal = terminal.child(pane);
@@ -8111,93 +8923,56 @@ impl Desktop {
             .children(self.render_pending_paste(cx))
     }
 
-    fn agent_list_key(&mut self, key: &Keystroke, window: &mut Window) -> bool {
-        let tree = self.agent_rows();
-        let rows = self.visible_agent_rows(&tree).collect::<Vec<_>>();
-        let m = key.modifiers;
-        self.agent_cursor = self.agent_cursor.min(rows.len().saturating_sub(1));
-        let row = rows.get(self.agent_cursor);
-        match (key.key.as_str(), m.alt) {
-            ("escape", _) => self.focus_zone = KeyboardFocusZone::Terminal,
-            ("up" | "down", true) => {
-                self.keyboard_group = None;
-                if let Some(row) = row {
-                    self.move_agent(&row.entry.key, key.key == "down");
-                }
-            }
-            ("up", false) => {
-                self.keyboard_group = None;
-                self.agent_cursor = self.agent_cursor.saturating_sub(1);
-            }
-            ("down", false) => {
-                self.keyboard_group = None;
-                self.agent_cursor = (self.agent_cursor + 1).min(rows.len().saturating_sub(1));
-            }
-            ("enter", false) => {
-                if let Some(row) = row {
-                    self.select_agent(&row.entry, window);
-                }
-            }
-            ("p", false) => {
-                if let Some(row) = row {
-                    self.toggle_agent_pin(&row.entry.key);
-                }
-            }
-            ("m", false) => self.cycle_agent_sort(),
-            ("left", false) => {
-                if let Some(row) = row {
-                    if row.has_children && !self.collapsed_agent_parents.contains(&row.entry.key) {
-                        self.toggle_agent_parent(&row.entry.key);
-                    } else if row.depth > 0 {
-                        if let Some(parent) = rows[..self.agent_cursor]
-                            .iter()
-                            .rposition(|r| r.depth < row.depth)
-                        {
-                            self.agent_cursor = parent;
-                        }
+    fn switch_agent(
+        &mut self,
+        dir: RoomNavDir,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let rows = self.agent_rows();
+        let eligible = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                let entry = &row.entry;
+                self.machine(&entry.host).is_some_and(|machine| {
+                    machine.is_connected() && machine.catalog_seq.is_some() && if entry.background {
+                        machine.background.iter().any(|(room, tab)| {
+                            room == &entry.room && tab.id == entry.tab && tab.is_running() && tab.is_selectable()
+                        })
                     } else {
-                        self.toggle_agent_group(row.section);
+                        machine.rooms.iter().any(|room| {
+                            room.id == entry.room && room.tabs.iter().any(|tab| {
+                                tab.id == entry.tab && tab.is_selectable()
+                            })
+                        })
                     }
-                }
-            }
-            ("right", false) => {
-                if self.section_collapsed("section:agents") {
-                    self.toggle_section("section:agents");
-                    return true;
-                }
-                let section = self.keyboard_group.take().or_else(|| {
-                    if !rows.is_empty() {
-                        return None;
-                    }
-                    tree.iter()
-                        .find(|r| self.section_collapsed(r.section.section_key()))
-                        .map(|r| r.section)
-                });
-                if let Some(section) = section
-                    && self.section_collapsed(section.section_key())
-                {
-                    self.toggle_agent_group(section);
-                    if let Some(i) = self
-                        .visible_agent_rows(&tree)
-                        .position(|r| r.section == section)
-                    {
-                        self.agent_cursor = i;
-                    }
-                } else if let Some(row) = row
-                    && row.has_children
-                {
-                    if self.collapsed_agent_parents.contains(&row.entry.key) {
-                        self.toggle_agent_parent(&row.entry.key);
-                    } else if rows
-                        .get(self.agent_cursor + 1)
-                        .is_some_and(|r| r.depth > row.depth)
-                    {
-                        self.agent_cursor += 1;
-                    }
-                }
-            }
-            _ => return false,
+                })
+            })
+            .collect::<Vec<_>>();
+        let len = eligible.len();
+        if len == 0 {
+            return false;
         }
+        let current = self.active_terminal_target().and_then(|(host, tab)| {
+            eligible
+                .iter()
+                .position(|(_, row)| row.entry.host == host && row.entry.tab == tab.id)
+        });
+        let next = match (dir, current) {
+            (_, Some(_)) if len == 1 => return false,
+            (RoomNavDir::Previous, Some(i)) => (i + len - 1) % len,
+            (RoomNavDir::Next, Some(i)) => (i + 1) % len,
+            (RoomNavDir::Previous, None) => len - 1,
+            (RoomNavDir::Next, None) => 0,
+        };
+        let (index, row) = eligible[next];
+        let top_changed = self.ui_prefs.collapsed_sections.remove("section:agents");
+        if self.reveal_agent_row(&rows, index) || top_changed {
+            self.save_ui_prefs();
+        }
+        self.select_agent(&row.entry, window);
+        self.sync_terminal_interaction(Some(window), cx);
         true
     }
 
@@ -8221,11 +8996,9 @@ impl Desktop {
             .iter()
             .position(|r| std::ptr::eq(r, row))
             .expect("urgent row in tree");
-        if self.reveal_agent_row(&tree, row_index, true) {
+        if self.reveal_agent_row(&tree, row_index) {
             self.save_ui_prefs();
         }
-        self.keyboard_group = None;
-        self.focus_agent_row(&row.entry.key);
         self.select_agent(&row.entry, window);
     }
 
@@ -8260,27 +9033,54 @@ impl Desktop {
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.invalidate_find_if_stale(window) {
+            cx.notify();
+        }
         let key = &event.keystroke;
+        if matches!(self.active_overlay, Some(ActiveOverlay::PluginCommandPalette(_))) {
+            self.plugin_palette_key(event, window, cx);
+            return;
+        }
         if matches!(self.active_overlay, Some(ActiveOverlay::TabAddMenu(_))) {
-            self.tab_add_repeat.insert(key.key.clone());
+            self.input_owner_repeat.insert(key.key.clone());
             cx.stop_propagation();
             window.prevent_default();
             self.tab_add_menu_key(event, window, cx);
             cx.notify();
             return;
         }
-        // A key pressed in the menu must not repeat in the next input owner.
-        if event.is_held && self.tab_add_repeat.contains(&key.key) {
+        // A key pressed in a local input owner must not repeat into the PTY.
+        if event.is_held && self.find.is_none() && self.input_owner_repeat.contains(&key.key) {
             cx.stop_propagation();
             window.prevent_default();
             return;
         }
-        self.tab_add_repeat.remove(&key.key);
+        self.input_owner_repeat.remove(&key.key);
+        if let Some(ActiveOverlay::PeekEnd(state)) = &self.active_overlay {
+            self.input_owner_repeat.insert(key.key.clone());
+            cx.stop_propagation();
+            window.prevent_default();
+            if !event.is_held && state.request.is_none() {
+                match key.key.as_str() {
+                    "escape" => self.finish_peek_end(false, window),
+                    "tab" if self.peek_end_is_current(state) => {
+                        if state.end_focus.is_focused(window) {
+                            state.keep_focus.focus(window);
+                        } else {
+                            state.end_focus.focus(window);
+                        }
+                    }
+                    "enter" | "space" => self.finish_peek_end(state.end_focus.is_focused(window), window),
+                    _ => {}
+                }
+                cx.notify();
+            }
+            return;
+        }
         let m = key.modifiers;
         let reset = self.active_overlay.is_none()
             && self.peek.is_none()
             && self.active_room_id.is_none()
-            && !matches!(self.focus_zone, KeyboardFocusZone::AgentList)
             && self
                 .active_machine()
                 .is_some_and(|machine| machine.reset_notice.is_some());
@@ -8415,6 +9215,16 @@ impl Desktop {
             return;
         }
         let global = primary && m.shift && !m.alt;
+        if plugin_ui::palette_chord(key, mac) && route == KeyRoute::Terminal
+            && self.peek.is_none() && self.find.is_none() && self.pending_paste.is_none()
+            && self.terminal_input.as_ref().is_none_or(|input| input.read(cx).marked.is_empty())
+        {
+            if !event.is_held { self.open_plugin_palette(window, cx); }
+            self.input_owner_repeat.insert(key.key.clone());
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if let Some(ActiveOverlay::AgentLauncher(launcher)) = &mut self.active_overlay {
             if key.key == "escape" || (global && key.key == "p") {
                 self.active_overlay = None;
@@ -8476,51 +9286,31 @@ impl Desktop {
             cx.notify();
             return;
         }
-        if matches!(self.focus_zone, KeyboardFocusZone::AgentList)
-            && !primary
-            && !m.control
-            && !m.platform
-            && self.agent_list_key(key, window)
-        {
-            cx.stop_propagation();
-            cx.notify();
+        if self.plugin_tui_overlay.is_some() && self.plugin_overlay_key(event, window, cx) {
             return;
         }
         if settings_key(&key.key, m, mac)
-            || global && matches!(key.key.as_str(), "p" | "l" | "a" | "t" | "n")
+            || global && matches!(key.key.as_str(), "p" | "a" | "t" | "n")
         {
             match key.key.as_str() {
                 "p" => self.open_launcher(),
-                "l" => {
-                    self.focus_zone = match self.focus_zone {
-                        KeyboardFocusZone::Terminal => {
-                            if self.section_collapsed("section:agents") {
-                                self.toggle_section("section:agents");
-                            }
-                            KeyboardFocusZone::AgentList
-                        }
-                        KeyboardFocusZone::AgentList => KeyboardFocusZone::Terminal,
-                    };
-                }
                 "a" => self.jump_urgent(window),
                 "t" => self.launch_default(0),
                 "n" => self.launch_default(2),
                 _ => self.open_agent_settings(window, cx),
             }
+            self.invalidate_find_if_stale(window);
             cx.stop_propagation();
             cx.notify();
             return;
         }
-        if let Some(peek) = &self.peek
+        if self.plugin_tui_overlay.is_none() && let Some(peek) = &self.peek
             && peek_close_key(&key.key, primary && !m.shift && !m.alt, peek.tab.mode)
         {
             self.close_peek(false);
             self.ensure_selected_attached();
             cx.stop_propagation();
             cx.notify();
-            return;
-        }
-        if matches!(self.focus_zone, KeyboardFocusZone::AgentList) {
             return;
         }
         if route == KeyRoute::ResetNotice
@@ -8535,10 +9325,27 @@ impl Desktop {
             cx.notify();
             return;
         }
-        if self.peek.is_none()
-            && self.terminal_has_keyboard()
-            && self.focus.is_focused(window)
-            && let Some(dir) = room_nav_action(&key.key, m, mac)
+        if terminal_interaction::is_find_shortcut(key, mac) && self.open_find(window, cx) {
+            self.input_owner_repeat.insert(key.key.clone());
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
+        if self.find.is_some() && tab_action(&key.key, m, mac).is_none() {
+            self.find_key(event, window, cx);
+            return;
+        }
+        if self.plugin_shortcut(event, window, cx) {
+            self.input_owner_repeat.insert(key.key.clone());
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        let agent = agent_nav_action(&key.key, m, mac);
+        let room = room_nav_action(&key.key, m, mac).filter(|_| self.peek.is_none());
+        if self.terminal_has_keyboard()
+            && self.focus.contains_focused(window, cx)
+            && let Some(dir) = agent.or(room)
         {
             let had_marked_ime = self
                 .terminal_input
@@ -8555,8 +9362,15 @@ impl Desktop {
                 }
                 return self.terminal_key(event, window, cx);
             }
-            let switched = self.switch_room(dir, window, cx);
+            let switched = if self.pane_drag.is_some() {
+                false
+            } else if agent.is_some() {
+                self.switch_agent(dir, window, cx)
+            } else {
+                self.switch_room(dir, window, cx)
+            };
             cx.stop_propagation();
+            window.prevent_default();
             if switched {
                 notify(cx, "keyboard");
             } else if stale_paste || (had_marked_ime && self.terminal_input.is_none()) {
@@ -8581,6 +9395,477 @@ impl Desktop {
 }
 
 impl Desktop {
+    fn find_target(&self) -> Option<FindTarget> {
+        if self.peek.is_some()
+            || self.pending_paste.is_some()
+            || self.active_overlay.is_some()
+        {
+            return None;
+        }
+        let (host, tab) = self.active_terminal_target()?;
+        if tab.closing || tab.vt.is_none() || !self.machine(host)?.is_connected() {
+            return None;
+        }
+        Some(FindTarget {
+            host: host.into(),
+            tab: tab.id.clone(),
+            run: tab.run_generation,
+            surface: tab.surface.id,
+            channel: tab.channel,
+        })
+    }
+
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.window_active {
+            return false;
+        }
+        let Some(target) = self.find_target() else {
+            return false;
+        };
+        if let Some(find) = &self.find
+            && find.target == target
+        {
+            find.input.update(cx, |input, _| {
+                if !input.has_marked() {
+                    input.select_all();
+                }
+            });
+            find.focus.focus(window);
+            cx.notify();
+            return true;
+        }
+        if !self.focus.is_focused(window)
+            || self
+                .terminal_input
+                .as_ref()
+                .is_some_and(|input| !input.read(cx).marked.is_empty())
+        {
+            return false;
+        }
+        self.close_find(window);
+        self.terminal_input = None;
+        let desktop = cx.weak_entity();
+        let input = cx.new(|_| FindTextInput::new(desktop, target.clone()));
+        let focus = cx.focus_handle();
+        focus.focus(window);
+        self.find = Some(FindSession {
+            target,
+            input,
+            focus,
+            highlights: None,
+            status: String::new(),
+            auto_select: false,
+            pending_navigation: None,
+            scheduled: false,
+        });
+        cx.notify();
+        true
+    }
+
+    fn close_find(&mut self, window: &mut Window) {
+        if self
+            .find
+            .as_ref()
+            .is_some_and(|find| find.focus.is_focused(window))
+        {
+            self.focus.focus(window);
+        }
+        if let Some(find) = self.find.take()
+            && let Some(tab) = self.find_tab_mut(&find.target.host, &find.target.tab)
+            && tab.surface.id == find.target.surface
+            && let Some(vt) = &mut tab.vt
+        {
+            vt.search_close();
+        }
+    }
+
+    fn invalidate_find_if_stale(&mut self, window: &mut Window) -> bool {
+        let stale = self
+            .find
+            .as_ref()
+            .is_some_and(|find| self.find_target().as_ref() != Some(&find.target));
+        if stale {
+            self.close_find(window);
+        }
+        stale
+    }
+
+    fn is_active_find_input(&self, id: EntityId, target: &FindTarget, window: &Window) -> bool {
+        self.window_active
+            && self.find.as_ref().is_some_and(|find| {
+                find.input.entity_id() == id
+                    && &find.target == target
+                    && find.focus.is_focused(window)
+            })
+            && self.find_target().as_ref() == Some(target)
+    }
+
+    fn on_find_query_changed(&mut self, query: &str, window: &Window, cx: &mut Context<Self>) {
+        let Some(find) = &self.find else {
+            return;
+        };
+        let target = find.target.clone();
+        let Some(vt) = self
+            .find_tab_mut(&target.host, &target.tab)
+            .and_then(|tab| tab.vt.as_mut())
+        else {
+            return;
+        };
+        let result = vt.search_set_needle(query);
+        if result.is_err() {
+            vt.search_close();
+        }
+        let find = self.find.as_mut().unwrap();
+        find.highlights = None;
+        find.auto_select = !query.is_empty() && result.is_ok();
+        find.pending_navigation = None;
+        find.status = match result {
+            Err(_) => "Error",
+            Ok(_) if query.is_empty() => "",
+            Ok(_) => "Searching…",
+        }
+        .into();
+        if find.auto_select {
+            self.schedule_find_step(window, cx);
+        }
+    }
+
+    fn schedule_find_step(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(find) = self.find.as_mut().filter(|find| !find.scheduled) else {
+            return;
+        };
+        find.scheduled = true;
+        let id = find.input.entity_id();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // Retain one frame callback even if the timer wins repeatedly in an occluded window.
+        if let Some(slot) = &self.find_frame {
+            slot.set(Some(tx));
+        } else {
+            let slot = Rc::new(Cell::new(Some(tx)));
+            self.find_frame = Some(slot.clone());
+            let desktop = cx.weak_entity();
+            window.on_next_frame(move |_, app| {
+                let _ = desktop.update(app, |desktop, _| desktop.find_frame = None);
+                if let Some(tx) = slot.take() {
+                    let _ = tx.send(());
+                }
+            });
+        }
+        cx.spawn_in(window, async move |desktop, cx| {
+            tokio::select! {
+                _ = rx => {},
+                _ = cx.background_executor().timer(Duration::from_millis(32)) => {},
+            }
+            let _ = cx.update(|window, app| {
+                let _ = desktop.update(app, |this, cx| {
+                    if this
+                        .find
+                        .as_ref()
+                        .is_some_and(|find| find.input.entity_id() == id)
+                    {
+                        if !this.invalidate_find_if_stale(window) {
+                            this.find.as_mut().unwrap().scheduled = false;
+                            if this.advance_find() {
+                                this.schedule_find_step(window, cx);
+                            }
+                        }
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn advance_find(&mut self) -> bool {
+        let Some(find) = &self.find else {
+            return false;
+        };
+        if find.status.is_empty() || find.status == "Error" {
+            return false;
+        }
+        let target = find.target.clone();
+        let auto_select = find.auto_select;
+        let pending = find.pending_navigation;
+        let h = self.terminal_font_grid().height;
+        let margin = (self.find_bar_height() / h).ceil() as u16;
+        let Some(tab) = self.find_tab_mut(&target.host, &target.tab) else {
+            return false;
+        };
+        let Some(vt) = &mut tab.vt else {
+            return false;
+        };
+        let surface = &mut tab.surface;
+        let result = (|| {
+            let status = vt.search_step(64, Duration::from_millis(2))?;
+            let mut snapshot = vt.search_snapshot()?;
+            if status == SearchStatus::Complete
+                && snapshot.total_matches > 0
+                && (pending.is_some() || (auto_select && snapshot.selected_index.is_none()))
+            {
+                // Before the initial selection, navigation still starts at the newest hit.
+                if (auto_select && snapshot.selected_index.is_none()) || pending != Some(false) {
+                    vt.search_select_next()?;
+                } else {
+                    vt.search_select_prev()?;
+                }
+                snapshot = vt.search_snapshot()?;
+                if let Some(row) = snapshot.selected_vt_row {
+                    let viewport = surface.viewport(vt, h);
+                    let margin = margin.min(viewport.visible_rows.saturating_sub(1));
+                    // In VT history the pane crops from the top, so move the VT viewport.
+                    // At live bottom or on alt-screen the pane can move its local crop.
+                    if viewport.vt_history > 0 || (row < margin && !vt.alt_screen()) {
+                        let delta = if row < margin {
+                            row as isize - margin as isize
+                        } else {
+                            (row.saturating_sub(viewport.visible_rows.saturating_sub(1)) as u64)
+                                .min(viewport.vt_history) as isize
+                        };
+                        if delta != 0 {
+                            vt.scroll(delta);
+                            vt.search_feed()?;
+                            snapshot = vt.search_snapshot()?;
+                        }
+                    }
+                    if let Some(row) = snapshot.selected_vt_row {
+                        surface.viewport(vt, h).ensure_vt_row_visible(
+                            &mut surface.local_scroll_from_bottom,
+                            row,
+                            margin,
+                        );
+                    }
+                }
+            }
+            Ok::<_, vt::terminal::SearchError>(snapshot)
+        })();
+        if result.is_err() {
+            vt.search_close();
+        }
+        let find = self.find.as_mut().unwrap();
+        match result {
+            Ok(snapshot) => {
+                let running = snapshot.status != SearchStatus::Complete;
+                find.status = if running {
+                    "Searching…".into()
+                } else {
+                    find.auto_select = false;
+                    find.pending_navigation = None;
+                    format!(
+                        "{}/{}",
+                        snapshot.selected_index.map_or(0, |i| i + 1),
+                        snapshot.total_matches
+                    )
+                };
+                find.highlights = Some(snapshot.highlights.into());
+                running
+            }
+            Err(_) => {
+                find.status = "Error".into();
+                find.highlights = None;
+                false
+            }
+        }
+    }
+
+    fn find_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        self.input_owner_repeat.insert(key.key.clone());
+        let Some(find) = &self.find else {
+            return;
+        };
+        if find.input.read(cx).has_marked() {
+            // Leave IME composition keys to the platform; none can take the terminal route.
+            return;
+        }
+        let m = key.modifiers;
+        let plain = !m.control && !m.platform && !m.alt && !m.function;
+        if plain && !m.shift && key.key == "escape" {
+            cx.stop_propagation();
+            window.prevent_default();
+            if !event.is_held {
+                self.dismiss_find(window, cx);
+            }
+        } else if plain
+            && (key.key == "enter" || (!m.shift && matches!(key.key.as_str(), "up" | "down")))
+        {
+            cx.stop_propagation();
+            window.prevent_default();
+            if !event.is_held {
+                self.navigate_find(!m.shift && key.key != "down", window, cx);
+            }
+        } else {
+            let (handled, query) = find.input.update(cx, |input, cx| {
+                let handled = input.edit_key(key, cx);
+                (handled, input.take_query_change())
+            });
+            if handled {
+                cx.stop_propagation();
+                window.prevent_default();
+                if let Some(query) = query {
+                    self.on_find_query_changed(&query, window, cx);
+                }
+                cx.notify();
+            } else if (m.control || m.platform)
+                || key
+                    .key_char
+                    .as_ref()
+                    .is_none_or(|text| text.chars().any(char::is_control))
+            {
+                cx.stop_propagation();
+                window.prevent_default();
+            }
+        }
+    }
+
+    fn find_navigation_enabled(&self, cx: &App) -> bool {
+        self.find.as_ref().is_some_and(|find| {
+            !find.status.is_empty()
+                && find.status != "Error"
+                && !find.input.read(cx).has_marked()
+                && (find.status != "0/0"
+                    || self
+                        .terminal_tab(&find.target.host, &find.target.tab)
+                        .and_then(|tab| tab.vt.as_ref())
+                        .is_some_and(Vt::search_viewport_dirty))
+        })
+    }
+
+    fn navigate_find(&mut self, older: bool, window: &Window, cx: &mut Context<Self>) {
+        if !self.find_navigation_enabled(cx) {
+            return;
+        }
+        let target = &self.find.as_ref().unwrap().target;
+        let ready = self
+            .terminal_tab(&target.host, &target.tab)
+            .and_then(|tab| tab.vt.as_ref())
+            .is_some_and(|vt| vt.search_status() == Ok(SearchStatus::Complete));
+        self.find.as_mut().unwrap().pending_navigation = Some(older);
+        if !ready || self.advance_find() {
+            self.schedule_find_step(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn dismiss_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_find(window);
+        cx.notify();
+    }
+
+    fn find_bar_height(&self) -> f32 {
+        self.ui_scale.px(28.)
+    }
+
+    fn render_find_bar(&self, dirty: bool, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let find = self.find.as_ref()?;
+        let focus = find.focus.clone();
+        let input = find.input.clone();
+        let clicked = input.clone();
+        let entity = input.entity_id();
+        let target = find.target.clone();
+        let h = px(self.find_bar_height());
+        let can_navigate = self.find_navigation_enabled(cx);
+        Some(
+            div()
+                .id("terminal-find")
+                .debug_selector(|| "terminal-find".into())
+                .absolute()
+                .top_0()
+                .right_0()
+                .max_w_full()
+                .h(h)
+                .occlude()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_1()
+                .rounded_sm()
+                .bg(rgb(0x272b31))
+                .text_color(rgb(0xffffff))
+                .text_xs()
+                .font_family(".SystemUIFont")
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .id("find-text")
+                        .debug_selector(|| "find-text".into())
+                        .track_focus(&focus)
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .w(px(168.))
+                        .h(h - px(6.))
+                        .bg(rgb(0x141619))
+                        .cursor(CursorStyle::IBeam)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                if this.is_active_find_input(entity, &target, window) {
+                                    clicked.update(cx, |input, _| input.click(event.position));
+                                    cx.notify();
+                                }
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            canvas(
+                                |_, _, _| (),
+                                move |bounds, _, window, app| {
+                                    input.update(app, |input, cx| input.paint(bounds, window, cx));
+                                    window.handle_input(
+                                        &focus,
+                                        ElementInputHandler::new(bounds, input),
+                                        app,
+                                    );
+                                },
+                            )
+                            .absolute()
+                            .size_full()
+                            .top_0()
+                            .left_0(),
+                        ),
+                )
+                .child(div().flex_none().child(if dirty {
+                    "Searching…".into()
+                } else {
+                    find.status.clone()
+                }))
+                .children(
+                    [("older", "↑"), ("newer", "↓"), ("close", "×")]
+                        .into_iter()
+                        .map(|(id, label)| {
+                            div()
+                                .id(SharedString::from(format!("find-{id}")))
+                                .debug_selector(move || format!("find-{id}"))
+                                .flex_none()
+                                .px_1()
+                                .rounded_sm()
+                                .map(|button| {
+                                    if id != "close" && !can_navigate {
+                                        return button.text_color(rgb(0x868b93));
+                                    }
+                                    button
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(rgb(0x454b54)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if this.find.as_ref().is_some_and(|find| find.input.entity_id() == entity) {
+                                                if this.invalidate_find_if_stale(window) {
+                                                    cx.notify();
+                                                } else if id == "close" {
+                                                    this.dismiss_find(window, cx);
+                                                } else if this.find_navigation_enabled(cx) {
+                                                    this.navigate_find(id == "older", window, cx);
+                                                }
+                                            }
+                                            cx.stop_propagation();
+                                        }))
+                                })
+                                .child(label)
+                        }),
+                ),
+        )
+    }
+
     fn terminal_font_grid(&self) -> FontGrid {
         let (family, width, height) = self.font_grid;
         FontGrid {
@@ -8592,9 +9877,11 @@ impl Desktop {
     }
 
     fn terminal_has_keyboard(&self) -> bool {
-        self.window_active
-            && matches!(self.focus_zone, KeyboardFocusZone::Terminal)
-            && self.active_overlay.is_none()
+        self.find.is_none() && self.terminal_key_context()
+    }
+
+    fn terminal_key_context(&self) -> bool {
+        self.window_active && self.active_overlay.is_none() && self.plugin_terminal_input_allowed()
     }
 
     fn terminal_tab(&self, host: &str, tab_id: &str) -> Option<&TabView> {
@@ -8636,9 +9923,10 @@ impl Desktop {
         let MouseTarget {
             host_id, tab_id, ..
         } = state.target();
-        self.terminal_has_keyboard()
+        self.terminal_key_context()
             && self.pane_drag.is_none()
             && self.sidebar_drag.is_none()
+            && self.sidebar_split_drag.is_none()
             && self
                 .active_terminal_target()
                 .is_some_and(|(host, tab)| host == host_id && &tab.id == tab_id)
@@ -8650,8 +9938,12 @@ impl Desktop {
             })
     }
 
-    fn sync_terminal_interaction(&mut self, window: Option<&Window>, cx: &App) -> bool {
-        let focused = window.is_none_or(|window| self.focus.is_focused(window));
+    fn sync_terminal_interaction(&mut self, window: Option<&mut Window>, cx: &App) -> bool {
+        // The windowless autoscroll tick leaves Find invalidation to the window callbacks.
+        let (closed_find, focused) = window.map_or((false, true), |window| {
+            let closed_find = self.invalidate_find_if_stale(window);
+            (closed_find, self.focus.contains_focused(window, cx))
+        });
         if self
             .terminal_mouse
             .as_ref()
@@ -8660,7 +9952,7 @@ impl Desktop {
             self.cancel_terminal_mouse();
         }
         if self.pending_paste.is_none() && self.terminal_input.is_none() {
-            return false;
+            return closed_find;
         }
         let control = focused.then(|| self.control_target()).flatten();
         let stale_ime = self.terminal_input.as_ref().is_some_and(|input| {
@@ -8680,7 +9972,7 @@ impl Desktop {
         if stale_paste {
             self.pending_paste = None;
         }
-        stale_paste
+        stale_paste || closed_find
     }
 
     fn cancel_terminal_mouse(&mut self) {
@@ -8773,6 +10065,7 @@ impl Desktop {
             if this.terminal_mouse.is_none()
                 && this.pane_drag.is_none()
                 && this.sidebar_drag.is_none()
+                && this.sidebar_split_drag.is_none()
                 && event.pressed_button.is_none()
                 && !event.modifiers.shift
                 && this
@@ -8804,6 +10097,7 @@ impl Desktop {
         };
         if self.pane_drag.is_some()
             || self.sidebar_drag.is_some()
+            || self.sidebar_split_drag.is_some()
             || self.terminal_mouse.is_some()
             || !self.window_active
             || self.active_overlay.is_some()
@@ -8822,14 +10116,19 @@ impl Desktop {
                 let viewport = tab.surface.viewport(vt, grid.height);
                 Some((
                     pointer_route(
-                        target.can_report,
+                        target.can_report && !self.find.as_ref().is_some_and(|find| find.target.surface == tab.surface.id),
                         vt.mouse_tracking(),
                         event.modifiers.shift,
                     ),
                     bounds,
                     viewport,
                     GestureModes::read(vt),
-                    terminal_canvas::scroll_badge_bounds(bounds, viewport.history(), grid),
+                    terminal_canvas::offset_scroll_badge_bounds(
+                        bounds, viewport.history(), grid,
+                        px(if self.find.as_ref().is_some_and(|find| find.target.surface == tab.surface.id) {
+                            self.find_bar_height()
+                        } else { 0. }),
+                    ),
                 ))
             })
         else {
@@ -8898,10 +10197,12 @@ impl Desktop {
     fn terminal_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sync_terminal_interaction(Some(window), cx);
+        if self.sync_terminal_interaction(Some(window), cx) {
+            cx.notify();
+        }
         let Some(mut state) = self.terminal_mouse.take() else {
             return;
         };
@@ -9001,8 +10302,10 @@ impl Desktop {
         changed
     }
 
-    fn terminal_mouse_up(&mut self, event: &MouseUpEvent, window: &Window, cx: &mut Context<Self>) {
-        self.sync_terminal_interaction(Some(window), cx);
+    fn terminal_mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync_terminal_interaction(Some(window), cx) {
+            cx.notify();
+        }
         let Some(mut state) = self.terminal_mouse.take() else {
             return;
         };
@@ -9036,6 +10339,7 @@ impl Desktop {
         if self.terminal_mouse.is_some()
             || self.pane_drag.is_some()
             || self.sidebar_drag.is_some()
+            || self.sidebar_split_drag.is_some()
             || !self.window_active
             || self.active_overlay.is_some()
             || !self.tab_is_visible(host, tab_id)
@@ -9043,6 +10347,7 @@ impl Desktop {
             return;
         }
         let (_, width, height) = self.font_grid;
+        let finding = self.find.as_ref().is_some_and(|find| find.target.host == host && find.target.tab == tab_id);
         let Some(target) = self.mouse_target(host, tab_id) else {
             return;
         };
@@ -9054,7 +10359,9 @@ impl Desktop {
         };
         let viewport = tab.surface.viewport(vt, height);
         let local_alt = target.mode == ControlMode::Readonly && viewport.max_local > 0;
-        let route = wheel_route(target.can_report, vt, event.modifiers.shift, local_alt);
+        let route = if finding { WheelRoute::Local } else {
+            wheel_route(target.can_report, vt, event.modifiers.shift, local_alt)
+        };
         tab.surface.scroll.set_route(route);
         cx.stop_propagation();
         if matches!(route, WheelRoute::Ignore) {
@@ -9094,7 +10401,12 @@ impl Desktop {
             sink(host, channel, bytes);
             return true;
         }
-        self.bridge.send_input(host, channel, bytes)
+        if let Some(connection) = self.plugin_overlay_connection(host, channel) {
+            self.plugin_terminal_input_allowed()
+                && self.bridge.plugin_call(host, connection, PluginCall::Input(channel, bytes.to_vec())).is_some()
+        } else {
+            self.bridge.send_input(host, channel, bytes)
+        }
     }
 
     fn send_terminal_text(
@@ -9104,7 +10416,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> bool {
         let (host, tab_id, _, channel) = target;
-        if bytes.is_empty() || !self.send_terminal_bytes(host, *channel, bytes) {
+        if self.find.is_some() || bytes.is_empty() || !self.send_terminal_bytes(host, *channel, bytes) {
             return false;
         }
         if let Some(tab) = self.find_tab_mut(host, tab_id) {
@@ -9193,7 +10505,11 @@ impl Desktop {
         )
     }
 
-    fn terminal_key(&mut self, event: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) {
+    fn terminal_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.is_some() {
+            cx.stop_propagation();
+            return;
+        }
         let key = &event.keystroke;
         let was_pending = self.pending_paste.is_some();
         if self.sync_terminal_interaction(Some(window), cx) {
@@ -9235,7 +10551,16 @@ impl Desktop {
         let Some(target) = self.input_target(window) else {
             return;
         };
-        if m.platform {
+        let mac = cfg!(target_os = "macos");
+        // Leave navigation chords to the platform while composing text.
+        if m.platform
+            || (agent_nav_action(&key.key, m, mac).is_some()
+                || room_nav_action(&key.key, m, mac).is_some())
+                && self
+                    .terminal_input
+                    .as_ref()
+                    .is_some_and(|input| !input.read(cx).marked.is_empty())
+        {
             return;
         }
         if !m.control
@@ -9403,8 +10728,167 @@ fn pane_box(rect: PaneRect) -> Div {
         .h(px(rect.h))
 }
 
+impl Desktop {
+    fn sidebar_layout(&self, viewport_width: f32) -> (f32, f32) {
+        let sidebar = sidebar_px(self.sidebar_base, self.ui_scale, viewport_width);
+        let divider = self
+            .ui_scale
+            .px(DIVIDER_WIDTH)
+            .min((viewport_width - sidebar - 1.).max(0.));
+        (sidebar, divider)
+    }
+
+    fn notification_toasts(&self, cx: &mut Context<Self>) -> Option<Div> {
+        (!self.in_app_notifications.cards.is_empty()).then(|| {
+            let scale = self.ui_scale;
+            div()
+                .absolute()
+                .top(px(self.canvas.y + scale.px(7.)))
+                .right_2()
+                .w(px(scale.px(306.)))
+                .max_w(relative(0.9))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(self.in_app_notifications.cards.iter().map(|card| {
+                    let toast = &card.payload;
+                    let token = card.token;
+                    let target = toast.target.clone();
+                    let dismiss_target = target.clone();
+                    let color = match toast.state {
+                        AgentState::Done => 0x8ad3a6,
+                        AgentState::Blocked => 0xf2ca80,
+                        _ => 0xff9292,
+                    };
+                    div()
+                        .id(("in-app-notif-card", token))
+                        .debug_selector(|| "in-app-notif-card".into())
+                        .occlude()
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(0x424851))
+                        .bg(rgb(0x23282f))
+                        .hover(|style| style.bg(rgb(0x2d353e)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(color))
+                                        .child(format!(
+                                            "{} · {}",
+                                            status_label(toast.state),
+                                            toast.agent_label
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(rgb(0xc6cbd2))
+                                        .child(toast.location.clone()),
+                                )
+                                .children(toast.preview.as_ref().map(|preview| {
+                                    div().truncate().text_xs().child(preview.clone())
+                                })),
+                        )
+                        .child(Self::action_button_with_style(
+                            cx,
+                            ("in-app-notif-dismiss", token),
+                            "×",
+                            true,
+                            |button| {
+                                button
+                                    .debug_selector(|| "in-app-notif-dismiss".into())
+                                    .hover(|style| style.bg(rgb(0x515967)))
+                                    .tooltip(move |_, cx| {
+                                        cx.new(|_| {
+                                            AgentTooltip(
+                                                "Dismiss notification".into(),
+                                                scale.px(157.),
+                                            )
+                                        })
+                                        .into()
+                                    })
+                            },
+                            move |this, _, _| {
+                                this.in_app_notifications.dismiss(&dismiss_target, token);
+                            },
+                        ))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            if this
+                                .in_app_notifications
+                                .cards
+                                .iter()
+                                .any(|item| item.token == token)
+                            {
+                                if !this
+                                    .any_machine_modal()
+                                    .is_some_and(MachineModal::is_installing)
+                                {
+                                    this.in_app_notifications.dismiss(&target, token);
+                                }
+                                this.navigate_to_notification_target(&target, window, cx);
+                                cx.notify();
+                            }
+                        }))
+                }))
+        })
+    }
+
+    fn viewport_layout(
+        &self,
+        viewport: gpui::Size<gpui::Pixels>,
+        peek_host: Option<&str>,
+        show_update_banner: bool,
+    ) -> (PaneRect, (u16, u16), bool) {
+        let viewport_width = f32::from(viewport.width);
+        let (sidebar, divider) = self.sidebar_layout(viewport_width);
+        let peeking = peek_host.is_some();
+        let scale = self.ui_scale;
+        let mut top = 0.;
+        // GPUI 0.2.2 snaps the tab bar's layout bounds to whole pixels.
+        if self.show_tab_controls_for(peeking) || self.zoom_badge_pct().is_some() {
+            top += scale.px(TAB_BAR_HEIGHT_REM * BASE_REM_PX);
+        }
+        if peeking {
+            top += scale.px(PEEK_BANNER_HEIGHT);
+        }
+        if self.old_host_banner_machine(peek_host).is_some() {
+            top += scale.px(RESET_BANNER_HEIGHT);
+        }
+        if self.reset_banner_machine(peeking).is_some() {
+            top += scale.px(RESET_BANNER_HEIGHT);
+        }
+        if show_update_banner {
+            top += scale.px(UPDATE_BANNER_HEIGHT);
+        }
+        let canvas = PaneRect {
+            x: sidebar + divider,
+            y: top,
+            w: (viewport_width - sidebar - divider).max(0.),
+            h: (f32::from(viewport.height) - top).max(0.),
+        };
+        let (_, width, height) = self.font_grid;
+        (canvas, scaled_pane_grid(canvas, width, height, scale), canvas.w > 0. && canvas.h > 0.)
+    }
+}
+
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.observe_plugin_view();
+        self.restore_pending_plugin_focus(window);
         perf(|p| p.desktop_renders += 1);
         self.sync_terminal_interaction(Some(window), cx);
         self.spinner_slots.borrow_mut().clear();
@@ -9416,18 +10900,24 @@ impl Render for Desktop {
         let viewport = window.viewport_size();
         let viewport_width = f32::from(viewport.width);
         let scale = self.ui_scale;
-        let sidebar = sidebar_px(self.sidebar_base, scale, viewport_width);
-        let divider = scale
-            .px(DIVIDER_WIDTH)
-            .min((viewport_width - sidebar - 1.).max(0.));
+        let (sidebar, divider) = self.sidebar_layout(viewport_width);
+        let split_bounds = self.sidebar_split_bounds.clone();
+        let divider_bounds = self.sidebar_divider_bounds.clone();
+        let measured_divider = divider_bounds.clone();
+        let stored_ratio = self.sidebar_split_ratio;
+        let min_pane_px = scale.px(SIDEBAR_PANE_MIN_HEIGHT);
+        let rendered_ratio = effective_sidebar_split_ratio(
+            stored_ratio,
+            usable_sidebar_split_height(split_bounds.get(), divider_bounds.get()),
+            min_pane_px,
+        );
+        let splitting = self.sidebar_split_drag.is_some();
         let tab_bar_height = scale.lookup(&const {
             ui_scale::zoom_table(TAB_BAR_HEIGHT_REM * BASE_REM_PX, false, 0.)
         });
         let reset_banner_height = scale.px(RESET_BANNER_HEIGHT);
-        let (_, width, height) = self.font_grid;
-
         let protocol_card = self.active_machine().and_then(BlockedCard::for_machine);
-        let update_banner = self.update_banner_view(protocol_card.is_some(), cx);
+        let update_banner = self.update_banner_view(cx);
         let blocked_msg = self.active_machine().and_then(|m| match &m.conn_state {
             ConnectionState::HostKeyMismatch(msg) => Some(format!(
                 "Security warning: Connection blocked because the remote host key does not match.\n{msg}"
@@ -9460,7 +10950,7 @@ impl Render for Desktop {
             .map(|m| {
                 (
                     m.profile.id.clone(),
-                    m.installing_stage.clone(),
+                    m.installing_progress.clone(),
                     m.update_confirm,
                 )
             });
@@ -9480,8 +10970,7 @@ impl Render for Desktop {
             && !show_tabs && !show_closing;
 
         let reset_banner = self
-            .active_machine()
-            .filter(|_| !peeking)
+            .reset_banner_machine(peeking)
             .and_then(|machine| {
                 let notice = machine.reset_notice.as_ref()?;
                 let host_id = machine.profile.id.clone();
@@ -9521,39 +11010,11 @@ impl Render for Desktop {
             });
         let zoom_badge_pct = self.zoom_badge_pct();
         let show_tab_bar = show_tabs || zoom_badge_pct.is_some();
-        // GPUI 0.2.2 snaps the tab bar's layout bounds to whole pixels.
-        let top = if show_tab_bar {
-            scale.px(TAB_BAR_HEIGHT_REM * BASE_REM_PX)
-        } else {
-            0.
-        } + if peeking {
-            scale.px(PEEK_BANNER_HEIGHT)
-        } else {
-            0.
-        }
-            + if old_host_banner.is_some() {
-                reset_banner_height
-            } else {
-                0.
-            }
-            + if reset_banner.is_some() {
-                reset_banner_height
-            } else {
-                0.
-            };
-        let top = top
-            + if update_banner.is_some() {
-                scale.px(UPDATE_BANNER_HEIGHT)
-            } else {
-                0.
-            };
-        self.canvas = PaneRect {
-            x: sidebar + divider,
-            y: top,
-            w: (viewport_width - sidebar - divider).max(0.),
-            h: (f32::from(viewport.height) - top).max(0.),
-        };
-        self.viewport_grid = scaled_pane_grid(self.canvas, width, height, scale);
+        (self.canvas, self.viewport_grid, self.viewport_measured) = self.viewport_layout(
+            viewport,
+            self.peek.as_ref().map(|p| p.host.as_str()),
+            update_banner.is_some(),
+        );
         let tab_bar = show_tab_bar.then(|| {
             let controls = if show_tabs {
                 self.render_tab_controls(cx)
@@ -9625,15 +11086,20 @@ impl Render for Desktop {
             .text_color(rgb(0xf2f2f2))
             .text_sm()
             .track_focus(&self.focus)
+            .when(self.sidebar_split_drag.is_some(), |el| el.cursor_row_resize())
             .on_key_down(cx.listener(Self::key))
             .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
-                this.tab_add_repeat.remove(&event.keystroke.key);
+                this.input_owner_repeat.remove(&event.keystroke.key);
             }))
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
                 if event.pressed_button == Some(MouseButton::Left) {
                     if this.pane_drag.is_some() {
                         if this.move_pane_divider(event.position) {
                             notify(cx, "pane_drag");
+                        }
+                    } else if this.sidebar_split_drag.is_some() {
+                        if this.move_sidebar_split_divider(event.position) {
+                            notify(cx, "sidebar_split_drag");
                         }
                     } else if let Some(offset) = this.sidebar_drag {
                         let new_px = (f32::from(event.position.x) - offset)
@@ -9649,7 +11115,8 @@ impl Render for Desktop {
                     }
                 } else {
                     this.sidebar_drag = None;
-                    if this.finish_pane_drag() {
+                    let split_ended = this.finish_sidebar_split_drag();
+                    if this.finish_pane_drag() || split_ended {
                         cx.notify();
                     }
                 }
@@ -9674,6 +11141,7 @@ impl Render for Desktop {
                             .flex()
                             .items_center()
                             .gap(px(scale.px(9.)))
+                            .flex_none()
                             .child(
                                 img(self.icon.clone())
                                     .size(px(scale.px(14.)))
@@ -9681,17 +11149,82 @@ impl Render for Desktop {
                             )
                             .child("Ddg"),
                     )
-                    .child(self.agent_sidebar(sidebar, f32::from(viewport.height), cx))
-                    .child(self.room_sidebar(sidebar, cx))
-                    .when(
-                        self.section_collapsed("section:agents")
-                            && self.section_collapsed("section:rooms"),
-                        |el| el.child(div().flex_1().min_h_0()),
+                    .child(
+                        div()
+                            .debug_selector(|| "sidebar-split".into())
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(self.room_sidebar(sidebar, rendered_ratio, cx))
+                            .child(
+                                div()
+                                    .id("sidebar-pane-divider-handle")
+                                    .debug_selector(|| "sidebar-pane-divider-handle".into())
+                                    .group("sidebar-pane-divider")
+                                    .relative()
+                                    .flex_none()
+                                    .w_full()
+                                    .py_1p5()
+                                    .flex()
+                                    .items_center()
+                                    .cursor_row_resize()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                            this.begin_sidebar_split_drag(event.position);
+                                            cx.stop_propagation();
+                                            if this.sidebar_split_drag.is_some() {
+                                                notify(cx, "sidebar_split_drag");
+                                            }
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .debug_selector(|| "sidebar-pane-divider".into())
+                                            .w_full()
+                                            .h(px(1.))
+                                            .bg(rgb(if splitting { 0x5c8aff } else { 0x2b2b2b }))
+                                            .group_hover("sidebar-pane-divider", |s| s.bg(rgb(0x5c8aff))),
+                                    )
+                                    .child(
+                                        canvas(
+                                            move |bounds, _, _| divider_bounds.set(Some(bounds)),
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    ),
+                            )
+                            .child(self.agent_sidebar(sidebar, 1. - rendered_ratio, cx))
+                            .child(
+                                canvas(
+                                    move |bounds, window, cx| {
+                                        split_bounds.set(Some(bounds));
+                                        let usable = usable_sidebar_split_height(
+                                            Some(bounds),
+                                            measured_divider.get(),
+                                        );
+                                        let next_effective = effective_sidebar_split_ratio(
+                                            stored_ratio, usable, min_pane_px,
+                                        );
+                                        if (next_effective - rendered_ratio).abs() > 1e-4 {
+                                            window.defer(cx, |window, _| window.refresh());
+                                        }
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            ),
                     )
                     .when_some(self.notice.clone(), |el, msg| {
                         el.child(
                             div()
                                 .debug_selector(|| "sidebar-notice".into())
+                                .flex_none()
                                 .text_xs()
                                 .text_color(rgb(0xe5c07b))
                                 .child(msg),
@@ -9771,6 +11304,7 @@ impl Render for Desktop {
             )
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .flex()
@@ -9837,13 +11371,16 @@ impl Render for Desktop {
                                                 ))
                                             },
                                         )
-                                        .when_some(install_target, |card, (id, stage, confirm)| {
-                                            if let Some(stage) = stage {
+                                        .when_some(install_target, |card, (id, progress, confirm)| {
+                                            if let Some(progress) = progress {
                                                 card.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(rgb(0xe5c07b))
-                                                        .child(stage),
+                                                    div().flex().flex_col().gap_1().w_full()
+                                                        .debug_selector(|| "missing-host-install-progress".into())
+                                                        .child(div().text_xs().text_color(rgb(0xe5c07b)).child(progress.format_full()))
+                                                        .when_some(progress.percent(), |stack, pct| {
+                                                            stack.child(Self::render_determinate_progress_bar(pct, None, self.ui_scale)
+                                                                .debug_selector(|| "missing-host-install-bar".into()))
+                                                        }),
                                                 )
                                             } else {
                                                 card.child(
@@ -9921,11 +11458,14 @@ impl Render for Desktop {
                                 ),
                         )
                     })
-                    .children(terminal),
+                    .children(terminal)
+                    .children(self.notification_toasts(cx)),
             )
             .children(self.rename_modal(cx))
+            .children(self.peek_end_modal(cx))
             .children(self.machine_modal_view(cx))
             .children(self.launcher_view(cx))
+            .children(self.plugin_palette_view(cx))
             .children(self.settings_modal_view(cx))
             .children(self.tab_add_menu_view(window, cx).map(deferred))
     }
@@ -9977,11 +11517,13 @@ fn main() {
     let assets = AppAssets::default();
     let app = Application::new().with_assets(assets.clone());
     app.run(move |cx: &mut App| {
+        let _ = platform_ime::install();
         let _main_window = cx
             .open_window(Default::default(), move |window, cx| {
                 window.set_window_title("Ddg");
                 let desktop = cx.new(|cx| {
                     let mut this = Desktop::new(hosts_path, hosts, assets, window, cx);
+                    this.start_platform_notifications(window, cx);
                     match this.update.load() {
                         Ok(()) => this.check_updates(true),
                         Err(error) => {
@@ -10069,7 +11611,7 @@ fn main() {
 mod tests {
     use super::{
         Catalog, ConnectionState, ControlMode, ExternalInputIndicator, HostProfile, HostTransport,
-        HostsConfig, HostsConfigChanges, Instant, MachineView, Modifiers, NavDir, PaneDrag,
+        HostsConfig, HostsConfigChanges, InstallProgress, Instant, MachineView, Modifiers, NavDir, PaneDrag,
         PathBuf, ResetNotice, RoomId, RoomKey, RoomKind, RoomView, RoomVisibility, TabAction,
         TabFrame, TabRecord, TabRuntimeState, TabStreamHandle, TabView, Vt, ZoomAction,
         accept_tab_attach, format_dropped_paths, ratio_at, reconcile_hosts_config,
@@ -10165,6 +11707,7 @@ mod tests {
             name: None,
             title: String::new(),
             executor: ExecutorSpec::DefaultShell,
+            plugin_origin: None,
             pty_id: running.then_some(id),
             runtime: if running {
                 TabRuntimeState::Running {
@@ -10297,9 +11840,34 @@ mod tests {
         assert!(tab.closing);
     }
 
-    mod headless {
+    #[test]
+    fn sidebar_split_ratio_clamping_and_fallback() {
+        use super::{effective_sidebar_split_ratio, sidebar_split_bounds_ratio};
+
+        assert_eq!(sidebar_split_bounds_ratio(200., 48.), (0.24, 0.76));
+        assert_eq!(effective_sidebar_split_ratio(0., 200., 48.), 0.24);
+        assert_eq!(effective_sidebar_split_ratio(1., 200., 48.), 0.76);
+        for (stored, height) in [(0., 48.), (1., 952.)] {
+            let rooms = effective_sidebar_split_ratio(stored, 1000., 48.) * 1000.;
+            assert!((rooms - height).abs() < 1e-4);
+        }
+        for usable in [40., 96.] {
+            assert_eq!(effective_sidebar_split_ratio(0.9, usable, 48.), 0.5);
+        }
+        for usable in [0., -1., f32::NAN, f32::INFINITY] {
+            assert_eq!(sidebar_split_bounds_ratio(usable, 48.), (0.1, 0.9));
+            assert_eq!(effective_sidebar_split_ratio(0., usable, 48.), 0.1);
+            assert_eq!(effective_sidebar_split_ratio(1., usable, 48.), 0.9);
+        }
+        for stored in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(effective_sidebar_split_ratio(stored, 200., 48.), 0.6);
+        }
+    }
+
+    pub(super) mod headless {
         use super::super::{
-            AppAssets, Desktop, HostBridge, HostsConfig, RoomView, SettingsModal, SettingsTab, TabView, UiScale,
+            AppAssets, Desktop, HostBridge, HostsConfig, InstallProgress, RoomView, SettingsModal,
+            SettingsTab, TabView, UiScale,
         };
         use super::split_room_rec;
         use gpui::{AppContext, Entity, TestAppContext, VisualTestContext, px, size};
@@ -10308,7 +11876,7 @@ mod tests {
         const RIGHT: &str = "pane-ses_00000000000000000000000003";
         const LEFT_BODY: &str = "terminal-body-ses_00000000000000000000000002";
 
-        fn desktop(cx: &mut TestAppContext) -> (Entity<Desktop>, &mut VisualTestContext) {
+        pub(crate) fn desktop(cx: &mut TestAppContext) -> (Entity<Desktop>, &mut VisualTestContext) {
             desktop_with_prefs(cx, Default::default())
         }
 
@@ -10344,6 +11912,803 @@ mod tests {
                 super::super::DesktopWindow::new(desktop, cx)
             });
             (cx.update(|_, cx| root.read(cx).desktop.clone()), cx)
+        }
+
+        mod peek_end {
+            use super::{connected_terminals, desktop, split_room_rec};
+            use crate::tests::{room_rec, tab_rec};
+            use crate::{
+                ActiveOverlay, BridgeEvent, BridgeInbox, BridgeMessage, Catalog, ConnectionState,
+                Desktop, HostBridge, QueuedMessage, RoomKind, RoomVisibility, TestTabRequest,
+            };
+            use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
+
+            const HIDDEN: &str = "rm_bg_local";
+
+            fn fixture(cx: &mut TestAppContext) -> (Entity<Desktop>, &mut VisualTestContext, Catalog) {
+                let (view, cx) = desktop(cx);
+                let mut hidden = room_rec(4, vec![tab_rec(4, true), tab_rec(5, true)]);
+                hidden.id = HIDDEN.into();
+                hidden.kind = RoomKind::Background;
+                hidden.visibility = RoomVisibility::Hidden;
+                let mut catalog = Catalog::empty("local");
+                catalog.rooms = vec![split_room_rec(), hidden];
+                cx.update(|window, app| view.update(app, |d, cx| {
+                    connected_terminals(d);
+                    d.apply_catalog("local", 1, catalog.clone(), cx);
+                    assert!(d.open_background_peek("local", HIDDEN, &catalog.rooms[1].tabs[0].id, window));
+                    d.focus.focus(window);
+                    cx.notify();
+                }));
+                (view, cx, catalog)
+            }
+
+            fn frame(cx: &mut VisualTestContext) {
+                cx.update(|window, app| {
+                    window.refresh();
+                    window.draw(app).clear();
+                });
+            }
+
+            fn click(cx: &mut VisualTestContext, id: &'static str) {
+                frame(cx);
+                let point = cx.debug_bounds(id).unwrap_or_else(|| panic!("missing {id}")).center();
+                cx.simulate_click(point, Modifiers::none());
+                cx.run_until_parked();
+            }
+
+            fn inject(view: &Entity<Desktop>, cx: &mut VisualTestContext, inbox: &mut BridgeInbox, event: BridgeEvent) {
+                cx.update(|window, app| view.update(app, |d, cx| {
+                    d.drain(QueuedMessage {
+                        message: BridgeMessage::Host("local".into(), None, event),
+                        queued_at: None,
+                    }, inbox, window, cx);
+                }));
+            }
+
+            fn closes(d: &Desktop) -> Vec<&TestTabRequest> {
+                d.test_tab_requests.iter().filter(|request| matches!(request, TestTabRequest::Close(..))).collect()
+            }
+
+            #[gpui::test]
+            fn peek_dismiss_cancel_and_promote_never_end_a_session(cx: &mut TestAppContext) {
+                let (view, cx, mut catalog) = fixture(cx);
+                let tab = catalog.rooms[1].tabs[0].clone();
+                click(cx, "peek-end");
+                cx.update(|window, app| {
+                    let d = view.read(app);
+                    let Some(ActiveOverlay::PeekEnd(state)) = &d.active_overlay else { panic!() };
+                    assert!(state.keep_focus.is_focused(window));
+                    assert_eq!(state.tab_id, tab.id);
+                    assert!(!state.title.is_empty() && !state.host_label.is_empty());
+                });
+                cx.simulate_keystrokes("enter");
+                cx.update(|window, app| {
+                    let d = view.read(app);
+                    assert!(d.active_overlay.is_none() && d.peek.is_some() && d.focus.is_focused(window));
+                });
+                click(cx, "peek-end");
+                cx.simulate_keystrokes("escape");
+                cx.update(|_, app| assert!(view.read(app).peek.is_some()));
+                click(cx, "peek-close");
+                cx.update(|window, app| view.update(app, |d, cx| {
+                    assert!(d.peek.is_none());
+                    assert_eq!(d.machines[0].background.len(), 2);
+                    assert!(d.open_background_peek("local", HIDDEN, &tab.id, window));
+                    cx.notify();
+                }));
+                cx.simulate_keystrokes("escape");
+                cx.update(|window, app| view.update(app, |d, cx| {
+                    assert!(d.peek.is_none());
+                    assert!(d.open_background_peek("local", HIDDEN, &tab.id, window));
+                    cx.notify();
+                }));
+                click(cx, "peek-end");
+                let promoted = catalog.rooms[1].tabs.remove(0);
+                catalog.rooms.push(room_rec(6, vec![promoted]));
+                let mut inbox = HostBridge::new(&[]).take_inbox();
+                inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { seq: 2, catalog });
+                cx.update(|window, app| {
+                    let d = view.read(app);
+                    assert!(d.peek.is_none() && d.active_overlay.is_none() && d.focus.is_focused(window));
+                    assert!(closes(d).is_empty());
+                    assert_eq!(d.machines[0].background.len(), 1);
+                });
+            }
+
+            #[gpui::test]
+            fn peek_end_failure_can_retry_and_only_target_removal_closes_preview(cx: &mut TestAppContext) {
+                let (view, cx, mut catalog) = fixture(cx);
+                let selected = catalog.rooms[1].tabs[0].id.clone();
+                let mut inbox = HostBridge::new(&[]).take_inbox();
+                let expected = TestTabRequest::Close("local".into(), selected.clone());
+                let request = |cx: &mut VisualTestContext, count| cx.update(|_, app| {
+                    let d = view.read(app);
+                    assert_eq!(closes(d), vec![&expected; count]);
+                    let Some(ActiveOverlay::PeekEnd(state)) = &d.active_overlay else { panic!() };
+                    state.request.clone().unwrap()
+                });
+                click(cx, "peek-end");
+                cx.simulate_keystrokes("tab enter");
+                let first = request(cx, 1);
+                click(cx, "peek-confirm-end");
+                cx.simulate_keystrokes("enter escape");
+                assert_eq!(request(cx, 1), first);
+                let failed = |peek_request| BridgeEvent::TabCloseFailed {
+                    tab_id: selected.clone(),
+                    peek_request: Some(peek_request),
+                    message: "Failed to end session: host busy".into(),
+                };
+                inject(&view, cx, &mut inbox, failed(first.clone()));
+                frame(cx);
+                assert!(cx.debug_bounds("peek-end-error").is_some());
+                click(cx, "peek-confirm-end");
+                let second = request(cx, 2);
+                assert_ne!(second, first);
+                inject(&view, cx, &mut inbox, failed(first));
+                assert_eq!(request(cx, 2), second);
+                let survivor = catalog.rooms[1].tabs.pop().unwrap();
+                inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { seq: 2, catalog: catalog.clone() });
+                assert_eq!(request(cx, 2), second);
+                catalog.rooms[1].tabs = vec![survivor.clone()];
+                inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { seq: 3, catalog });
+                cx.update(|window, app| {
+                    let d = view.read(app);
+                    assert!(d.peek.is_none() && d.active_overlay.is_none() && d.focus.is_focused(window));
+                    assert_eq!(d.machines[0].background[0].1.id, survivor.id);
+                });
+            }
+
+            #[gpui::test]
+            fn peek_end_rejects_stale_generation_or_connection(cx: &mut TestAppContext) {
+                let (view, cx, mut catalog) = fixture(cx);
+                let mut inbox = HostBridge::new(&[]).take_inbox();
+                click(cx, "peek-end");
+                cx.simulate_keystrokes("tab");
+                inject(&view, cx, &mut inbox, BridgeEvent::StateChanged(ConnectionState::Disconnected("gone".into())));
+                cx.simulate_keystrokes("enter");
+                frame(cx);
+                assert!(cx.debug_bounds("peek-end-error").is_some());
+                click(cx, "peek-keep-session");
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    assert!(d.active_overlay.is_none());
+                    assert!(d.peek_end_connection(d.peek.as_ref().unwrap()).is_none());
+                });
+                inject(&view, cx, &mut inbox, BridgeEvent::StateChanged(ConnectionState::Connected {
+                    host_id: "local".into(), conn_id: 2, features: vec![],
+                }));
+                inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { seq: 2, catalog: catalog.clone() });
+                click(cx, "peek-end");
+                catalog.rooms[1].tabs[0].run_generation += 1;
+                inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { seq: 3, catalog });
+                click(cx, "peek-confirm-end");
+                frame(cx);
+                assert!(cx.debug_bounds("peek-end-error").is_some());
+                cx.update(|_, app| assert!(closes(view.read(app)).is_empty()));
+            }
+        }
+
+        const FIND_KEY: &str = if cfg!(target_os = "macos") {
+            "cmd-f"
+        } else {
+            "ctrl-shift-f"
+        };
+
+        #[gpui::test]
+        fn find_global_shortcuts_return_focus_for_immediate_launcher_and_retires_list_shortcut(
+            cx: &mut TestAppContext,
+        ) {
+            use crate::{ActiveOverlay};
+
+            let (view, cx) = desktop(cx);
+            cx.update(|window, app| {
+                view.update(app, |d, cx| {
+                    connected_terminals(d);
+                    d.window_active = true;
+                    d.focus.focus(window);
+                    cx.notify();
+                })
+            });
+            cx.simulate_keystrokes(FIND_KEY);
+            cx.update(|window, app| {
+                assert!(
+                    view.read(app)
+                        .find
+                        .as_ref()
+                        .unwrap()
+                        .focus
+                        .is_focused(window)
+                )
+            });
+            cx.simulate_keystrokes("secondary-shift-p");
+            cx.update(|window, app| {
+                let d = view.read(app);
+                assert!(d.find.is_none() && d.focus.is_focused(window));
+                assert!(matches!(
+                    d.active_overlay,
+                    Some(ActiveOverlay::AgentLauncher(_))
+                ));
+            });
+            cx.simulate_keystrokes("escape");
+            cx.update(|_, app| assert!(view.read(app).active_overlay.is_none()));
+
+            cx.simulate_keystrokes(FIND_KEY);
+            cx.simulate_keystrokes("secondary-shift-l");
+            cx.update(|window, app| {
+                let d = view.read(app);
+                assert!(d.find.as_ref().unwrap().focus.is_focused(window));
+                assert!(d.active_overlay.is_none());
+            });
+        }
+
+        #[gpui::test]
+        fn find_stream_close_restores_root_only_for_the_current_focus_owner(
+            cx: &mut TestAppContext,
+        ) {
+            use crate::{BridgeEvent, BridgeMessage, QueuedMessage, TabFrame};
+
+            let (view, cx) = desktop(cx);
+            let mut inbox = HostBridge::new(&[]).take_inbox();
+            let close_stream = |d: &mut Desktop,
+                                window: &mut gpui::Window,
+                                cx: &mut gpui::Context<Desktop>,
+                                inbox: &mut crate::BridgeInbox| {
+                let tab = d.room().unwrap().focused_tab().unwrap();
+                d.drain(
+                    QueuedMessage {
+                        message: BridgeMessage::Host(
+                            "local".into(),
+                            None,
+                            BridgeEvent::TabStream {
+                                tab_id: tab.id.clone(),
+                                channel: tab.channel.unwrap(),
+                                frame: TabFrame::Close(String::new()),
+                            },
+                        ),
+                        queued_at: None,
+                    },
+                    inbox,
+                    window,
+                    cx,
+                );
+            };
+            cx.update(|window, app| {
+                view.update(app, |d, cx| {
+                    connected_terminals(d);
+                    d.window_active = true;
+                    d.focus.focus(window);
+                    cx.notify();
+                })
+            });
+            cx.simulate_keystrokes(FIND_KEY);
+            cx.update(|window, app| {
+                view.update(app, |d, cx| {
+                    assert!(d.find.as_ref().unwrap().focus.is_focused(window));
+                    close_stream(d, window, cx, &mut inbox);
+                    assert!(d.find.is_none() && d.focus.is_focused(window));
+                })
+            });
+
+            cx.update(|_, app| {
+                view.update(app, |d, cx| {
+                    connected_terminals(d);
+                    cx.notify();
+                })
+            });
+            cx.simulate_keystrokes(FIND_KEY);
+            cx.update(|window, app| {
+                view.update(app, |d, cx| {
+                    assert!(d.find.as_ref().unwrap().focus.is_focused(window));
+                    let other = cx.focus_handle();
+                    other.focus(window);
+                    close_stream(d, window, cx, &mut inbox);
+                    assert!(d.find.is_none() && other.is_focused(window));
+                    assert!(!d.focus.is_focused(window));
+                })
+            });
+        }
+
+        #[gpui::test]
+        fn find_bar_buttons_disable_no_results_and_queue_while_searching(cx: &mut TestAppContext) {
+            use std::time::Duration;
+
+            let timer = cx.executor();
+            let (view, cx) = desktop(cx);
+            cx.update(|window, app| {
+                view.update(app, |d, cx| {
+                    connected_terminals(d);
+                    d.window_active = true;
+                    d.focus.focus(window);
+                    d.room_mut()
+                        .unwrap()
+                        .focused_tab_mut()
+                        .unwrap()
+                        .vt
+                        .as_mut()
+                        .unwrap()
+                        .write(b"x x");
+                    cx.notify();
+                })
+            });
+            let status = |cx: &mut VisualTestContext| {
+                cx.update(|_, app| view.read(app).find.as_ref().unwrap().status.clone())
+            };
+            let assert_closed = |cx: &mut VisualTestContext| {
+                cx.update(|window, app| {
+                    let d = view.read(app);
+                    assert!(d.find.is_none() && d.focus.is_focused(window));
+                })
+            };
+            for state in ["", "0/0", "Error"] {
+                cx.simulate_keystrokes(FIND_KEY);
+                match state {
+                    "0/0" => {
+                        cx.simulate_keystrokes("z");
+                        timer.advance_clock(Duration::from_millis(32));
+                        cx.run_until_parked();
+                    }
+                    "Error" => cx.update(|_, app| {
+                        view.update(app, |d, cx| {
+                            d.find.as_mut().unwrap().status = "Error".into();
+                            cx.notify();
+                        })
+                    }),
+                    _ => {}
+                }
+                assert_eq!(status(cx), state);
+                for button in ["find-older", "find-newer"] {
+                    click_settings_control(cx, button);
+                }
+                cx.simulate_keystrokes("enter shift-enter");
+                cx.update(|window, app| {
+                    let d = view.read(app);
+                    let find = d.find.as_ref().unwrap();
+                    assert!(!d.find_navigation_enabled(app));
+                    assert!(find.pending_navigation.is_none() && !find.scheduled);
+                    assert!(find.focus.is_focused(window));
+                });
+                click_settings_control(cx, "find-close");
+                assert_closed(cx);
+            }
+
+            cx.simulate_keystrokes(FIND_KEY);
+            cx.simulate_keystrokes("x");
+            assert_eq!(status(cx), "Searching…");
+            click_settings_control(cx, "find-older");
+            cx.update(|_, app| {
+                let d = view.read(app);
+                assert!(d.find_navigation_enabled(app));
+                assert_eq!(d.find.as_ref().unwrap().pending_navigation, Some(true));
+            });
+            timer.advance_clock(Duration::from_millis(32));
+            cx.run_until_parked();
+            assert_eq!(status(cx), "1/2");
+            click_settings_control(cx, "find-older");
+            assert_eq!(status(cx), "2/2");
+            click_settings_control(cx, "find-newer");
+            assert_eq!(status(cx), "1/2");
+            click_settings_control(cx, "find-close");
+            assert_closed(cx);
+        }
+
+        #[gpui::test]
+        fn find_keyboard_ime_repeat_close_never_send_pty_input_or_resize(cx: &mut TestAppContext) {
+            use crate::{ControlMode, vt::terminal::SelectionKind};
+            use gpui::{ClipboardItem, EntityInputHandler, KeyDownEvent, Keystroke};
+            use std::time::Duration;
+            let timer = cx.executor();
+            let (view, cx) = desktop(cx);
+            let (packets, stale_terminal) = cx.update(|window, app| {
+                view.update(app, |d, cx| {
+                    connected_terminals(d);
+                    d.window_active = true;
+                    d.focus.focus(window);
+                    d.room_mut().unwrap().focused_tab_mut().unwrap().mode = ControlMode::Control;
+                    d.bridge.test_terminal_requests = Some(Default::default());
+                    let ime = d.prepare_terminal_input(window, cx).unwrap();
+                    cx.notify();
+                    (observe_input(d), ime)
+                })
+            });
+            cx.run_until_parked();
+            let body = cx.debug_bounds(LEFT_BODY).unwrap();
+            cx.update(|_, app| {
+                view.update(app, |d, cx| {
+                    d.bridge.test_terminal_requests.as_ref().unwrap().take();
+                    let vt = d
+                        .room_mut()
+                        .unwrap()
+                        .focused_tab_mut()
+                        .unwrap()
+                        .vt
+                        .as_mut()
+                        .unwrap();
+                    vt.write("x old\r\n".as_bytes());
+                    vt.write(b"filler\r\n".repeat(80).as_slice());
+                    vt.write("x new 한🙂\r\n".as_bytes());
+                    cx.write_to_clipboard(ClipboardItem::new_string("x\nignored".into()));
+                    cx.notify();
+                })
+            });
+            cx.simulate_keystrokes("ctrl-f");
+            assert_eq!(*packets.borrow(), [vec![6]]);
+            packets.borrow_mut().clear();
+            cx.update(|_, app| {
+                view.update(app, |d, cx| {
+                    let vt = d
+                        .room_mut()
+                        .unwrap()
+                        .focused_tab_mut()
+                        .unwrap()
+                        .vt
+                        .as_mut()
+                        .unwrap();
+                    assert!(vt.select_start(0, vt.size().1 - 2, SelectionKind::Line));
+                    cx.notify();
+                })
+            });
+            cx.simulate_keystrokes(FIND_KEY);
+            assert_eq!(cx.debug_bounds(LEFT_BODY), Some(body));
+            assert!(cx.debug_bounds("find-text").is_some());
+            let input = cx.update(|window, app| {
+                view.update(app, |d, cx| {
+                    assert!(d.prepare_terminal_input(window, cx).is_none());
+                    assert!(d.find.as_ref().unwrap().focus.is_focused(window));
+                    d.find.as_ref().unwrap().input.clone()
+                })
+            });
+            cx.update(|window, app| {
+                stale_terminal.update(app, |ime, cx| {
+                    ime.replace_text_in_range(None, "must not send", window, cx);
+                })
+            });
+            cx.simulate_keystrokes("x");
+            let selection = cx.update(|_, app| {
+                let d = view.read(app);
+                assert_eq!(d.find.as_ref().unwrap().status, "Searching…");
+                d.room()
+                    .unwrap()
+                    .focused_tab()
+                    .unwrap()
+                    .vt
+                    .as_ref()
+                    .unwrap()
+                    .selected_text()
+            });
+            assert!(selection.is_some());
+            timer.advance_clock(Duration::from_millis(32));
+            cx.run_until_parked();
+            let status = |cx: &mut VisualTestContext| {
+                cx.update(|_, app| view.read(app).find.as_ref().unwrap().status.clone())
+            };
+            assert_eq!(status(cx), "1/2");
+            cx.simulate_keystrokes(FIND_KEY);
+            cx.update(|window, app| {
+                input.update(app, |input, cx| {
+                    assert_eq!(
+                        input.selected_text_range(false, window, cx).unwrap().range,
+                        0..1
+                    );
+                })
+            });
+            cx.simulate_keystrokes("secondary-v");
+            cx.update(|window, app| {
+                input.update(app, |input, cx| {
+                    assert_eq!(
+                        input
+                            .text_for_range(0..20, &mut None, window, cx)
+                            .as_deref(),
+                        Some("x")
+                    );
+                    input.replace_and_mark_text_in_range(None, "한🙂", None, window, cx);
+                    assert_eq!(input.marked_text_range(window, cx), Some(1..4));
+                })
+            });
+            for key in ["enter", "escape"] {
+                cx.simulate_event(KeyDownEvent {
+                    keystroke: Keystroke::parse(key).unwrap(),
+                    is_held: false,
+                });
+            }
+            assert_eq!(
+                status(cx),
+                "1/2",
+                "preedit must not change the needle or navigate"
+            );
+            cx.update(|window, app| {
+                input.update(app, |input, cx| {
+                    input.replace_and_mark_text_in_range(None, "", None, window, cx);
+                })
+            });
+            cx.simulate_keystrokes("enter");
+            timer.advance_clock(Duration::from_millis(32));
+            cx.run_until_parked();
+            assert_eq!(status(cx), "2/2");
+            cx.simulate_keystrokes("shift-enter");
+            timer.advance_clock(Duration::from_millis(32));
+            cx.run_until_parked();
+            assert_eq!(status(cx), "1/2");
+            cx.simulate_keystrokes("enter");
+            timer.advance_clock(Duration::from_millis(32));
+            cx.run_until_parked();
+            let offset = |cx: &mut VisualTestContext| {
+                cx.update(|_, app| {
+                    view.read(app)
+                        .room()
+                        .unwrap()
+                        .focused_tab()
+                        .unwrap()
+                        .vt
+                        .as_ref()
+                        .unwrap()
+                        .scrollbar()
+                        .offset
+                })
+            };
+            let before = offset(cx);
+            cx.simulate_keystrokes("escape");
+            for key in ["enter", "escape"] {
+                cx.simulate_event(KeyDownEvent {
+                    keystroke: Keystroke::parse(key).unwrap(),
+                    is_held: true,
+                });
+            }
+            cx.run_until_parked();
+            assert_eq!(before, offset(cx));
+            assert_eq!(cx.debug_bounds(LEFT_BODY), Some(body));
+            cx.update(|_, app| assert!(view.read(app).find.is_none()));
+            cx.update(|window, app| {
+                let d = view.read(app);
+                assert!(d.focus.is_focused(window) && d.terminal_input.is_some());
+                assert_eq!(
+                    d.room()
+                        .unwrap()
+                        .focused_tab()
+                        .unwrap()
+                        .vt
+                        .as_ref()
+                        .unwrap()
+                        .selected_text(),
+                    selection
+                );
+                assert!(
+                    d.bridge
+                        .test_terminal_requests
+                        .as_ref()
+                        .unwrap()
+                        .take()
+                        .is_empty()
+                );
+                assert_eq!(
+                    app.read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .as_deref(),
+                    Some("x\nignored")
+                );
+            });
+            assert!(packets.borrow().is_empty());
+            cx.simulate_keystrokes("z");
+            assert_eq!(*packets.borrow(), [b"z".to_vec()]);
+        }
+
+        #[gpui::test]
+        fn find_tab_room_and_modal_routing_preserves_new_focus_owner(cx: &mut TestAppContext) {
+            use crate::{ActiveOverlay, tests::tab_rec};
+            use gpui::Keystroke;
+            let (view, cx) = desktop(cx);
+            let (first_room, packets) = cx.update(|window, app| {
+                view.update(app, |d, cx| {
+                    let mut second = split_room_rec();
+                    second.id = "rm_00000000000000000000000009".into();
+                    second.tabs = vec![tab_rec(9, true)];
+                    second.layout = None;
+                    let tabs = second
+                        .tabs
+                        .iter()
+                        .map(|tab| TabView::from_record(tab, (80, 24)))
+                        .collect();
+                    d.machines[0]
+                        .rooms
+                        .push(RoomView::from_record(&second, tabs));
+                    d.machines[0].catalog_seq = Some(1);
+                    d.machines[0].rooms.last_mut().unwrap().tabs[0].agent_profile = Some("pi".into());
+                    d.agent_ui.invalidate();
+                    connected_terminals(d);
+                    d.window_active = true;
+                    d.focus.focus(window);
+                    cx.notify();
+                    (d.active_room_id.clone(), observe_input(d))
+                })
+            });
+            cx.simulate_keystrokes(FIND_KEY);
+            cx.simulate_keystrokes("ctrl-tab");
+            cx.update(|window, app| {
+                let d = view.read(app);
+                assert_eq!(d.room().unwrap().selected_group, 0);
+                assert!(d.find.is_none() && d.focus.is_focused(window));
+            });
+            cx.simulate_keystrokes(FIND_KEY);
+            for chord in ["secondary-shift-left", "secondary-shift-right",
+                          "secondary-shift-up", "secondary-shift-down"] {
+                cx.update(|window, app| {
+                    assert!(window.dispatch_keystroke(Keystroke::parse(chord).unwrap(), app));
+                    let d = view.read(app);
+                    assert_eq!(d.active_room_id, first_room);
+                    assert!(d.find.as_ref().unwrap().focus.is_focused(window));
+                });
+            }
+            assert!(packets.borrow().is_empty());
+            cx.update(|window, app| {
+                view.update(app, |d, cx| {
+                    d.open_tab_rename(window, cx);
+                    assert!(d.find.is_none() && d.focus.is_focused(window));
+                    assert!(matches!(
+                        d.active_overlay,
+                        Some(ActiveOverlay::RenameModal(_))
+                    ));
+                })
+            });
+        }
+
+        #[gpui::test]
+        fn find_cut_and_paste_reset_shift_selection_anchor(cx: &mut TestAppContext) {
+            use gpui::{ClipboardItem, EntityInputHandler};
+            let (view, cx) = desktop(cx);
+            cx.update(|window, app| {
+                view.update(app, |d, cx| {
+                    connected_terminals(d);
+                    d.window_active = true;
+                    d.focus.focus(window);
+                    cx.notify();
+                })
+            });
+            cx.simulate_keystrokes(FIND_KEY);
+            cx.simulate_keystrokes("a b c shift-left secondary-x shift-left");
+            let assert_input = |cx: &mut VisualTestContext, expected: &str, selection| {
+                cx.update(|window, app| {
+                    let input = view.read(app).find.as_ref().unwrap().input.clone();
+                    input.update(app, |input, cx| {
+                        assert_eq!(
+                            input
+                                .text_for_range(0..1024, &mut None, window, cx)
+                                .as_deref(),
+                            Some(expected)
+                        );
+                        assert_eq!(
+                            input.selected_text_range(false, window, cx).unwrap().range,
+                            selection
+                        );
+                    });
+                });
+            };
+            assert_input(cx, "ab", 1..2);
+            cx.update(|_, app| app.write_to_clipboard(ClipboardItem::new_string("🙂".into())));
+            cx.simulate_keystrokes("secondary-v shift-left");
+            assert_input(cx, "a🙂", 1..3);
+        }
+
+        #[gpui::test]
+        fn find_readonly_crop_stream_and_stale_entity_target_isolation(cx: &mut TestAppContext) {
+            use crate::{TabFrame, TerminalSurface, Vt, host_bridge::TabData};
+            use gpui::EntityInputHandler;
+            use std::{
+                sync::{
+                    Arc,
+                    atomic::{AtomicBool, Ordering},
+                },
+                time::Duration,
+            };
+            let timer = cx.executor();
+            let (view, cx) = desktop(cx);
+            let record = split_room_rec();
+            let left = &record.tabs[1].id;
+            let right = &record.tabs[2].id;
+            cx.update(|window, app| {
+                view.update(app, |d, cx| {
+                    connected_terminals(d);
+                    d.window_active = true;
+                    d.focus.focus(window);
+                    d.bridge.test_terminal_requests = Some(Default::default());
+                    let mut vt = Vt::new(80, 80).unwrap();
+                    vt.write(b"old hit");
+                    d.room_mut().unwrap().focused_tab_mut().unwrap().vt = Some(vt);
+                    cx.notify();
+                })
+            });
+            cx.simulate_keystrokes(FIND_KEY);
+            cx.simulate_keystrokes("h i t");
+            timer.advance_clock(Duration::from_millis(32));
+            cx.run_until_parked();
+            let stale = cx.update(|_, app| {
+                view.update(app, |d, cx| {
+                    let find = d.find.as_ref().unwrap();
+                    assert_eq!(find.status, "1/1");
+                    let old = find.input.clone();
+                    let h = d.terminal_font_grid().height;
+                    let tab = d.find_tab_mut("local", left).unwrap();
+                    assert_eq!(
+                        tab.surface
+                            .viewport(tab.vt.as_ref().unwrap(), h)
+                            .first_visible_row,
+                        0
+                    );
+                    let channel = tab.channel.unwrap();
+                    let credited = Arc::new(AtomicBool::new(false));
+                    let released = credited.clone();
+                    let bytes = TabData::with_test_credit(b" and hit".to_vec(), move || {
+                        released.store(true, Ordering::Relaxed)
+                    });
+                    assert!(d.handle_tab_frame("local", left, channel, TabFrame::Data(bytes)));
+                    assert!(credited.load(Ordering::Relaxed));
+                    cx.notify();
+                    old
+                })
+            });
+            cx.run_until_parked();
+            timer.advance_clock(Duration::from_millis(32));
+            cx.run_until_parked();
+            cx.update(|window, app| {
+                view.update(app, |d, cx| {
+                    assert_eq!(
+                        d.find.as_ref().unwrap().status,
+                        "2/2",
+                        "live output updates count without selecting newest"
+                    );
+                    assert!(!d.find.as_ref().unwrap().scheduled);
+                    assert!(d.focus_pane(right, window));
+                    assert!(d.find.is_none() && d.focus.is_focused(window));
+                    assert!(d.open_find(window, cx));
+                    cx.notify();
+                })
+            });
+            cx.update(|window, app| {
+                stale.update(app, |input, cx| {
+                    input.replace_text_in_range(None, "stale query", window, cx);
+                    assert!(input.selected_text_range(false, window, cx).is_none());
+                })
+            });
+            for change in ["surface", "run", "channel", "closing"] {
+                let stale_right = cx.update(|window, app| {
+                    view.update(app, |d, cx| {
+                        assert!(d.open_find(window, cx));
+                        let find = d.find.as_ref().unwrap();
+                        assert_eq!(find.target.tab, *right);
+                        assert_eq!(find.status, "");
+                        let input = find.input.clone();
+                        let tab = d.find_tab_mut("local", right).unwrap();
+                        match change {
+                            "surface" => tab.surface = TerminalSurface::default(),
+                            "run" => tab.run_generation += 1,
+                            "channel" => tab.channel = Some(99),
+                            _ => tab.closing = true,
+                        }
+                        assert!(d.invalidate_find_if_stale(window), "{change}");
+                        assert!(d.focus.is_focused(window), "{change}");
+                        cx.notify();
+                        input
+                    })
+                });
+                cx.update(|window, app| {
+                    stale_right.update(app, |input, cx| {
+                        input.replace_text_in_range(None, "stale target", window, cx);
+                        assert!(input.text_for_range(0..20, &mut None, window, cx).is_none());
+                    });
+                });
+                cx.run_until_parked();
+            }
+            cx.update(|window, app| {
+                let d = view.read(app);
+                assert!(d.find.is_none() && d.focus.is_focused(window));
+                assert!(
+                    d.bridge
+                        .test_terminal_requests
+                        .as_ref()
+                        .unwrap()
+                        .take()
+                        .is_empty()
+                );
+            });
         }
 
         #[gpui::test]
@@ -10414,7 +12779,7 @@ mod tests {
 
         #[gpui::test]
         fn tab_rename_routes_real_keys_and_ime_only_to_the_modal(cx: &mut TestAppContext) {
-            use crate::{ControlMode, KeyboardFocusZone};
+            use crate::{ControlMode};
             use gpui::{ClipboardItem, EntityInputHandler};
             let (view, cx) = desktop(cx);
             let packets = cx.update(|window, app| view.update(app, |d, cx| {
@@ -10491,7 +12856,6 @@ mod tests {
                 let d = view.read(app);
                 assert!(d.rename_input.is_none() && d.active_overlay.is_none());
                 assert!(d.focus.is_focused(window));
-                assert!(matches!(d.focus_zone, KeyboardFocusZone::Terminal));
                 assert!(d.terminal_input.is_some());
             });
             cx.simulate_keystrokes("x");
@@ -10595,16 +12959,20 @@ mod tests {
                     let top = d.top_tab_label(machine, tab);
                     assert_eq!(top.name.as_ref(), alias.unwrap_or("agy"));
                     assert_eq!(top.icon.key, "antigravity");
-                    assert_eq!(tab.display_title(), Some(alias.unwrap_or("agy")));
+                    assert_eq!(tab.display_title(80), alias.unwrap_or("agy"));
                     let rows = d.agent_rows();
                     let row = rows.iter().find(|r| r.entry.tab == record.id).unwrap();
                     assert_eq!(row.entry.title, alias.unwrap_or("Task title"));
+                    assert_eq!(row.entry.sidebar_label(), alias.map_or_else(
+                        || "룸 1".to_owned(),
+                        |name| format!("{name} · 룸 1"),
+                    ));
                     assert_eq!(row.entry.key, format!("local:{}", record.id));
                     assert!(row.pinned && row.entry.unread);
                     assert_eq!(row.entry.state, AgentState::Working);
                     assert_eq!(row.entry.icon_key, "antigravity");
                     if let Some(peek) = &d.peek {
-                        assert_eq!(peek.tab.display_title(), Some(alias.unwrap_or("agy")));
+                        assert_eq!(peek.tab.display_title(80), alias.unwrap_or("agy"));
                     }
                 });
             };
@@ -10655,7 +13023,7 @@ mod tests {
             let (req_id, name, generation, connection) = request(cx);
             assert_eq!(name.as_deref(), Some("Alias"));
             let mut named = record.clone();
-            named.name = name;
+            named.name = Some(" \u{202e}Alias\u{7}  ".into());
             cx.update(|_, app| view.update(app, |d, cx| {
                 let room = d.room().unwrap();
                 d.peek = Some(PeekState {
@@ -10669,6 +13037,7 @@ mod tests {
             }));
             flush(cx);
             assert_labels(cx, Some("Alias"));
+            assert!(cx.debug_bounds("agent-row-text:local:ses_00000000000000000000000002:Alias · 룸 1").is_some());
             cx.update(|window, app| view.update(app, |d, cx| {
                 assert!(d.active_overlay.is_none() && d.rename_input.is_none());
                 assert!(d.focus.is_focused(window));
@@ -10693,6 +13062,7 @@ mod tests {
             }));
             flush(cx);
             assert_labels(cx, None);
+            assert!(cx.debug_bounds("agent-row-text:local:ses_00000000000000000000000002:룸 1").is_some());
         }
 
         #[gpui::test]
@@ -10802,7 +13172,7 @@ mod tests {
 
         #[gpui::test]
         fn tab_rename_dismisses_on_disconnect_closing_or_catalog_removal(cx: &mut TestAppContext) {
-            use crate::{ActiveOverlay, BridgeEvent, BridgeMessage, Catalog, ConnectionState, KeyboardFocusZone};
+            use crate::{ActiveOverlay, BridgeEvent, BridgeMessage, Catalog, ConnectionState};
             let timer = cx.executor();
             let (view, cx) = desktop(cx);
             let mut catalog = Catalog::empty("local");
@@ -10837,7 +13207,6 @@ mod tests {
             for cause in ["disconnect", "closing", "catalog removal"] {
                 cx.update(|window, app| view.update(app, |d, cx| {
                     connected_terminals(d);
-                    d.focus_zone = KeyboardFocusZone::AgentList;
                     d.open_tab_rename(window, cx);
                     let Some(ActiveOverlay::RenameModal(state)) = &mut d.active_overlay else {
                         panic!("expected rename");
@@ -10864,7 +13233,6 @@ mod tests {
                 cx.update(|window, app| {
                     let d = view.read(app);
                     assert!(d.active_overlay.is_none() && d.rename_input.is_none(), "{cause}");
-                    assert!(matches!(d.focus_zone, KeyboardFocusZone::AgentList), "{cause}");
                     assert!(d.focus.is_focused(window));
                     assert!(d.notice.as_deref().is_some_and(|text| text.contains("rename")));
                 });
@@ -11024,6 +13392,120 @@ mod tests {
         }
 
         #[gpui::test]
+        fn missing_host_and_both_machine_forms_show_bars_only_for_byte_totals(
+            cx: &mut TestAppContext,
+        ) {
+            use crate::{
+                BridgeMessage, ConnectionState, DialErrorKind, HostProfile, HostTransport,
+                MachineModal, MachineView, TestState,
+            };
+            use ddg_agents_transport::{InstallProgressDetail, InstallStep, TransferItem};
+            let (view, cx) = offline_settings_desktop(cx);
+            let upload = InstallProgress {
+                step: InstallStep::Uploading,
+                step_index: 4,
+                total_steps: Some(5),
+                platform: Some("linux-x86_64"),
+                detail: InstallProgressDetail::Bytes {
+                    item: TransferItem::TerminalServer,
+                    item_index: Some((1, 2)),
+                    transferred: 7,
+                    total: Some(10),
+                    finalizing: false,
+                },
+            };
+            cx.update(|_, app| {
+                view.update(app, |d, cx| {
+                    let mut profile = HostProfile::local_default();
+                    profile.id = "remote-fixture".into();
+                    profile.transport = HostTransport::Ssh {
+                        target: "fixture.invalid".into(),
+                        port: None,
+                        known_hosts_file: None,
+                        identity_file: None,
+                    };
+                    let mut machine = MachineView::new(profile);
+                    machine.install_req_id = Some(10);
+                    machine.installing_progress = Some(InstallProgress::preparing());
+                    machine.conn_state = ConnectionState::HostNotInstalled("fixture".into());
+                    d.machines.push(machine);
+                    d.active_host_id = "remote-fixture".into();
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("missing-host-install-progress").is_some());
+            assert!(cx.debug_bounds("missing-host-install-bar").is_none());
+            cx.update(|_, app| {
+                view.update(app, |d, cx| {
+                    d.machine_mut("remote-fixture").unwrap().installing_progress =
+                        Some(upload.clone());
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("missing-host-install-bar").is_some());
+            for (inline, status, bar) in [
+                (false, "overlay-install-progress", "overlay-install-bar"),
+                (true, "inline-install-progress", "inline-install-bar"),
+            ] {
+                cx.update(|window, app| {
+                    view.update(app, |d, cx| {
+                        if inline {
+                            assert!(d.open_settings_modal(SettingsTab::Machines, window, cx));
+                        }
+                        let mut modal = MachineModal::new_add();
+                        modal.test_state = TestState::Installing {
+                            req_id: 11,
+                            progress: InstallProgress::preparing(),
+                        };
+                        d.open_machine_form(modal, inline, window);
+                        cx.notify();
+                    })
+                });
+                cx.run_until_parked();
+                assert!(cx.debug_bounds(status).is_some());
+                assert!(cx.debug_bounds(bar).is_none());
+                cx.update(|_, app| {
+                    view.update(app, |d, cx| {
+                        let mut inbox = HostBridge::new(&[]).take_inbox();
+                        d.apply_bridge_message(
+                            BridgeMessage::InstallProgress {
+                                req_id: 11,
+                                machine_id: None,
+                                progress: upload.clone(),
+                            },
+                            &mut inbox,
+                            cx,
+                        );
+                        cx.notify();
+                    })
+                });
+                cx.run_until_parked();
+                assert!(cx.debug_bounds(bar).is_some());
+                cx.update(|_, app| {
+                    view.update(app, |d, cx| {
+                        let mut inbox = HostBridge::new(&[]).take_inbox();
+                        d.apply_bridge_message(
+                            BridgeMessage::InstallResult {
+                                req_id: 11,
+                                machine_id: None,
+                                result: Err((DialErrorKind::Unavailable, "fixture".into())),
+                            },
+                            &mut inbox,
+                            cx,
+                        );
+                        assert!(matches!(
+                            d.active_machine_modal().unwrap().test_state,
+                            TestState::Failed { .. }
+                        ));
+                        d.dismiss_machine_modal(cx);
+                    })
+                });
+            }
+        }
+
+        #[gpui::test]
         fn settings_modal_machine_list_inline_form_and_install_guards(cx: &mut TestAppContext) {
             use crate::{BridgeMessage, HostProfile, HostTransport, MachineView, TestState, update_controller::UpdatePhase};
 
@@ -11075,7 +13557,7 @@ mod tests {
                 d.apply_bridge_message(BridgeMessage::TestConnectionResult { req_id: 41, result: Ok("fixture".into()) }, &mut inbox, cx);
                 d.switch_settings_tab(SettingsTab::Machines);
                 assert!(matches!(d.active_machine_modal().unwrap().test_state, TestState::Success { .. }));
-                d.active_machine_modal_mut().unwrap().test_state = TestState::Installing { req_id: 42, stage: "fixture".into() };
+                d.active_machine_modal_mut().unwrap().test_state = TestState::Installing { req_id: 42, progress: InstallProgress::preparing() };
                 d.dismiss_machine_modal(cx);
                 d.close_settings_modal(window, cx);
                 d.switch_settings_tab(SettingsTab::Agents);
@@ -11097,11 +13579,15 @@ mod tests {
             cx.update(|_, app| view.update(app, |d, cx| {
                 assert!(d.active_machine_modal().unwrap().is_installing());
                 let mut inbox = HostBridge::new(&[]).take_inbox();
+                let progress = InstallProgress { step_index: 1, step: ddg_agents_transport::InstallStep::VerifyingIdentity, ..InstallProgress::preparing() };
                 d.apply_bridge_message(BridgeMessage::InstallProgress {
-                    req_id: 42, machine_id: None, stage: "fixture progress".into(),
+                    req_id: 41, machine_id: None, progress: progress.clone(),
                 }, &mut inbox, cx);
-                assert!(matches!(&d.any_machine_modal().unwrap().test_state,
-                    TestState::Installing { stage, .. } if stage == "fixture progress"));
+                assert_eq!(d.any_machine_modal().unwrap().test_state, TestState::Installing { req_id: 42, progress: InstallProgress::preparing() });
+                d.apply_bridge_message(BridgeMessage::InstallProgress {
+                    req_id: 42, machine_id: None, progress: progress.clone(),
+                }, &mut inbox, cx);
+                assert_eq!(d.any_machine_modal().unwrap().test_state, TestState::Installing { req_id: 42, progress });
                 d.apply_bridge_message(BridgeMessage::InstallResult {
                     req_id: 42, machine_id: None, result: Ok("fixture".into()),
                 }, &mut inbox, cx);
@@ -11253,7 +13739,7 @@ mod tests {
                 .unwrap()
         }
 
-        fn connected_terminals(d: &mut Desktop) {
+        pub(crate) fn connected_terminals(d: &mut Desktop) {
             use super::super::{ConnectionState, ControlMode, Vt};
             d.machines[0].conn_state = ConnectionState::Connected {
                 host_id: "local".into(),
@@ -11278,12 +13764,552 @@ mod tests {
         }
 
 
+        mod notification_tests {
+            use super::{click_settings_control, desktop, observe_input};
+            use crate::host_bridge::TestTerminalRequest;
+            use crate::platform_notify::fake::{FakeNotificationSink, FakeSoundSink};
+            use crate::tests::{room_rec, split_room_rec, tab_rec};
+            use crate::{
+                ActiveOverlay, AgentTooltip, BridgeEvent, BridgeMessage, Catalog, ConnectionState,
+                ControlMode, Desktop, HostBridge, HostProfile, MachineModal,
+                MachineView, NotificationTarget, OsPermissionState, PlatformEvent, RenameTarget,
+                RoomKey, RoomKind, RoomRecord, RoomVisibility, SettingsModal, SettingsTab,
+                TabActivity, TabRuntimeState, TestState, UiPrefs, Vt,
+            };
+            use ddg_agents_proto::terminal::{AgentState, AgentStatus};
+            use gpui::{AppContext, Context, TestAppContext, Window};
+            use std::rc::Rc;
+
+            const HOST: &str = "local";
+            const OTHER: &str = "other";
+            const HIDDEN_ROOM: &str = "rm_bg_local";
+
+            fn identity(host: &str) -> String {
+                format!("{host}-identity")
+            }
+
+            fn tab_id(id: u32) -> String {
+                tab_rec(id, true).id
+            }
+
+            fn target(host: &str, id: u32) -> NotificationTarget {
+                NotificationTarget {
+                    host_id: host.into(),
+                    host_identity: identity(host),
+                    tab_id: tab_id(id),
+                    run_generation: 1,
+                }
+            }
+
+            fn activity(id: u32, seq: u64, state: AgentState) -> TabActivity {
+                TabActivity {
+                    tab_id: tab_id(id),
+                    run_generation: 1,
+                    agent_status: Some(AgentStatus {
+                        state,
+                        kind: None,
+                        progress: None,
+                        app: None,
+                        title: None,
+                        msg: Some("test alert".into()),
+                        records: Vec::new(),
+                        status_ms: 0,
+                    }),
+                    foreground: None,
+                    activity_seq: seq,
+                    seen_seq: 0,
+                }
+            }
+
+            fn local_catalog() -> Catalog {
+                let mut hidden = room_rec(3, vec![tab_rec(5, true), tab_rec(9, true)]);
+                hidden.id = HIDDEN_ROOM.into();
+                hidden.kind = RoomKind::Background;
+                hidden.visibility = RoomVisibility::Hidden;
+                let mut exited = tab_rec(6, false);
+                exited.runtime = TabRuntimeState::Exited {
+                    status: "Exited cleanly".into(),
+                };
+                catalog(
+                    HOST,
+                    vec![
+                        split_room_rec(),
+                        room_rec(2, vec![tab_rec(4, true), exited]),
+                        hidden,
+                    ],
+                )
+            }
+
+            fn catalog(host: &str, mut rooms: Vec<RoomRecord>) -> Catalog {
+                for tab in rooms.iter_mut().flat_map(|room| &mut room.tabs) {
+                    if tab.id != tab_id(9) {
+                        tab.agent_profile = Some("pi".into());
+                    }
+                }
+                Catalog {
+                    rooms,
+                    ..Catalog::empty(identity(host))
+                }
+            }
+
+            fn send(d: &mut Desktop, cx: &mut Context<Desktop>, host: &str, event: BridgeEvent) {
+                let mut bridge = HostBridge::new(&[]);
+                let mut inbox = bridge.take_inbox();
+                assert!(d.apply_bridge_message(
+                    BridgeMessage::Host(host.into(), None, event),
+                    &mut inbox,
+                    cx
+                ));
+                cx.notify();
+            }
+
+            fn subscribe(
+                d: &mut Desktop,
+                cx: &mut Context<Desktop>,
+                host: &str,
+                catalog: Catalog,
+                activities: Vec<TabActivity>,
+            ) {
+                send(
+                    d,
+                    cx,
+                    host,
+                    BridgeEvent::StateChanged(ConnectionState::Connected {
+                        host_id: identity(host),
+                        conn_id: 1,
+                        features: Vec::new(),
+                    }),
+                );
+                send(
+                    d,
+                    cx,
+                    host,
+                    BridgeEvent::CatalogSubscribed {
+                        seq: 2,
+                        catalog,
+                        reset_notice: None,
+                        activities,
+                    },
+                );
+            }
+
+            fn live(
+                d: &mut Desktop,
+                cx: &mut Context<Desktop>,
+                host: &str,
+                id: u32,
+                seq: u64,
+                state: AgentState,
+            ) {
+                send(
+                    d,
+                    cx,
+                    host,
+                    BridgeEvent::TabActivityChanged(activity(id, seq, state)),
+                );
+            }
+
+            fn init(
+                d: &mut Desktop,
+                cx: &mut Context<Desktop>,
+            ) -> (Rc<FakeNotificationSink>, Rc<FakeSoundSink>) {
+                let os = Rc::new(FakeNotificationSink::default());
+                let sound = Rc::new(FakeSoundSink::default());
+                d.os_notification_sink = Box::new(os.clone());
+                d.alert_sound_sink = Box::new(sound.clone());
+                d.os_permission_state = OsPermissionState::Allowed;
+                d.machines.push(MachineView::new(HostProfile {
+                    id: OTHER.into(),
+                    label: "Other".into(),
+                    ..HostProfile::local_default()
+                }));
+                d.machines[0].rooms.clear();
+                subscribe(d, cx, HOST, local_catalog(), vec![]);
+                assert!(d.room_mut().unwrap().select_tab_by_id(&tab_id(2)));
+                let mut remote = split_room_rec();
+                remote.id = room_rec(9, vec![]).id;
+                subscribe(
+                    d,
+                    cx,
+                    OTHER,
+                    catalog(OTHER, vec![remote]),
+                    vec![activity(1, 4, AgentState::Done)],
+                );
+                (os, sound)
+            }
+
+            #[gpui::test]
+            fn h01_notification_bridge_routes_using_activation_and_actual_visibility(
+                cx: &mut TestAppContext,
+            ) {
+                use AgentState::*;
+                let (view, cx) = desktop(cx);
+                let (os, sound) = cx.update(|window, app| {
+                    window.activate_window();
+                    view.update(app, init)
+                });
+                cx.run_until_parked();
+                assert_eq!(os.posts.borrow().len(), 0); // subscription baseline is silent
+                let other_window = cx.update(|_, app| {
+                    app.open_window(Default::default(), |window, cx| {
+                        window.activate_window();
+                        cx.new(|_| AgentTooltip("activate other window".into(), 160.))
+                    })
+                    .unwrap()
+                });
+                cx.run_until_parked();
+                cx.update(|_, app| {
+                    view.update(app, |d, cx| {
+                        assert!(!d.window_active);
+                        assert!(d.tab_is_visible(HOST, &tab_id(2)));
+                        live(d, cx, HOST, 2, 1, Done);
+                        assert_eq!(os.posts.borrow().len(), 1);
+                        assert!(os.posts.borrow()[0].sound);
+                        assert_eq!(sound.0.get(), 0);
+                    })
+                });
+                cx.update(|window, _| window.activate_window());
+                cx.run_until_parked();
+                cx.update(|window, app| {
+                    view.update(app, |d, cx| {
+                        assert!(d.window_active);
+                        send(
+                            d,
+                            cx,
+                            HOST,
+                            BridgeEvent::CatalogUpdated {
+                                seq: 1,
+                                catalog: Catalog::empty(identity(HOST)),
+                            },
+                        );
+                        live(d, cx, HOST, 3, 1, Done);
+                        assert_eq!(sound.0.get(), 0, "visible unfocused split");
+                        live(d, cx, HOST, 1, 1, Done);
+                        assert_eq!(sound.0.get(), 1, "other group");
+                        d.room_mut().unwrap().zoomed_tab_id = Some(tab_id(2));
+                        live(d, cx, HOST, 3, 2, Blocked);
+                        assert_eq!(sound.0.get(), 2, "zoom-hidden split");
+                        live(d, cx, HOST, 4, 1, Done);
+                        assert_eq!(sound.0.get(), 3, "other room");
+                        live(d, cx, OTHER, 1, 5, Done);
+                        assert_eq!(sound.0.get(), 3, "baseline already Done");
+                        live(d, cx, OTHER, 1, 6, Error);
+                        assert_eq!(sound.0.get(), 4, "other host");
+                        live(d, cx, HOST, 5, 1, Blocked);
+                        assert_eq!(sound.0.get(), 5, "live hidden agent");
+                        d.on_platform_notification(
+                            PlatformEvent::Clicked(target(HOST, 5)),
+                            window,
+                            cx,
+                        );
+                        assert!(d.peek.is_some());
+                        live(d, cx, HOST, 2, 2, Error);
+                        assert_eq!(sound.0.get(), 6, "selected room is behind Peek");
+                        send(
+                            d,
+                            cx,
+                            HOST,
+                            BridgeEvent::SessionExited {
+                                session_id: tab_id(9),
+                                room_id: HIDDEN_ROOM.into(),
+                                run_generation: 1,
+                                exit_code: Some(0),
+                            },
+                        );
+                        assert_eq!(sound.0.get(), 6, "hidden exit does not synthesize status");
+                        assert_eq!(os.posts.borrow().len(), 1);
+                        assert_eq!(d.in_app_notifications.cards.len(), 3);
+
+                        // Reloading prefs and pre-subscription events are not new transitions.
+                        let mut prefs = d.ui_prefs.clone();
+                        prefs.notifications.sound_enabled = false;
+                        let mut bridge = HostBridge::new(&[]);
+                        d.apply_bridge_message(
+                            BridgeMessage::UiPrefsReloaded(prefs),
+                            &mut bridge.take_inbox(),
+                            cx,
+                        );
+                        assert_eq!(d.in_app_notifications.cards.len(), 3);
+                        live(d, cx, HOST, 2, 2, Error);
+                        assert_eq!(d.in_app_notifications.cards.len(), 3);
+                        send(
+                            d,
+                            cx,
+                            OTHER,
+                            BridgeEvent::StateChanged(ConnectionState::Disconnected("test".into())),
+                        );
+                        send(
+                            d,
+                            cx,
+                            OTHER,
+                            BridgeEvent::StateChanged(ConnectionState::Connected {
+                                host_id: identity(OTHER),
+                                conn_id: 2,
+                                features: Vec::new(),
+                            }),
+                        );
+                        send(
+                            d,
+                            cx,
+                            OTHER,
+                            BridgeEvent::CatalogUpdated {
+                                seq: 1,
+                                catalog: catalog(OTHER, vec![room_rec(9, vec![tab_rec(1, true)])]),
+                            },
+                        );
+                        live(d, cx, OTHER, 1, 7, Blocked);
+                        assert!(d.in_app_notifications.cards.iter().all(|card| {
+                            card.payload.target.host_id != OTHER || card.payload.state != Blocked
+                        }));
+                    })
+                });
+                cx.update(|_, app| {
+                    other_window
+                        .update(app, |_, window, _| window.remove_window())
+                        .unwrap()
+                });
+            }
+
+            #[gpui::test]
+            fn h02_notification_toast_click_dismiss_and_visibility_preserve_input(
+                cx: &mut TestAppContext,
+            ) {
+                let (view, cx) = desktop(cx);
+                cx.update(|window, _| window.activate_window());
+                cx.run_until_parked();
+                let input = cx.update(|window, app| {
+                    view.update(app, |d, cx| {
+                        init(d, cx);
+                        let tab = &mut d.room_mut().unwrap().tabs[1];
+                        tab.channel = Some(11);
+                        tab.mode = ControlMode::Control;
+                        tab.vt = Some(Vt::new(80, 24).unwrap());
+                        d.focus.focus(window);
+                        let input = observe_input(d);
+                        live(d, cx, OTHER, 2, 1, AgentState::Done);
+                        assert!(d.focus.is_focused(window));
+                        input
+                    })
+                });
+                cx.run_until_parked();
+                assert!(cx.debug_bounds("in-app-notif-card").is_some());
+                cx.simulate_keystrokes("a");
+                assert_eq!(&*input.borrow(), &[b"a".to_vec()]);
+                click_settings_control(cx, "in-app-notif-dismiss");
+                cx.update(|_, app| {
+                    view.update(app, |d, cx| {
+                        assert!(d.in_app_notifications.cards.is_empty());
+                        assert_eq!(d.active_host_id, HOST);
+                        live(d, cx, OTHER, 2, 2, AgentState::Error);
+                    })
+                });
+                cx.run_until_parked();
+                click_settings_control(cx, "in-app-notif-card");
+                cx.update(|window, app| {
+                    view.update(app, |d, cx| {
+                        assert_eq!(d.active_host_id, OTHER);
+                        assert_eq!(
+                            d.active_room_id.as_deref(),
+                            Some(room_rec(9, vec![]).id.as_str())
+                        );
+                        assert_eq!(d.room().unwrap().focused_tab().unwrap().id, tab_id(2));
+                        assert!(d.in_app_notifications.cards.is_empty());
+                        live(d, cx, OTHER, 1, 5, AgentState::Error);
+                        assert_eq!(d.in_app_notifications.cards.len(), 1);
+                        assert!(d.focus_pane(&tab_id(1), window));
+                        assert!(d.in_app_notifications.cards.is_empty());
+                        live(d, cx, HOST, 3, 1, AgentState::Done);
+                        send(
+                            d,
+                            cx,
+                            HOST,
+                            BridgeEvent::CatalogUpdated {
+                                seq: 3,
+                                catalog: Catalog::empty(identity(HOST)),
+                            },
+                        );
+                        d.notice = None;
+                    })
+                });
+                cx.run_until_parked();
+                click_settings_control(cx, "in-app-notif-card");
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    assert!(d.in_app_notifications.cards.is_empty());
+                    assert!(d.notice.is_some());
+                    assert_eq!(d.active_host_id, OTHER);
+                    assert_eq!(d.room().unwrap().id, room_rec(9, vec![]).id);
+                    assert_eq!(d.room().unwrap().focused_tab().unwrap().id, tab_id(1));
+                });
+            }
+
+            #[gpui::test]
+            fn h03_notification_click_checks_current_target_before_changing_drafts(
+                cx: &mut TestAppContext,
+            ) {
+                let (view, cx) = desktop(cx);
+                cx.update(|window, app| view.update(app, |d, cx| {
+                    init(d, cx);
+                    let click = |d: &mut Desktop, t, window: &mut Window, cx: &mut Context<Desktop>| {
+                        d.on_platform_notification(PlatformEvent::Clicked(t), window, cx);
+                    };
+                    d.bridge.test_attach_requests = Some(Default::default());
+                    click(d, target(HOST, 5), window, cx);
+                    assert!(matches!(d.bridge.test_attach_requests.as_ref().unwrap().borrow().as_slice(),
+                        [TestTerminalRequest::Attach(host, tab, _, false, true)] if host == HOST && *tab == tab_id(5)));
+                    let peek = d.peek.as_ref().expect("hidden target opens Peek");
+                    assert_eq!((peek.room.as_str(), peek.tab.mode, peek.claim.is_none()), (HIDDEN_ROOM, ControlMode::Readonly, true));
+                    assert!(d.machine(HOST).unwrap().background.iter().any(|(_, t)| t.id == tab_id(5)));
+                    let selection = (d.active_host_id.clone(), d.active_room_id.clone());
+                    let mut install = MachineModal::new_add();
+                    install.label = "unsaved machine data".into();
+                    install.test_state = TestState::Installing {
+                        req_id: 2,
+                        progress: crate::InstallProgress::preparing(),
+                    };
+                    let mut settings = SettingsModal::new(SettingsTab::Machines);
+                    settings.machine_form = Some(install);
+                    d.active_overlay = Some(ActiveOverlay::SettingsModal(Box::new(settings)));
+                    click(d, target(HOST, 6), window, cx);
+                    assert!(d.notice.is_some());
+                    assert_eq!(d.any_machine_modal().unwrap().label, "unsaved machine data");
+                    assert!(d.peek.is_some());
+                    assert_eq!((d.active_host_id.clone(), d.active_room_id.clone()), selection);
+                    d.any_machine_modal_mut().unwrap().test_state = TestState::Idle;
+                    d.notice = None;
+                    click(d, target(HOST, 404), window, cx);
+                    assert!(d.notice.is_some());
+                    assert_eq!(d.any_machine_modal().unwrap().label, "unsaved machine data");
+                    d.active_overlay = None;
+                    let room = d.active_room_id.clone().unwrap();
+                    d.open_rename(RenameTarget::Room(RoomKey { host_id: HOST.into(), room_id: room }), "unsaved rename".into(), window, cx);
+                    let old = target(OTHER, 2);
+                    let connection = d.machine(OTHER).unwrap().conn_state.clone();
+                    let mut identities = vec![(ConnectionState::Connecting, Some(2), old.clone()), (connection.clone(), None, old.clone())];
+                    identities.push((ConnectionState::Connected { host_id: "replaced".into(), conn_id: 2, features: vec![] }, Some(2), old.clone()));
+                    identities.push((connection.clone(), Some(2), target(OTHER, 404)));
+                    identities.push((connection.clone(), Some(2), NotificationTarget { run_generation: 2, ..old.clone() }));
+                    d.machine_mut(OTHER).unwrap().rooms[0].tabs[1].closing = true;
+                    identities.push((connection.clone(), Some(2), old));
+                    for (state, seq, target) in identities {
+                        let machine = d.machine_mut(OTHER).unwrap();
+                        machine.conn_state = state;
+                        machine.catalog_seq = seq;
+                        d.notice = None;
+                        click(d, target, window, cx);
+                        assert!(d.notice.is_some());
+                        assert_eq!(d.rename_input.as_ref().unwrap().read(cx).value(), "unsaved rename");
+                        assert_eq!((d.active_host_id.clone(), d.active_room_id.clone()), selection);
+                        assert_eq!(d.peek.as_ref().unwrap().tab.id, tab_id(5));
+                    }
+                    let mut promoted = local_catalog();
+                    let background = promoted.rooms.pop().unwrap();
+                    promoted.rooms[1].tabs.extend(background.tabs.into_iter().filter(|t| t.id == tab_id(5)));
+                    send(d, cx, HOST, BridgeEvent::CatalogUpdated { seq: 3, catalog: promoted });
+                    click(d, target(HOST, 5), window, cx);
+                    assert!(d.active_overlay.is_none() && d.peek.is_none());
+                    assert_eq!(d.room().unwrap().focused_tab().unwrap().id, tab_id(5));
+                    d.test_tab_requests.clear();
+                    click(d, target(HOST, 6), window, cx);
+                    let tab = d.room().unwrap().focused_tab().unwrap();
+                    assert_eq!(tab.id, tab_id(6));
+                    assert!(!tab.is_running());
+                    assert!(d.test_tab_requests.is_empty());
+                }));
+            }
+
+            #[gpui::test]
+            fn h04_notification_settings_commit_before_request_and_show_unavailable(
+                cx: &mut TestAppContext,
+            ) {
+                let root = tempfile::tempdir().unwrap();
+                let path = root.path().join("ui.json");
+                let (view, cx) = desktop(cx);
+                let os = cx.update(|window, app| {
+                    view.update(app, |d, cx| {
+                        let (os, _) = init(d, cx);
+                        d.os_permission_state = OsPermissionState::NotDetermined;
+                        d.ui_prefs = UiPrefs::update_notifications(Some(&path), |prefs| {
+                            prefs.background_os = false;
+                        })
+                        .unwrap();
+                        d.open_settings_modal(SettingsTab::Version, window, cx);
+                        os
+                    })
+                });
+                cx.run_until_parked();
+                click_settings_control(cx, "settings-tab-notifications");
+                assert!(os.refreshes.get() >= 1);
+                cx.update(|window, app| {
+                    view.update(app, |d, cx| {
+                        d.on_platform_notification(
+                            PlatformEvent::Permission(OsPermissionState::NotDetermined),
+                            window,
+                            cx,
+                        );
+                    })
+                });
+                click_settings_control(cx, "settings-notif-os-toggle");
+                assert_eq!(os.requests.get(), 0);
+                cx.update(|_, app| {
+                    view.update(app, |d, _| {
+                        assert!(!d.ui_prefs.notifications.background_os && d.notice.is_some());
+                        d.ui_prefs_path = Some(path.clone());
+                    })
+                });
+                let lock =
+                    ddg_agents_os::lock::FileLock::try_lock_exclusive(&path.with_extension("lock"))
+                        .unwrap();
+                click_settings_control(cx, "settings-notif-os-toggle");
+                assert_eq!(os.requests.get(), 0);
+                assert!(!UiPrefs::load(&path).unwrap().notifications.background_os);
+                drop(lock);
+                click_settings_control(cx, "settings-notif-os-toggle");
+                assert!(UiPrefs::load(&path).unwrap().notifications.background_os);
+                assert_eq!(os.requests.get(), 1);
+                cx.update(|window, app| {
+                    view.update(app, |d, cx| {
+                        d.on_platform_notification(
+                            PlatformEvent::Permission(OsPermissionState::UnavailableUnbundled),
+                            window,
+                            cx,
+                        );
+                        assert!(d.ui_prefs.notifications.background_os);
+                    })
+                });
+                cx.run_until_parked();
+                assert!(cx.debug_bounds("settings-notif-os-status").is_some());
+                assert!(
+                    cx.debug_bounds("settings-notif-permission-action")
+                        .is_none()
+                );
+                click_settings_control(cx, "settings-notif-inapp-toggle");
+                click_settings_control(cx, "settings-notif-sound-toggle");
+                let saved = UiPrefs::load(&path).unwrap().notifications;
+                assert!(saved.background_os && !saved.foreground_in_app && !saved.sound_enabled);
+                assert_eq!(os.requests.get(), 1);
+                cx.update(|window, app| {
+                    view.update(app, |d, cx| {
+                        d.on_platform_notification(
+                            PlatformEvent::Permission(OsPermissionState::Denied),
+                            window,
+                            cx,
+                        );
+                    })
+                });
+                cx.run_until_parked();
+                click_settings_control(cx, "settings-notif-permission-action");
+                assert_eq!(os.opens.get(), 1);
+                assert_eq!(os.requests.get(), 1);
+            }
+        }
+
         mod tab_add_menu {
             use super::{connected_terminals, desktop, observe_input};
             use crate::tests::{room_rec, tab_rec};
             use crate::{
                 ActiveOverlay, BridgeMessage, ConnectionState, ControlMode, Desktop, ExecutorSpec,
-                ExternalInputIndicator, HostProfile, HostTransport, KeyboardFocusZone,
+                ExternalInputIndicator, HostProfile, HostTransport,
                 LaunchTarget, MachineView, PaneNode, PeekState, RoomView, SettingsTab,
                 TabAddMenuItemId, TabView, TestLaunchRequest, UiScale,
             };
@@ -11421,7 +14447,6 @@ mod tests {
                 });
                 let packets = cx.update(|_, app| {
                     view.update(app, |d, _| {
-                        d.focus_zone = KeyboardFocusZone::AgentList;
                         observe_input(d)
                     })
                 });
@@ -11502,6 +14527,7 @@ mod tests {
                         let expected = TestLaunchRequest::ShellTab(
                             "local".into(),
                             d.active_room_id.clone().unwrap(),
+                            Some(tab_rec(2, true).id),
                             d.viewport_grid,
                         );
                         assert_eq!(d.test_launch_requests.len(), 4);
@@ -11525,6 +14551,41 @@ mod tests {
                             d.viewport_grid
                         )]
                     );
+                });
+            }
+
+            #[gpui::test]
+            fn new_tab_tracks_split_focus_and_closing_fallback(cx: &mut TestAppContext) {
+                let (view, cx) = fixture(cx);
+                cx.update(|_, app| {
+                    view.update(app, |d, cx| {
+                        let record = crate::tests::split_room_rec();
+                        let room_id = record.id.clone();
+                        let left = record.tabs[1].id.clone();
+                        let right = record.tabs[2].id.clone();
+                        let mut catalog = crate::Catalog::empty("local");
+                        catalog.rooms.push(record);
+                        d.apply_catalog("local", 1, catalog, cx);
+                        d.viewport_grid = (80, 24);
+                        for id in [left, right] {
+                            assert!(d.room_mut().unwrap().select_tab_by_id(&id));
+                            d.add_tab();
+                            assert_eq!(
+                                d.test_launch_requests.pop(),
+                                Some(TestLaunchRequest::ShellTab(
+                                    "local".into(), room_id.clone(), Some(id), (80, 24),
+                                ))
+                            );
+                        }
+
+                        for tab in &mut d.room_mut().unwrap().tabs {
+                            tab.closing = true;
+                        }
+                        d.add_tab();
+                        assert_eq!(d.test_launch_requests.pop(), Some(TestLaunchRequest::ShellRoom(
+                            "local".into(), (80, 24),
+                        )));
+                    })
                 });
             }
 
@@ -11992,7 +15053,7 @@ mod tests {
                         let d = view.read(app);
                         assert_eq!((d.canvas, d.viewport_grid), grid);
                     });
-                    cx.simulate_keystrokes("end up up");
+                    cx.simulate_keystrokes("end up up up");
                     let last = bounds(cx, "tab-add-agent:a127");
                     let list = bounds(cx, "tab-add-menu-agents");
                     assert!(
@@ -12170,6 +15231,7 @@ mod tests {
             fn failed(tab_id: &str) -> BridgeEvent {
                 BridgeEvent::TabCloseFailed {
                     tab_id: tab_id.into(),
+                    peek_request: None,
                     message: "Close failed".into(),
                 }
             }
@@ -12462,10 +15524,10 @@ mod tests {
             use crate::tests::{room_rec, tab_rec};
             use crate::{
                 ActiveOverlay, AgentLauncher, AgentSettingsModal, BridgeEvent, Catalog, SettingsModal, SettingsTab,
-                ConnectionState, ControlMode, Desktop, HostBridge, HostProfile, KeyboardFocusZone,
+                ConnectionState, ControlMode, Desktop, HostBridge, HostProfile,
                 MachineModal, MachineView, PaneDrag, PeekState, ResetNotice, RoomKey, RoomLayout,
                 RoomNavDir, RoomView, SplitAxis, TabAction, TabView, UiPrefs, Vt,
-                room_nav_action, tab_action,
+                agent_nav_action, room_nav_action, tab_action,
             };
             use gpui::{Entity, KeyDownEvent, Keystroke, Modifiers};
             use std::{cell::RefCell, rc::Rc};
@@ -12562,7 +15624,7 @@ mod tests {
                 Modifiers {
                     platform: mac,
                     control: !mac,
-                    alt: true,
+                    shift: true,
                     ..Modifiers::default()
                 }
             }
@@ -12586,59 +15648,56 @@ mod tests {
             }
 
             #[test]
-            fn room_nav_matches_only_the_exact_platform_chord() {
+            fn room_and_agent_nav_match_only_exact_platform_arrows() {
                 use RoomNavDir::{Next, Previous};
                 for mac in [true, false] {
-                    let m = modifiers(mac);
-                    assert_eq!(room_nav_action("[", m, mac), Some(Previous));
-                    assert_eq!(room_nav_action("]", m, mac), Some(Next));
-                    for key in ["[", "]"] {
-                        for wrong in [
-                            modifiers(!mac),
-                            Modifiers {
-                                platform: true,
-                                control: true,
-                                ..m
-                            },
-                            Modifiers {
-                                control: true,
-                                ..Modifiers::default()
-                            },
-                            Modifiers {
-                                alt: true,
-                                ..Modifiers::default()
-                            },
-                            Modifiers { shift: true, ..m },
-                            Modifiers {
-                                function: true,
-                                ..m
-                            },
-                            Modifiers { alt: false, ..m },
-                        ] {
-                            assert_eq!(room_nav_action(key, wrong, mac), None, "{mac}: {wrong:?}");
+                    let shift = modifiers(mac);
+                    let plain = Modifiers { shift: false, ..shift };
+                    let alt = Modifiers { alt: true, ..plain };
+                    for (action, previous, next) in [
+                        (room_nav_action as fn(_, _, _) -> _, "left", "right"),
+                        (agent_nav_action, "up", "down"),
+                    ] {
+                        for (key, expected) in [(previous, Previous), (next, Next)] {
+                            assert_eq!(action(key, shift, mac), Some(expected));
+                            for wrong in [
+                                modifiers(!mac),
+                                Modifiers { platform: true, control: true, ..shift },
+                                Modifiers { platform: false, control: false, ..shift },
+                                plain,
+                                alt,
+                                Modifiers { alt: true, ..shift },
+                                Modifiers { function: true, ..shift },
+                            ] {
+                                assert_eq!(action(key, wrong, mac), None, "{mac}: {wrong:?}");
+                            }
                         }
-                        let shift = Modifiers {
-                            shift: true,
-                            alt: false,
-                            ..m
-                        };
-                        assert_eq!(room_nav_action(key, shift, mac), None);
-                        let tab = if key == "[" {
-                            TabAction::Previous
-                        } else {
-                            TabAction::Next
-                        };
+                        for key in ["left", "right", "up", "down", "[", "]", "{", "}", "ArrowUp"] {
+                            if key != previous && key != next {
+                                assert_eq!(action(key, shift, mac), None, "{mac}: {key}");
+                            }
+                            assert_eq!(action(key, alt, mac), None, "{mac}: {key}");
+                        }
+                    }
+                    for (key, tab) in [
+                        ("[", TabAction::Previous),
+                        ("{", TabAction::Previous),
+                        ("]", TabAction::Next),
+                        ("}", TabAction::Next),
+                    ] {
                         assert_eq!(tab_action(key, shift, mac), Some(tab));
-                        assert_eq!(tab_action(key, m, mac), None);
+                        assert_eq!(tab_action(key, alt, mac), None);
                     }
-                    for key in ["{", "}", "“", "‘", "left", "right", "up", "down"] {
-                        assert_eq!(room_nav_action(key, m, mac), None, "{mac}: {key}");
-                    }
+                    let ctrl = Modifiers { control: true, ..Modifiers::default() };
+                    assert_eq!(tab_action("tab", ctrl, mac), Some(TabAction::Next));
+                    assert_eq!(
+                        tab_action("tab", Modifiers { shift: true, ..ctrl }, mac),
+                        Some(TabAction::Previous)
+                    );
+                    assert_eq!(tab_action("[", plain, mac), None);
                     for key in ["left", "right", "up", "down"] {
-                        assert!(matches!(
-                            tab_action(key, m, mac),
-                            Some(TabAction::FocusDir(_))
-                        ));
+                        assert!(matches!(tab_action(key, alt, mac), Some(TabAction::FocusDir(_))));
+                        assert_eq!(tab_action(key, shift, mac), None);
                     }
                 }
             }
@@ -12778,12 +15837,12 @@ mod tests {
                     [("local".into(), 17, b"\r".to_vec()),]
                 );
                 cx.update(|window, app| {
-                    let consumed = window.dispatch_keystroke(chord("]"), app);
+                    let consumed = window.dispatch_keystroke(chord("right"), app);
                     let d = view.read(app);
                     active(d, "remote", 1);
                     assert!(consumed, "room chord must stop propagation");
                     assert!(d.focus.is_focused(window));
-                    assert!(!d.section_collapsed("section:rooms"));
+                    assert!(d.section_collapsed("section:rooms"));
                     assert!(d.machines[0].collapsed && !d.machines[1].collapsed);
                     // Check invalidation before painting a fresh input handler for the new pane.
                     assert!(d.terminal_input.is_none());
@@ -12801,10 +15860,10 @@ mod tests {
                     [("remote".into(), 30, b"\r".to_vec()),]
                 );
 
-                assert!(nav(cx, "["));
+                assert!(nav(cx, "left"));
                 cx.update(|_, app| active(view.read(app), "local", 2));
                 cx.simulate_event(KeyDownEvent {
-                    keystroke: chord("]"),
+                    keystroke: chord("right"),
                     is_held: true,
                 });
                 cx.update(|_, app| active(view.read(app), "remote", 1));
@@ -12814,7 +15873,7 @@ mod tests {
                             ControlMode::Readonly;
                     })
                 });
-                assert!(nav(cx, "]"));
+                assert!(nav(cx, "right"));
                 cx.update(|_, app| {
                     let d = view.read(app);
                     active(d, "remote", 2);
@@ -12837,7 +15896,7 @@ mod tests {
                     assert_eq!(after, before);
                 });
                 // Read-only is also a valid starting point.
-                assert!(nav(cx, "]"));
+                assert!(nav(cx, "right"));
                 cx.update(|_, app| active(view.read(app), "local", 1));
 
                 let temp = tempfile::tempdir().unwrap();
@@ -12852,8 +15911,8 @@ mod tests {
                         d.ui_prefs.clone()
                     })
                 });
-                assert!(nav(cx, "]"));
-                assert!(nav(cx, "["));
+                assert!(nav(cx, "right"));
+                assert!(nav(cx, "left"));
                 cx.update(|window, app| {
                     let d = view.read(app);
                     active(d, "local", 1);
@@ -12872,8 +15931,24 @@ mod tests {
             }
 
             #[gpui::test]
-            fn room_nav_respects_other_keyboard_owners(cx: &mut TestAppContext) {
+            fn room_and_agent_nav_respect_other_keyboard_owners(cx: &mut TestAppContext) {
                 let (view, cx, packets) = fixture(cx);
+                cx.update(|window, app| {
+                    view.update(app, |d, cx| {
+                        d.machines[1].rooms[0].tabs[2].agent_profile = Some("pi".into());
+                        d.agent_ui.invalidate();
+                        d.open_tab_add_menu(window, cx);
+                    })
+                });
+                for key in ["right", "down"] {
+                    assert!(nav(cx, key));
+                    cx.update(|_, app| {
+                        let d = view.read(app);
+                        active(d, "local", 2);
+                        assert!(matches!(d.active_overlay, Some(ActiveOverlay::TabAddMenu(_))));
+                    });
+                }
+                assert!(packets.borrow().is_empty());
                 let temp = tempfile::tempdir().unwrap();
                 let source = RoomKey {
                     host_id: "local".into(),
@@ -12887,7 +15962,7 @@ mod tests {
                     (
                         "rename form",
                         ActiveOverlay::RenameModal(crate::RenameModalState::new(
-                            crate::RenameTarget::Room(source.clone()), KeyboardFocusZone::Terminal,
+                            crate::RenameTarget::Room(source.clone()),
                         )),
                     ),
                     (
@@ -12903,7 +15978,9 @@ mod tests {
                     ),
                 ] {
                     cx.update(|_, app| view.update(app, |d, _| d.active_overlay = Some(overlay)));
-                    assert!(nav(cx, "]"), "{label}");
+                    for key in ["right", "down"] {
+                        assert!(nav(cx, key), "{label}: {key}");
+                    }
                     cx.update(|_, app| {
                         let d = view.read(app);
                         active(d, "local", 2);
@@ -12919,20 +15996,13 @@ mod tests {
                         )));
                     })
                 });
-                assert!(nav(cx, "]"));
+                assert!(nav(cx, "right"));
+                assert!(nav(cx, "down"));
                 cx.update(|_, app| {
                     view.update(app, |d, _| {
                         active(d, "local", 2);
                         assert!(d.active_update_modal().is_some());
                         d.active_overlay = None;
-                        d.focus_zone = KeyboardFocusZone::AgentList;
-                    })
-                });
-                assert!(!nav(cx, "]"));
-                cx.update(|_, app| {
-                    view.update(app, |d, _| {
-                        active(d, "local", 2);
-                        d.focus_zone = KeyboardFocusZone::Terminal;
                         let tab = d.room_mut().unwrap().focused_tab_mut().unwrap();
                         let mut peek = tab.metadata_copy();
                         peek.channel = Some(90);
@@ -12946,11 +16016,19 @@ mod tests {
                         });
                     })
                 });
-                nav(cx, "]");
+                nav(cx, "right");
+                cx.update(|_, app| assert!(view.read(app).peek.is_some()));
+                assert!(nav(cx, "down"));
                 cx.update(|_, app| {
                     view.update(app, |d, _| {
-                        active(d, "local", 2);
-                        assert!(d.peek.take().is_some());
+                        active(d, "remote", 1);
+                        assert!(d.peek.is_none());
+                        // Restore both room selections before testing the remaining keyboard owners.
+                        let remote = &mut d.machines[1].rooms[0];
+                        assert!(remote.select_tab_by_id(&remote.tabs[0].id.clone()));
+                        let source_tab = d.machines[0].rooms[1].focused_tab_id().unwrap().to_owned();
+                        assert!(d.select_room_and_tab(&source, &source_tab));
+                        d.machines[1].collapsed = true;
                         d.pane_drag = Some(PaneDrag {
                             host_id: source.host_id.clone(),
                             room_id: source.room_id.clone(),
@@ -12965,7 +16043,7 @@ mod tests {
                         });
                     })
                 });
-                let consumed = nav(cx, "]");
+                let consumed = nav(cx, "right") && nav(cx, "down");
                 cx.update(|_, app| {
                     view.update(app, |d, _| {
                         active(d, "local", 2);
@@ -12976,7 +16054,8 @@ mod tests {
                     })
                 });
                 assert!(packets.borrow().is_empty());
-                assert!(!nav(cx, "]"));
+                assert!(!nav(cx, "right"));
+                assert!(!nav(cx, "down"));
                 let other_focus = cx.update(|window, app| {
                     view.update(app, |d, cx| {
                         active(d, "local", 2);
@@ -12985,15 +16064,10 @@ mod tests {
                         other.focus(window);
                         assert!(!d.focus.is_focused(window));
                         // Call the root listener directly even if GPUI omits it from this focus path.
-                        d.key(
-                            &KeyDownEvent {
-                                keystroke: chord("]"),
-                                is_held: false,
-                            },
-                            window,
-                            cx,
-                        );
-                        active(d, "local", 2);
+                        for key in ["right", "down"] {
+                            d.key(&KeyDownEvent { keystroke: chord(key), is_held: false }, window, cx);
+                            active(d, "local", 2);
+                        }
                         other
                     })
                 });
@@ -13007,7 +16081,8 @@ mod tests {
                 });
                 assert!(packets.borrow().is_empty());
 
-                assert!(nav(cx, "]"));
+                assert!(nav(cx, "right"));
+                assert!(nav(cx, "down"));
                 cx.update(|_, app| {
                     view.update(app, |d, _| {
                         active(d, "local", 2);
@@ -13017,7 +16092,7 @@ mod tests {
                     })
                 });
                 assert!(packets.borrow().is_empty());
-                assert!(nav(cx, "]"));
+                assert!(nav(cx, "right"));
                 let marked = cx.update(|window, app| {
                     view.update(app, |d, cx| {
                         active(d, "remote", 1);
@@ -13028,83 +16103,306 @@ mod tests {
                     })
                 });
                 assert!(packets.borrow().is_empty());
-                let consumed = nav(cx, "]");
+                let consumed = nav(cx, "right");
+                let agent_consumed = nav(cx, "down");
                 cx.update(|_, app| {
                     let d = view.read(app);
                     active(d, "remote", 1);
+                    assert_eq!(d.room().unwrap().focused_tab().unwrap().channel, Some(30));
                     assert_eq!(d.terminal_input.as_ref(), Some(&marked));
                     assert_eq!(marked.read(app).marked, "한");
                 });
-                if cfg!(target_os = "macos") {
-                    assert!(
-                        !consumed,
-                        "IME delegates to the existing macOS terminal path"
-                    );
-                    assert!(packets.borrow().is_empty());
-                }
+                assert!(!consumed && !agent_consumed, "leave navigation chords to the IME");
+                assert!(packets.borrow().is_empty());
+                cx.update(|_, app| view.update(app, |d, _| {
+                    d.room_mut().unwrap().focused_tab_mut().unwrap().channel = Some(97);
+                }));
+                assert!(nav(cx, "down"));
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    active(d, "remote", 1);
+                    assert_eq!(d.room().unwrap().focused_tab().unwrap().channel, Some(32));
+                    assert!(d.terminal_input.as_ref().is_none_or(|input| {
+                        input != &marked && input.read(app).marked.is_empty()
+                    }));
+                });
+                assert!(packets.borrow().is_empty());
             }
 
             #[gpui::test]
-            fn room_nav_saves_only_section_prefs_and_keeps_switch_on_save_error(
-                cx: &mut TestAppContext,
-            ) {
+            fn agent_nav_uses_full_tree_order_and_focuses_the_exact_split_leaf(cx: &mut TestAppContext) {
+                use crate::{AgentState, TabActivity};
+                use std::{fs, time::{Duration, SystemTime}};
+
+                let (view, cx, packets) = fixture(cx);
+                let temp = tempfile::tempdir().unwrap();
+                let prefs_path = temp.path().join("ui.json");
+                let shell = cx.update(|_, app| view.update(app, |d, cx| {
+                    let agent = |tab: &mut TabView, state| {
+                        tab.activity = Some(TabActivity {
+                            tab_id: tab.id.clone(),
+                            run_generation: tab.run_generation,
+                            agent_status: Some(super::status(state, None)),
+                            foreground: None,
+                            activity_seq: 1,
+                            seen_seq: 1,
+                        });
+                        tab.id.clone()
+                    };
+                    let last = agent(&mut d.machines[0].rooms[0].tabs[0], AgentState::Idle);
+                    let room = &mut d.machines[0].rooms[1];
+                    let parent = agent(&mut room.tabs[1], AgentState::Idle);
+                    agent(&mut room.tabs[3], AgentState::Blocked);
+                    room.tabs[3].parent = Some((None, parent.clone()));
+                    room.zoomed_tab_id = None;
+                    let shell = room.tabs[0].id.clone();
+                    assert!(room.select_tab_by_id(&shell));
+                    d.collapsed_agent_parents.insert(format!("local:{parent}"));
+
+                    // The pinned remote leaf deliberately shares the last local agent's ID.
+                    let mut remote = fixture_room(1, 0, 10);
+                    let pinned = agent(&mut remote.tabs[0], AgentState::Idle);
+                    assert_eq!(pinned, last);
+                    remote.tabs[0].channel = Some(30);
+                    remote.tabs[0].mode = ControlMode::Readonly;
+                    d.machines[1].rooms[0] = remote;
+                    d.ui_prefs.pinned_agents.push(format!("remote:{pinned}"));
+
+                    let mut bg = TabView::from_record(&tab_rec(90, true), (80, 24));
+                    let bg_id = agent(&mut bg, AgentState::Done);
+                    let mut child = TabView::from_record(&tab_rec(91, true), (80, 24));
+                    agent(&mut child, AgentState::Done);
+                    child.parent = Some((None, bg_id));
+                    d.machines[0].background.extend([("rm_bg_cycle".into(), bg), ("rm_bg_cycle".into(), child)]);
+                    d.bridge.test_attach_requests = Some(Default::default());
+                    d.bridge.test_terminal_requests = Some(Default::default());
+                    for host in ["stale", "offline"] {
+                        let mut profile = HostProfile::local_default();
+                        profile.id = host.into();
+                        let mut machine = MachineView::new(profile);
+                        machine.conn_state = connected(host);
+                        machine.catalog_seq = (host == "offline").then_some(1);
+                        let mut room = fixture_room(3, 0, 50);
+                        let id = agent(&mut room.tabs[0], AgentState::Blocked);
+                        d.ui_prefs.pinned_agents.push(format!("{host}:{id}"));
+                        machine.rooms.push(room);
+                        d.machines.push(machine);
+                    }
+                    let mut removed = fixture_room(3, 0, 70);
+                    let missing = agent(&mut removed.tabs[0], AgentState::Blocked);
+                    d.ui_prefs.pinned_agents.push(format!("local:{missing}"));
+                    d.machines[0].rooms.push(removed);
+                    let closing = agent(&mut d.machines[0].rooms[0].tabs[3], AgentState::Blocked);
+                    d.ui_prefs.pinned_agents.push(format!("local:{closing}"));
+                    d.ui_prefs.collapsed_sections.extend(
+                        ["section:agents", "section:pinned", "status:needs_attention"].map(str::to_owned),
+                    );
+                    d.ui_prefs_path = Some(prefs_path.clone());
+                    d.agent_ui.invalidate();
+                    let cached = d.agent_rows();
+                    assert_eq!(cached.len(), 10);
+                    // Ensure the walk rechecks targets even if the row cache still contains them.
+                    d.machines[0].rooms.pop();
+                    d.machines[0].rooms[0].tabs[3].closing = true;
+                    d.machines[3].conn_state = ConnectionState::Disconnected("offline".into());
+                    assert!(Rc::ptr_eq(&cached, &d.agent_rows()));
+                    cx.notify();
+                    shell
+                }));
+                let check = |cx: &mut VisualTestContext, host: &str, room: u32, channel| {
+                    cx.update(|window, app| {
+                        let d = view.read(app);
+                        active(d, host, room);
+                        let (focused_host, tab) = d.active_terminal_target().unwrap();
+                        assert_eq!((focused_host, tab.channel), (host, Some(channel)));
+                        assert!(d.peek.is_none() && d.focus.is_focused(window));
+                    });
+                };
+                let enter = Keystroke::parse("enter").unwrap();
+                cx.update(|window, app| assert!(window.dispatch_keystroke(enter.clone(), app)));
+                assert_eq!(std::mem::take(&mut *packets.borrow_mut()), [("local".into(), 14, vec![13])]);
+                assert!(nav(cx, "down")); // shell → first, a read-only pane on another host
+                check(cx, "remote", 1, 30);
+                let prefs = UiPrefs::load(&prefs_path).unwrap();
+                assert!(!prefs.collapsed_sections.contains("section:agents"));
+                assert!(!prefs.collapsed_sections.contains("section:pinned"));
+                assert!(prefs.collapsed_sections.contains("status:needs_attention"));
+
+                cx.simulate_event(KeyDownEvent { keystroke: chord("down"), is_held: true });
+                check(cx, "local", 2, 15); // one step from read-only, to the parent
+                let prefs = UiPrefs::load(&prefs_path).unwrap();
+                assert!(!prefs.collapsed_sections.contains("status:needs_attention"));
+                let sentinel = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
+                fs::File::options().write(true).open(&prefs_path).unwrap().set_modified(sentinel).unwrap();
+                assert!(nav(cx, "down"));
+                check(cx, "local", 2, 17); // the child shares the parent's split group
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    assert!(d.collapsed_agent_parents.is_empty());
+                    assert!(d.visible_agent_rows(&d.agent_rows()).any(|row| {
+                        row.entry.tab == d.active_terminal_target().unwrap().1.id
+                    }));
+                });
+                assert_eq!(fs::metadata(&prefs_path).unwrap().modified().unwrap(), sentinel);
+                assert!(packets.borrow().is_empty());
+                cx.update(|window, app| assert!(window.dispatch_keystroke(enter, app)));
+                assert_eq!(std::mem::take(&mut *packets.borrow_mut()), [("local".into(), 17, vec![13])]);
+
+                let step_peek = |cx: &mut VisualTestContext, key, id| {
+                    assert!(nav(cx, key));
+                    cx.update(|_, app| {
+                        let d = view.read(app);
+                        let peek = d.peek.as_ref().unwrap();
+                        assert_eq!(peek.tab.id, tab_rec(id, true).id);
+                        assert_eq!(peek.tab.mode, ControlMode::Readonly);
+                        assert!(peek.claim.is_none());
+                    });
+                };
+                step_peek(cx, "down", 90);
+                step_peek(cx, "down", 91);
+                cx.update(|_, app| view.update(app, |d, _| {
+                    let peek = d.peek.as_mut().unwrap();
+                    peek.tab.channel = Some(91);
+                    peek.claim = d.bridge.claim_peek(&peek.host, peek.tab.id.clone());
+                    peek.tab.mode = ControlMode::Control;
+                }));
+                assert!(nav(cx, "down"));
+                check(cx, "local", 1, 10);
+                cx.update(|_, app| {
+                    use crate::host_bridge::TestTerminalRequest::*;
+                    let mut requests = view.read(app).bridge.test_terminal_requests.as_ref().unwrap().take();
+                    // Controlled room panes still resize normally when a different layout becomes visible.
+                    requests.retain(|r| !matches!(r, Resize(_, ch, _, _) if *ch < 90));
+                    let id = tab_rec(91, true).id;
+                    assert_eq!(requests, [Claim("local".into(), id.clone(), true), Release("local".into(), id)]);
+                });
+                assert!(nav(cx, "down")); // forward wrap
+                check(cx, "remote", 1, 30);
+                assert!(nav(cx, "up")); // backward wrap
+                check(cx, "local", 1, 10);
+                step_peek(cx, "up", 91);
+                step_peek(cx, "up", 90);
+                for (key, host, room, channel) in [
+                    ("up", "local", 2, 17),
+                    ("up", "local", 2, 15),
+                    ("up", "remote", 1, 30),
+                ] {
+                    assert!(nav(cx, key));
+                    check(cx, host, room, channel);
+                }
+                cx.update(|_, app| view.update(app, |d, _| {
+                    assert!(d.select_room_and_tab(&RoomKey {
+                        host_id: "local".into(), room_id: room_id(2),
+                    }, &shell));
+                }));
+                assert!(nav(cx, "up")); // shell → last
+                check(cx, "local", 1, 10);
+                assert!(packets.borrow().is_empty());
+            }
+
+            #[gpui::test]
+            fn agent_nav_consumes_empty_and_sole_active_without_side_effects(cx: &mut TestAppContext) {
+                let (view, cx, packets) = fixture(cx);
+                let temp = tempfile::tempdir().unwrap();
+                let file = temp.path().join("ui.json");
+                let prefs = cx.update(|_, app| view.update(app, |d, _| {
+                    d.ui_prefs_path = Some(file.clone());
+                    d.ui_prefs.collapsed_sections.extend(
+                        ["section:agents", "status:idle"].map(str::to_owned),
+                    );
+                    d.ui_prefs.clone()
+                }));
+                for sole_active in [false, true] {
+                    cx.update(|_, app| view.update(app, |d, _| {
+                        let tab = d.room_mut().unwrap().focused_tab_mut().unwrap();
+                        tab.agent_profile = sole_active.then(|| "pi".into());
+                        d.agent_ui.invalidate();
+                        assert_eq!(d.agent_rows().len(), usize::from(sole_active));
+                    }));
+                    assert!(nav(cx, "down"));
+                    assert!(nav(cx, "up"));
+                    cx.update(|_, app| {
+                        let d = view.read(app);
+                        active(d, "local", 2);
+                        assert_eq!(d.room().unwrap().focused_tab().unwrap().channel, Some(17));
+                        assert_eq!(d.ui_prefs, prefs);
+                        assert!(d.test_tab_requests.is_empty());
+                        assert!(d.peek.is_none() && d.machines.iter().all(|m| m.collapsed));
+                    });
+                    assert!(!file.exists());
+                }
+                cx.simulate_keystrokes("secondary-shift-l right");
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    assert!(d.section_collapsed("status:idle"));
+                    assert!(!d.visible_agent_rows(&d.agent_rows()).any(|_| true));
+                });
+                let input = std::mem::take(&mut *packets.borrow_mut());
+                assert!(matches!(&input[..], [(host, 17, bytes)] if host == "local" && !bytes.is_empty()));
+                assert!(!file.exists());
+                cx.update(|_, app| view.update(app, |d, _| {
+                    d.room_mut().unwrap().focused_tab_mut().unwrap().agent_profile = None;
+                    let target = &mut d.machines[1].rooms[1].tabs[1];
+                    target.agent_profile = Some("pi".into());
+                    target.channel = None;
+                    d.agent_ui.invalidate();
+                }));
+                assert!(nav(cx, "up"));
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    active(d, "remote", 2);
+                    let tab = d.room().unwrap().focused_tab().unwrap();
+                    assert_eq!(tab.id, d.machines[1].rooms[1].tabs[1].id);
+                    assert_eq!(d.test_tab_requests, [crate::TestTabRequest::Attach(
+                        "remote".into(), room_id(2), tab.id.clone(),
+                    )]);
+                    assert!(d.peek.is_none());
+                });
+                let saved = UiPrefs::load(&file).unwrap();
+                assert!(!saved.collapsed_sections.contains("section:agents"));
+                assert!(!saved.collapsed_sections.contains("status:idle"));
+                assert!(packets.borrow().is_empty());
+            }
+
+            #[gpui::test]
+            fn room_nav_expands_machines_without_writing_ui_prefs(cx: &mut TestAppContext) {
                 let temp = tempfile::tempdir().unwrap();
                 let file = temp.path().join("ui.json");
                 let (view, cx, packets) = fixture(cx);
-                cx.update(|_, app| {
-                    view.update(app, |d, _| {
-                        assert!(d.ui_prefs_path.is_none());
-                        d.ui_prefs
-                            .collapsed_sections
-                            .insert("section:agents".into());
-                    })
-                });
-                assert!(nav(cx, "]"));
                 let expected = cx.update(|_, app| {
                     view.update(app, |d, _| {
-                        active(d, "remote", 1);
-                        assert!(!d.section_collapsed("section:rooms"));
-                        assert!(d.notice.is_none());
-                        let expected = d.ui_prefs.clone();
+                        d.ui_prefs.collapsed_sections.insert("section:agents".into());
                         d.ui_prefs_path = Some(file.clone());
-                        d.ui_prefs.collapsed_sections.insert("section:rooms".into());
                         d.ui_prefs.save(&file).unwrap();
-                        expected
+                        d.ui_prefs.clone()
                     })
                 });
-                assert!(nav(cx, "["));
+                let sentinel =
+                    std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(3600);
+                let on_disk = std::fs::File::options().write(true).open(&file).unwrap();
+                on_disk.set_modified(sentinel).unwrap();
+                assert!(nav(cx, "right"));
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    active(d, "remote", 1);
+                    assert_eq!(d.ui_prefs, expected);
+                    assert!(!d.machines[1].collapsed && d.notice.is_none());
+                });
+                assert_eq!(UiPrefs::load(&file).unwrap(), expected);
+                assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), sentinel);
+
+                cx.update(|_, app| {
+                    view.update(app, |d, _| {
+                        d.ui_prefs_path = Some(file.join("ui.json")); // regular file, not a directory
+                    })
+                });
+                assert!(nav(cx, "left"));
                 cx.update(|_, app| {
                     let d = view.read(app);
                     active(d, "local", 2);
                     assert_eq!(d.ui_prefs, expected);
                     assert!(!d.machines[0].collapsed && d.notice.is_none());
                 });
-                assert_eq!(UiPrefs::load_or_default(&file), expected);
-                assert!(UiPrefs::load(&file).is_ok());
-                let saved: serde_json::Value =
-                    serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-                assert_eq!(saved, serde_json::to_value(&expected).unwrap());
-                cx.update(|_, app| {
-                    view.update(app, |d, _| {
-                        d.ui_prefs_path = Some(file.join("ui.json")); // regular file, not a directory
-                        d.ui_prefs.collapsed_sections.insert("section:rooms".into());
-                        d.machines[1].collapsed = true;
-                    })
-                });
-                assert!(nav(cx, "]"));
-                cx.update(|_, app| {
-                    let d = view.read(app);
-                    active(d, "remote", 1);
-                    assert_eq!(d.ui_prefs, expected);
-                    assert!(!d.machines[1].collapsed);
-                    assert!(
-                        d.notice
-                            .as_deref()
-                            .unwrap()
-                            .starts_with("Failed to save UI settings:")
-                    );
-                });
-                assert_eq!(UiPrefs::load(&file).unwrap(), expected);
                 assert!(packets.borrow().is_empty());
             }
 
@@ -13168,7 +16466,7 @@ mod tests {
                             })
                         });
                     }
-                    assert!(nav(cx, "]"));
+                    assert!(nav(cx, "right"));
                     cx.update(|_, app| {
                         let d = view.read(app);
                         assert_eq!(
@@ -13222,11 +16520,11 @@ mod tests {
                         d.pending_select = Some((key, tab_rec(50, true).id));
                     })
                 });
-                assert!(nav(cx, "]"));
+                assert!(nav(cx, "right"));
                 cx.update(|_, app| {
                     let d = view.read(app);
                     active(d, "remote", 3);
-                    assert!(!d.section_collapsed("section:rooms"));
+                    assert!(d.section_collapsed("section:rooms"));
                     assert!(d.machines[0].collapsed && !d.machines[1].collapsed);
                     assert_eq!(d.machines[0].reset_notice.as_ref(), Some(&notice));
                     let key = RoomKey {
@@ -13268,10 +16566,8 @@ mod tests {
         }
 
         #[gpui::test]
-        fn agent_list_disclosure_navigation_and_hidden_spinner(cx: &mut TestAppContext) {
-            use super::super::{
-                AgentSection, AgentSortMode, AgentState, KeyboardFocusZone, StatusGroup, TabActivity,
-            };
+        fn agent_list_disclosure_click_activation_and_hidden_spinner(cx: &mut TestAppContext) {
+            use crate::{AgentState, StatusGroup, TabActivity, agent_list::AgentSection};
             use gpui::Modifiers;
             use std::rc::Rc;
 
@@ -13279,7 +16575,7 @@ mod tests {
             let (view, cx) = desktop(cx);
             let prefs = tempfile::tempdir().unwrap();
             let prefs_path = prefs.path().join("ui.json");
-            let (root, child, grandchild, selected) = cx.update(|window, app| {
+            let (root, grandchild, selected) = cx.update(|window, app| {
                 view.update(app, |d, cx| {
                     window.activate_window();
                     d.window_active = true;
@@ -13324,9 +16620,9 @@ mod tests {
                     d.ui_prefs.seeded_preset_ids.insert("pi".into());
                     d.agent_ui.invalidate();
                     d.focus.focus(window);
-                    d.focus_zone = KeyboardFocusZone::AgentList;
+
                     cx.notify();
-                    (root, child, grandchild, selected)
+                    (root, grandchild, selected)
                 })
             });
             cx.run_until_parked();
@@ -13396,70 +16692,26 @@ mod tests {
                 assert_eq!(d.active_terminal_target().unwrap().1.id, selected);
             });
 
-            let key = |cx: &mut VisualTestContext, name: &str| {
-                cx.simulate_keystrokes(name);
-                cx.run_until_parked();
-            };
-            let cursor = |cx: &mut VisualTestContext| {
-                cx.update(|_, app| {
-                    let d = view.read(app);
-                    d.visible_agent_rows(&d.agent_rows())
-                        .nth(d.agent_cursor)
-                        .unwrap()
-                        .entry
-                        .tab
-                        .clone()
-                })
-            };
-
-            key(cx, "right");
-            assert_eq!(cursor(cx), root);
-            key(cx, "right");
-            assert_eq!(cursor(cx), child);
-            key(cx, "down");
-            assert_eq!(cursor(cx), grandchild);
-            key(cx, "left");
-            assert_eq!(cursor(cx), child);
-            key(cx, "up");
-            assert_eq!(cursor(cx), root);
-            key(cx, "m");
-            cx.update(|_, app| {
-                let d = view.read(app);
-                assert_eq!(d.ui_prefs.agent_sort, AgentSortMode::Grouped);
-                assert!(d.ui_prefs.pinned_agents.is_empty());
-            });
-            key(cx, "right");
-            key(cx, "alt-down");
-            assert_eq!(cursor(cx), child);
-            assert!(
-                cx.debug_bounds(SIBLING).unwrap().center().y
-                    < cx.debug_bounds(CHILD).unwrap().center().y
-            );
-            key(cx, "left");
-            assert!(!visible(cx, &grandchild));
-            key(cx, "left");
-            key(cx, "left");
-            key(cx, "left");
+            click(cx, "status:needs_attention");
+            click(cx, TOGGLE);
+            click(cx, "status:needs_attention");
             assert!(!visible(cx, &root));
 
             cx.update(|window, app| {
                 view.update(app, |d, cx| {
                     d.jump_urgent(window);
                     assert_eq!(d.peek.as_ref().unwrap().tab.id, grandchild);
-                    assert!(matches!(d.focus_zone, KeyboardFocusZone::Terminal));
                     d.close_peek(false);
-                    d.focus_zone = KeyboardFocusZone::AgentList;
+
                     cx.notify();
                 })
             });
             cx.run_until_parked();
             assert!(visible(cx, &grandchild));
-            assert_eq!(cursor(cx), grandchild);
-            key(cx, "enter");
+            click(cx, GRANDCHILD);
             cx.update(|_, app| {
                 let d = view.read(app);
                 assert_eq!(d.peek.as_ref().unwrap().tab.id, grandchild);
-                assert!(matches!(d.focus_zone, KeyboardFocusZone::Terminal));
             });
 
             let saved = super::super::UiPrefs::load(&prefs_path).unwrap();
@@ -13467,14 +16719,399 @@ mod tests {
             assert!(saved.seeded_preset_ids.contains("pi"));
             assert!(saved.collapsed_sections.contains("group:local:legacy"));
             assert!(!saved.collapsed_sections.contains("status:needs_attention"));
-            assert_eq!(saved.agent_sort, AgentSortMode::Manual);
+        }
+
+        #[gpui::test]
+        fn agent_list_room_labels_follow_catalog_not_filtered_rows(cx: &mut TestAppContext) {
+            use crate::{AgentState, Catalog, RoomKind, RoomRecord, RoomVisibility, TabActivity};
+
+            let (view, cx) = desktop(cx);
+            cx.update(|_, app| {
+                view.update(app, |d, cx| {
+                    connected_terminals(d);
+                    d.machines[0].profile.label = "Host".into();
+                    let mut source = split_room_rec();
+                    source.tabs[1].agent_profile = Some("pi".into());
+                    d.room_mut().unwrap().tabs[1].agent_profile = Some("pi".into());
+                    let mut child = super::tab_rec(41, true);
+                    child.agent_profile = Some("pi".into());
+                    child.name = Some("rules-sol".into());
+                    child.title = "Child session".into();
+                    child.parent_session_id = Some(source.tabs[0].id.clone());
+                    let mut grandchild = super::tab_rec(42, true);
+                    grandchild.name = Some("plain-shell".into());
+                    grandchild.parent_session_id = Some(child.id.clone());
+                    let mut visible = super::tab_rec(43, true);
+                    visible.agent_profile = Some("pi".into());
+                    visible.parent_session_id = Some(grandchild.id.clone());
+                    let mut destination = super::room_rec(2, vec![visible.clone()]);
+                    destination.name = Some("Destination".into());
+                    let mut status_only = super::tab_rec(44, true);
+                    status_only.name = Some("status-only".into());
+                    let background = RoomRecord {
+                        id: "rm_bg_local".into(),
+                        visibility: RoomVisibility::Hidden,
+                        kind: RoomKind::Background,
+                        ..super::room_rec(3, vec![child.clone(), grandchild.clone(), status_only.clone()])
+                    };
+                    let mut catalog = Catalog::empty("local");
+                    for (i, (name, label)) in [
+                        (None, "룸 1"),
+                        (Some("Custom"), "Custom"),
+                        (None, "룸 1"),
+                        (Some(""), "Terminal"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        source.name = name.map(str::to_owned);
+                        catalog.rooms =
+                            vec![source.clone(), destination.clone(), background.clone()];
+                        d.apply_catalog("local", i as u64 + 1, catalog.clone(), cx);
+                        // The nearest visible ancestor need not be selectable or emitted.
+                        d.machines[0].rooms[0].tabs[0].closing = true;
+                        let rows = d.agent_rows();
+                        assert!(!rows.iter().any(|r| r.entry.tab == source.tabs[0].id));
+                        let entry = |id: &str| {
+                            &rows.iter().find(|r| r.entry.tab == id).unwrap_or_else(|| panic!("missing row for {id}")).entry
+                        };
+                        assert_eq!(entry(&source.tabs[1].id).room_label, label);
+                        assert_eq!(entry(&child.id).room_label, label);
+                        assert_eq!(entry(&grandchild.id).room_label, label);
+                        assert_eq!(entry(&child.id).location, "Background · Host");
+                        assert_eq!(entry(&child.id).room, background.id);
+                        assert_eq!(entry(&visible.id).room_label, "Destination");
+                    }
+
+                    // A collapsed pinned ancestor is still in the catalog, outside the child's tree.
+                    let root = &mut d.machines[0].rooms[0].tabs[0];
+                    root.closing = false;
+                    root.agent_profile = Some("pi".into());
+                    let root = root.id.clone();
+                    d.ui_prefs.pinned_agents.push(format!("local:{root}"));
+                    d.ui_prefs
+                        .collapsed_sections
+                        .insert("section:pinned".into());
+                    d.agent_ui.invalidate();
+                    let rows = d.agent_rows();
+                    assert!(rows.iter().any(|r| r.entry.tab == root && r.pinned));
+                    let visible_rows: Vec<_> = d.visible_agent_rows(&rows).collect();
+                    assert!(!visible_rows.iter().any(|r| r.entry.tab == root));
+                    assert_eq!(
+                        visible_rows
+                            .iter()
+                            .find(|r| r.entry.tab == child.id)
+                            .unwrap()
+                            .entry
+                            .room_label,
+                        "Terminal"
+                    );
+
+                    // Promotion keeps the same tab and parent keys but uses the new physical room.
+                    catalog.rooms[2].tabs.retain(|t| t.id != child.id);
+                    catalog.rooms[1].tabs.push(child.clone());
+                    d.apply_catalog("local", 5, catalog.clone(), cx);
+                    let rows = d.agent_rows();
+                    let promoted = &rows.iter().find(|r| r.entry.tab == child.id).unwrap().entry;
+                    assert_eq!(promoted.key, format!("local:{}", child.id));
+                    assert_eq!(
+                        promoted.parent.as_deref(),
+                        Some(format!("local:{root}").as_str())
+                    );
+                    assert!(!promoted.background);
+                    assert_eq!(promoted.room, destination.id);
+                    assert_eq!(promoted.room_label, "Destination");
+                    assert_eq!(promoted.location, "Destination · Host");
+                    assert_eq!(promoted.title, "rules-sol");
+                    assert_eq!(promoted.sidebar_label(), "rules-sol · Destination");
+                    let machine = d.active_machine().unwrap();
+                    let tab = machine.rooms[1].tabs.iter().find(|t| t.id == child.id).unwrap();
+                    assert_eq!(d.top_tab_label(machine, tab).name.as_ref(), "rules-sol");
+                    assert_eq!(
+                        rows.iter()
+                            .find(|r| r.entry.tab == grandchild.id)
+                            .unwrap()
+                            .entry
+                            .room_label,
+                        "Destination"
+                    );
+
+                    let status_tab = d.machines[0].background.iter_mut()
+                        .find(|(_, tab)| tab.id == status_only.id).unwrap();
+                    status_tab.1.activity = Some(TabActivity {
+                        tab_id: status_only.id.clone(),
+                        run_generation: status_only.run_generation,
+                        agent_status: Some(status(AgentState::Working, None)),
+                        foreground: None,
+                        activity_seq: 1,
+                        seen_seq: 0,
+                    });
+                    catalog.rooms[1].tabs.extend([grandchild.clone(), status_only.clone()]);
+                    catalog.rooms[2].tabs.clear();
+                    d.apply_catalog("local", 6, catalog, cx);
+                    let rows = d.agent_rows();
+                    assert!(!rows.iter().any(|r| r.entry.tab == grandchild.id));
+                    let moved = &rows.iter().find(|r| r.entry.tab == status_only.id).unwrap().entry;
+                    assert!(!moved.background);
+                    assert_eq!(moved.sidebar_label(), "status-only · Destination");
+                    let machine = d.active_machine().unwrap();
+                    let tab = machine.rooms[1].tabs.iter().find(|t| t.id == grandchild.id).unwrap();
+                    assert_eq!(d.top_tab_label(machine, tab).name.as_ref(), "plain-shell");
+                })
+            });
+        }
+
+        #[gpui::test]
+        fn agent_list_room_labels_handle_remote_parents_orphans_and_cycles(
+            cx: &mut TestAppContext,
+        ) {
+            use crate::{ConnectionState, HostProfile, MachineView};
+
+            let (view, cx) = desktop(cx);
+            cx.update(|_, app| {
+                view.update(app, |d, _| {
+                    connected_terminals(d);
+                    let parent = d.room().unwrap().tabs[0].id.clone();
+                    let background = |id, host: Option<&str>, parent: Option<String>| {
+                        let mut record = super::tab_rec(id, true);
+                        record.parent_host_id = host.map(str::to_owned);
+                        record.parent_session_id = parent;
+                        (
+                            "rm_bg_local".into(),
+                            TabView::from_record(&record, (80, 24)),
+                        )
+                    };
+                    let (mut first, mut second) =
+                        (background(41, None, None), background(42, None, None));
+                    first.1.parent = Some((None, second.1.id.clone()));
+                    second.1.parent = Some((None, first.1.id.clone()));
+                    let explicit = background(43, Some("remote-identity"), Some(parent.clone()));
+                    let explicit_id = explicit.1.id.clone();
+                    d.machines[0].background.extend([
+                        first,
+                        second,
+                        explicit,
+                        background(44, None, Some("orphan".into())),
+                    ]);
+                    let check = |d: &Desktop, remote: bool| {
+                        let rows = d.build_agent_rows();
+                        assert_eq!(rows.len(), 4);
+                        for row in rows {
+                            let entry = row.entry;
+                            if remote && entry.tab == explicit_id {
+                                assert_eq!(entry.room_label, "Remote workspace");
+                                assert_eq!(
+                                    entry.parent.unwrap(),
+                                    format!("remote-profile:{parent}")
+                                );
+                            } else {
+                                assert_eq!(entry.room_label, "Background", "{}", entry.tab);
+                                if entry.tab == explicit_id {
+                                    assert!(entry.parent.is_none());
+                                }
+                            }
+                        }
+                    };
+                    check(d, false); // No machine with that host identity (local tab ID collides).
+                    let mut profile = HostProfile::local_default();
+                    profile.id = "remote-profile".into();
+                    let mut remote = MachineView::new(profile);
+                    remote.connected_host_id = Some("remote-identity".into());
+                    let mut record = split_room_rec();
+                    record.name = Some("Remote workspace".into());
+                    remote.rooms.push(RoomView::from_record(
+                        &record,
+                        record
+                            .tabs
+                            .iter()
+                            .map(|t| TabView::from_record(t, (80, 24)))
+                            .collect(),
+                    ));
+                    d.machines.push(remote);
+                    check(d, false); // Stale catalog/identity on a disconnected machine.
+                    d.machines[1].conn_state = ConnectionState::Connected {
+                        host_id: "remote-identity".into(),
+                        conn_id: 2,
+                        features: vec![],
+                    };
+                    check(d, true);
+                })
+            });
+        }
+
+        #[gpui::test]
+        fn agent_list_renders_room_label_and_physical_location_in_tooltip(cx: &mut TestAppContext) {
+            use gpui::Modifiers;
+            use std::time::Duration;
+
+            let timer = cx.executor();
+            let (view, cx) = desktop(cx);
+            cx.simulate_resize(size(px(1000.), px(700.)));
+            cx.update(|window, app| {
+                view.update(app, |d, cx| {
+                    window.activate_window();
+                    d.window_active = true;
+                    connected_terminals(d);
+                    d.machines[0].profile.label = "Host".into();
+                    d.sidebar_base = 220.;
+                    d.bridge.test_attach_requests = Some(Default::default());
+                    let room = d.room_mut().unwrap();
+                    room.name = Some("Workspace".into());
+                    room.tabs[0].agent_profile = Some("pi".into());
+                    let parent = room.tabs[0].id.clone();
+                    for (id, name) in [
+                        (41, Some("Child session")),
+                        (42, Some("rules-sol")),
+                        (43, Some("plan-sol")),
+                        (44, None),
+                    ] {
+                        let mut child = super::tab_rec(id, true);
+                        child.parent_session_id = Some(parent.clone());
+                        child.name = name.map(str::to_owned);
+                        child.title = "same Pi OSC title".into();
+                        d.machines[0]
+                            .background
+                            .push(("rm_bg_local".into(), TabView::from_record(&child, (80, 24))));
+                    }
+                    d.agent_ui.invalidate();
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            let labels = |cx: &mut VisualTestContext| {
+                for selector in [
+                    "agent-row-text:local:ses_00000000000000000000000001:Workspace",
+                    "agent-row-text:local:ses_00000000000000000000000041:Child session · Workspace",
+                    "agent-row-text:local:ses_00000000000000000000000042:rules-sol · Workspace",
+                    "agent-row-text:local:ses_00000000000000000000000043:plan-sol · Workspace",
+                    "agent-row-text:local:ses_00000000000000000000000044:Workspace",
+                ] {
+                    assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
+                }
+            };
+            labels(cx);
+            let row = cx
+                .debug_bounds("agent-row-text:local:ses_00000000000000000000000041:Child session · Workspace")
+                .unwrap();
+            cx.simulate_mouse_move(row.center(), None, Modifiers::none());
+            cx.run_until_parked();
+            timer.advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            assert!(
+                cx.debug_bounds("agent-tooltip:Child session · Background · Host · Idle")
+                    .is_some()
+            );
+
+            cx.update(|_, app| view.update(app, |d, cx| {
+                d.sidebar_base = 140.;
+                cx.notify();
+            }));
+            cx.run_until_parked();
+            labels(cx);
+            let compact_row = cx
+                .debug_bounds("agent-row-text:local:ses_00000000000000000000000041:Child session · Workspace")
+                .unwrap();
+            assert!(compact_row.size.width < row.size.width);
+
+            for (selector, alias) in [
+                ("agent-row:local:ses_00000000000000000000000042", "rules-sol"),
+                ("agent-row:local:ses_00000000000000000000000043", "plan-sol"),
+            ] {
+                let tab_id = selector.trim_start_matches("agent-row:local:");
+                let row = cx.debug_bounds(selector).unwrap();
+                cx.simulate_click(row.center(), Modifiers::none());
+                cx.run_until_parked();
+                assert!(cx.debug_bounds("peek-move").is_some());
+                assert!(cx.debug_bounds("peek-promote").is_some());
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    let peek = d.peek.as_ref().unwrap();
+                    assert_eq!((peek.host.as_str(), peek.room.as_str()), ("local", "rm_bg_local"));
+                    assert_eq!(peek.tab.id, tab_id);
+                    assert_eq!(peek.tab.title, "same Pi OSC title");
+                    assert_eq!(peek.tab.name.as_deref(), Some(alias));
+                    assert_eq!(d.active_terminal_target().unwrap().1.id, tab_id);
+                    assert!(matches!(
+                        d.bridge.test_attach_requests.as_ref().unwrap().take().as_slice(),
+                        [crate::host_bridge::TestTerminalRequest::Attach(host, tab, _, false, _)]
+                            if host == "local" && tab == tab_id
+                    ));
+                });
+            }
+        }
+
+        #[gpui::test]
+        fn agent_list_canonical_name_is_shared_on_catalog_creation_and_update(cx: &mut TestAppContext) {
+            use crate::{Catalog, RoomKind, RoomRecord, RoomVisibility};
+
+            let (view, cx) = desktop(cx);
+            cx.update(|window, app| view.update(app, |d, cx| {
+                connected_terminals(d);
+                d.bridge.test_attach_requests = Some(Default::default());
+                let mut source = super::room_rec(1, vec![super::tab_rec(40, true)]);
+                source.name = Some("Workspace".into());
+                source.tabs[0].agent_profile = Some("pi".into());
+                let mut child = super::tab_rec(41, true);
+                child.parent_session_id = Some(source.tabs[0].id.clone());
+                let mut background = RoomRecord {
+                    id: "rm_bg_local".into(),
+                    visibility: RoomVisibility::Hidden,
+                    kind: RoomKind::Background,
+                    ..super::room_rec(3, vec![child.clone()])
+                };
+                let long = "가".repeat(80);
+                let mut catalog = Catalog::empty("local");
+                for (i, (raw, alias)) in [
+                    (format!("\u{202e}\u{7}{}", "가".repeat(100)), Some(long.as_str())),
+                    ("  \u{202e} tidy\u{7}  ".into(), Some("tidy")),
+                    ("  \u{202e} tidy\u{7}  ".into(), Some("tidy")),
+                    (" \t\u{202e}\u{7} ".into(), None),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let osc = if i < 2 { "π - shared" } else { "π - updated" };
+                    source.tabs[0].title = osc.into();
+                    background.tabs[0].title = osc.into();
+                    source.tabs[0].name = Some(raw.clone());
+                    background.tabs[0].name = Some(raw);
+                    catalog.rooms = vec![source.clone(), background.clone()];
+                    d.apply_catalog("local", i as u64 + 1, catalog.clone(), cx);
+
+                    let machine = d.active_machine().unwrap();
+                    let visible = &machine.rooms[0].tabs[0];
+                    let bg = &machine.background[0].1;
+                    let rows = d.agent_rows();
+                    let entry = |id: &str| &rows.iter().find(|r| r.entry.tab == id).unwrap().entry;
+                    for tab in [visible, bg] {
+                        let row = entry(&tab.id);
+                        assert_eq!(tab.name.as_deref(), alias);
+                        assert_eq!(row.name.as_deref(), alias);
+                        assert_eq!(row.title, alias.unwrap_or(osc));
+                        assert_eq!(row.sidebar_label(), match alias {
+                            Some(name) => format!("{name} · Workspace"),
+                            None => "Workspace".into(),
+                        });
+                        assert_eq!(d.top_tab_label(machine, tab).name.as_ref(), alias.unwrap_or("pi"));
+                    }
+                    if i == 0 {
+                        d.select_agent(entry(&child.id), window);
+                    }
+                    let peek = d.peek.as_ref().unwrap();
+                    assert_eq!(peek.tab.id, child.id);
+                    assert_eq!(peek.tab.run_generation, child.run_generation);
+                    assert_eq!(peek.tab.name.as_deref(), alias);
+                    assert_eq!(peek.tab.title, osc);
+                    assert_eq!(peek.tab.display_title(80), alias.unwrap_or(osc));
+                }
+            }));
         }
 
         #[gpui::test]
         fn agent_list_preserves_exited_error_and_does_not_assume_remote_parent_is_local(
             cx: &mut TestAppContext,
         ) {
-            use super::super::{AgentSection, AgentState, StatusGroup, TabActivity};
+            use crate::{AgentState, StatusGroup, TabActivity, agent_list::AgentSection};
             let (view, cx) = desktop(cx);
             cx.update(|_, app| {
                 view.update(app, |d, _| {
@@ -13507,16 +17144,26 @@ mod tests {
         }
 
         #[gpui::test]
-        fn agent_list_pinned_section_interactions_sorting_and_persistence(cx: &mut TestAppContext) {
-            use super::super::{
-                AgentSection, AgentSortMode, AgentState, BridgeMessage, ConnectionState,
-                HostProfile, KeyboardFocusZone, MachineView, TabActivity, UiPrefs,
+        fn agent_list_pinned_section_interactions_and_persistence(cx: &mut TestAppContext) {
+            use crate::{
+                AgentState, BridgeMessage, ConnectionState, ControlMode, HostProfile, MachineView,
+                TabActivity, UiPrefs, agent_list::AgentSection,
             };
             use gpui::Modifiers;
+            use std::{fs, rc::Rc, time::SystemTime};
 
-            let (view, cx) = desktop(cx);
             let prefs_dir = tempfile::tempdir().unwrap();
             let prefs_path = prefs_dir.path().join("ui.json");
+            let legacy = br#"{
+                "schema_version":2,"ui_scale_pct":100,"agent_sort":"manual",
+                "manual_agent_order":["local:ses_00000000000000000000000042","local:ses_00000000000000000000000041"],
+                "pinned_agents":["local:ses_00000000000000000000000042"],
+                "collapsed_sections":["section:pinned","section:rooms","section:agents","group:local:legacy"],
+                "seeded_preset_ids":["pi"],
+                "notifications":{"sound_enabled":false}
+            }"#;
+            fs::write(&prefs_path, legacy).unwrap();
+            let (view, cx) = desktop_with_prefs(cx, UiPrefs::load(&prefs_path).unwrap());
             let activity = |tab: &TabView, state| TabActivity {
                 tab_id: tab.id.clone(),
                 run_generation: tab.run_generation,
@@ -13571,14 +17218,9 @@ mod tests {
                         visible_child,
                     ]);
                     d.ui_prefs_path = Some(prefs_path.clone());
-                    d.ui_prefs.pinned_agents.push(done_key.clone());
-                    d.ui_prefs.collapsed_sections.extend(
-                        ["section:pinned", "section:rooms", "group:local:legacy"]
-                            .map(str::to_owned),
-                    );
                     d.agent_ui.invalidate();
                     d.focus.focus(window);
-                    d.focus_zone = KeyboardFocusZone::AgentList;
+
                     cx.notify();
                     (
                         format!("local:{root_id}"),
@@ -13593,7 +17235,6 @@ mod tests {
             cx.run_until_parked();
             const WORK_ROW: &str = "agent-row:local:ses_00000000000000000000000041";
             const WORK_PIN: &str = "agent-pin:local:ses_00000000000000000000000041";
-            const WORK_DOWN: &str = "agent-move:local:ses_00000000000000000000000041:down";
             const DONE_ROW: &str = "agent-row:local:ses_00000000000000000000000042";
             let click = |cx: &mut VisualTestContext, selector: &'static str| {
                 let bounds = cx
@@ -13605,17 +17246,6 @@ mod tests {
             let key = |cx: &mut VisualTestContext, name: &str| {
                 cx.simulate_keystrokes(name);
                 cx.run_until_parked();
-            };
-            let cursor = |cx: &mut VisualTestContext| {
-                cx.update(|_, app| {
-                    let d = view.read(app);
-                    d.visible_agent_rows(&d.agent_rows())
-                        .nth(d.agent_cursor)
-                        .unwrap()
-                        .entry
-                        .key
-                        .clone()
-                })
             };
             let pinned_order = |cx: &mut VisualTestContext| {
                 cx.update(|_, app| {
@@ -13637,12 +17267,71 @@ mod tests {
             let header_y = headers.map(|id| cx.debug_bounds(id).unwrap().center().y);
             assert!(header_y.windows(2).all(|p| p[0] < p[1]));
             assert!(cx.debug_bounds(DONE_ROW).is_none());
+            assert!(cx.debug_bounds(WORK_PIN).is_none());
+            assert_eq!(pinned_order(cx), [done.as_str()]);
+            assert_eq!(fs::read(&prefs_path).unwrap(), legacy);
 
+            let assert_pin_without_move = |cx: &mut VisualTestContext, pin, moves| {
+                assert!(cx.debug_bounds(pin).is_some());
+                for selector in moves {
+                    assert!(cx.debug_bounds(selector).is_none(), "unexpected {selector}");
+                }
+            };
+            const ROOT_PIN: &str = "agent-pin:local:ses_00000000000000000000000001";
+            assert!(cx.debug_bounds(ROOT_PIN).is_none());
+
+            let normal = cx.update(|window, _| window.viewport_size());
+            cx.simulate_resize(size(px(260.), normal.height));
+            assert!(cx.debug_bounds("sidebar").unwrap().size.width <= px(crate::SIDEBAR_COMPACT_MAX));
             let work_bounds = cx.debug_bounds(WORK_ROW).unwrap();
             cx.simulate_mouse_move(work_bounds.center(), None, Modifiers::none());
             cx.run_until_parked();
+            cx.update(|_, app| {
+                assert_eq!(view.read(app).hovered_agent.as_deref(), Some(working.as_str()));
+            });
+            assert!(cx.debug_bounds(WORK_PIN).is_none());
+
+            cx.simulate_resize(normal);
+            let work_bounds = cx.debug_bounds(WORK_ROW).unwrap();
+            cx.simulate_mouse_move(work_bounds.center(), None, Modifiers::none());
+            cx.run_until_parked();
+            cx.update(|_, app| {
+                assert_eq!(view.read(app).hovered_agent.as_deref(), Some(working.as_str()));
+            });
+
+            assert_pin_without_move(cx, WORK_PIN, [
+                "agent-move:local:ses_00000000000000000000000041:up",
+                "agent-move:local:ses_00000000000000000000000041:down",
+            ]);
             click(cx, WORK_PIN);
-            assert_eq!(cursor(cx), working);
+
+            assert_eq!(pinned_order(cx), [working.as_str(), done.as_str()]);
+            let bytes = fs::read(&prefs_path).unwrap();
+            let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(saved.get("agent_sort").is_none());
+            assert!(saved.get("manual_agent_order").is_none());
+            assert_eq!(saved["seeded_preset_ids"], serde_json::json!(["pi"]));
+            assert_eq!(saved["notifications"]["sound_enabled"], false);
+
+            // A raw reload with only retired fields changed leaves the cached tree intact.
+            let mut legacy_reload = saved;
+            legacy_reload["agent_sort"] = "grouped".into();
+            legacy_reload["manual_agent_order"] = serde_json::json!([done, working]);
+            let legacy_bytes = serde_json::to_vec(&legacy_reload).unwrap();
+            fs::write(&prefs_path, &legacy_bytes).unwrap();
+            let mut inbox = HostBridge::new(&[]).take_inbox();
+            cx.update(|_, app| {
+                view.update(app, |d, cx| {
+                    let tree = d.agent_rows();
+                    assert!(!d.apply_bridge_message(
+                        BridgeMessage::UiPrefsReloaded(UiPrefs::load(&prefs_path).unwrap()),
+                        &mut inbox,
+                        cx,
+                    ));
+                    assert!(Rc::ptr_eq(&tree, &d.agent_rows()));
+                })
+            });
+            assert_eq!(fs::read(&prefs_path).unwrap(), legacy_bytes);
             assert_eq!(pinned_order(cx), [working.as_str(), done.as_str()]);
             cx.update(|_, app| {
                 let d = view.read(app);
@@ -13674,61 +17363,64 @@ mod tests {
                 });
             };
             assert_pinned_collapsed(cx);
-            key(cx, "right");
-            assert_eq!(cursor(cx), working);
-            key(cx, "left");
+            click(cx, "section:pinned");
+            click(cx, "section:pinned");
             assert_pinned_collapsed(cx);
-            key(cx, "right");
-            assert_eq!(cursor(cx), working);
-            assert_eq!(cx.update(|_, app| view.read(app).keyboard_group), None);
-
-            const VISIBLE_PARENT: &str = "local:ses_00000000000000000000000044";
-            const VISIBLE_CHILD: &str = "local:ses_00000000000000000000000045";
-            cx.update(|_, app| {
-                view.update(app, |d, _| {
-                    d.collapsed_agent_parents.insert(VISIBLE_PARENT.into());
+            click(cx, "section:pinned");
+            let input = cx.update(|_, app| {
+                view.update(app, |d, cx| {
+                    d.room_mut().unwrap().tabs[1].mode = ControlMode::Control;
+                    cx.notify();
+                    observe_input(d)
                 })
             });
-            key(cx, "left");
-            key(cx, "down");
-            cx.update(|_, app| assert!(view.read(app).keyboard_group.is_none()));
-            assert_eq!(cursor(cx), VISIBLE_PARENT);
-            key(cx, "right");
-            assert_pinned_collapsed(cx);
-            assert_eq!(cursor(cx), VISIBLE_PARENT);
-            key(cx, "right");
-            assert_pinned_collapsed(cx);
-            assert_eq!(cursor(cx), VISIBLE_CHILD);
+            cx.run_until_parked();
 
-            click(cx, "section:pinned");
-            key(cx, "up");
-            key(cx, "up");
-            assert_eq!(cursor(cx), working);
-            key(cx, "alt-down");
-            assert_eq!(cursor(cx), working);
-            assert_eq!(pinned_order(cx), [done.as_str(), working.as_str()]);
-            cx.update(|_, app| {
-                assert_eq!(view.read(app).ui_prefs.agent_sort, AgentSortMode::Manual)
-            });
-            key(cx, "alt-up");
-            assert_eq!(pinned_order(cx), [working.as_str(), done.as_str()]);
-            click(cx, WORK_DOWN);
-            assert_eq!(pinned_order(cx), [done.as_str(), working.as_str()]);
-            let manual = cx.update(|_, app| view.read(app).ui_prefs.manual_agent_order.clone());
-            key(cx, "alt-down");
-            assert_eq!(cursor(cx), working);
-            cx.update(|_, app| assert_eq!(view.read(app).ui_prefs.manual_agent_order, manual));
+            let bytes = fs::read(&prefs_path).unwrap();
+            let sentinel = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+            fs::File::options()
+                .write(true)
+                .open(&prefs_path)
+                .unwrap()
+                .set_modified(sentinel)
+                .unwrap();
+            let state = |cx: &mut VisualTestContext| {
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    let (host, tab) = d.active_terminal_target().unwrap();
+                    assert_eq!(tab.id, selected);
+                    assert!(d.peek.is_none());
+                    (
+                        d.agent_rows().iter().map(|r| r.entry.key.clone()).collect::<Vec<_>>(),
+                        host.to_owned(),
+                        d.active_room_id.clone(),
+                        d.ui_prefs.clone(),
+                    )
+                })
+            };
+            for shortcut in ["m", "alt-down", "alt-up"] {
+                let before = state(cx);
+                let previous_inputs = input.borrow().len();
+                key(cx, shortcut);
+                assert_eq!(state(cx), before, "{shortcut}");
+                assert_eq!(fs::read(&prefs_path).unwrap(), bytes, "{shortcut}");
+                assert_eq!(fs::metadata(&prefs_path).unwrap().modified().unwrap(), sentinel);
+                assert_eq!(input.borrow().len(), previous_inputs + 1, "{shortcut}");
+            }
 
+            let click_work_pin = |cx: &mut VisualTestContext| {
+                let row = cx.debug_bounds(WORK_ROW).unwrap();
+                cx.simulate_mouse_move(row.center(), None, Modifiers::none());
+                cx.run_until_parked();
+                click(cx, WORK_PIN);
+            };
             cx.update(|_, app| {
                 view.update(app, |d, _| {
-                    d.ui_prefs
-                        .collapsed_sections
-                        .insert("status:working".into());
+                    d.ui_prefs.collapsed_sections.insert("status:working".into());
                     d.collapsed_agent_parents.insert(root.clone());
                 })
             });
-            key(cx, "p");
-            assert_eq!(cursor(cx), working);
+            click_work_pin(cx);
             cx.update(|_, app| {
                 let d = view.read(app);
                 assert!(!d.section_collapsed("status:working"));
@@ -13738,35 +17430,36 @@ mod tests {
                 assert_eq!(row.depth, 1);
                 assert!(!row.pinned);
             });
-            key(cx, "p");
-            assert_eq!(cursor(cx), working);
-            click(cx, WORK_PIN);
-            assert_eq!(cursor(cx), working);
             assert_eq!(pinned_order(cx), [done.as_str()]);
-            key(cx, "p");
-            assert_eq!(cursor(cx), working);
+            click_work_pin(cx);
 
             // Pinned Working is ahead in display order, but unpinned Blocked wins the jump.
             let jump = |cx: &mut VisualTestContext, pin_blocked: bool| {
-                cx.update(|window, app| {
-                    view.update(app, |d, cx| {
-                        if pin_blocked {
+                if pin_blocked {
+                    cx.update(|_, app| {
+                        view.update(app, |d, _| {
                             d.toggle_agent_pin(&blocked);
                             d.toggle_section("section:pinned");
-                            d.toggle_section("section:agents");
-                        }
-                        d.jump_urgent(window);
+                        })
+                    });
+                }
+                key(
+                    cx,
+                    if cfg!(target_os = "macos") { "cmd-shift-a" } else { "ctrl-shift-a" },
+                );
+                cx.update(|_, app| {
+                    view.update(app, |d, cx| {
                         let peek = d.peek.as_ref().unwrap();
                         assert_eq!(format!("{}:{}", peek.host, peek.tab.id), blocked);
-                        assert!(!d.section_collapsed("section:agents"));
+                        assert!(d.section_collapsed("section:agents"));
                         assert!(!d.section_collapsed("section:pinned"));
                         d.close_peek(false);
-                        d.focus_zone = KeyboardFocusZone::AgentList;
+
                         cx.notify();
                     })
                 });
                 cx.run_until_parked();
-                assert_eq!(cursor(cx), blocked);
+
             };
             jump(cx, false);
             jump(cx, true);
@@ -13778,20 +17471,18 @@ mod tests {
                 saved.pinned_agents,
                 [done.as_str(), working.as_str(), blocked.as_str()]
             );
-            assert_eq!(saved.manual_agent_order, manual);
-            assert_eq!(saved.agent_sort, AgentSortMode::Manual);
             assert_eq!(
                 saved.collapsed_sections,
                 [
                     "section:pinned",
                     "section:rooms",
+                    "section:agents",
                     "status:done",
                     "group:local:legacy"
                 ]
                 .map(str::to_owned)
                 .into()
             );
-            let mut inbox = HostBridge::new(&[]).take_inbox();
             cx.update(|_, app| {
                 view.update(app, |d, cx| {
                     d.collapsed_agent_parents.insert(root.clone());
@@ -13819,7 +17510,6 @@ mod tests {
                     assert_eq!(d.agent_rows()[0].section, AgentSection::Pinned);
                     assert!(!d.visible_agent_rows(&d.agent_rows()).any(|r| r.pinned));
 
-                    d.toggle_section("section:agents");
                     d.toggle_agent_pin(&remote);
                     assert!(d.section_collapsed("section:agents"));
                     assert!(d.ui_prefs.pinned_agents.contains(&working));
@@ -13845,10 +17535,8 @@ mod tests {
                         cx,
                     );
                     let disk = std::fs::read(&prefs_path).unwrap();
-                    let before_cursor = d.agent_cursor;
                     d.toggle_agent_pin(&remote);
                     assert_eq!(d.ui_prefs, capped);
-                    assert_eq!(d.agent_cursor, before_cursor);
                     assert_eq!(std::fs::read(&prefs_path).unwrap(), disk);
                 })
             });
@@ -14031,7 +17719,7 @@ mod tests {
             };
             let mut bridge = HostBridge::new(&[]);
             let mut inbox = bridge.take_inbox();
-            cx.update(|_, app| {
+            cx.update(|window, app| {
                 view.update(app, |d, cx| {
                     connected_terminals(d);
                     let tab = d.room_mut().unwrap().focused_tab_mut().unwrap();
@@ -14053,13 +17741,14 @@ mod tests {
                         ),
                         queued_at: None,
                     };
-                    d.drain(stream(4, credit("paint", b"first")), &mut inbox, cx);
+                    d.drain(stream(4, credit("paint", b"first")), &mut inbox, window, cx);
                     d.drain(
                         stream(8, credit("wrong channel", b"discard")),
                         &mut inbox,
+                        window,
                         cx,
                     );
-                    d.drain(stream(4, credit("tail", b" paint")), &mut inbox, cx);
+                    d.drain(stream(4, credit("tail", b" paint")), &mut inbox, window, cx);
                     assert!(
                         retired.lock().unwrap().is_empty(),
                         "buffering must not return credit"
@@ -14086,7 +17775,7 @@ mod tests {
                     assert_eq!(*retired.lock().unwrap(), ["wrong channel"]);
                     assert_eq!(inbox.len(), 2);
                     while let Some(item) = inbox.try_recv() {
-                        d.drain(item, &mut inbox, cx);
+                        d.drain(item, &mut inbox, window, cx);
                     }
                     assert_eq!(*retired.lock().unwrap(), ["wrong channel", "paint", "tail"]);
                     let tab = d.find_tab_mut("local", &tab_id).unwrap();
@@ -14102,6 +17791,7 @@ mod tests {
                     d.drain(
                         stream(5, credit("failed attach", b"discard")),
                         &mut inbox,
+                        window,
                         cx,
                     );
                     assert_eq!(retired.lock().unwrap().len(), 3);
@@ -14409,8 +18099,129 @@ mod tests {
         }
 
         #[gpui::test]
-        fn local_outdated_daemon_shows_banner_without_remote_install(cx: &mut TestAppContext) {
-            use super::super::ConnectionState;
+        fn installer_keeps_reconnect_banner_geometry_and_routes_only_matching_requests(
+            cx: &mut TestAppContext,
+        ) {
+            use crate::{
+                BridgeMessage, ConnectionState, DialErrorKind, HostProfile, HostTransport,
+                MachineView, RESET_BANNER_HEIGHT,
+            };
+            use ddg_agents_transport::{InstallProgressDetail, InstallStep, TransferItem};
+            let (view, cx) = desktop(cx);
+            cx.update(|_, app| {
+                view.update(app, |d, cx| {
+                    let mut inbox = HostBridge::new(&[]).take_inbox();
+                    for (id, req_id) in [("one", 21), ("two", 22)] {
+                        let mut profile = HostProfile::local_default();
+                        profile.id = id.into();
+                        profile.transport = HostTransport::Ssh {
+                            target: "fixture.invalid".into(),
+                            port: None,
+                            known_hosts_file: None,
+                            identity_file: None,
+                        };
+                        let mut machine = MachineView::new(profile);
+                        machine.install_req_id = Some(req_id);
+                        machine.installing_progress = Some(InstallProgress::preparing());
+                        d.machines.push(machine);
+                    }
+                    d.active_host_id = "one".into();
+                    d.ui_scale = UiScale::from_percent(150);
+                    let viewport = size(px(320.), px(480.));
+                    let with_banner = d.viewport_layout(viewport, None, false).0;
+                    assert_eq!(d.old_host_banner_machine(None).unwrap().profile.id, "one");
+                    assert_eq!(
+                        d.old_host_banner_machine(Some("two")).unwrap().profile.id,
+                        "two"
+                    );
+
+                    let upload = InstallProgress {
+                        step: InstallStep::Uploading,
+                        step_index: 4,
+                        total_steps: Some(6),
+                        platform: Some("linux-x86_64"),
+                        detail: InstallProgressDetail::Bytes {
+                            item: TransferItem::HostDaemon,
+                            item_index: Some((2, 2)),
+                            transferred: 42,
+                            total: Some(100),
+                            finalizing: false,
+                        },
+                    };
+                    let report = |id: &str, req_id| BridgeMessage::InstallProgress {
+                        req_id,
+                        machine_id: Some(id.to_owned()),
+                        progress: upload.clone(),
+                    };
+                    d.apply_bridge_message(report("one", 22), &mut inbox, cx);
+                    d.apply_bridge_message(report("two", 22), &mut inbox, cx);
+                    assert_eq!(
+                        d.machine("one").unwrap().installing_progress,
+                        Some(InstallProgress::preparing())
+                    );
+                    assert_eq!(
+                        d.machine("two")
+                            .unwrap()
+                            .installing_progress
+                            .as_ref()
+                            .unwrap()
+                            .format_compact(),
+                        "[4/6] Uploading 2/2 · 42%"
+                    );
+                    d.apply_bridge_message(report("one", 21), &mut inbox, cx);
+                    assert!(d.old_host_banner(cx).is_some());
+                    for conn_state in [
+                        ConnectionState::Connecting,
+                        ConnectionState::Disconnected("restarting".into()),
+                    ] {
+                        d.machine_mut("one").unwrap().conn_state = conn_state;
+                        assert!(d.old_host_banner(cx).is_some());
+                        assert_eq!(d.viewport_layout(viewport, None, false).0.y, with_banner.y);
+                    }
+                    for conn_state in [
+                        ConnectionState::HostNotInstalled("missing".into()),
+                        ConnectionState::HostKeyMismatch("blocked".into()),
+                        ConnectionState::AuthRequired("auth".into()),
+                        ConnectionState::ProtocolIncompatible {
+                            local_protocol: 1,
+                            remote_protocol: 2,
+                            remote_version: None,
+                            message: "incompatible".into(),
+                        },
+                    ] {
+                        d.machine_mut("one").unwrap().conn_state = conn_state;
+                        assert!(d.old_host_banner(cx).is_none());
+                        let without = d.viewport_layout(viewport, None, false).0;
+                        assert_eq!(
+                            with_banner.y - without.y,
+                            d.ui_scale.px(RESET_BANNER_HEIGHT)
+                        );
+                        assert!(d.old_host_banner_machine(Some("two")).is_some());
+                    }
+                    let fail = |req_id| BridgeMessage::InstallResult {
+                        req_id,
+                        machine_id: Some("two".into()),
+                        result: Err((DialErrorKind::AuthRequired, "fixture".into())),
+                    };
+                    d.apply_bridge_message(fail(21), &mut inbox, cx);
+                    assert!(d.machine("two").unwrap().installing_progress.is_some());
+                    d.apply_bridge_message(fail(22), &mut inbox, cx);
+                    d.apply_bridge_message(report("two", 22), &mut inbox, cx);
+                    let finished = d.machine("two").unwrap();
+                    assert_eq!(finished.install_req_id, None);
+                    assert!(finished.installing_progress.is_none());
+                    assert!(matches!(
+                        finished.conn_state,
+                        ConnectionState::AuthRequired(_)
+                    ));
+                    assert!(d.machine("one").unwrap().installing_progress.is_some());
+                })
+            });
+        }
+
+        #[gpui::test]
+        fn local_and_docker_outdated_daemons_show_banner_without_remote_install(cx: &mut TestAppContext) {
+            use crate::{ConnectionState, HostTransport};
             let (view, cx) = desktop(cx);
             cx.update(|_, app| {
                 view.update(app, |d, cx| {
@@ -14420,6 +18231,15 @@ mod tests {
                     d.start_machine_install("local", cx);
                     assert!(!d.machines[0].update_confirm);
                     d.machines[0].update_confirm = true;
+                    d.start_machine_install("local", cx);
+                    assert!(d.machines[0].install_req_id.is_none());
+                    d.machines[0].profile.transport = HostTransport::DockerExec {
+                        container: "fixture".into(),
+                        ssh_host: None,
+                        known_hosts_file: None,
+                        identity_file: None,
+                    };
+                    assert!(d.old_host_banner(cx).is_some());
                     d.start_machine_install("local", cx);
                     assert!(d.machines[0].install_req_id.is_none());
                     let ConnectionState::Connected { features, .. } = &mut d.machines[0].conn_state
@@ -14644,6 +18464,158 @@ mod tests {
                         .unwrap()
                         .take()
                 })
+            }
+
+            #[gpui::test]
+            fn background_peek_initial_fit_uses_rendered_grid_without_live_control(
+                cx: &mut TestAppContext,
+            ) {
+                use crate::{AgentEntry, AgentState, UpdatePhase, scaled_pane_grid};
+                use gpui::size;
+
+                let (view, cx) = desktop(cx);
+                cx.simulate_resize(size(px(720.), px(480.)));
+                let entry = cx.update(|_, app| {
+                    view.update(app, |d, cx| {
+                        connected_terminals(d);
+                        let mut tab = d.room().unwrap().focused_tab().unwrap().metadata_copy();
+                        tab.id = "ses_00000000000000000000000042".into();
+                        let entry = AgentEntry {
+                            key: tab.id.clone(),
+                            host: "local".into(),
+                            room: "background".into(),
+                            tab: tab.id.clone(),
+                            parent: Some("parent".into()),
+                            name: None,
+                            title: "child".into(),
+                            room_label: "Background".into(),
+                            location: "Background".into(),
+                            message: None,
+                            background: true,
+                            state: AgentState::Idle,
+                            status_ms: None,
+                            unread: false,
+                            icon_key: String::new(),
+                        };
+                        d.machines[0].background.push((entry.room.clone(), tab));
+                        d.update.phase = UpdatePhase::Applying("v2.0.0".into());
+                        d.bridge.test_attach_requests = Some(Default::default());
+                        d.bridge.test_terminal_requests = Some(Default::default());
+                        d.window_active = true;
+                        cx.notify();
+                        entry
+                    })
+                });
+                cx.run_until_parked();
+                let before = cx.update(|_, app| view.read(app).viewport_grid);
+                cx.update(|window, app| {
+                    view.update(app, |d, cx| {
+                        d.select_agent(&entry, window);
+                        cx.notify();
+                    })
+                });
+                cx.run_until_parked();
+                let terminal = cx.debug_bounds("terminal").unwrap();
+                let grid = cx.update(|_, app| {
+                    let d = view.read(app);
+                    assert_eq!(d.peek.as_ref().unwrap().tab.mode, ControlMode::Readonly);
+                    assert_eq!(px(d.canvas.y), terminal.top());
+                    assert_eq!(px(d.canvas.h), terminal.size.height);
+                    let (_, width, height) = d.font_grid;
+                    assert_eq!(
+                        d.viewport_grid,
+                        scaled_pane_grid(d.canvas, width, height, d.ui_scale)
+                    );
+                    d.viewport_grid
+                });
+                let assert_attach = |cx: &mut VisualTestContext, grid, fit| {
+                    let actual = cx.update(|_, app| {
+                        view.read(app)
+                            .bridge
+                            .test_attach_requests
+                            .as_ref()
+                            .unwrap()
+                            .take()
+                    });
+                    assert_eq!(
+                        actual,
+                        [TestTerminalRequest::Attach(
+                            "local".into(),
+                            entry.tab.clone(),
+                            grid,
+                            false,
+                            fit
+                        )]
+                    );
+                };
+                assert_ne!(before, grid);
+                assert_attach(cx, grid, true);
+
+                cx.update(|_, app| {
+                    view.update(app, |d, cx| {
+                        let tab = &mut d.peek.as_mut().unwrap().tab;
+                        let handle = TabStreamHandle {
+                            tab_id: entry.tab.clone(),
+                            run_generation: tab.run_generation,
+                            channel: CH,
+                            mode: ControlMode::Readonly,
+                            control_epoch: 0,
+                            cols: grid.0,
+                            rows: grid.1,
+                        };
+                        assert_eq!(accept_tab_attach(Some(tab), &handle), None);
+                        cx.notify();
+                    })
+                });
+                let query = b"first paint\x1b[6n";
+                let mut vt = crate::Vt::new(grid.0, grid.1).unwrap();
+                vt.write(query);
+                assert!(!vt.replies().is_empty(), "the query really generates a VT reply");
+                frame(cx, &view, &entry.tab, data(query.to_vec()));
+                cx.simulate_resize(size(px(640.), px(360.)));
+                cx.run_until_parked();
+                cx.simulate_keystrokes("x");
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    let tab = &d.peek.as_ref().unwrap().tab;
+                    assert_eq!(tab.mode, ControlMode::Readonly);
+                    assert_eq!(tab.vt.as_ref().unwrap().size(), grid);
+                    assert_ne!(d.viewport_grid, grid);
+                });
+                assert!(
+                    requests(cx, &view).is_empty(),
+                    "no VT reply, live resize, or input"
+                );
+
+                let resized_grid = cx.update(|_, app| {
+                    view.update(app, |d, _| {
+                        d.machines[0].catalog_seq = Some(1);
+                        assert!(d.handle_tab_frame(
+                            "local",
+                            &entry.tab,
+                            CH,
+                            TabFrame::Close(String::new()),
+                        ));
+                        d.ensure_selected_attached();
+                        d.viewport_grid
+                    })
+                });
+                assert_attach(cx, resized_grid, true);
+
+                cx.simulate_resize(size(px(200.), px(1.)));
+                cx.run_until_parked();
+                let unusable = cx.update(|window, app| view.update(app, |d, _| {
+                    d.close_peek(false);
+                    d.select_agent(&entry, window);
+                    assert!(!d.viewport_measured);
+                    d.viewport_grid
+                }));
+                assert_attach(cx, unusable, false);
+                cx.update(|_, app| view.update(app, |d, _| {
+                    d.peek.as_mut().unwrap().tab.reset_attach();
+                    d.ensure_selected_attached();
+                }));
+                assert_attach(cx, unusable, false);
             }
 
             #[gpui::test]
@@ -15094,7 +19066,7 @@ mod tests {
             cx: &mut TestAppContext,
         ) {
             use super::super::{
-                ActiveOverlay, ControlMode, KeyboardFocusZone, PathBuf, PeekState, RoomKey,
+                ActiveOverlay, ControlMode, PathBuf, PeekState, RoomKey,
             };
 
             let (view, cx) = desktop(cx);
@@ -15113,7 +19085,7 @@ mod tests {
                     let group = d.room().unwrap().selected_group;
                     let other_focus = cx.focus_handle();
                     other_focus.focus(window);
-                    d.focus_zone = KeyboardFocusZone::AgentList;
+
                     let sent = observe_input(d);
 
                     let mut peek = Some(PeekState {
@@ -15131,7 +19103,6 @@ mod tests {
                                             host_id: "local".into(),
                                             room_id: d.room().unwrap().id.clone(),
                                         }),
-                                        KeyboardFocusZone::AgentList,
                                     ),
                                 ));
                             }
@@ -15154,10 +19125,6 @@ mod tests {
                             "{blocker}"
                         );
                         assert_eq!(d.room().unwrap().selected_group, group, "{blocker}");
-                        assert!(
-                            matches!(d.focus_zone, KeyboardFocusZone::AgentList),
-                            "{blocker}"
-                        );
                         assert!(other_focus.is_focused(window), "{blocker}");
                         d.active_overlay = None;
 
@@ -15447,14 +19414,14 @@ mod tests {
                     px(rail)
                 );
 
+                let message = "A long agent status that wraps across several lines. ".repeat(12);
+                let selector = Box::leak(format!("agent-tooltip:{message}").into_boxed_str());
                 let (_, tooltip_window) = cx.add_window_view(|window, cx| {
                     window.set_rem_size(px(scale.rem_px()));
-                    TooltipHost(cx.new(|_| {
-                        AgentTooltip("A long agent status that wraps across several lines. ".repeat(12), scale.px(306.))
-                    }))
+                    TooltipHost(cx.new(|_| AgentTooltip(message, scale.px(306.))))
                 });
                 tooltip_window.simulate_resize(size(px(1400.), px(900.)));
-                let bounds = tooltip_window.debug_bounds("agent-tooltip").unwrap();
+                let bounds = tooltip_window.debug_bounds(selector).unwrap();
                 assert_eq!(bounds.size.width, px(tooltip));
                 assert!(bounds.size.height > px(2. * scale.rem_px()));
             }
@@ -15486,6 +19453,9 @@ mod tests {
             });
             expected.ui_scale_pct = 100;
             assert_eq!(UiPrefs::load(&path).unwrap(), expected);
+            let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert!(saved.get("agent_sort").is_none());
+            assert!(saved.get("manual_agent_order").is_none());
 
             let sentinel = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
             fs::File::options()
@@ -15530,56 +19500,481 @@ mod tests {
             );
         }
 
-        #[gpui::test]
-        fn sidebar_footer_stays_pinned_through_both_collapse_orders(cx: &mut TestAppContext) {
-            let (view, cx) = offline_settings_desktop(cx);
-            cx.simulate_resize(size(px(1000.), px(600.)));
-            let baseline = sidebar_footer_bottom_offsets(cx);
-            let agents_top = cx.debug_bounds("agents-section").unwrap().top();
-
-            let assert_state = |cx: &mut VisualTestContext, collapsed: [bool; 2]| {
-                assert_sidebar_footer_pinned(cx, baseline);
-                cx.update(|_, app| {
-                    let d = view.read(app);
-                    assert_eq!(d.section_collapsed("section:agents"), collapsed[0]);
-                    assert_eq!(d.section_collapsed("section:rooms"), collapsed[1]);
-                });
-                if collapsed == [true, true] {
-                    let agents = cx.debug_bounds("agents-section").unwrap();
-                    let rooms = cx.debug_bounds("rooms-section").unwrap();
-                    let settings = cx.debug_bounds("settings-btn").unwrap();
-                    assert!((agents.top() - agents_top).abs() <= px(1.));
-                    let gap = rooms.top() - agents.bottom();
-                    assert!(gap >= px(0.) && gap <= px(16.));
-                    assert!(rooms.bottom() < settings.top());
-                }
-                click_settings_control(cx, "settings-btn");
-                assert!(cx.debug_bounds("settings-modal-panel").is_some());
-                click_settings_control(cx, "settings-close");
-                click_settings_control(cx, "add-machine-btn");
-                assert!(cx.debug_bounds("machine-modal-panel").is_some());
-                cx.update(|_, app| {
-                    view.update(app, |d, cx| {
-                        d.notice = None;
-                        d.dismiss_machine_modal(cx);
-                    });
-                });
-                cx.run_until_parked();
-            };
-
-            assert_state(cx, [false, false]);
-            for order in [[0, 1], [1, 0]] {
-                let mut collapsed = [false, false];
-                for index in order.into_iter().chain(order) {
-                    click_settings_control(cx, ["agents-section", "rooms-section"][index]);
-                    collapsed[index] = !collapsed[index];
-                    assert_state(cx, collapsed);
-                }
+        fn assert_sidebar_split(cx: &mut VisualTestContext) {
+            let split = cx.debug_bounds("sidebar-split").unwrap();
+            let rooms = cx.debug_bounds("rooms-pane").unwrap();
+            let agents = cx.debug_bounds("agents-pane").unwrap();
+            let divider = cx.debug_bounds("sidebar-pane-divider").unwrap();
+            let usable = rooms.size.height + agents.size.height;
+            assert!(usable > px(0.));
+            assert!((rooms.size.height - usable * 0.6).abs() <= px(2.), "{rooms:?} / {agents:?}");
+            assert!((agents.size.height - usable * 0.4).abs() <= px(2.), "{rooms:?} / {agents:?}");
+            assert_eq!(divider.size.height, px(1.));
+            assert!((rooms.top() - split.top()).abs() <= px(1.));
+            assert!((agents.bottom() - split.bottom()).abs() <= px(1.));
+            assert!(rooms.bottom() < divider.top() && divider.bottom() < agents.top());
+            for bounds in [rooms, divider, agents] {
+                assert_eq!(bounds.left(), split.left());
+                assert_eq!(bounds.right(), split.right());
             }
+            for (pane, label, list) in [
+                (rooms, "rooms-section", "rooms-scroll"),
+                (agents, "agents-section", "agents-scroll"),
+            ] {
+                let label = cx.debug_bounds(label).unwrap();
+                let list = cx.debug_bounds(list).unwrap();
+                assert!((label.center().x - pane.center().x).abs() <= px(1.));
+                assert!(pane.top() <= label.top() && label.bottom() <= list.top());
+                assert!(list.size.height > px(0.) && (list.bottom() - pane.bottom()).abs() <= px(1.));
+            }
+            assert!(split.bottom() < cx.debug_bounds("settings-btn").unwrap().top());
+        }
+
+        fn sidebar_pane_heights(cx: &mut VisualTestContext) -> [gpui::Pixels; 2] {
+            ["rooms-pane", "agents-pane"].map(|id| cx.debug_bounds(id).unwrap().size.height)
+        }
+
+        fn sidebar_divider_press(cx: &mut VisualTestContext) -> gpui::Point<gpui::Pixels> {
+            use gpui::{MouseButton, MouseDownEvent, point};
+            let handle = cx.debug_bounds("sidebar-pane-divider-handle").unwrap();
+            // Pick up from the padding, not the one-pixel rule.
+            let position = point(handle.center().x, handle.top() + px(1.));
+            cx.simulate_event(MouseDownEvent {
+                position,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            });
+            position
+        }
+
+        fn sidebar_divider_move(cx: &mut VisualTestContext, position: gpui::Point<gpui::Pixels>) {
+            cx.simulate_event(gpui::MouseMoveEvent {
+                position,
+                pressed_button: Some(gpui::MouseButton::Left),
+                modifiers: Default::default(),
+            });
         }
 
         #[gpui::test]
-        fn sidebar_footer_pins_restored_collapsed_sections_with_notice_and_resize(
+        fn sidebar_pane_divider_drags_vertically_with_bounds_and_isolation(cx: &mut TestAppContext) {
+            use crate::{ControlMode, PERF, SIDEBAR_PANE_MIN_HEIGHT, TEST_PERF};
+            use gpui::{
+                MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta,
+                ScrollWheelEvent, point,
+            };
+            let (view, cx) = desktop(cx);
+            cx.simulate_resize(size(px(1200.), px(800.)));
+            let sent = cx.update(|window, app| {
+                view.update(app, |d, cx| {
+                    connected_terminals(d);
+                    window.activate_window();
+                    d.window_active = true;
+                    d.focus.focus(window);
+                    let tab = d.room_mut().unwrap().focused_tab_mut().unwrap();
+                    tab.mode = ControlMode::Control;
+                    tab.vt.as_mut().unwrap().write(b"\x1b[?1000h\x1b[?1006h");
+                    cx.notify();
+                    observe_input(d)
+                })
+            });
+            cx.run_until_parked();
+            assert_sidebar_split(cx);
+
+            let footer = sidebar_footer_bottom_offsets(cx);
+            let unchanged = |cx: &mut VisualTestContext| {
+                (
+                    cx.debug_bounds("sidebar").unwrap(),
+                    ["terminal", LEFT, RIGHT].map(|id| cx.debug_bounds(id).unwrap()),
+                    cx.update(|window, app| {
+                        let d = view.read(app);
+                        assert!(d.focus.is_focused(window) && d.terminal_has_keyboard());
+                        (
+                            d.active_room_id.clone(),
+                            d.active_terminal_target().unwrap().1.id.clone(),
+                        )
+                    }),
+                )
+            };
+            let baseline = unchanged(cx);
+            let heights = sidebar_pane_heights(cx);
+            let ratio = |cx: &mut VisualTestContext| {
+                cx.update(|_, app| view.read(app).sidebar_split_ratio)
+            };
+            let default_ratio = ratio(cx);
+            let drag_active = |cx: &mut VisualTestContext| {
+                cx.update(|_, app| view.read(app).sidebar_split_drag.is_some())
+            };
+
+            let handle = cx.debug_bounds("sidebar-pane-divider-handle").unwrap();
+            for button in [MouseButton::Right, MouseButton::Middle, MouseButton::Left] {
+                cx.simulate_event(MouseDownEvent {
+                    position: handle.center(),
+                    button,
+                    click_count: 1,
+                    ..Default::default()
+                });
+                assert_eq!(drag_active(cx), button == MouseButton::Left);
+                cx.simulate_event(MouseUpEvent {
+                    position: handle.center(),
+                    button,
+                    ..Default::default()
+                });
+                assert!(!drag_active(cx));
+                assert_eq!(ratio(cx), default_ratio);
+                assert_eq!(sidebar_pane_heights(cx), heights);
+            }
+            let wheel = ScrollWheelEvent {
+                position: handle.center(),
+                delta: ScrollDelta::Lines(point(0., 3.)),
+                ..Default::default()
+            };
+            cx.simulate_event(wheel.clone());
+            assert_eq!(ratio(cx), default_ratio);
+            assert_eq!(sidebar_pane_heights(cx), heights);
+
+            let start = sidebar_divider_press(cx);
+            assert!(drag_active(cx));
+            sidebar_divider_move(cx, start + point(px(0.), px(0.25)));
+            assert_eq!(ratio(cx), default_ratio);
+            assert_eq!(sidebar_pane_heights(cx), heights);
+
+            for (offset, growing, shrinking) in [(65., 0, 1), (-65., 1, 0)] {
+                sidebar_divider_move(cx, start + point(px(0.), px(offset)));
+                let moved = sidebar_pane_heights(cx);
+                assert!(moved[growing] > heights[growing] && moved[shrinking] < heights[shrinking]);
+                assert!((moved[0] + moved[1] - heights[0] - heights[1]).abs() <= px(1.));
+                assert_eq!(unchanged(cx), baseline);
+                assert_sidebar_footer_pinned(cx, footer);
+            }
+
+            let split = cx.debug_bounds("sidebar-split").unwrap();
+            let min = cx.update(|_, app| px(view.read(app).ui_scale.px(SIDEBAR_PANE_MIN_HEIGHT)));
+            for (y, direction, small) in [(split.bottom(), 1., 1), (split.top(), -1., 0)] {
+                sidebar_divider_move(cx, point(start.x, y + px(direction * 25.)));
+                let clamped = sidebar_pane_heights(cx);
+                assert!((clamped[small] - min).abs() <= px(1.), "{clamped:?}, minimum {min:?}");
+                for (pane, heading, list) in [
+                    ("rooms-pane", "rooms-section", "rooms-scroll"),
+                    ("agents-pane", "agents-section", "agents-scroll"),
+                ] {
+                    let pane = cx.debug_bounds(pane).unwrap();
+                    let heading = cx.debug_bounds(heading).unwrap();
+                    let list = cx.debug_bounds(list).unwrap();
+                    assert!(pane.top() <= heading.top() && heading.bottom() <= list.top());
+                    assert!(list.size.height > px(0.) && list.bottom() <= pane.bottom() + px(1.));
+                }
+                TEST_PERF.set(true);
+                PERF.with_borrow_mut(std::mem::take);
+                sidebar_divider_move(cx, point(start.x, y + px(direction * 50.)));
+                let sample = PERF.with_borrow_mut(std::mem::take);
+                TEST_PERF.set(false);
+                assert!(!sample.notifies.contains_key("sidebar_split_drag"));
+                assert_eq!(sidebar_pane_heights(cx), clamped);
+                assert_sidebar_footer_pinned(cx, footer);
+            }
+
+            let over_terminal = cx.debug_bounds(LEFT_BODY).unwrap().center();
+            sidebar_divider_move(cx, over_terminal);
+            cx.simulate_event(ScrollWheelEvent {
+                position: over_terminal,
+                ..wheel
+            });
+            assert!(sent.borrow().is_empty());
+            assert!(cx.update(|_, app| view.read(app).terminal_mouse.is_none()));
+            let moved = sidebar_pane_heights(cx);
+            cx.simulate_event(MouseUpEvent {
+                position: over_terminal,
+                button: MouseButton::Left,
+                ..Default::default()
+            });
+            assert!(!drag_active(cx));
+            cx.simulate_event(MouseMoveEvent {
+                position: start + point(px(0.), px(30.)),
+                pressed_button: None,
+                modifiers: Default::default(),
+            });
+            assert_eq!(sidebar_pane_heights(cx), moved);
+            assert_eq!(unchanged(cx), baseline);
+            assert_sidebar_footer_pinned(cx, footer);
+            assert!(sent.borrow().is_empty());
+        }
+
+        #[gpui::test]
+        fn sidebar_pane_divider_handles_short_window_zoom_notice_compact_and_cancel(
+            cx: &mut TestAppContext,
+        ) {
+            use crate::{SIDEBAR_COMPACT_MAX, SIDEBAR_PANE_MIN_HEIGHT};
+            use gpui::{MouseButton, MouseUpEvent, point};
+
+            let path_dir = tempfile::tempdir().unwrap();
+            let prefs_path = path_dir.path().join("ui.json");
+            let (view, cx) = desktop(cx);
+            let normal = size(px(1000.), px(800.));
+            cx.simulate_resize(normal);
+            cx.update(|window, app| {
+                view.update(app, |d, cx| {
+                    window.activate_window();
+                    d.ui_prefs_path = Some(prefs_path.clone());
+                    d.active_room_id = None;
+                    d.machines[0].rooms.clear();
+                    d.agent_ui.invalidate();
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            assert_sidebar_split(cx);
+            let footer = sidebar_footer_bottom_offsets(cx);
+            let start = sidebar_divider_press(cx);
+            let bottom = cx.debug_bounds("sidebar-split").unwrap().bottom();
+            let end = point(start.x, bottom - px(1.));
+            sidebar_divider_move(cx, end);
+            cx.simulate_event(MouseUpEvent {
+                position: end,
+                button: MouseButton::Left,
+                ..Default::default()
+            });
+            let ratio = |cx: &mut VisualTestContext| {
+                cx.update(|_, app| view.read(app).sidebar_split_ratio)
+            };
+            let preferred = ratio(cx);
+            let preferred_heights = sidebar_pane_heights(cx);
+            assert!(preferred > 0.85);
+            let drag_active = |cx: &mut VisualTestContext| {
+                cx.update(|_, app| view.read(app).sidebar_split_drag.is_some())
+            };
+            let geometry = |cx: &mut VisualTestContext| {
+                let split = cx.debug_bounds("sidebar-split").unwrap();
+                let rooms = cx.debug_bounds("rooms-pane").unwrap();
+                let agents = cx.debug_bounds("agents-pane").unwrap();
+                let handle = cx.debug_bounds("sidebar-pane-divider-handle").unwrap();
+                assert!(rooms.size.height >= px(0.) && agents.size.height >= px(0.));
+                assert!(rooms.top() >= split.top() && agents.bottom() <= split.bottom() + px(1.));
+                // GPUI rounds the measured handle and flex pane bounds separately.
+                assert!(
+                    rooms.bottom() <= handle.top() + px(1.)
+                        && handle.bottom() <= agents.top() + px(1.),
+                    "panes overlap divider: {rooms:?} / {handle:?} / {agents:?}",
+                );
+                assert!(split.bottom() < cx.debug_bounds("settings-btn").unwrap().top());
+                (split, handle)
+            };
+
+            sidebar_divider_press(cx);
+            assert!(drag_active(cx));
+            let short = size(normal.width, px(420.));
+            cx.simulate_resize(short);
+            assert!(!drag_active(cx), "window resize must end the drag");
+            assert_sidebar_footer_pinned(cx, footer);
+
+            let zoom = |cx: &mut VisualTestContext, pct| {
+                cx.update(|window, app| {
+                    view.update(app, |d, cx| {
+                        d.apply_ui_scale(UiScale::from_percent(pct), window, cx);
+                        cx.notify();
+                    })
+                });
+                cx.run_until_parked();
+            };
+            sidebar_divider_press(cx);
+            assert!(drag_active(cx));
+            zoom(cx, 150);
+            assert!(!drag_active(cx), "zoom must end the drag");
+            let zoomed_footer = sidebar_footer_bottom_offsets(cx);
+            cx.update(|_, app| {
+                view.update(app, |d, cx| {
+                    d.notice = Some(
+                        "This sidebar notice wraps across multiple lines in the zoomed sidebar."
+                            .into(),
+                    );
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            let (split, handle) = geometry(cx);
+            let notice = cx.debug_bounds("sidebar-notice").unwrap();
+            assert!(notice.size.height > px(30.) && notice.top() >= split.bottom());
+            assert!(notice.bottom() <= cx.debug_bounds("settings-btn").unwrap().top());
+            assert_sidebar_footer_pinned(cx, zoomed_footer);
+            assert_eq!(ratio(cx), preferred);
+
+            let min = px(UiScale::from_percent(150).px(SIDEBAR_PANE_MIN_HEIGHT));
+            let usable = split.size.height - handle.size.height;
+            assert!(usable > min * 2.);
+            assert!((sidebar_pane_heights(cx)[1] - min).abs() <= px(1.));
+            cx.simulate_resize(size(short.width, short.height - usable + min * 1.5));
+            cx.run_until_parked();
+            let (split, handle) = geometry(cx);
+            assert!(split.size.height - handle.size.height <= min * 2.);
+            let tight = sidebar_pane_heights(cx);
+            assert!(tight[0] > px(0.) && (tight[0] - tight[1]).abs() <= px(1.));
+            let start = sidebar_divider_press(cx);
+            assert!(!drag_active(cx));
+            sidebar_divider_move(cx, start + point(px(0.), px(30.)));
+            assert_eq!(ratio(cx), preferred);
+            assert_eq!(sidebar_pane_heights(cx), tight);
+            assert_sidebar_footer_pinned(cx, zoomed_footer);
+
+            cx.update(|_, app| {
+                view.update(app, |d, cx| {
+                    d.notice = None;
+                    cx.notify();
+                })
+            });
+            zoom(cx, 100);
+            cx.simulate_resize(normal);
+            cx.run_until_parked();
+            assert_eq!(ratio(cx), preferred);
+            assert_eq!(sidebar_pane_heights(cx), preferred_heights);
+            assert_sidebar_footer_pinned(cx, footer);
+
+            cx.simulate_resize(size(px(260.), normal.height));
+            let sidebar = cx.debug_bounds("sidebar").unwrap();
+            assert!(sidebar.size.width <= px(UiScale::from_percent(100).px(SIDEBAR_COMPACT_MAX)));
+            cx.update(|_, app| {
+                let d = view.read(app);
+                assert!(d.machines[0].rooms.is_empty());
+                assert!(d.agent_rows().is_empty());
+            });
+            let start = sidebar_divider_press(cx);
+            assert!(drag_active(cx));
+            sidebar_divider_move(cx, start - point(px(0.), px(75.)));
+            let compact_heights = sidebar_pane_heights(cx);
+            assert!(compact_heights[0] < preferred_heights[0]);
+            geometry(cx);
+
+            cx.deactivate_window();
+            assert!(!drag_active(cx), "window deactivation must end the drag");
+            sidebar_divider_move(cx, start);
+            assert_eq!(sidebar_pane_heights(cx), compact_heights);
+            assert!(!prefs_path.exists(), "divider dragging must not save ui.json");
+        }
+
+        #[gpui::test]
+        fn sidebar_split_keeps_ratio_and_scrolls_each_list_independently(cx: &mut TestAppContext) {
+            use crate::{ConnectionState, HostProfile, MachineView};
+            use gpui::{ScrollDelta, ScrollWheelEvent, point};
+
+            const ROOM: &str = "room-row:local:rm_00000000000000000000000001";
+            const LAST_ROOM: &str = "room-row:local:rm_00000000000000000000000040";
+            const AGENT: &str = "agent-row:local:ses_00000000000000000000000041";
+            let (view, cx) = desktop(cx);
+            cx.simulate_resize(size(px(900.), px(500.)));
+            let baseline = sidebar_footer_bottom_offsets(cx);
+            let short_room_height = cx.debug_bounds(ROOM).unwrap().size.height;
+            assert_sidebar_split(cx);
+
+            cx.update(|_, app| {
+                view.update(app, |d, cx| {
+                    d.machines[0].rooms.clear();
+                    d.active_room_id = None;
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            cx.update(|_, app| {
+                let d = view.read(app);
+                assert!(d.machines[0].rooms.is_empty() && d.agent_rows().is_empty());
+            });
+            assert_sidebar_split(cx);
+            assert_sidebar_footer_pinned(cx, baseline);
+
+            for grouped in [false, true] {
+                cx.update(|_, app| {
+                    view.update(app, |d, cx| {
+                        if grouped {
+                            let mut profile = HostProfile::local_default();
+                            profile.id = "remote".into();
+                            d.machines.push(MachineView::new(profile));
+                        } else {
+                            d.machines[0].rooms = (1..=40)
+                                .map(|id| {
+                                    let rec = super::tab_rec(100 + id, true);
+                                    let tab = TabView::from_record(&rec, (80, 24));
+                                    RoomView::from_record(&super::room_rec(id, vec![rec]), vec![tab])
+                                })
+                                .collect();
+                            d.machines[0].conn_state = ConnectionState::Connected {
+                                host_id: "local".into(),
+                                conn_id: 1,
+                                features: vec![],
+                            };
+                            d.machines[0].background.extend((41..=80).map(|id| {
+                                let tab = TabView::from_record(&super::tab_rec(id, true), (80, 24));
+                                ("rm_bg_scroll".into(), tab)
+                            }));
+                            d.agent_ui.invalidate();
+                        }
+                        cx.notify();
+                    })
+                });
+                cx.run_until_parked();
+                assert_sidebar_split(cx);
+                assert_sidebar_footer_pinned(cx, baseline);
+                if grouped {
+                    for id in ["machine-add:local", "machine-add:remote"] {
+                        assert!(cx.debug_bounds(id).is_some());
+                    }
+                    // GPUI 0.2.2 retains removed debug bounds; the former button must not hit.
+                    click_settings_control(cx, "add-room");
+                    cx.update(|_, app| assert!(view.read(app).test_launch_requests.is_empty()));
+                } else {
+                    assert!(cx.debug_bounds("add-room").is_some());
+                }
+                let room = cx.debug_bounds(ROOM).unwrap();
+                let agent = cx.debug_bounds(AGENT).unwrap();
+                let last_room = cx.debug_bounds(LAST_ROOM).unwrap();
+                assert_eq!(short_room_height, room.size.height);
+                assert_eq!(short_room_height, last_room.size.height);
+                assert!(last_room.top() > cx.debug_bounds("rooms-scroll").unwrap().bottom());
+
+                let fixed = [
+                    "rooms-section",
+                    "agents-section",
+                    "sidebar-pane-divider",
+                    "settings-btn",
+                    "add-machine-btn",
+                ];
+                let before = fixed.map(|id| cx.debug_bounds(id).unwrap());
+                let wheel = |cx: &mut VisualTestContext, list, dy| {
+                    let position = cx.debug_bounds(list).unwrap().center();
+                    cx.simulate_event(ScrollWheelEvent {
+                        position,
+                        delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                        ..Default::default()
+                    });
+                    cx.run_until_parked();
+                };
+                wheel(cx, "rooms-scroll", -60.);
+                let scrolled_room = cx.debug_bounds(ROOM).unwrap();
+                assert!(scrolled_room.top() < room.top());
+                assert_eq!(scrolled_room.size.height, room.size.height);
+                assert_eq!(cx.debug_bounds(AGENT), Some(agent));
+                assert_eq!(fixed.map(|id| cx.debug_bounds(id).unwrap()), before);
+
+                wheel(cx, "agents-scroll", -60.);
+                assert!(cx.debug_bounds(AGENT).unwrap().top() < agent.top());
+                assert_eq!(cx.debug_bounds(ROOM), Some(scrolled_room));
+                assert_eq!(fixed.map(|id| cx.debug_bounds(id).unwrap()), before);
+                wheel(cx, "rooms-scroll", 60.);
+                wheel(cx, "agents-scroll", 60.);
+            }
+
+            cx.simulate_resize(size(px(750.), px(420.)));
+            assert_sidebar_split(cx);
+            assert_sidebar_footer_pinned(cx, baseline);
+            cx.update(|window, app| {
+                view.update(app, |d, cx| {
+                    d.apply_ui_scale(UiScale::from_percent(150), window, cx);
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            assert_sidebar_split(cx);
+        }
+
+        #[gpui::test]
+        fn sidebar_footer_stays_pinned_with_notice_and_resize(
             cx: &mut TestAppContext,
         ) {
             let compact = size(px(260.), px(600.));
@@ -15608,10 +20003,14 @@ mod tests {
                 });
             });
             cx.run_until_parked();
+            let notice_offset = sidebar.bottom() - cx.debug_bounds("sidebar-notice").unwrap().bottom();
             let assert_notice_above_footer = |cx: &mut VisualTestContext| {
                 assert_sidebar_footer_pinned(cx, baseline);
+                let sidebar = cx.debug_bounds("sidebar").unwrap();
                 let notice = cx.debug_bounds("sidebar-notice").unwrap();
-                assert!(notice.top() >= cx.debug_bounds("rooms-section").unwrap().bottom());
+                assert!((sidebar.bottom() - notice.bottom() - notice_offset).abs() <= px(1.));
+                assert_sidebar_split(cx);
+                assert!(notice.top() >= cx.debug_bounds("sidebar-split").unwrap().bottom());
                 for id in ["settings-btn", "add-machine-btn"] {
                     assert!(notice.bottom() <= cx.debug_bounds(id).unwrap().top());
                 }
@@ -15620,6 +20019,110 @@ mod tests {
             cx.simulate_resize(size(compact.width, px(420.)));
             assert!(cx.debug_bounds("sidebar").unwrap().bottom() < sidebar.bottom());
             assert_notice_above_footer(cx);
+        }
+
+        #[gpui::test]
+        fn sidebar_headers_are_passive_and_legacy_prefs_are_inert(cx: &mut TestAppContext) {
+            use crate::{
+                AgentState, BridgeMessage, TabActivity, TestLaunchRequest, UiPrefs,
+            };
+            use std::{
+                fs,
+                time::{Duration, SystemTime},
+            };
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("ui.json");
+            let prefs = UiPrefs {
+                collapsed_sections: ["section:rooms".into(), "section:agents".into()].into(),
+                ..Default::default()
+            };
+            prefs.save(&path).unwrap();
+            let (view, cx) = desktop_with_prefs(cx, UiPrefs::load(&path).unwrap());
+            let timer = cx.executor();
+            cx.update(|window, app| {
+                view.update(app, |d, cx| {
+                    window.activate_window();
+                    d.window_active = true;
+                    d.focus.focus(window);
+                    connected_terminals(d);
+                    let mut tab = TabView::from_record(&super::tab_rec(41, true), (80, 24));
+                    tab.activity = Some(TabActivity {
+                        tab_id: tab.id.clone(),
+                        run_generation: 1,
+                        agent_status: Some(status(AgentState::Working, None)),
+                        foreground: None,
+                        activity_seq: 1,
+                        seen_seq: 1,
+                    });
+                    d.machines[0].background.push(("rm_bg_worker".into(), tab));
+                    d.ui_prefs_path = Some(path.clone());
+                    d.agent_ui.invalidate();
+                    cx.notify();
+                })
+            });
+            cx.simulate_resize(size(px(260.), px(600.)));
+            assert!(cx.debug_bounds("sidebar").unwrap().size.width <= px(crate::SIDEBAR_COMPACT_MAX));
+            assert_sidebar_split(cx);
+            let label = cx.debug_bounds("rooms-section").unwrap();
+            assert!(label.right() <= cx.debug_bounds("add-room").unwrap().left());
+
+            let sentinel = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
+            let on_disk = fs::File::options().write(true).open(&path).unwrap();
+            on_disk.set_modified(sentinel).unwrap();
+            let retired_list_key = if cfg!(target_os = "macos") { "cmd-shift-l" } else { "ctrl-shift-l" };
+            for reload in [false, true] {
+                if reload {
+                    cx.update(|_, app| {
+                        view.update(app, |d, cx| {
+                            let mut inbox = HostBridge::new(&[]).take_inbox();
+                            for prefs in [UiPrefs::default(), UiPrefs::load(&path).unwrap()] {
+                                assert!(d.apply_bridge_message(
+                                    BridgeMessage::UiPrefsReloaded(prefs), &mut inbox, cx,
+                                ));
+                            }
+                            cx.notify();
+                        })
+                    });
+                }
+                cx.run_until_parked();
+                assert!(cx.debug_bounds("room-row:local:rm_00000000000000000000000001").is_some());
+                assert!(cx.debug_bounds("agent-row:local:ses_00000000000000000000000041").is_some());
+                let frame = cx.update(|_, app| view.read(app).spinner.read(app).frame);
+                timer.advance_clock(crate::SPINNER_INTERVAL);
+                cx.run_until_parked();
+                cx.update(|window, app| {
+                    let d = view.read(app);
+                    assert!(!d.spinner_slots.borrow().is_empty());
+                    assert_ne!(d.spinner.read(app).frame, frame);
+                    assert!(d.focus.is_focused(window));
+                });
+
+                click_settings_control(cx, "rooms-section");
+                click_settings_control(cx, "agents-section");
+                cx.update(|window, app| {
+                    let d = view.read(app);
+                    assert!(d.focus.is_focused(window));
+                });
+                cx.simulate_keystrokes(retired_list_key);
+                cx.simulate_keystrokes("right");
+                cx.update(|window, app| {
+                    let d = view.read(app);
+                    assert!(d.focus.is_focused(window));
+                    assert!(d.terminal_has_keyboard());
+                    assert_eq!(d.ui_prefs, prefs);
+                });
+                assert_eq!(UiPrefs::load(&path).unwrap(), prefs);
+                assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), sentinel);
+            }
+            click_settings_control(cx, "add-room");
+            cx.update(|_, app| {
+                let d = view.read(app);
+                assert_eq!(
+                    d.test_launch_requests,
+                    [TestLaunchRequest::ShellRoom("local".into(), d.viewport_grid)]
+                );
+            });
         }
 
         #[gpui::test]
@@ -15973,7 +20476,7 @@ mod tests {
             };
             old.connected_host_id = Some("old".into());
             old.install_req_id = Some(1);
-            old.installing_stage = Some("installing".into());
+            old.installing_progress = Some(InstallProgress::preparing());
             old.collapsed = true;
             let mut cfg = state.config();
             if change_transport {
@@ -15995,7 +20498,7 @@ mod tests {
             assert!(matches!(current.conn_state, ConnectionState::Connecting));
             assert!(current.connected_host_id.is_none());
             assert!(current.catalog_seq.is_none());
-            assert!(current.installing_stage.is_none());
+            assert!(current.installing_progress.is_none());
             assert!(current.install_req_id.is_none());
             assert!(current.rooms.is_empty());
             assert!(current.collapsed);

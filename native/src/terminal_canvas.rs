@@ -1,7 +1,7 @@
 use super::{perf, perf_enabled, terminal_input::TerminalInput, terminal_interaction::Viewport};
 use ddg_agents_vt::{
     Vt,
-    terminal::{RenderDirty, RenderSnapshot, RowId, Scrollbar},
+    terminal::{RenderDirty, RenderSnapshot, RowId, Scrollbar, SearchHighlight},
 };
 use gpui::{prelude::*, *};
 use std::{cell::Cell, ops::Range, rc::Rc, time::Instant};
@@ -279,6 +279,8 @@ pub(super) struct BodyOptions {
     pub(super) ime_bounds: BoundsSlot,
     pub(super) capture_move: Option<CaptureMove>,
     pub(super) local_scroll_from_bottom: u16,
+    pub(super) search: Option<Rc<[SearchHighlight]>>,
+    pub(super) scroll_badge_top_offset: Pixels,
 }
 
 pub(super) fn body(frame: Frame, options: BodyOptions) -> impl IntoElement {
@@ -292,6 +294,8 @@ pub(super) fn body(frame: Frame, options: BodyOptions) -> impl IntoElement {
         ime_bounds,
         capture_move,
         local_scroll_from_bottom,
+        search,
+        scroll_badge_top_offset,
     } = options;
     let body = TerminalBody {
         frame,
@@ -302,6 +306,8 @@ pub(super) fn body(frame: Frame, options: BodyOptions) -> impl IntoElement {
         ime_bounds,
         capture_move,
         local_scroll_from_bottom,
+        search,
+        scroll_badge_top_offset,
         interaction: Interactivity::default(),
     }
     .size_full()
@@ -325,6 +331,8 @@ struct TerminalBody {
     ime_bounds: BoundsSlot,
     capture_move: Option<CaptureMove>,
     local_scroll_from_bottom: u16,
+    search: Option<Rc<[SearchHighlight]>>,
+    scroll_badge_top_offset: Pixels,
     interaction: Interactivity,
 }
 
@@ -430,7 +438,7 @@ impl Element for TerminalBody {
                     });
                 }
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    self.frame.paint(bounds, *viewport, self.show_cursor, window, cx);
+                    self.frame.paint(bounds, *viewport, self.show_cursor, self.search.as_deref().unwrap_or_default(), window, cx);
                     if let (Some((focus, input)), Some(anchor)) = (&self.ime, *anchor) {
                         window.handle_input(
                             focus,
@@ -442,7 +450,7 @@ impl Element for TerminalBody {
                             self.frame.paint_preedit(anchor, &marked, window, cx);
                         }
                     }
-                    self.frame.paint_scrollbar(bounds, *viewport, window, cx);
+                    self.frame.paint_scrollbar(bounds, *viewport, self.scroll_badge_top_offset, window, cx);
                 });
             },
         );
@@ -503,6 +511,7 @@ impl Frame {
         bounds: Bounds<Pixels>,
         viewport: Viewport,
         show_cursor: bool,
+        mut search: &[SearchHighlight],
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -514,8 +523,19 @@ impl Frame {
                     window.paint_quad(fill(rect(span.columns.clone()), rgb(bg)));
                 }
             }
+            let vt_row = viewport.first_visible_row + index as u16;
+            search = &search[search.partition_point(|hit| hit.vt_row < vt_row)..];
+            let (hits, remaining) = search.split_at(search.partition_point(|hit| hit.vt_row == vt_row));
+            search = remaining;
+            for hit in hits.iter().filter(|hit| !hit.selected) {
+                window.paint_quad(fill(rect(hit.cols.clone()), rgba(0xe9a32359)));
+            }
             if let Some(selection) = &row.selection {
                 window.paint_quad(fill(rect(selection.clone()), rgb(0x2f4f7f)));
+            }
+            for hit in hits.iter().filter(|hit| hit.selected) {
+                window.paint_quad(quad(rect(hit.cols.clone()), px(0.), rgb(0x804400),
+                    px(1.), rgb(0xffc95c), BorderStyle::Solid));
             }
             for span in row.spans.iter() {
                 if let Some(line) = &span.line {
@@ -571,12 +591,13 @@ impl Frame {
         &self,
         bounds: Bounds<Pixels>,
         viewport: Viewport,
+        badge_offset: Pixels,
         window: &mut Window,
         cx: &mut App,
     ) {
         let scrollbar = viewport.scrollbar;
         let history = viewport.history();
-        let Some(badge) = scroll_badge_bounds(bounds, history, self.grid) else {
+        let Some(badge) = offset_scroll_badge_bounds(bounds, history, self.grid, badge_offset) else {
             return;
         };
         let available = bounds.size.height;
@@ -629,6 +650,14 @@ pub(super) fn scroll_badge_bounds(
     let width = px(grid.width * cells).min(right - bounds.left());
     let height = px(grid.height).min(bounds.size.height);
     (width > px(0.)).then(|| Bounds::new(point(right - width, bounds.top()), size(width, height)))
+}
+
+pub(super) fn offset_scroll_badge_bounds(
+    mut bounds: Bounds<Pixels>, history: u64, grid: FontGrid, top_offset: Pixels,
+) -> Option<Bounds<Pixels>> {
+    bounds.origin.y += top_offset;
+    bounds.size.height -= top_offset;
+    scroll_badge_bounds(bounds, history, grid)
 }
 
 #[cfg(test)]
@@ -817,6 +846,66 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn find_overlay_wide_cells_and_manual_selection_do_not_reshape(cx: &mut TestAppContext) {
+        use ddg_agents_vt::terminal::SearchStatus;
+        use std::time::Duration;
+
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| {
+            let grid = FontGrid::default();
+            let mut cache = PaneCache::default();
+            let mut vt = Vt::new(4, 3).unwrap();
+            vt.write("ab한글\r\nzz".as_bytes());
+            assert!(vt.select_start(0, 1, SelectionKind::Cell));
+            assert!(vt.select_update(1, 1));
+            prepare(&mut cache, &mut vt, grid, window, 1);
+            TEST_PERF.set(true);
+            PERF.with_borrow_mut(std::mem::take);
+
+            vt.search_set_needle("한글").unwrap();
+            assert_eq!(
+                vt.search_step(64, Duration::from_secs(1)),
+                Ok(SearchStatus::Complete)
+            );
+            let normal = vt.search_snapshot().unwrap();
+            assert_eq!(
+                normal
+                    .highlights
+                    .iter()
+                    .map(|h| (h.vt_row, h.cols.clone()))
+                    .collect::<Vec<_>>(),
+                [(0, 2..4), (1, 0..2)]
+            );
+            assert!(vt.search_select_next().unwrap());
+            let selected = vt.search_snapshot().unwrap();
+            let frame = prepare(&mut cache, &mut vt, grid, window, 1);
+            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(14.), px(28.)));
+            let crop = frame.viewport(bounds, 0);
+            assert_eq!(crop.first_visible_row, 1);
+            let hit = selected
+                .highlights
+                .iter()
+                .find(|hit| hit.selected && hit.vt_row == 1)
+                .unwrap();
+            assert_eq!(hit.cols, 0..2);
+            assert_eq!(
+                frame.visible_rows(crop).next().unwrap().selection,
+                Some(hit.cols.clone())
+            );
+            assert_eq!(
+                cell_rect(bounds, grid, 0, hit.cols.clone()).size.width,
+                bounds.size.width
+            );
+            assert_eq!(
+                PERF.with_borrow(|p| p.panes.get(&1).map_or(0, |pane| pane.reshapes)),
+                0
+            );
+            PERF.with_borrow_mut(std::mem::take);
+            TEST_PERF.set(false);
+        });
+    }
+
     struct BodyView(BoundsSlot);
 
     impl Render for BodyView {
@@ -841,6 +930,8 @@ mod tests {
                     ime_bounds: Rc::default(),
                     capture_move: None,
                     local_scroll_from_bottom: 0,
+                    search: None,
+                    scroll_badge_top_offset: px(0.),
                 },
             )
         }

@@ -90,6 +90,20 @@ impl Viewport {
         }
     }
 
+    pub(super) fn ensure_vt_row_visible(self, local: &mut u16, row: u16, top_margin: u16) -> bool {
+        if self.visible_rows == 0 {
+            return false;
+        }
+        let margin = top_margin.min(self.visible_rows - 1);
+        let first = self.first_visible_row;
+        let new_first = first.clamp(
+            row.saturating_sub(self.visible_rows - 1),
+            row.saturating_sub(margin),
+        ).min(self.max_local);
+        *local = self.max_local - new_first;
+        new_first != first
+    }
+
     pub(super) fn history(self) -> u64 {
         self.vt_history.saturating_add(u64::from(self.effective_from_bottom))
     }
@@ -160,6 +174,12 @@ impl Viewport {
             TerminalShortcut::Copy | TerminalShortcut::Paste => false,
         }
     }
+}
+
+pub(super) fn is_find_shortcut(key: &gpui::Keystroke, mac: bool) -> bool {
+    let m = key.modifiers;
+    key.key.eq_ignore_ascii_case("f") && !m.alt && !m.function
+        && if mac { m.platform && !m.control && !m.shift } else { m.control && m.shift && !m.platform }
 }
 
 pub(super) fn history_rows(bar: Scrollbar) -> u64 {
@@ -904,6 +924,34 @@ mod tests {
         assert!(!gesture.update_selection(&mut vt, body().origin, moved));
         assert!(gesture.update_selection(&mut vt, point(px(80.), px(21.)), moved));
         assert!(vt.has_selection());
+    }
+
+    #[test]
+    fn find_shortcuts_are_exact_and_ctrl_f_is_never_captured() {
+        for (mac, valid) in [(true, "cmd-f"), (false, "ctrl-shift-f")] {
+            assert!(is_find_shortcut(&Keystroke::parse(valid).unwrap(), mac));
+            for invalid in ["ctrl-f", "cmd-shift-f", "alt-f", "ctrl-alt-shift-f", "cmd-ctrl-f", "f"] {
+                assert!(!is_find_shortcut(&Keystroke::parse(invalid).unwrap(), mac), "{mac}: {invalid}");
+            }
+            let mut fn_key = Keystroke::parse(valid).unwrap();
+            fn_key.modifiers.function = true;
+            assert!(!is_find_shortcut(&fn_key, mac));
+            assert!(!is_find_shortcut(&Keystroke::parse(valid).unwrap(), !mac));
+        }
+    }
+
+    #[test]
+    fn find_adjusts_readonly_crop_for_hit_and_top_overlay() {
+        let bar = Scrollbar { total: 24, offset: 0, len: 24 };
+        let mut local = 0;
+        let viewport = |local| Viewport::new(24, bar, Some(body()), 10., local);
+        assert!(viewport(local).ensure_vt_row_visible(&mut local, 8, 2));
+        assert_eq!(viewport(local).first_visible_row, 6);
+        assert!(viewport(local).ensure_vt_row_visible(&mut local, 14, 2));
+        assert_eq!(viewport(local).first_visible_row, 11);
+        assert!(!viewport(local).ensure_vt_row_visible(&mut local, 13, 2));
+        assert!(viewport(local).ensure_vt_row_visible(&mut local, 0, 2));
+        assert_eq!(viewport(local).first_visible_row, 0, "no earlier rows to scroll into");
     }
 
     #[test]

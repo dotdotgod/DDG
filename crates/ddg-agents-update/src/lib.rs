@@ -1,6 +1,6 @@
 //! Shared update policy and integrity, with optional GitHub and archive support.
 
-#[cfg(feature = "network")]
+#[cfg(feature = "archive")]
 pub mod archive;
 #[cfg(feature = "network")]
 pub mod bootstrap;
@@ -11,8 +11,11 @@ pub mod error;
 pub mod github;
 pub mod integrity;
 pub mod macos;
+#[cfg(feature = "archive")]
+pub mod managed;
 pub mod manager;
 pub mod manifest;
+pub mod progress;
 pub mod redact;
 pub mod release;
 pub mod rollback;

@@ -53,18 +53,22 @@ impl ConsoleMode {
     }
 }
 
-pub fn terminal_size() -> (u16, u16) {
+pub fn measured_terminal_size() -> Option<(u16, u16)> {
     let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
     for which in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
         if unsafe { GetConsoleScreenBufferInfo(GetStdHandle(which), &mut info) } != 0 {
             let rect = info.srWindow;
-            return (
-                (rect.Right - rect.Left + 1) as u16,
-                (rect.Bottom - rect.Top + 1) as u16,
-            );
+            let cols = i32::from(rect.Right) - i32::from(rect.Left) + 1;
+            let rows = i32::from(rect.Bottom) - i32::from(rect.Top) + 1;
+            if let (Ok(cols), Ok(rows)) = (u16::try_from(cols), u16::try_from(rows))
+                && cols > 0
+                && rows > 0
+            {
+                return Some((cols, rows));
+            }
         }
     }
-    (80, 24)
+    None
 }
 
 pub(super) fn console_input() -> mpsc::Receiver<io::Result<Vec<u8>>> {

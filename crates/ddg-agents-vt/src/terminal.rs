@@ -5,7 +5,7 @@ use crate::ffi::{
     self, Codepoints, FreeFn, GhosttyString, GridRef, Handle, NewFn, Point, PointCoordinate,
     PointValue, Scroll, ScrollValue, Selection, WriteStop,
 };
-use std::{ffi::c_void, ops::RangeInclusive, ptr, slice};
+use std::{ffi::c_void, ops::{Range, RangeInclusive}, ptr, slice, time::{Duration, Instant}};
 
 pub use crate::ffi::{RowId, Scrollbar};
 
@@ -166,6 +166,39 @@ pub enum PasteError {
     EncodingFailed,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SearchStatus {
+    Running,
+    FeedRequired,
+    #[default]
+    Complete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchError(i32);
+
+impl SearchError {
+    fn check(result: i32) -> Result<(), Self> {
+        if result == ffi::SUCCESS { Ok(()) } else { Err(Self(result)) }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchHighlight {
+    pub vt_row: u16,
+    pub cols: Range<usize>,
+    pub selected: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct SearchSnapshot {
+    pub status: SearchStatus,
+    pub total_matches: usize,
+    pub selected_index: Option<usize>,
+    pub selected_vt_row: Option<u16>,
+    pub highlights: Vec<SearchHighlight>,
+}
+
 pub struct Vt {
     cells: Owned,
     row_iter: Owned,
@@ -175,6 +208,9 @@ pub struct Vt {
     render_needs_full: bool,
     encoder: Owned,
     mouse_encoder: Owned,
+    // Search releases its tracked refs before the terminal drops.
+    search: Option<Owned>,
+    search_dirty: bool,
     terminal: Owned,
     // Drop after terminal, which releases the gesture's tracked page refs.
     gesture: Owned,
@@ -303,6 +339,8 @@ impl Vt {
                 ffi::ghostty_mouse_encoder_new,
                 ffi::ghostty_mouse_encoder_free,
             )?,
+            search: None,
+            search_dirty: false,
             terminal,
             gesture: Owned::new(
                 "selection gesture",
@@ -336,6 +374,7 @@ impl Vt {
     }
 
     pub fn write(&mut self, bytes: &[u8]) {
+        self.search_dirty |= self.search.is_some();
         self.capture_replies(|terminal| unsafe {
             ffi::ghostty_terminal_vt_write(terminal, bytes.as_ptr(), bytes.len());
         });
@@ -345,6 +384,7 @@ impl Vt {
     /// of consumed bytes when ground is reached, or `None` if all input was
     /// consumed while still inside an escape sequence or UTF-8 sequence.
     pub fn write_until_ground(&mut self, bytes: &[u8]) -> Option<usize> {
+        self.search_dirty |= self.search.is_some();
         let mut stop = WriteStop {
             size: size_of::<WriteStop>(),
             consumed: 0,
@@ -372,6 +412,7 @@ impl Vt {
             return;
         }
         self.render_needs_full = true;
+        self.search_dirty |= self.search.is_some();
         self.capture_replies(|terminal| unsafe {
             let result = ffi::ghostty_terminal_resize(terminal, cols, rows, 0, 0);
             if result != ffi::SUCCESS {
@@ -1179,6 +1220,279 @@ impl Vt {
         (x < cols && y < rows).then_some((x, y))
     }
 
+    pub fn search_set_needle(&mut self, needle: &str) -> Result<SearchStatus, SearchError> {
+        if needle.is_empty() {
+            self.search_close();
+            return Ok(SearchStatus::Complete);
+        }
+        if self.search.is_none() {
+            let mut handle = ptr::null_mut();
+            SearchError::check(unsafe {
+                ffi::ghostty_search_new(ptr::null(), &mut handle, self.terminal.0)
+            })?;
+            if handle.is_null() {
+                return Err(SearchError(ffi::INVALID_VALUE));
+            }
+            self.search = Some(Owned(handle, ffi::ghostty_search_free));
+        }
+        let needle = GhosttyString {
+            ptr: needle.as_ptr(),
+            len: needle.len(),
+        };
+        SearchError::check(unsafe {
+            ffi::ghostty_search_set(
+                self.search_handle(),
+                ffi::SEARCH_OPT_NEEDLE,
+                (&raw const needle).cast(),
+            )
+        })?;
+        self.search_status()
+    }
+
+    pub fn search_close(&mut self) {
+        self.search = None;
+        self.search_dirty = false;
+    }
+
+    fn search_handle(&self) -> Handle {
+        self.search
+            .as_ref()
+            .map_or(ptr::null_mut(), |handle| handle.0)
+    }
+
+    pub fn search_viewport_dirty(&self) -> bool {
+        self.search_dirty
+    }
+
+    pub fn search_status(&self) -> Result<SearchStatus, SearchError> {
+        if self.search.is_none() {
+            return Ok(SearchStatus::Complete);
+        }
+        if self.search_dirty {
+            return Ok(SearchStatus::FeedRequired);
+        }
+        let mut status: i32 = 0;
+        SearchError::check(unsafe {
+            ffi::ghostty_search_get(
+                self.search_handle(),
+                ffi::SEARCH_DATA_STATUS,
+                out(&mut status),
+            )
+        })?;
+        match status {
+            ffi::SEARCH_RUNNING => Ok(SearchStatus::Running),
+            ffi::SEARCH_FEED_REQUIRED => Ok(SearchStatus::FeedRequired),
+            ffi::SEARCH_COMPLETE => Ok(SearchStatus::Complete),
+            _ => Err(SearchError(ffi::INVALID_VALUE)),
+        }
+    }
+
+    pub fn search_feed(&mut self) -> Result<SearchStatus, SearchError> {
+        if self.search.is_some() {
+            SearchError::check(unsafe { ffi::ghostty_search_feed(self.search_handle()) })?;
+            self.search_dirty = false;
+        }
+        self.search_status()
+    }
+
+    /// Budget checked between bounded Ghostty calls, not a deadline inside a call.
+    pub fn search_step(
+        &mut self,
+        max_steps: usize,
+        budget: Duration,
+    ) -> Result<SearchStatus, SearchError> {
+        let start = Instant::now();
+        let mut status = self.search_status()?;
+        for _ in 0..max_steps {
+            if start.elapsed() >= budget {
+                break;
+            }
+            status = match status {
+                SearchStatus::FeedRequired => self.search_feed()?,
+                SearchStatus::Running => {
+                    SearchError::check(unsafe {
+                        ffi::ghostty_search_tick(self.search_handle(), ptr::null_mut())
+                    })?;
+                    self.search_status()?
+                }
+                SearchStatus::Complete => break,
+            };
+        }
+        Ok(status)
+    }
+
+    pub fn search_select_next(&mut self) -> Result<bool, SearchError> {
+        self.search_select(ffi::ghostty_search_select_next)
+    }
+
+    pub fn search_select_prev(&mut self) -> Result<bool, SearchError> {
+        self.search_select(ffi::ghostty_search_select_prev)
+    }
+
+    fn search_select(
+        &mut self,
+        select: unsafe extern "C" fn(Handle) -> i32,
+    ) -> Result<bool, SearchError> {
+        // Ghostty selection may catch up synchronously; never call it on unfinished history.
+        if self.search.is_none() || self.search_status()? != SearchStatus::Complete {
+            return Ok(false);
+        }
+        match unsafe { select(self.search_handle()) } {
+            ffi::NO_VALUE => Ok(false),
+            rc => SearchError::check(rc).map(|()| true),
+        }
+    }
+
+    pub fn search_snapshot(&self) -> Result<SearchSnapshot, SearchError> {
+        let mut snapshot = SearchSnapshot {
+            status: self.search_status()?,
+            ..Default::default()
+        };
+        if self.search.is_none() || self.search_dirty {
+            return Ok(snapshot);
+        }
+        let search = self.search_handle();
+        SearchError::check(unsafe {
+            ffi::ghostty_search_get(
+                search,
+                ffi::SEARCH_DATA_TOTAL_MATCHES,
+                out(&mut snapshot.total_matches),
+            )
+        })?;
+
+        let mut buffer = ffi::SelectionBuffer {
+            ptr: ptr::null_mut(),
+            cap: 0,
+            len: 0,
+        };
+        let rc = unsafe {
+            ffi::ghostty_search_get(search, ffi::SEARCH_DATA_VIEWPORT_MATCHES, out(&mut buffer))
+        };
+        let mut matches = Vec::new();
+        if rc == ffi::OUT_OF_SPACE {
+            matches
+                .try_reserve_exact(buffer.len)
+                .map_err(|_| SearchError(ffi::OUT_OF_MEMORY))?;
+            matches.resize_with(buffer.len, Selection::default);
+            buffer.ptr = matches.as_mut_ptr();
+            buffer.cap = matches.len();
+            SearchError::check(unsafe {
+                ffi::ghostty_search_get(search, ffi::SEARCH_DATA_VIEWPORT_MATCHES, out(&mut buffer))
+            })?;
+            if buffer.len > matches.len() {
+                return Err(SearchError(ffi::INVALID_VALUE));
+            }
+            matches.truncate(buffer.len);
+        } else {
+            SearchError::check(rc)?;
+        }
+        let offset = self.scrollbar().offset as usize;
+        let (cols, rows) = self.size();
+        for selection in &matches {
+            self.search_highlights(
+                selection,
+                false,
+                offset,
+                cols,
+                rows,
+                &mut snapshot.highlights,
+            );
+        }
+
+        let mut index = 0usize;
+        let rc = unsafe {
+            ffi::ghostty_search_get(search, ffi::SEARCH_DATA_SELECTED_INDEX, out(&mut index))
+        };
+        if rc != ffi::NO_VALUE {
+            SearchError::check(rc)?;
+            snapshot.selected_index = Some(index);
+            let mut selection = Selection::default();
+            SearchError::check(unsafe {
+                ffi::ghostty_search_get(
+                    search,
+                    ffi::SEARCH_DATA_SELECTED_MATCH,
+                    out(&mut selection),
+                )
+            })?;
+            snapshot.selected_vt_row = self.search_highlights(
+                &selection,
+                true,
+                offset,
+                cols,
+                rows,
+                &mut snapshot.highlights,
+            );
+        }
+        snapshot.highlights.sort_unstable_by_key(|hit| hit.vt_row);
+        Ok(snapshot)
+    }
+
+    fn search_highlights(
+        &self,
+        selection: &Selection,
+        selected: bool,
+        offset: usize,
+        cols: u16,
+        rows: u16,
+        highlights: &mut Vec<SearchHighlight>,
+    ) -> Option<u16> {
+        let point = |reference: &GridRef| {
+            let mut point = PointCoordinate { x: 0, y: 0 };
+            (unsafe {
+                ffi::ghostty_terminal_point_from_grid_ref(
+                    self.terminal.0,
+                    reference,
+                    ffi::POINT_TAG_SCREEN,
+                    &mut point,
+                )
+            } == ffi::SUCCESS)
+                .then_some(point)
+        };
+        let (mut start, mut end) = (point(&selection.start)?, point(&selection.end)?);
+        let mut end_ref = &selection.end;
+        if (start.y, start.x) > (end.y, end.x) {
+            std::mem::swap(&mut start, &mut end);
+            end_ref = &selection.start;
+        }
+        let first = (start.y as usize).max(offset);
+        let last = (end.y as usize + 1).min(offset.saturating_add(rows as usize));
+        if first >= last {
+            return None;
+        }
+        let mut end_col = end.x as usize + 1;
+        if (end.y as usize) < last {
+            let mut cell = 0;
+            let mut wide = 0i32;
+            if unsafe { ffi::ghostty_grid_ref_cell(end_ref, &mut cell) } == ffi::SUCCESS
+                && unsafe { ffi::ghostty_cell_get(cell, ffi::CELL_DATA_WIDE, out(&mut wide)) }
+                    == ffi::SUCCESS
+                && wide == ffi::CELL_WIDE
+            {
+                end_col += 1;
+            }
+        }
+        for y in first..last {
+            let left = if y == start.y as usize {
+                start.x as usize
+            } else {
+                0
+            };
+            let right = if y == end.y as usize {
+                end_col.min(cols as usize)
+            } else {
+                cols as usize
+            };
+            if left < right {
+                highlights.push(SearchHighlight {
+                    vt_row: (y - offset) as u16,
+                    cols: left..right,
+                    selected,
+                });
+            }
+        }
+        Some((first - offset) as u16)
+    }
+
     pub fn scrollbar(&self) -> Scrollbar {
         let mut bar = Scrollbar::default();
         unsafe {
@@ -1203,6 +1517,7 @@ impl Vt {
     }
 
     fn scroll_viewport(&mut self, tag: i32, delta: isize) {
+        self.search_dirty |= self.search.is_some();
         let mut value = ScrollValue { padding: [0; 2] };
         value.delta = delta;
         let result = unsafe {
@@ -1541,6 +1856,182 @@ fn key_event(key: &str, shift: bool) -> Option<(i32, u32, String)> {
 
 #[cfg(test)]
 mod tests {
+    fn finish_search(vt: &mut super::Vt) -> super::SearchSnapshot {
+        use super::*;
+        for _ in 0..10000 {
+            if vt.search_step(64, Duration::from_millis(2)).unwrap() == SearchStatus::Complete {
+                return vt.search_snapshot().unwrap();
+            }
+        }
+        panic!("search did not complete");
+    }
+
+    #[test]
+    fn search_literals_wide_and_navigation() {
+        let mut vt = Vt::new(40, 4).unwrap();
+        vt.write("foo Foo .* [a] 한글 🙂 e\u{301}".as_bytes());
+        for (needle, count) in [
+            ("foo", 2),
+            (".*", 1),
+            ("[a]", 1),
+            ("한글", 1),
+            ("🙂", 1),
+            ("e\u{301}", 1),
+            ("missing", 0),
+        ] {
+            vt.search_set_needle(needle).unwrap();
+            let snapshot = finish_search(&mut vt);
+            assert_eq!(snapshot.total_matches, count, "{needle}");
+            if matches!(needle, "한글" | "🙂") {
+                assert_eq!(
+                    snapshot.highlights[0].cols.len(),
+                    if needle == "🙂" { 2 } else { 4 }
+                );
+            }
+        }
+        vt.search_set_needle("foo").unwrap();
+        finish_search(&mut vt);
+        for (next, index) in [(true, 0), (true, 1), (true, 0), (false, 1), (false, 0)] {
+            assert!(
+                if next {
+                    vt.search_select_next()
+                } else {
+                    vt.search_select_prev()
+                }
+                .unwrap()
+            );
+            let snapshot = vt.search_snapshot().unwrap();
+            assert_eq!(snapshot.selected_index, Some(index));
+            assert!(
+                snapshot
+                    .highlights
+                    .iter()
+                    .any(|h| h.selected && h.cols.start == [4, 0][index])
+            );
+        }
+        vt.search_set_needle("FOO").unwrap();
+        assert_eq!(vt.search_snapshot().unwrap().selected_index, Some(0));
+        vt.search_set_needle("").unwrap();
+        assert!(vt.search_snapshot().unwrap().highlights.is_empty());
+    }
+
+    #[test]
+    fn search_soft_wrap_clips_both_viewport_edges_and_refreshes() {
+        let mut vt = Vt::new(4, 2).unwrap();
+        vt.write("ab한글\r\nzz".as_bytes());
+        vt.search_set_needle("한글").unwrap();
+        let bottom = finish_search(&mut vt);
+        assert_eq!(bottom.total_matches, 1);
+        assert_eq!(
+            bottom.highlights,
+            vec![SearchHighlight {
+                vt_row: 0,
+                cols: 0..2,
+                selected: false
+            }]
+        );
+        let mut vt = Vt::new(4, 2).unwrap();
+        vt.write("aa\r\nab한글".as_bytes());
+        vt.search_set_needle("한글").unwrap();
+        vt.scroll_to_top();
+        let top = finish_search(&mut vt);
+        assert_eq!(
+            top.highlights,
+            vec![SearchHighlight {
+                vt_row: 1,
+                cols: 2..4,
+                selected: false
+            }]
+        );
+        vt.write(b"\x1b[?1049h");
+        assert!(vt.search_snapshot().unwrap().highlights.is_empty());
+        assert_eq!(finish_search(&mut vt).total_matches, 0);
+        vt.write("한\r\n글".as_bytes());
+        assert_eq!(finish_search(&mut vt).total_matches, 0);
+        vt.write(b"\x1b[?1049l");
+        assert_eq!(finish_search(&mut vt).total_matches, 1);
+        vt.resize(8, 3);
+        assert!(vt.search_snapshot().unwrap().highlights.is_empty());
+        assert_eq!(finish_search(&mut vt).total_matches, 1);
+        vt.write(b"\x1b[3J\x1b[2J");
+        assert_eq!(finish_search(&mut vt).total_matches, 0);
+    }
+
+    #[test]
+    fn search_eviction_and_live_refeed_discard_stale_match() {
+        let mut vt = Vt::with_limits(80, 8, 128 << 10, DEFAULT_CONTINUATION_MAX_BYTES).unwrap();
+        vt.write(b"old hit\r\n");
+        vt.search_set_needle("hit").unwrap();
+        assert_eq!(finish_search(&mut vt).total_matches, 1);
+        assert!(vt.search_select_next().unwrap());
+        vt.write(b"padding\r\n".repeat(10_000).as_slice());
+        assert!(vt.search_snapshot().unwrap().highlights.is_empty());
+        let evicted = finish_search(&mut vt);
+        assert_eq!(evicted.total_matches, 0);
+        assert_eq!(evicted.selected_index, None);
+        vt.write(b"new hit");
+        assert_eq!(finish_search(&mut vt).total_matches, 1);
+    }
+
+    #[test]
+    fn search_four_mib_history_yields_between_steps() {
+        let mut vt = Vt::new(80, 24).unwrap();
+        let line = format!("{}\r\n", "a".repeat(78));
+        let log = line.repeat(DEFAULT_SCROLLBACK_MAX_BYTES / line.len());
+        vt.write(log.as_bytes());
+        assert!(vt.scrollback_rows() > 1000);
+        let mut completed = Vec::new();
+        for (needle, found) in [("a", true), ("missing", false)] {
+            vt.search_set_needle(needle).unwrap();
+            assert_eq!(
+                vt.search_step(0, Duration::MAX).unwrap(),
+                SearchStatus::FeedRequired
+            );
+            assert_eq!(
+                vt.search_step(64, Duration::ZERO).unwrap(),
+                SearchStatus::FeedRequired
+            );
+            assert_ne!(
+                vt.search_step(1, Duration::MAX).unwrap(),
+                SearchStatus::Complete
+            );
+            let started = Instant::now();
+            assert_eq!(finish_search(&mut vt).total_matches > 0, found);
+            completed.push(started.elapsed());
+        }
+        vt.search_close();
+        let chunk = line.repeat(32);
+        let measure = |vt: &mut Vt, searching| {
+            let mut samples: Vec<_> = (0..64)
+                .map(|i| {
+                    let start = Instant::now();
+                    vt.write(chunk.as_bytes());
+                    if searching {
+                        vt.search_set_needle(if i % 2 == 0 { "a" } else { "missing" })
+                            .unwrap();
+                        vt.search_step(64, Duration::from_millis(2)).unwrap();
+                        vt.search_close();
+                    }
+                    start.elapsed()
+                })
+                .collect();
+            samples.sort_unstable();
+            samples[60]
+        };
+        let baseline = measure(&mut vt, false);
+        let searching = measure(&mut vt, true);
+        assert_eq!(
+            vt.search_step(64, Duration::MAX).unwrap(),
+            SearchStatus::Complete
+        );
+        println!(
+            "synthetic 4 MiB input: scrollback_rows={} scan_remainder high-hit={:?} no-hit={:?}; simulated 32-line write turn p95 off={baseline:?} step+cancel={searching:?}",
+            vt.scrollback_rows(),
+            completed[0],
+            completed[1],
+        );
+    }
+
     use super::*;
 
     fn render(vt: &mut Vt, force_full: bool) -> RenderSnapshot {

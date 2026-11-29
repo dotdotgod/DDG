@@ -1,5 +1,7 @@
 //! ConPTY owns the console; its job owns all processes in the session.
+use crate::holder::SESSION_BRIDGE_ENV;
 use ddg_agents_os::process::{WinChild, anonymous_pipe, environment, spawn_extended};
+use ddg_agents_proto::terminal::SpawnAuthPolicy;
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
@@ -103,13 +105,10 @@ fn hr(result: i32) -> io::Result<()> {
     }
 }
 
-pub fn spawn_pty(
-    argv: &[String],
+fn child_environment(
     env: &BTreeMap<String, String>,
-    cwd: &str,
-    cols: u16,
-    rows: u16,
-) -> io::Result<(PtyHandle, Child)> {
+    auth_policy: SpawnAuthPolicy,
+) -> io::Result<Vec<u16>> {
     let mut overrides = BTreeMap::from([
         ("TERM".into(), "xterm-256color".into()),
         ("COLORTERM".into(), "truecolor".into()),
@@ -119,23 +118,38 @@ pub fn spawn_pty(
             env!("CARGO_PKG_VERSION").into(),
         ),
     ]);
+    let mut remove = vec![
+        "TMUX",
+        "TMUX_PANE",
+        "ZELLIJ",
+        "ZELLIJ_SESSION_NAME",
+        "KITTY_WINDOW_ID",
+        "GHOSTTY_RESOURCES_DIR",
+        "WEZTERM_PANE",
+        "ITERM_SESSION_ID",
+        "TERM_PROGRAM_VERSION",
+    ];
     for (key, val) in env {
         overrides.insert(key.to_uppercase(), val.clone());
     }
-    let env = environment(
-        &[
-            "TMUX",
-            "TMUX_PANE",
-            "ZELLIJ",
-            "ZELLIJ_SESSION_NAME",
-            "KITTY_WINDOW_ID",
-            "GHOSTTY_RESOURCES_DIR",
-            "WEZTERM_PANE",
-            "ITERM_SESSION_ID",
-            "TERM_PROGRAM_VERSION",
-        ],
-        &overrides,
-    )?;
+    if auth_policy == SpawnAuthPolicy::NoSessionBridge {
+        remove.extend(SESSION_BRIDGE_ENV);
+        for key in SESSION_BRIDGE_ENV {
+            overrides.remove(key);
+        }
+    }
+    environment(&remove, &overrides)
+}
+
+pub fn spawn_pty(
+    argv: &[String],
+    env: &BTreeMap<String, String>,
+    cwd: &str,
+    cols: u16,
+    rows: u16,
+    auth_policy: SpawnAuthPolicy,
+) -> io::Result<(PtyHandle, Child)> {
+    let env = child_environment(env, auth_policy)?;
     let default_shell;
     let args: Vec<_> = if argv.is_empty() {
         default_shell = std::env::var_os("COMSPEC")
@@ -223,6 +237,58 @@ pub fn spawn_pty(
 
 #[cfg(test)]
 #[test]
+fn ut_04_conpty_environment_removes_bridge_keys_case_insensitively() -> io::Result<()> {
+    const CHILD: &str = "DDG_TEST_PTY_ENV";
+    if std::env::var_os(CHILD).is_none() {
+        // Re-exec rather than mutate the test runner's process-wide environment.
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "pty::ut_04_conpty_environment_removes_bridge_keys_case_insensitively",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .envs(SESSION_BRIDGE_ENV.map(|key| (key.to_lowercase(), "synthetic-inherited")))
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+
+    for explicit in [false, true] {
+        let mut env = BTreeMap::from([("DDG_TEST_UNRELATED".into(), "kept".into())]);
+        if explicit {
+            env.extend(
+                SESSION_BRIDGE_ENV.map(|key| (key.to_lowercase(), "synthetic-explicit".into())),
+            );
+        }
+        for auth_policy in [
+            SpawnAuthPolicy::SessionBridge,
+            SpawnAuthPolicy::NoSessionBridge,
+        ] {
+            let block = child_environment(&env, auth_policy)?;
+            let block = String::from_utf16(&block).unwrap();
+            let entries: BTreeMap<_, _> = block
+                .split('\0')
+                .filter_map(|entry| entry.split_once('='))
+                .map(|(key, value)| (key.to_uppercase(), value))
+                .collect();
+            assert_eq!(entries["DDG_TEST_UNRELATED"], "kept");
+            for key in SESSION_BRIDGE_ENV {
+                let expected =
+                    (auth_policy == SpawnAuthPolicy::SessionBridge).then_some(if explicit {
+                        "synthetic-explicit"
+                    } else {
+                        "synthetic-inherited"
+                    });
+                assert_eq!(entries.get(key).copied(), expected, "{key}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
 fn conpty_echo_resize_and_exit_leaves_no_active_processes() -> io::Result<()> {
     use std::{
         io::{Read, Write},
@@ -236,7 +302,14 @@ fn conpty_echo_resize_and_exit_leaves_no_active_processes() -> io::Result<()> {
         "start /b ping.exe -n 60 127.0.0.1 >NUL & echo ok & set /p TEST=",
     ]
     .map(String::from);
-    let (pty, mut child) = spawn_pty(&args, &BTreeMap::new(), "", 80, 24)?;
+    let (pty, mut child) = spawn_pty(
+        &args,
+        &BTreeMap::new(),
+        "",
+        80,
+        24,
+        SpawnAuthPolicy::SessionBridge,
+    )?;
     pty.resize(100, 32)?;
     let mut output = pty.reader()?;
     let (echo, echoed) = std::sync::mpsc::channel();
