@@ -8,6 +8,8 @@ pub const SETTINGS_RAIL_WIDTH: f32 = 140.;
 pub enum SettingsTab {
     Agents,
     Machines,
+    Notifications,
+    Plugins,
     Version,
 }
 
@@ -50,6 +52,8 @@ impl Desktop {
             ))));
             if tab == SettingsTab::Agents {
                 self.ensure_agent_settings_loaded();
+            } else if tab == SettingsTab::Notifications {
+                self.refresh_os_permission();
             }
         }
         self.focus.focus(window);
@@ -72,9 +76,12 @@ impl Desktop {
         }
         settings.version.cancel_confirmation();
         settings.tab = next;
+        self.reset_plugin_settings();
         self.preset_control = None;
         if next == SettingsTab::Agents {
             self.ensure_agent_settings_loaded();
+        } else if next == SettingsTab::Notifications {
+            self.refresh_os_permission();
         }
     }
 
@@ -103,6 +110,7 @@ impl Desktop {
             return;
         }
         self.active_overlay = None;
+        self.reset_plugin_settings();
         self.preset_control = None;
         self.preset_connection = None;
         self.focus.focus(window);
@@ -158,6 +166,13 @@ impl Desktop {
                         Icon::Server,
                         "Machine Settings",
                     ),
+                    (
+                        SettingsTab::Notifications,
+                        "settings-tab-notifications",
+                        Icon::Bell,
+                        "Notifications",
+                    ),
+                    (SettingsTab::Plugins, "settings-tab-plugins", Icon::Terminal, "Plugins"),
                     (
                         SettingsTab::Version,
                         "settings-tab-version",
@@ -225,6 +240,8 @@ impl Desktop {
                     )),
             }),
             SettingsTab::Machines => pane.child(self.settings_machines_body(cx)),
+            SettingsTab::Notifications => pane.child(self.settings_notification_body(cx)),
+            SettingsTab::Plugins => pane.child(self.plugin_settings_view(cx)),
             SettingsTab::Version => {
                 let (body, confirmation) = self.version_info_body(&settings.version, cx);
                 pane.child(body).children(confirmation)
@@ -285,6 +302,153 @@ impl Desktop {
                         .child(div().flex().flex_1().min_h_0().child(rail).child(pane)),
                 ),
         )
+    }
+
+    fn settings_notification_body(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let prefs = self.ui_prefs.notifications;
+        let (state_label, state_color) = match self.os_permission_state {
+            OsPermissionState::Checking => ("Checking…", 0xc6cbd2),
+            OsPermissionState::NotDetermined => ("Permission not requested", 0xf2ca80),
+            OsPermissionState::Denied => ("Disabled in macOS", 0xff9292),
+            OsPermissionState::Allowed => ("Allowed", 0x8ad3a6),
+            OsPermissionState::UnavailableUnbundled => {
+                ("Requires packaged DDG Agents.app", 0xc6cbd2)
+            }
+            OsPermissionState::UnavailableSystem => ("Notification Center unavailable", 0xf2ca80),
+            OsPermissionState::UnsupportedPlatform => ("Not supported on this platform", 0xc6cbd2),
+        };
+        let status_action = match self.os_permission_state {
+            OsPermissionState::NotDetermined
+                if prefs.background_os && !self.os_permission_requested =>
+            {
+                Some(("Request Permission", false))
+            }
+            OsPermissionState::Denied => Some(("Open System Settings", true)),
+            _ => None,
+        };
+        let row = |cx: &mut Context<Self>,
+                   id: &'static str,
+                   title: &'static str,
+                   body: &'static str,
+                   enabled: bool,
+                   setter: fn(&mut NotificationPrefs, bool)| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .pb_2()
+                .border_b_1()
+                .border_color(rgb(0x323740))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().text_xs().text_color(rgb(0xc6cbd2)).child(body))
+                .child(div().flex().gap_1().children([true, false].map(|value| {
+                    let selected = enabled == value;
+                    Self::action_button_with_style(
+                        cx,
+                        (id, usize::from(value)),
+                        if value { "On" } else { "Off" },
+                        !selected,
+                        |button| {
+                            Self::segmented_choice(button, selected, true, 0x394354)
+                                .when(!selected, |button| button.debug_selector(move || id.into()))
+                        },
+                        move |this, _, _| {
+                            this.update_notification_prefs(
+                                id == "settings-notif-os-toggle" && value,
+                                |prefs| setter(prefs, value),
+                            );
+                        },
+                    )
+                })))
+        };
+        let alert_sound = if self.alert_sound_sink.supported() {
+            "Play the system alert sound with notifications."
+        } else {
+            "In-app alert sound is not supported on this platform."
+        };
+        div()
+            .id("settings-notifications-body")
+            .overflow_y_scroll()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Notifications"),
+            )
+            .child(row(
+                cx,
+                "settings-notif-os-toggle",
+                "macOS Local Notifications",
+                "Send Notification Center alerts when the DDG Agents window is inactive.",
+                prefs.background_os,
+                |p, value| p.background_os = value,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .debug_selector(|| "settings-notif-os-status".into())
+                            .text_xs()
+                            .text_color(rgb(state_color))
+                            .child(state_label),
+                    )
+                    .children(status_action.map(|(label, open_settings)| {
+                        Self::action_button_with_style(
+                            cx,
+                            "settings-notif-permission-action",
+                            label,
+                            true,
+                            |button| {
+                                button
+                                    .debug_selector(|| "settings-notif-permission-action".into())
+                                    .hover(|style| style.bg(rgb(0x394354)))
+                            },
+                            move |this, _, _| {
+                                if open_settings {
+                                    this.os_notification_sink.open_system_settings();
+                                } else {
+                                    this.request_os_permission();
+                                }
+                            },
+                        )
+                    })),
+            )
+            .child(row(
+                cx,
+                "settings-notif-inapp-toggle",
+                "In-App Notifications",
+                "Show clickable alerts for other tabs while DDG Agents is focused.",
+                prefs.foreground_in_app,
+                |p, value| p.foreground_in_app = value,
+            ))
+            .child(row(
+                cx,
+                "settings-notif-sound-toggle",
+                "Notification Sound",
+                alert_sound,
+                prefs.sound_enabled,
+                |p, value| p.sound_enabled = value,
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0xc6cbd2))
+                    .child("Applies to Done, Blocked, and Error states."),
+            )
+            .children(self.notice.as_ref().map(|notice| {
+                div()
+                    .text_xs()
+                    .text_color(rgb(0xf2ca80))
+                    .child(notice.clone())
+            }))
     }
 
     fn settings_machines_body(&self, cx: &mut Context<Self>) -> Div {

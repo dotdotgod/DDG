@@ -410,29 +410,96 @@ mod tests {
         assert_eq!(diff.had_invalid, invalid);
     }
 
-    #[test]
-    fn launcher_modal_and_ui_prefs_preserve_v2_fields() {
+    #[tokio::test]
+    async fn live_ui_prefs_ignore_retired_order_keys_and_reload_current_fields() {
         let root = Scratch::new();
         let mut state = root.state("");
         let path = state.ui_prefs_path.clone().unwrap();
-        fs::write(&path, br#"{"schema_version":2,"ui_scale_pct":120,"agent_sort":"manual","pinned_agents":["local:t1"],"manual_agent_order":["local:t1"],"collapsed_sections":["section:rooms"]}"#).unwrap();
-        let prefs = UiPrefs::load_or_default(&path);
-        let json = serde_json::to_value(&prefs).unwrap();
-        assert_eq!(json["ui_scale_pct"], 120);
-        assert_eq!(json["collapsed_sections"][0], "section:rooms");
-        assert_eq!(json["pinned_agents"][0], "local:t1");
-        assert_eq!(json["manual_agent_order"][0], "local:t1");
-        assert_eq!(json["agent_sort"], "manual");
-        assert!(prefs.seeded_preset_ids.is_empty());
-        assert_eq!(state.reload_changed().ui_prefs, Some(prefs));
+        let hosts_path = state.hosts_path.clone().unwrap();
+        let mut raw = serde_json::json!({
+            "schema_version": 2,
+            "ui_scale_pct": 120,
+            "agent_sort": "manual",
+            "manual_agent_order": ["local:t1", "local:t2"],
+            "pinned_agents": ["local:t1"],
+            "collapsed_sections": ["section:rooms"],
+            "seeded_preset_ids": ["pi"],
+            "notifications": {"background_os": false}
+        });
+        let write = |raw: &serde_json::Value| {
+            fs::write(&path, serde_json::to_vec(raw).unwrap()).unwrap();
+        };
+        write(&raw);
+        let mut expected = UiPrefs {
+            ui_scale_pct: 120,
+            pinned_agents: vec!["local:t1".into()],
+            collapsed_sections: ["section:rooms".into()].into(),
+            seeded_preset_ids: ["pi".into()].into(),
+            notifications: crate::ui_scale::NotificationPrefs {
+                background_os: false,
+                ..Default::default()
+            },
+            ..UiPrefs::default()
+        };
+        assert_eq!(state.reload_changed().ui_prefs, Some(expected.clone()));
+        raw["agent_sort"] = "grouped".into();
+        raw["manual_agent_order"] = serde_json::json!(["local:t2", "local:t1"]);
+        write(&raw);
+        assert_no_diff(state.reload_changed(), false);
+        assert_eq!(fs::read(&path).unwrap(), serde_json::to_vec(&raw).unwrap());
+
+        state.last_hosts = hosts("initial");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let watch = spawn_config_watcher(&Handle::current(), state, tx);
+        expect_hosts(&mut rx, HostsConfig::default()).await;
+
+        raw["agent_sort"] = "manual".into();
+        raw["manual_agent_order"] = serde_json::json!(["local:t1", "local:t2"]);
+        write(&raw);
+        let barrier = hosts("retired edit observed");
+        barrier.save(&hosts_path).unwrap();
+        expect_hosts(&mut rx, barrier).await;
+        assert!(timeout(Duration::from_millis(250), rx.recv()).await.is_err());
+        assert_eq!(fs::read(&path).unwrap(), serde_json::to_vec(&raw).unwrap());
+
+        for (field, value) in [
+            ("pinned_agents", serde_json::json!(["local:t2"])),
+            ("ui_scale_pct", serde_json::json!(140)),
+            ("collapsed_sections", serde_json::json!(["status:done"])),
+            ("notifications", serde_json::json!({"sound_enabled": false})),
+        ] {
+            raw[field] = value;
+            match field {
+                "pinned_agents" => expected.pinned_agents = vec!["local:t2".into()],
+                "ui_scale_pct" => expected.ui_scale_pct = 140,
+                "collapsed_sections" => expected.collapsed_sections = ["status:done".into()].into(),
+                "notifications" => {
+                    expected.notifications.background_os = true;
+                    expected.notifications.sound_enabled = false;
+                }
+                _ => unreachable!(),
+            }
+            write(&raw);
+            let BridgeMessage::UiPrefsReloaded(prefs) = next_reload(&mut rx).await else {
+                panic!("expected UI prefs reload for {field}");
+            };
+            assert_eq!(prefs, expected, "{field}");
+        }
+
         UiPrefs::reserve_preset_ids(&path, Duration::ZERO, |ids| {
-            ids.insert("pi".into());
+            ids.insert("codex".into());
         })
         .unwrap();
-        let prefs = state.reload_changed().ui_prefs.unwrap();
-        assert_eq!(prefs.seeded_preset_ids, ["pi".into()].into());
-        assert_eq!(prefs.ui_scale_pct, 120);
-        assert_no_diff(state.reload_changed(), false);
+        expected.seeded_preset_ids.insert("codex".into());
+        let BridgeMessage::UiPrefsReloaded(prefs) = next_reload(&mut rx).await else {
+            panic!("expected preset ledger reload");
+        };
+        assert_eq!(prefs, expected);
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(saved.get("agent_sort").is_none());
+        assert!(saved.get("manual_agent_order").is_none());
+        watch.abort();
+        assert!(watch.await.unwrap_err().is_cancelled());
     }
 
     // UT-NATIVE-03: R1 crash boundary, missing inputs, and fail-closed paths.
@@ -553,6 +620,43 @@ mod tests {
                 .is_empty()
         );
         assert!(!agents.exists());
+    }
+
+    #[test]
+    fn u07_notification_reload_keeps_valid_value_and_resets_on_delete() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("ui.json");
+        let mut state = ConfigReloadState {
+            hosts_path: None,
+            last_hosts: HostsConfig::default(),
+            ui_prefs_path: Some(path.clone()),
+            last_ui: UiPrefs::default(),
+            agents_path: None,
+            programs_path: None,
+        };
+        fs::write(
+            &path,
+            br#"{"schema_version":2,"ui_scale_pct":100,"notifications":{"background_os":false}}"#,
+        )
+        .unwrap();
+        let valid = state
+            .reload_changed()
+            .ui_prefs
+            .expect("notification-only edit");
+        assert_eq!(
+            serde_json::to_value(&valid).unwrap()["notifications"]["background_os"],
+            false
+        );
+        fs::write(
+            &path,
+            br#"{"schema_version":2,"ui_scale_pct":100,"notifications":null}"#,
+        )
+        .unwrap();
+        assert_no_diff(state.reload_changed(), true);
+        assert_eq!(state.last_ui, valid);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(state.reload_changed().ui_prefs, Some(UiPrefs::default()));
+        assert_no_diff(state.reload_changed(), false);
     }
 
     #[test]
