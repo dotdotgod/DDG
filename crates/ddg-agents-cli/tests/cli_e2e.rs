@@ -1561,6 +1561,69 @@ fn readonly_tty_fits_only_operator_sessions_launched_without_a_size() {
 }
 
 #[test]
+fn authenticated_children_inherit_unspecified_pty_axes() {
+    let sb = Sandbox::start();
+    let probe = "printf 'actual '; stty size; read stop";
+    sb.json(&["agent", "add", "size-probe", "--", "/bin/sh", "-c", probe]);
+    let parent = sb.json(&[
+        "session",
+        "create",
+        "--cols",
+        "132",
+        "--rows",
+        "43",
+        "--",
+        "/bin/sh",
+        "-c",
+        r#"set -e
+           "$1" session create --json -- /bin/sh -c "$3" > "$2/inherited.json"
+           "$1" run size-probe --bg --cols 100 --json </dev/null > "$2/override.json" 2> "$2/override.err"
+           printf 'CHILDREN_CREATED\n'
+           read stop"#,
+        "ddg-test",
+        DDG,
+        sb.root.to_str().unwrap(),
+        probe,
+    ]);
+    let parent_id = parent["tab"]["id"].as_str().unwrap();
+    assert_eq!(
+        sb.json(&[
+            "session",
+            "wait",
+            parent_id,
+            "--output",
+            "CHILDREN_CREATED",
+            "--timeout",
+            "5"
+        ])["reason"],
+        "output"
+    );
+    let result =
+        |name| -> Value { serde_json::from_slice(&fs::read(sb.root.join(name)).unwrap()).unwrap() };
+    let inherited = result("inherited.json");
+    let overridden = result("override.json");
+    assert_eq!(inherited["tab"]["parent_session_id"], parent_id);
+    for (id, expected) in [
+        (&inherited["tab"]["id"], "actual 43 132"),
+        (&overridden["session_id"], "actual 43 100"),
+    ] {
+        assert_eq!(
+            sb.json(&[
+                "session",
+                "wait",
+                id.as_str().unwrap(),
+                "--output",
+                expected,
+                "--timeout",
+                "5",
+            ])["reason"],
+            "output",
+            "wrong PTY size for {id}: expected {expected}"
+        );
+    }
+}
+
+#[test]
 fn wait_output_leaves_child_viewport_unchanged() {
     let sb = Sandbox::start();
     let parent = sb.background(
