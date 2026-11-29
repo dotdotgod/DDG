@@ -1,5 +1,5 @@
 use super::*;
-use ddg_agents_proto::frame::{FrameKind, INITIAL_CREDIT, decode_header};
+use ddg_agents_proto::frame::{FrameKind, INITIAL_CREDIT, decode_header, decode_resize};
 use ddg_agents_proto::id::encode_base64;
 use ddg_agents_proto::terminal::{ControlLease, SessionMessage, SessionMessagePayload};
 use std::future::{Future, poll_fn};
@@ -27,15 +27,22 @@ fn core() -> (Core, Receiver<Vec<u8>>) {
     )
 }
 
-async fn spawn(core: &Core, holder: &Receiver<Vec<u8>>, run_generation: u64) -> u32 {
+async fn spawn(
+    core: &Core,
+    holder: &Receiver<Vec<u8>>,
+    run_generation: u64,
+    default_size: bool,
+) -> u32 {
     let params = PtySpawnParams {
         session_id: SESSION.into(),
         run_generation,
         cols: 80,
         rows: 24,
+        default_size,
         cwd: None,
         argv: None,
         env: None,
+        auth_policy: SpawnAuthPolicy::SessionBridge,
     };
     let (result, ()) = tokio::join!(core.spawn_pty(params), async {
         let bytes = holder.try_recv().unwrap();
@@ -163,12 +170,212 @@ fn recovery_releases_exited_pty_and_preserves_live_metadata() {
         (SESSION, 7)
     );
     assert!(ptys[&9].vt.plain_text().contains("live"));
+    assert!(ptys[&9].initial_viewport_fitted);
+
+    let (tx, rx) = mpsc::channel();
+    let core = Core::new(
+        ServerIdentity {
+            server_id: "test".into(),
+            boot_generation: 2,
+        },
+        tx,
+        ptys,
+        next_id,
+        holder_fg_pgrp,
+        instance,
+    );
+    assert!(!core.list_ptys()[0].awaiting_initial_fit);
+    let (_, readonly) = viewport_attach(&core, 9, false, true, (132, 40));
+    assert_eq!(
+        (readonly.mode, readonly.cols, readonly.rows),
+        (ControlMode::Readonly, 80, 24)
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+fn viewport_attach(
+    core: &Core,
+    pty_id: u32,
+    want_control: bool,
+    fit_initial_readonly: bool,
+    (cols, rows): (u16, u16),
+) -> (Arc<Conn>, PtyAttachResult) {
+    let conn = Arc::new(Conn::new(core.next_conn_id()));
+    let attached = core
+        .attach(
+            &conn,
+            PtyAttachParams {
+                pty_id,
+                want_control,
+                fit_initial_readonly,
+                cols,
+                rows,
+                history_lines: 0,
+            },
+        )
+        .unwrap();
+    conn.with_outbox(|out| out.resume(attached.channel));
+    (conn, attached)
+}
+
+#[tokio::test]
+async fn readonly_fit_resizes_holder_vt_and_viewers_without_granting_control() {
+    let (core, holder) = core();
+    let id = spawn(&core, &holder, 1, true).await;
+    core.handle_output(id, b"first paint");
+    assert!(core.list_ptys()[0].awaiting_initial_fit);
+    let (automation, passive) = viewport_attach(&core, id, false, false, (100, 30));
+    assert_eq!((passive.cols, passive.rows), (80, 24));
+    assert!(core.list_ptys()[0].awaiting_initial_fit);
+    while automation.next_frame().is_some() {}
+
+    let sub = Arc::new(Conn::new(core.next_conn_id()));
+    let channel = core.subscribe(&sub).channel.unwrap();
+    sub.with_outbox(|out| out.resume(channel));
+    let (viewer, fitted) = viewport_attach(&core, id, false, true, (132, 40));
+    assert_eq!(
+        (fitted.mode, fitted.control_epoch),
+        (ControlMode::Readonly, passive.control_epoch)
+    );
+    assert_eq!((fitted.cols, fitted.rows), (132, 40));
+    assert!(!core.list_ptys()[0].awaiting_initial_fit);
+    let command = holder.try_recv().unwrap();
+    let (kind, pty_id, payload) = hproto::read_frame(&mut command.as_slice())
+        .unwrap()
+        .unwrap();
+    assert_eq!((kind, pty_id), (hproto::RESIZE, id));
+    let size: hproto::HolderSize = hproto::parse_json(&payload).unwrap();
+    assert_eq!((size.cols, size.rows), (132, 40));
+
+    for (conn, ch) in [(&automation, passive.channel), (&viewer, fitted.channel)] {
+        assert_eq!(
+            decode_resize(&frame(conn, ch, FrameKind::Resize)).unwrap(),
+            (132, 40)
+        );
+    }
+    let paint = frame(&viewer, fitted.channel, FrameKind::Data);
+    {
+        let state = core.lock();
+        let pty = &state.ptys[&id];
+        assert_eq!(pty.vt.size(), (132, 40));
+        assert_eq!(paint, pty.vt.paint(0));
+        assert!(pty.control.current().is_none());
+        assert!(pty.viewers.iter().all(|v| v.granted_epoch.is_none()));
+    }
+    let event: Notification =
+        serde_json::from_slice(&frame(&sub, channel, FrameKind::Data)).unwrap();
+    assert_eq!(event.method, "pty.event");
+    assert_eq!(
+        event.params["event"],
+        json!(PtyEvent::Resized {
+            pty_id: id,
+            session_id: SESSION.into(),
+            run_generation: 1,
+            cols: 132,
+            rows: 40,
+        })
+    );
+    assert!(sub.next_frame().is_none(), "no ControlChanged event");
+
+    core.viewer_input(&viewer, fitted.channel, b"not authorized");
+    core.viewer_resize(&viewer, fitted.channel, 100, 30);
+    for _ in 0..2 {
+        let denied: Notification =
+            serde_json::from_slice(&frame(&viewer, 0, FrameKind::Data)).unwrap();
+        assert_eq!(denied.method, "pty.control_denied");
+    }
+    assert!(holder.try_recv().is_err(), "no observer input or resize");
+
+    let (third, late) = viewport_attach(&core, id, false, true, (100, 30));
+    assert_eq!((late.cols, late.rows), (132, 40));
+    for (conn, channel) in [
+        (&automation, passive.channel),
+        (&viewer, fitted.channel),
+        (&third, late.channel),
+    ] {
+        core.detach_channel(conn, channel);
+    }
+    assert!(core.lock().ptys[&id].viewers.is_empty());
+    let (_, reentry) = viewport_attach(&core, id, false, true, (80, 24));
+    assert_eq!((reentry.cols, reentry.rows), (132, 40));
+    assert!(holder.try_recv().is_err());
+    assert!(sub.next_frame().is_none());
+}
+
+#[tokio::test]
+async fn readonly_fit_protects_explicit_80_by_24() {
+    let (core, holder) = core();
+    let id = spawn(&core, &holder, 1, false).await;
+    assert!(!core.list_ptys()[0].awaiting_initial_fit);
+    let (_, readonly) = viewport_attach(&core, id, false, true, (132, 40));
+    assert_eq!(
+        (readonly.mode, readonly.cols, readonly.rows),
+        (ControlMode::Readonly, 80, 24)
+    );
+    assert!(holder.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn readonly_fit_consumes_same_size_but_not_invalid_sizing() {
+    let (core, holder) = core();
+    let id = spawn(&core, &holder, 1, true).await;
+    for size in [(0, 0), (80, 0), (0, 24)] {
+        let (_, invalid) = viewport_attach(&core, id, false, true, size);
+        assert_eq!((invalid.cols, invalid.rows), (80, 24));
+        assert!(core.list_ptys()[0].awaiting_initial_fit);
+    }
+    let (_, same) = viewport_attach(&core, id, false, true, (80, 24));
+    assert_eq!((same.cols, same.rows), (80, 24));
+    assert!(!core.list_ptys()[0].awaiting_initial_fit);
+    let (_, late) = viewport_attach(&core, id, false, true, (132, 40));
+    assert_eq!((late.cols, late.rows), (80, 24));
+    assert!(holder.try_recv().is_err());
+
+    let id = spawn(&core, &holder, 2, true).await;
+    viewport_attach(&core, id, false, true, (0, 0));
+    let (_, valid) = viewport_attach(&core, id, false, true, (u16::MAX, u16::MAX));
+    assert_eq!((valid.cols, valid.rows), (500, 300));
+}
+
+#[tokio::test]
+async fn readonly_fit_respects_active_and_previous_controllers() {
+    for initial_size in [(100, 30), (0, 0)] {
+        let (core, holder) = core();
+        let id = spawn(&core, &holder, 1, true).await;
+        let (controller, attached) = viewport_attach(&core, id, true, false, initial_size);
+        assert_eq!(attached.mode, ControlMode::Control);
+        let lease = core.lock().ptys[&id].control.current().unwrap();
+        let (viewer, readonly) = viewport_attach(&core, id, false, true, (132, 40));
+        assert_eq!(
+            (readonly.mode, readonly.control_epoch),
+            (ControlMode::Readonly, lease.epoch)
+        );
+        assert_eq!(
+            (readonly.cols, readonly.rows),
+            (attached.cols, attached.rows)
+        );
+        assert_eq!(core.lock().ptys[&id].control.current(), Some(lease));
+        core.detach_channel(&viewer, readonly.channel);
+
+        if initial_size == (0, 0) {
+            assert!(holder.try_recv().is_err());
+            assert!(core.list_ptys()[0].awaiting_initial_fit);
+            core.viewer_resize(&controller, attached.channel, 100, 30);
+        }
+        assert!(!core.list_ptys()[0].awaiting_initial_fit);
+        let _ = holder.try_recv().unwrap();
+        core.detach_channel(&controller, attached.channel);
+        assert!(core.lock().ptys[&id].control.current().is_none());
+        let (_, readonly) = viewport_attach(&core, id, false, true, (132, 40));
+        assert_eq!((readonly.cols, readonly.rows), (100, 30));
+        assert!(holder.try_recv().is_err());
+    }
 }
 
 #[tokio::test]
 async fn validates_screen_and_input_and_preserves_gui_control() {
     let (core, holder) = core();
-    let pty_id = spawn(&core, &holder, 7).await;
+    let pty_id = spawn(&core, &holder, 7, false).await;
     core.handle_output(pty_id, "ignore\r\n한글🙂\r\n".as_bytes());
     let read = |lines, max_bytes| {
         core.read_screen(SessionReadScreenParams {
@@ -201,6 +408,7 @@ async fn validates_screen_and_input_and_preserves_gui_control() {
                 cols: 80,
                 rows: 24,
                 history_lines: 0,
+                fit_initial_readonly: false,
             },
         )
         .unwrap();
@@ -272,7 +480,7 @@ async fn mailbox_waits_and_purges_on_generation_bump_exit_and_kill() {
             .as_deref(),
         Some("session_not_found")
     );
-    let old = spawn(&core, &holder, 1).await;
+    let old = spawn(&core, &holder, 1, false).await;
     let (result, ()) = tokio::join!(core.session_recv(recv(1000)), async {
         core.session_send(message()).unwrap();
     });
@@ -333,7 +541,7 @@ async fn mailbox_waits_and_purges_on_generation_bump_exit_and_kill() {
         // Leave a message in the old generation's queue behind the stalled stream.
         core.session_send(message()).unwrap();
         assert!(sub.next_frame().is_none());
-        spawn(&core, &holder, 2).await
+        spawn(&core, &holder, 2, false).await
     });
     assert!(wait.unwrap().messages.is_empty());
     frame(&sub, ch, FrameKind::Close);
@@ -368,7 +576,7 @@ async fn mailbox_waits_and_purges_on_generation_bump_exit_and_kill() {
         hproto::encode_frame(hproto::RELEASE, new, &[])
     );
 
-    let pty_id = spawn(&core, &holder, 3).await;
+    let pty_id = spawn(&core, &holder, 3, false).await;
     let (sub, ch) = inbox(&core);
     spend_credit(&sub, ch, INITIAL_CREDIT);
     core.session_send(message()).unwrap();
@@ -420,7 +628,7 @@ async fn expect_kill_signal(
 #[tokio::test]
 async fn kill_pty_sends_hangup_first_and_stops_when_child_exits() {
     let (core, holder) = core();
-    let pty_id = spawn(&core, &holder, 1).await;
+    let pty_id = spawn(&core, &holder, 1, false).await;
     let (sub, channel) = inbox(&core);
     spend_credit(&sub, channel, INITIAL_CREDIT);
     core.session_send(message()).unwrap();
@@ -460,7 +668,7 @@ async fn kill_pty_sends_hangup_first_and_stops_when_child_exits() {
 #[tokio::test]
 async fn kill_pty_escalates_hangup_to_term_and_stops_on_term_exit() {
     let (core, holder) = core();
-    let pty_id = spawn(&core, &holder, 1).await;
+    let pty_id = spawn(&core, &holder, 1, false).await;
     let mut kill = std::pin::pin!(kill_with_test_timeouts(&core, pty_id));
     expect_kill_signal(kill.as_mut(), &holder, pty_id, crate::pty::HANGUP).await;
     expect_kill_signal(kill.as_mut(), &holder, pty_id, crate::pty::TERMINATE).await;
@@ -489,7 +697,7 @@ async fn kill_pty_escalates_hangup_to_term_and_stops_on_term_exit() {
 #[tokio::test]
 async fn kill_pty_escalates_hangup_term_to_kill_and_errors_on_reap_timeout() {
     let (core, holder) = core();
-    let pty_id = spawn(&core, &holder, 1).await;
+    let pty_id = spawn(&core, &holder, 1, false).await;
     let mut kill = std::pin::pin!(kill_with_test_timeouts(&core, pty_id));
     expect_kill_signal(kill.as_mut(), &holder, pty_id, crate::pty::HANGUP).await;
     expect_kill_signal(kill.as_mut(), &holder, pty_id, crate::pty::TERMINATE).await;
@@ -503,7 +711,7 @@ async fn kill_pty_escalates_hangup_term_to_kill_and_errors_on_reap_timeout() {
 #[tokio::test]
 async fn kill_pty_returns_unavailable_if_holder_disconnects_before_escalation() {
     let (core, holder) = core();
-    let pty_id = spawn(&core, &holder, 1).await;
+    let pty_id = spawn(&core, &holder, 1, false).await;
     let mut kill = std::pin::pin!(kill_with_test_timeouts(&core, pty_id));
     #[cfg(unix)]
     let initial = crate::pty::HANGUP;

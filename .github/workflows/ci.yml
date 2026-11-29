@@ -12,6 +12,37 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  windows-installer:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@a102174a2b586eec2ea151a69e6fd14404a8ce7c # v1.13.0
+        with:
+          arch: x64
+      - name: WiX ICE validation and per-user MSI lifecycle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($PSVersionTable.PSVersion -lt [version]'7.4' -or $PSHOME -ine "$env:ProgramFiles\PowerShell\7" -or
+              [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
+            throw 'Use standalone x64 PowerShell 7.4+.'
+          }
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tools = Join-Path $env:RUNNER_TEMP 'ddg-wix'
+          New-Item -ItemType Directory $tools | Out-Null
+          $env:DOTNET_CLI_HOME = Join-Path $tools 'dotnet-home'
+          $env:NUGET_PACKAGES = Join-Path $tools 'nuget'
+          Push-Location $tools
+          try {
+            dotnet tool install wix --version 5.0.2 --tool-path $tools --allow-roll-forward
+            $wix = Join-Path $tools 'wix.exe'
+            & $wix extension add WixToolset.UI.wixext/5.0.2
+            $ui = Join-Path $tools '.wix/extensions/WixToolset.UI.wixext/5.0.2/wixext5/WixToolset.UI.wixext.dll'
+          } finally { Pop-Location }
+          & ./scripts/release/test-package-windows-msi.ps1 -DisposableProfile -WixPath $wix -WixUiExtension $ui
+
   desktop:
     name: ${{ matrix.platform }}
     strategy:
@@ -102,4 +133,48 @@ jobs:
               cargo run --locked -p ddg-agents-cli -- --version
               cargo run --locked -p ddg-agents-host -- --version
               cargo run --locked -p ddg-terminal-server -- --version
+            '
+      - name: Release metadata and publish boundary unit tests
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python3 -m unittest scripts/release/test_verify_installer_release.py scripts/release/test_generate_manifest.py
+      - name: Build native installer fixtures on Bookworm
+        run: |
+          docker build -t ddg-ci-installer - <<'DOCKER'
+          FROM rust:1-bookworm
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+              binutils clang cmake pkg-config python3 openssl ca-certificates \
+              && rm -rf /var/lib/apt/lists/*
+          DOCKER
+          mkdir "$RUNNER_TEMP/installer-fixtures"
+          docker run --rm --platform linux/amd64 \
+            -v "$GITHUB_WORKSPACE:/repo:ro" -v "$RUNNER_TEMP/ghostty-vt:/vt:ro" \
+            -v "$RUNNER_TEMP/installer-fixtures:/fixtures" \
+            -e GHOSTTY_VT_LIB_DIR=/vt -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_DEV_DEBUG=0 \
+            ddg-ci-installer bash -euxo pipefail -c '
+              mkdir /build && cd /build
+              cp -a /repo/Cargo.toml /repo/Cargo.lock /repo/crates /repo/native .
+              for version in 0.1.0 0.1.1 0.1.1-beta.1; do
+                sed -i "/^\[workspace.package\]/,+1 s/^version = .*/version = \"$version\"/" Cargo.toml
+                cargo update --workspace
+                cargo build --locked --bin ddg --bin ddg-agents-host --bin ddg-terminal-server
+                mkdir "/fixtures/$version"
+                for bin in ddg ddg-agents-host ddg-terminal-server; do
+                  [[ $("target/debug/$bin" --version) == "$bin $version" ]]
+                  install -m 0755 "target/debug/$bin" "/fixtures/$version/$bin"
+                done
+                install -m 0644 /repo/THIRD_PARTY_NOTICES.txt "/fixtures/$version/"
+              done
+            '
+      - name: Offline Debian and Linux installer fixture lifecycles
+        run: |
+          docker run --rm --network none --platform linux/amd64 \
+            -v "$GITHUB_WORKSPACE:/repo:ro" -v "$RUNNER_TEMP/installer-fixtures:/fixtures:ro" -w /repo \
+            ddg-ci-installer bash -euxo pipefail -c '
+              bash -n scripts/release/package-linux-deb.sh
+              bash -n scripts/release/test-package-linux-deb.sh
+              sh -n scripts/release/install.sh
+              sh -n scripts/release/test-install.sh
+              bash scripts/release/test-package-linux-deb.sh amd64 0.1.0 /fixtures/0.1.0 0.1.1 /fixtures/0.1.1 /tmp/packages
+              sh scripts/release/test-install.sh /fixtures
             '

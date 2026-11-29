@@ -80,16 +80,18 @@ pub async fn run(mut args: Args<'_>, config: &HostsConfig, out: Output) -> Resul
     let (client, _events) = connect(profile).await?;
     match args.action {
         Action::RoomCreate => {
-            let ((cols, rows), launch) = create.unwrap();
+            let (size, launch) = create.unwrap();
             let result = client
                 .room_create_with_agent(RoomCreateParams {
+                    default_home_cwd: false,
                     agent_profile: launch.agent_profile,
                     request_id: None,
                     name: args.string("name"),
                     space_cwd: launch.cwd,
                     executor: launch.executor,
-                    cols,
-                    rows,
+                    cols: size.cols,
+                    rows: size.rows,
+                    default_size: size.default_size,
                 })
                 .await?;
             out.show(&result, || {

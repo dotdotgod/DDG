@@ -473,12 +473,12 @@ impl Desktop {
         if self.pane_drag.is_some() {
             return;
         }
+        self.close_find(window);
         self.active_host_id.clone_from(&key.host_id);
-        self.active_room_id = Some(key.room_id.clone());
         self.close_peek(false);
+        self.active_room_id = Some(key.room_id.clone());
         self.dismiss_rename(true);
         self.active_overlay = None;
-        self.focus_zone = KeyboardFocusZone::Terminal;
         if let Some(room) = self.room_mut() {
             room.select_scope(scope);
         }

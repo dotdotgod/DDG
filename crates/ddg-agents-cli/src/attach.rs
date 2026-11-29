@@ -12,12 +12,16 @@ use unix::*;
 #[path = "attach_windows.rs"]
 mod windows;
 #[cfg(windows)]
-pub use windows::terminal_size;
+pub use windows::measured_terminal_size;
 #[cfg(windows)]
 use windows::{ConsoleMode, console_input, read_console, write_console};
 
 #[cfg(unix)]
-pub use unix::terminal_size;
+pub use unix::measured_terminal_size;
+
+pub fn terminal_size() -> (u16, u16) {
+    measured_terminal_size().unwrap_or((80, 24))
+}
 
 #[cfg(unix)]
 mod unix {
@@ -25,17 +29,17 @@ mod unix {
     use std::{future::pending, os::fd::RawFd};
     use tokio::io::{Interest, unix::AsyncFd};
 
-    pub fn terminal_size() -> (u16, u16) {
+    pub fn measured_terminal_size() -> Option<(u16, u16)> {
         for fd in [libc::STDOUT_FILENO, libc::STDIN_FILENO, libc::STDERR_FILENO] {
             let mut size: libc::winsize = unsafe { std::mem::zeroed() };
             if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut size) } == 0
                 && size.ws_col != 0
                 && size.ws_row != 0
             {
-                return (size.ws_col, size.ws_row);
+                return Some((size.ws_col, size.ws_row));
             }
         }
-        (80, 24)
+        None
     }
 
     fn syscall(result: libc::c_int) -> io::Result<libc::c_int> {
@@ -155,6 +159,38 @@ mod unix {
     }
 }
 
+fn attach_request_options(
+    readonly: bool,
+    json_output: bool,
+    stdin_is_tty: bool,
+    stdout_is_tty: bool,
+    measured: Option<(u16, u16)>,
+) -> ((u16, u16), bool) {
+    (
+        measured.unwrap_or((80, 24)),
+        readonly && !json_output && stdin_is_tty && stdout_is_tty && measured.is_some(),
+    )
+}
+
+#[test]
+fn readonly_fit_requires_measured_interactive_tty() {
+    let measured = Some((132, 40));
+    for (readonly, json, stdin, stdout, measured, size, fit) in [
+        (true, false, true, true, measured, (132, 40), true),
+        (true, true, true, true, measured, (132, 40), false),
+        (true, false, false, true, measured, (132, 40), false),
+        (true, false, true, false, measured, (132, 40), false),
+        (true, false, true, true, None, (80, 24), false),
+        (false, false, true, true, measured, (132, 40), false),
+        (false, false, false, false, measured, (132, 40), false),
+    ] {
+        assert_eq!(
+            attach_request_options(readonly, json, stdin, stdout, measured),
+            (size, fit)
+        );
+    }
+}
+
 pub async fn run(
     client: &HostClient,
     events: mpsc::UnboundedReceiver<HostEvent>,
@@ -164,9 +200,22 @@ pub async fn run(
     history: u32,
     out: Output,
 ) -> Result {
-    let (cols, rows) = terminal_size();
+    let ((cols, rows), fit_initial_readonly) = attach_request_options(
+        readonly,
+        out.0,
+        io::stdin().is_terminal(),
+        io::stdout().is_terminal(),
+        measured_terminal_size(),
+    );
     let handle = client
-        .tab_attach(id.into(), !readonly, cols, rows, history)
+        .tab_attach_with_fit(
+            id.into(),
+            !readonly,
+            cols,
+            rows,
+            history,
+            fit_initial_readonly,
+        )
         .await?;
     let channel = handle.channel;
     let result = attached(client, events, &handle, readonly, force, out).await;

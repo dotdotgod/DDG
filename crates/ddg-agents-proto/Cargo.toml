@@ -6,10 +6,16 @@ license.workspace = true
 
 [dependencies]
 base64 = "0.22"
+flate2 = "1.1"
+png = "0.18"
 
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml = "0.8.23"
+
+[dev-dependencies]
+crc32fast = "1.5"
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

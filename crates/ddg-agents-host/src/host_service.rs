@@ -6,7 +6,7 @@ use crate::catalog_store::{
 };
 use crate::hub::{Caller, Relay};
 use crate::paths::{self, Paths};
-use crate::plugin_host::PluginHost;
+use crate::plugin_host::{PluginHost, PluginOutbox, origin_parts};
 use crate::term_conn::TermConn;
 use crate::token_store::{AuthenticatedCaller, TokenStore};
 use ddg_agents_proto::frame::{CONTROL_CHANNEL, Frame, FrameKind, encode_frame};
@@ -15,12 +15,18 @@ use ddg_agents_proto::id::{
     background_room_id, decode_base64_bounded, generate_room_id, generate_session_id,
     sanitize_display_text,
 };
+use ddg_agents_proto::plugin::{
+    PluginActivity, PluginBadge, PluginBadgeClearParams, PluginBadgeSetParams, PluginEvent,
+    PluginActionScope, PluginEventTopic, PluginInfo, PluginRoomChange, PluginStatus, PluginTabChange,
+    PluginTabOrigin, PluginTuiMode,
+    PluginVisibleStateGetResult,
+};
 use ddg_agents_proto::rpc::{ErrorKind, Notification, RpcError};
 use ddg_agents_proto::terminal::*;
 use ddg_agents_transport::presets::BUILTIN_AGENT_PRESETS;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 #[cfg(unix)]
 use std::fs::{OpenOptions, Permissions};
@@ -28,7 +34,7 @@ use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::{Notify, RwLock, mpsc, watch};
@@ -49,6 +55,7 @@ struct ClientNoticeSink {
 
 #[derive(Default)]
 struct Operations {
+    plugin: PluginState,
     in_flight_creates: HashMap<String, usize>,
     in_flight_restarts: HashSet<String>,
     in_flight_closes: HashSet<String>,
@@ -110,6 +117,36 @@ impl Guard<'_> {
     }
 }
 
+struct PluginSub {
+    topics: Vec<PluginEventTopic>,
+    outbox: Arc<PluginOutbox>,
+}
+
+#[derive(Default)]
+struct PluginState {
+    seq: u64,
+    topology: VisibleTopology,
+    instances: BTreeMap<u64, PluginSub>,
+    badges: Vec<(u64, PluginBadge)>,
+    inventory: BTreeMap<String, (Option<u64>, PluginInfo)>,
+    stream: watch::Sender<Option<Arc<PluginStreamEvent>>>,
+    rev: u64,
+}
+
+#[derive(Default)]
+struct VisibleTopology {
+    rooms: BTreeMap<RoomId, (Option<String>, String)>,
+    tabs: BTreeMap<TabId, VisibleTab>,
+    nonvisible_tabs: HashSet<TabId>,
+}
+
+struct VisibleTab {
+    room_id: RoomId,
+    generation: u64,
+    name: Option<String>,
+    title: String,
+}
+
 struct HostState {
     catalog: Catalog,
     catalog_save_pending: bool,
@@ -134,6 +171,11 @@ pub struct HostService {
     pub stop: Notify,
     pub reload_gate: Arc<RwLock<()>>,
     worktrees: tokio::sync::Mutex<()>,
+}
+
+struct PluginLaunch {
+    root: String,
+    program: Option<String>,
 }
 
 enum CreateTarget {
@@ -196,6 +238,7 @@ impl CreateTarget {
                 kind: RoomKind::Background,
                 visibility: RoomVisibility::Hidden,
                 name: None,
+                icon: None,
                 auto_name: "Background".into(),
                 tabs: Vec::new(),
                 layout: None,
@@ -218,6 +261,22 @@ impl HostService {
         let (mut catalog, reset_notice) = load_catalog(&paths.catalog_file, &host_id)?;
         if !restoring {
             Self::kill_legacy_ptys(&term, &ptys).await?;
+        }
+        // A cold start has no overlay owner. Never reap a promoted tab or an
+        // unrelated PTY, even if the terminal reused a numeric PTY ID.
+        let mut ptys = ptys;
+        if !restoring {
+            for room in &mut catalog.rooms {
+                for tab in room.tabs.iter().filter(|tab| is_overlay(tab)) {
+                    if let Some(i) = ptys.iter().position(|p| {
+                        p.session_id == tab.id && p.run_generation == tab.run_generation
+                    }) {
+                        Self::kill(&term, ptys[i].pty_id).await.map_err(|e| io::Error::other(e.message))?;
+                        ptys.swap_remove(i);
+                    }
+                }
+                room.tabs.retain(|tab| !is_overlay(tab));
+            }
         }
         reconcile_with_live_ptys(&mut catalog, &ptys);
         let mut tokens = restored.unwrap_or_default();
@@ -352,6 +411,27 @@ impl HostService {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn fixture_set_plugin_spawn_feature(&self, enabled: bool) {
+        let mut state = self.lock();
+        let features = &mut Arc::get_mut(&mut state.term).expect("fixture has no other links").hello.features;
+        features.retain(|f| f != FEATURE_NO_SESSION_BRIDGE_V1);
+        if enabled {
+            features.push(FEATURE_NO_SESSION_BRIDGE_V1.into());
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn fixture_plugin_badges(&self) -> Vec<PluginBadge> {
+        self.lock()
+            .ops
+            .plugin
+            .badges
+            .iter()
+            .map(|(_, badge)| badge.clone())
+            .collect()
+    }
+
     pub fn term(&self) -> Result<Arc<TermConn>, RpcError> {
         let term = self.lock().term.clone();
         if term.is_alive() {
@@ -449,6 +529,7 @@ impl HostService {
             st.reset_notice = None;
         }
         st.seq += 1;
+        Self::plugin_catalog_changed(st);
         Self::notify_catalog(
             st,
             "host.catalog_changed",
@@ -495,6 +576,7 @@ impl HostService {
     }
 
     fn activity_changed(st: &mut HostState, room_id: &str, tab_id: &str) {
+        Self::plugin_activity_changed(st, tab_id);
         if st.subs.is_empty() {
             return;
         }
@@ -528,6 +610,7 @@ impl HostService {
         let seen_seq = activity.seen_seq.max(params.seen_seq.min(activity_seq));
         if seen_seq != activity.seen_seq {
             activity.seen_seq = seen_seq;
+            Self::plugin_activity_changed(&mut st, &params.tab_id);
             Self::notify_catalog(
                 &mut st,
                 "host.tab_seen_changed",
@@ -974,10 +1057,8 @@ impl HostService {
         {
             return Err(room_not_found());
         }
-        if let Some(room) = room
-            && visible_only
-        {
-            ensure_visible(room)?;
+        if visible_only && room.is_some_and(|room| !plugin_room_visible(room)) {
+            return Err(room_not_found());
         }
         let count = st.ops.in_flight_creates.get(id).copied().unwrap_or(0);
         let limit = if room.is_some_and(|r| r.kind == RoomKind::Background)
@@ -1003,13 +1084,34 @@ impl HostService {
         visible_only: bool,
         restart: bool,
     ) -> Result<(Guard<'_>, RoomId, TabRecord), RpcError> {
+        self.reserve_checked_lifecycle(id, visible_only, restart, None)
+    }
+
+    fn reserve_checked_lifecycle(
+        &self,
+        id: &str,
+        visible_only: bool,
+        restart: bool,
+        overlay_generation: Option<u64>,
+    ) -> Result<(Guard<'_>, RoomId, TabRecord), RpcError> {
         let mut st = self.lock();
-        let (room, tab) = find_tab(&st.catalog, id)?;
-        if visible_only {
-            ensure_visible(room)?;
-        }
-        if busy(&st.ops, id) {
+        let (room, tab) = if visible_only {
+            plugin_visible_tab(&st.catalog, id)
+                .ok_or_else(|| RpcError::session_not_found("session not found"))?
+        } else {
+            find_tab(&st.catalog, id)?
+        };
+        if busy(&st.ops, id) || (is_overlay(tab) && st.ops.spawning.contains_key(&(tab.id.clone(), tab.run_generation))) {
             return Err(conflict("session lifecycle operation in flight"));
+        }
+        if let Some(generation) = overlay_generation {
+            check_overlay(tab, generation)?;
+        } else if is_overlay(tab) {
+            return Err(conflict(if restart {
+                "an overlay cannot be restarted"
+            } else {
+                "use plugin_overlay_close to terminate an overlay"
+            }));
         }
         let (room_id, tab) = (room.id.clone(), tab.clone());
         let reservation = if restart {
@@ -1035,6 +1137,7 @@ impl HostService {
     async fn compensate_spawn(&self, term: &TermConn, tab: &TabRecord) {
         self.lock().tokens.revoke(&tab.id, tab.run_generation);
         if Self::kill_spawn(term, tab, tab.pty_id).await.is_ok() {
+            self.clear_overlay_intent(tab);
             return;
         }
         // A disconnected Core may have handed the new PTY to its replacement.
@@ -1043,16 +1146,28 @@ impl HostService {
             && next.hello.server_id == self.host_id
             && Self::kill_spawn(&next, tab, None).await.is_ok()
         {
+            self.clear_overlay_intent(tab);
             return;
         }
         self.audit("spawn_compensation_failed", &tab.id);
+    }
+
+    fn clear_overlay_intent(&self, tab: &TabRecord) {
+        if !is_overlay(tab) {
+            return;
+        }
+        let mut st = self.lock();
+        if let Ok((r, t)) = tab_position(&st.catalog, &tab.id) {
+            remove_room_tab(&mut st.catalog.rooms[r], t);
+            let _ = self.publish_observed(&mut st);
+        }
     }
 
     async fn kill_spawn(
         term: &TermConn,
         tab: &TabRecord,
         pty_id: Option<u32>,
-    ) -> Result<(), RpcError> {
+    ) -> Result<PtyKillResult, RpcError> {
         let pty_id = match pty_id {
             Some(id) => Some(id),
             None => {
@@ -1063,10 +1178,10 @@ impl HostService {
                     .map(|p| p.pty_id)
             }
         };
-        if let Some(pty_id) = pty_id {
-            Self::kill(term, pty_id).await?;
+        match pty_id {
+            Some(pty_id) => Self::kill(term, pty_id).await,
+            None => Ok(PtyKillResult { exit_code: None, signal: None }),
         }
-        Ok(())
     }
 
     async fn spawn(
@@ -1075,16 +1190,19 @@ impl HostService {
         room_id: &str,
         tab: &mut TabRecord,
         cwd: Option<String>,
+        plugin: Option<PluginLaunch>,
         size: (u16, u16),
+        default_size: bool,
     ) -> Result<(), RpcError> {
-        if let Some(dir) = &cwd
+        if plugin.is_none()
+            && let Some(dir) = &cwd
             && (!Path::new(dir).is_absolute() || !Path::new(dir).is_dir())
         {
             return Err(RpcError::invalid_params(
                 "cwd must be an existing absolute directory on this host",
             ));
         }
-        let (argv, mut env) = match &tab.executor {
+        let (mut argv, mut env) = match &tab.executor {
             ExecutorSpec::DefaultShell => (None, Default::default()),
             ExecutorSpec::Command { argv, env } => {
                 if argv.is_empty() {
@@ -1093,15 +1211,26 @@ impl HostService {
                 (Some(argv.clone()), env.clone())
             }
         };
-        let token = self.lock().tokens.issue(&tab.id, tab.run_generation)?;
-        env.extend(SESSION_ENV_KEYS.into_iter().map(str::to_owned).zip([
-            tab.id.clone(),
-            room_id.to_owned(),
-            self.host_id.clone(),
-            self.paths.host_sock.to_string_lossy().into_owned(),
-            self.paths.terminal_sock.to_string_lossy().into_owned(),
-            token,
-        ]));
+        let (cwd, auth_policy) = if let Some(plugin) = plugin {
+            if let Some(program) = plugin.program {
+                argv.as_mut().expect("validated plugin command")[0] = program;
+            }
+            if let Some(context) = cwd {
+                env.insert("DDG_PLUGIN_CONTEXT_CWD".into(), context);
+            }
+            (Some(plugin.root), SpawnAuthPolicy::NoSessionBridge)
+        } else {
+            let token = self.lock().tokens.issue(&tab.id, tab.run_generation)?;
+            env.extend(SESSION_ENV_KEYS.into_iter().map(str::to_owned).zip([
+                tab.id.clone(),
+                room_id.to_owned(),
+                self.host_id.clone(),
+                self.paths.host_sock.to_string_lossy().into_owned(),
+                self.paths.terminal_sock.to_string_lossy().into_owned(),
+                token,
+            ]));
+            (cwd, SpawnAuthPolicy::default())
+        };
         let result: Result<PtySpawnResult, RpcError> = term
             .call(
                 "pty.spawn",
@@ -1110,9 +1239,12 @@ impl HostService {
                     run_generation: tab.run_generation,
                     cols: size.0,
                     rows: size.1,
+                    default_size: default_size
+                        && term.supports_feature(FEATURE_DEFAULT_SIZE_FIT_V1),
                     cwd,
                     argv,
                     env: Some(env),
+                    auth_policy,
                 }),
             )
             .await;
@@ -1132,6 +1264,50 @@ impl HostService {
         }
     }
 
+    async fn plugin_launch(
+        &self, term: &TermConn, tab: &TabRecord, cwd: Option<&str>,
+    ) -> Result<Option<PluginLaunch>, RpcError> {
+        let Some(origin) = tab.plugin_origin.clone() else { return Ok(None) };
+        let plugins = self.plugins.clone();
+        let root = tokio::task::spawn_blocking(move || plugins.execution_root(&origin))
+            .await.map_err(internal)?
+            .map_err(|e| RpcError::with_code(ErrorKind::PermissionDenied, "plugin_revoked", e, None))?;
+        let root = root.canonicalize().map_err(internal)?
+            .into_os_string().into_string().map_err(|_| RpcError::invalid_params("non-UTF-8 plugin directory"))?;
+        if cwd.is_some_and(|dir| !Path::new(dir).is_absolute() || !Path::new(dir).is_dir()) {
+            return Err(RpcError::invalid_params("plugin context must be an existing absolute directory"));
+        }
+        validate_launch(&tab.executor, tab.agent_profile.as_deref())?;
+        let mut resolved_program = None;
+        if let ExecutorSpec::Command { argv, .. } = &tab.executor {
+            if argv.iter().any(|arg| arg.contains('\0')) {
+                return Err(RpcError::invalid_params("executor argv contains NUL"));
+            }
+            let program = argv.first().filter(|s| !s.is_empty() && !s.contains('\0'))
+                .ok_or_else(|| RpcError::invalid_params("executor command argv is empty or invalid"))?;
+            // Path-qualified commands must resolve inside the approved root.
+            if program.starts_with(['/', '\\']) || program.as_bytes().get(1) == Some(&b':')
+                || program.split(['/', '\\']).any(|part| part == "..")
+            {
+                return Err(RpcError::invalid_params("plugin entry point must be package-relative or a PATH command"));
+            }
+            if program.contains(['/', '\\']) {
+                let resolved = Path::new(&root).join(program).canonicalize().map_err(internal)?;
+                if !resolved.is_file() || !resolved.starts_with(&root) {
+                    return Err(RpcError::invalid_params("plugin command is outside the approved package"));
+                }
+                resolved_program = Some(resolved.into_os_string().into_string()
+                    .map_err(|_| RpcError::invalid_params("non-UTF-8 plugin entry point"))?);
+            }
+        }
+        // Core only advertises this feature when its connected Holder supports it.
+        if !term.supports_feature(FEATURE_NO_SESSION_BRIDGE_V1) {
+            return Err(RpcError::with_code(ErrorKind::Unavailable, "terminal_server_upgrade_required",
+                "Core and Holder must support no_session_bridge_v1", None));
+        }
+        Ok(Some(PluginLaunch { root, program: resolved_program }))
+    }
+
     fn spawning(&self, tab: &TabRecord) -> Guard<'_> {
         let (tx, _) = watch::channel(());
         self.lock()
@@ -1144,9 +1320,22 @@ impl HostService {
     async fn create(
         &self,
         target: CreateTarget,
+        tab: TabRecord,
+        size: (u16, u16),
+        default_size: bool,
+        visible_only: bool,
+    ) -> Result<RoomRecord, RpcError> {
+        self.create_checked(target, tab, size, default_size, visible_only, |_| Ok(())).await
+    }
+
+    async fn create_checked(
+        &self,
+        target: CreateTarget,
         mut tab: TabRecord,
         size: (u16, u16),
+        default_size: bool,
         visible_only: bool,
+        before_spawn: impl FnOnce(&HostState) -> Result<(), RpcError>,
     ) -> Result<RoomRecord, RpcError> {
         let _create = self.reserve_create(&target, &tab.id, visible_only)?;
         let event = if matches!(target, CreateTarget::Split { .. }) {
@@ -1157,14 +1346,39 @@ impl HostService {
         let term = self.term()?;
         let _spawning = self.spawning(&tab);
         let cwd = tab.space_cwd.clone();
-        self.spawn(&term, target.id(), &mut tab, cwd, size).await?;
+        let root = self.plugin_launch(&term, &tab, cwd.as_deref()).await?;
+        {
+            let mut st = self.lock();
+            before_spawn(&st)?;
+            if let CreateTarget::Background(id) = &target
+                && is_overlay(&tab)
+            {
+                // Persist ownership before the Holder can accept the spawn.
+                ensure_current_term(&st, &term)?;
+                let mut catalog = st.catalog.clone();
+                if let Some(room) = catalog.rooms.iter_mut().find(|room| &room.id == id) {
+                    append_room_tab(room, tab.clone());
+                } else {
+                    let mut room = CreateTarget::Background(id.clone()).new_room(None)?;
+                    room.tabs.push(tab.clone());
+                    catalog.rooms.push(room);
+                }
+                self.commit(&mut st, catalog)?;
+            }
+        }
+        self.spawn(&term, target.id(), &mut tab, cwd, root, size, default_size)
+            .await?;
         let result = (|| {
             let mut st = self.lock();
             ensure_current_term(&st, &term)?;
             let mut catalog = st.catalog.clone();
             let room = if let Some(room) = catalog.rooms.iter_mut().find(|r| r.id == target.id()) {
                 // The anchor or its depth may have changed while spawning.
-                if let Some(layout) = target.split_layout(room, &tab.id)? {
+                if is_overlay(&tab) {
+                    let pending = room.tabs.iter_mut().find(|t| t.id == tab.id)
+                        .ok_or_else(|| conflict("overlay reservation lost"))?;
+                    *pending = tab.clone();
+                } else if let Some(layout) = target.split_layout(room, &tab.id)? {
                     let CreateTarget::Split { anchor, .. } = &target else {
                         unreachable!("only splits produce a layout");
                     };
@@ -1177,6 +1391,9 @@ impl HostService {
                 }
                 room.clone()
             } else {
+                if is_overlay(&tab) {
+                    return Err(conflict("overlay reservation lost"));
+                }
                 let mut room = target.new_room(tab.space_cwd.as_deref())?;
                 room.tabs.push(tab.clone());
                 catalog.rooms.push(room.clone());
@@ -1199,8 +1416,17 @@ impl HostService {
         &self,
         params: RoomCreateParams,
     ) -> Result<RoomCreateResult, RpcError> {
+        self.room_create_from_plugin(params, None).await
+    }
+
+    pub async fn room_create_from_plugin(
+        &self,
+        params: RoomCreateParams,
+        origin: Option<PluginTabOrigin>,
+    ) -> Result<RoomCreateResult, RpcError> {
         validate_launch(&params.executor, params.agent_profile.as_deref())?;
-        let (request, cached) = self.begin_request("room_create", "", params.request_id)?;
+        let scope = plugin_request_scope(origin.as_ref());
+        let (request, cached) = self.begin_request("room_create", &scope, params.request_id)?;
         if let Some(result) = cached {
             return Ok(result);
         }
@@ -1208,14 +1434,23 @@ impl HostService {
             id: generate_room_id().map_err(internal)?,
             name: params.name,
         };
-        let tab = new_tab(
-            params.space_cwd,
+        let cwd = with_home_default(params.space_cwd, params.default_home_cwd)?;
+        let mut tab = new_tab(
+            cwd,
             params.executor,
             None,
             params.agent_profile,
+            None,
         )?;
+        tab.plugin_origin = origin;
         let room = self
-            .create(target, tab, (params.cols, params.rows), true)
+            .create(
+                target,
+                tab,
+                (params.cols, params.rows),
+                params.default_size,
+                true,
+            )
             .await?;
         let result = RoomCreateResult { room };
         if let Some(request) = request {
@@ -1225,12 +1460,20 @@ impl HostService {
     }
 
     pub fn room_rename(&self, params: RoomRenameParams) -> Result<RoomRenameResult, RpcError> {
+        self.room_rename_with_visibility(params, false)
+    }
+
+    pub(crate) fn room_rename_with_visibility(
+        &self,
+        params: RoomRenameParams,
+        visible_only: bool,
+    ) -> Result<RoomRenameResult, RpcError> {
         let mut st = self.lock();
         let mut catalog = st.catalog.clone();
         let room = catalog
             .rooms
             .iter_mut()
-            .find(|r| r.id == params.room_id)
+            .find(|r| r.id == params.room_id && (!visible_only || plugin_room_visible(r)))
             .ok_or_else(room_not_found)?;
         ensure_visible(room)?;
         room.name = display_name(params.name);
@@ -1295,14 +1538,21 @@ impl HostService {
     }
 
     pub async fn tab_create(&self, params: TabCreateParams) -> Result<TabCreateResult, RpcError> {
-        self.tab_create_with_visibility(params, false).await
+        self.tab_create_from_plugin(params, None).await
     }
 
-    pub async fn tab_create_with_visibility(
+    pub async fn tab_create_from_plugin(
         &self,
         params: TabCreateParams,
-        visible_only: bool,
+        origin: Option<PluginTabOrigin>,
     ) -> Result<TabCreateResult, RpcError> {
+        if params.source_tab_id.is_some() && (params.background || params.room_id.is_none()) {
+            return Err(RpcError::invalid_params("source_tab_id requires a visible room_id"));
+        }
+        let visible_only = origin.is_some();
+        if visible_only && params.name.is_some() {
+            return Err(RpcError::permission_denied("plugins cannot set tab name"));
+        }
         if visible_only && params.worktree_scope.is_some() {
             return Err(RpcError::permission_denied("plugins cannot create scoped tabs"));
         }
@@ -1316,23 +1566,84 @@ impl HostService {
                 "background cannot be combined with room_id",
             ));
         }
+        if visible_only
+            && !self
+                .lock()
+                .catalog
+                .rooms
+                .iter()
+                .any(|room| Some(&room.id) == params.room_id.as_ref() && plugin_room_visible(room))
+        {
+            return Err(room_not_found());
+        }
         validate_launch(&params.executor, params.agent_profile.as_deref())?;
-        let scope = if visible_only { "plugin" } else { "operator" };
-        let (request, cached) = self.begin_request("tab_create", scope, params.request_id)?;
+        let scope = plugin_request_scope(origin.as_ref());
+        let (request, cached) = self.begin_request("tab_create", &scope, params.request_id)?;
         if let Some(result) = cached {
             return Ok(result);
         }
+        let source = if let Some(source_id) = &params.source_tab_id {
+            let st = self.lock();
+            let (room, tab) = if visible_only {
+                plugin_visible_tab(&st.catalog, source_id)
+                    .ok_or_else(|| RpcError::session_not_found("session not found"))?
+            } else {
+                let (room, tab) = find_tab(&st.catalog, source_id)?;
+                ensure_visible(room)?;
+                (room, tab)
+            };
+            if params.room_id.as_ref() != Some(&room.id) {
+                return Err(RpcError::invalid_params("source_tab_id must belong to target room"));
+            }
+            let launch_cwd = tab.space_cwd.clone();
+            if tab.plugin_origin.is_some() {
+                // The plugin process runs in its package, not the user's launch context.
+                Some((None, None, None, launch_cwd))
+            } else {
+                let pid = match tab.runtime {
+                    TabRuntimeState::Running { pid, .. } => Some(pid),
+                    _ => None,
+                };
+                let foreground = st
+                    .activities
+                    .get(source_id)
+                    .filter(|activity| activity.run_generation == tab.run_generation)
+                    .and_then(|activity| activity.foreground.as_ref())
+                    .map(|hint| hint.pid);
+                Some((pid, foreground, tab.last_cwd.clone(), launch_cwd))
+            }
+        } else {
+            None
+        };
+        let scoped = params.worktree_scope.is_some();
+        let cwd = params.space_cwd.or_else(|| {
+            if scoped {
+                return None;
+            }
+            let (pid, foreground, last, launch) = source?;
+            let live = pid.and_then(|pid| query_live_process_cwd(pid, foreground));
+            reconcile_tab_cwd(live, last, launch)
+        });
+        let cwd = with_home_default(cwd, params.default_home_cwd && !scoped)?;
         let explicit_room = params.room_id.is_some();
         let target = self.create_target(params.room_id)?;
         let mut tab = new_tab(
-            params.space_cwd,
+            cwd,
             params.executor,
             params.title,
             params.agent_profile,
+            params.name,
         )?;
+        tab.plugin_origin = origin;
         let _gate = self.prepare_worktree_tab(&target, &mut tab, params.worktree_scope).await?;
         let mut room = self
-            .create(target, tab, (params.cols, params.rows), explicit_room)
+            .create(
+                target,
+                tab,
+                (params.cols, params.rows),
+                params.default_size,
+                explicit_room,
+            )
             .await?;
         let result = TabCreateResult {
             tab: room.tabs.pop().expect("created tab"),
@@ -1370,9 +1681,15 @@ impl HostService {
             axis: params.axis,
             ratio_bp,
         };
-        let tab = new_tab(cwd, params.executor, params.title, params.agent_profile)?;
+        let tab = new_tab(cwd, params.executor, params.title, params.agent_profile, None)?;
         let room = self
-            .create(target, tab, (params.cols, params.rows), true)
+            .create(
+                target,
+                tab,
+                (params.cols, params.rows),
+                params.default_size,
+                true,
+            )
             .await?;
         let tab = room.tabs.last().expect("created tab").clone();
         let result = TabSplitResult { room, tab };
@@ -1450,8 +1767,25 @@ impl HostService {
         params: TabCloseParams,
         visible_only: bool,
     ) -> Result<TabCloseResult, RpcError> {
-        // A plugin must not receive a cached result for an operator's hidden tab.
         let scope = if visible_only { "plugin" } else { "operator" };
+        self.tab_close_scoped(params, scope, visible_only).await
+    }
+
+    pub(crate) async fn tab_close_from_plugin(
+        &self,
+        params: TabCloseParams,
+        instance_gen: u64,
+    ) -> Result<TabCloseResult, RpcError> {
+        let scope = format!("plugin:{instance_gen}:{}", params.tab_id);
+        self.tab_close_scoped(params, &scope, true).await
+    }
+
+    async fn tab_close_scoped(
+        &self,
+        params: TabCloseParams,
+        scope: &str,
+        visible_only: bool,
+    ) -> Result<TabCloseResult, RpcError> {
         let (request, cached) = self.begin_request("tab_close", scope, params.request_id)?;
         if let Some(result) = cached {
             return Ok(result);
@@ -1465,15 +1799,19 @@ impl HostService {
 
     async fn close(&self, id: &str, visible_only: bool) -> Result<TabCloseResult, RpcError> {
         let (_close, _, tab) = self.reserve_lifecycle(id, visible_only, false)?;
+        self.close_reserved(&tab).await
+    }
+
+    async fn close_reserved(&self, tab: &TabRecord) -> Result<TabCloseResult, RpcError> {
         let term = self.lock().term.clone();
-        let result = match tab.pty_id {
-            Some(pty_id) => Self::kill(&term, pty_id).await?,
-            None => PtyKillResult {
-                exit_code: None,
-                signal: None,
-            },
+        let result = if is_overlay(tab) {
+            Self::kill_spawn(&term, tab, None).await?
+        } else if let Some(pty_id) = tab.pty_id {
+            Self::kill(&term, pty_id).await?
+        } else {
+            PtyKillResult { exit_code: None, signal: None }
         };
-        self.finish_exit(&term, &tab, result, true).await
+        self.finish_exit(&term, tab, result, true).await
     }
 
     pub async fn tab_restart_with_visibility(
@@ -1484,7 +1822,7 @@ impl HostService {
         self.restart(
             &params.tab_id,
             visible_only,
-            Some((params.cols, params.rows)),
+            Some(((params.cols, params.rows), params.default_size)),
         )
         .await
         .map(|(_, tab)| TabRestartResult { tab })
@@ -1494,9 +1832,20 @@ impl HostService {
         &self,
         id: &str,
         visible_only: bool,
-        size: Option<(u16, u16)>,
+        size: Option<((u16, u16), bool)>,
     ) -> Result<(RoomRecord, TabRecord), RpcError> {
         let (_restart, room_id, old) = self.reserve_lifecycle(id, visible_only, true)?;
+        let _plugin = if let Some(origin) = &old.plugin_origin {
+            let lock = self.plugins.name_lock(origin_parts(origin).0);
+            Some(if visible_only {
+                // Reverse calls hold a generation read gate; management takes the name lock first.
+                lock.try_lock_owned().map_err(|_| crate::admin::draining())?
+            } else {
+                lock.lock_owned().await
+            })
+        } else {
+            None
+        };
         let term = self.term()?;
         let mut tab = old.clone();
         tab.run_generation = tab
@@ -1504,16 +1853,22 @@ impl HostService {
             .checked_add(1)
             .ok_or_else(|| internal("run generation exhausted"))?;
         tab.pty_id = None;
-        let size = if let (None, Some(pty_id)) = (size, old.pty_id) {
+        let cwd = if tab.plugin_origin.is_some() {
+            tab.space_cwd.clone()
+        } else {
+            tab.space_cwd.clone().or(tab.last_cwd.clone())
+        };
+        let root = self.plugin_launch(&term, &tab, cwd.as_deref()).await?;
+        let (size, default_size) = if let (None, Some(pty_id)) = (size, old.pty_id) {
             let live: PtyListResult = term.call("pty.list", json!({})).await?;
             live.ptys
                 .iter()
                 .find(|p| p.pty_id == pty_id)
-                .map(|p| (p.cols, p.rows))
+                .map(|p| ((p.cols, p.rows), p.awaiting_initial_fit))
         } else {
             size
         }
-        .unwrap_or((80, 24));
+        .unwrap_or(((80, 24), true));
         if let Some(pty_id) = old.pty_id {
             let result = Self::kill(&term, pty_id).await?;
             let mut st = self.lock();
@@ -1537,8 +1892,8 @@ impl HostService {
             }
         }
         let _spawning = self.spawning(&tab);
-        let cwd = tab.space_cwd.clone().or(tab.last_cwd.clone());
-        self.spawn(&term, &room_id, &mut tab, cwd, size).await?;
+        self.spawn(&term, &room_id, &mut tab, cwd, root, size, default_size)
+            .await?;
         let result = (|| {
             let mut st = self.lock();
             ensure_current_term(&st, &term)?;
@@ -1568,9 +1923,35 @@ impl HostService {
         self.lock().tokens.verify(token)
     }
 
+    pub fn is_plugin_pid(&self, pid: u32) -> bool {
+        self.plugins.owns_pid(pid)
+            || self.lock().catalog.rooms.iter().flat_map(|room| &room.tabs).any(|tab| {
+                tab.plugin_origin.is_some()
+                    && matches!(tab.runtime, TabRuntimeState::Running { pid: owner, .. } if owner == pid)
+            })
+    }
+
     pub async fn session_rpc(&self, method: &str, mut params: Value) -> Result<Value, RpcError> {
-        let local = self.authenticate_local(&params)?;
-        if let Some(operator_method) = worktrees::bridge_method(method) {
+        let bridge = worktrees::bridge_method(method);
+        let scoped_create = method == "host.session_create" && !params["worktree_scope"].is_null();
+        let local = if bridge.is_some() || scoped_create {
+            let st = self.lock();
+            let token = params["session_token"].as_str()
+                .ok_or_else(|| RpcError::token_invalid("session token required"))?;
+            let local = st.tokens.verify(token)?;
+            let (_, tab) = find_tab(&st.catalog, &local.session_id)
+                .map_err(|_| RpcError::token_invalid("session token is not active"))?;
+            if tab.run_generation != local.run_generation {
+                return Err(RpcError::token_invalid("session token is not active"));
+            }
+            if tab.plugin_origin.is_some() {
+                return Err(RpcError::permission_denied("plugin sessions cannot use worktree methods"));
+            }
+            local
+        } else {
+            self.authenticate_local(&params)?
+        };
+        if let Some(operator_method) = bridge {
             params.as_object_mut().expect("authenticated params").remove("session_token");
             return self.worktree_rpc(operator_method, params).await;
         }
@@ -1579,7 +1960,7 @@ impl HostService {
             host_id: self.host_id.clone(),
             is_remote: false,
         };
-        if method == "host.session_create" && !params["worktree_scope"].is_null() {
+        if scoped_create {
             return self.session_local(method, params, &caller).await;
         }
         self.relay.route(self, method, params, caller).await
@@ -1623,6 +2004,11 @@ impl HostService {
                 {
                     return Err(RpcError::permission_denied("scoped session creation is same-host only"));
                 }
+                if caller.is_remote && params.name.is_some() {
+                    return Err(RpcError::permission_denied(
+                        "remote relay sessions cannot set tab name",
+                    ));
+                }
                 let executor = params.executor.unwrap_or_default();
                 validate_launch(&executor, params.agent_profile.as_deref())?;
                 if caller.is_remote
@@ -1641,12 +2027,19 @@ impl HostService {
                     return Ok(result);
                 }
                 let target = self.create_target(params.room_id)?;
-                let mut tab = new_tab(params.cwd, executor, params.title, params.agent_profile)?;
+                let mut tab = new_tab(
+                    params.cwd,
+                    executor,
+                    params.title,
+                    params.agent_profile,
+                    params.name,
+                )?;
                 let _gate = self.prepare_worktree_tab(&target, &mut tab, params.worktree_scope).await?;
                 tab.parent_session_id = Some(caller.session_id.clone());
                 tab.parent_host_id = caller.is_remote.then(|| caller.host_id.clone());
+                let default_size = params.cols.is_none() && params.rows.is_none();
                 let size = (params.cols.unwrap_or(80), params.rows.unwrap_or(24));
-                let room = self.create(target, tab, size, false).await?;
+                let room = self.create(target, tab, size, default_size, false).await?;
                 let result = json!(SessionCreateResult {
                     session: self.summary(&room, room.tabs.last().expect("created session"))
                 });
@@ -1795,12 +2188,30 @@ impl HostService {
     }
 
     fn move_tab(&self, id: &str, target: SessionMoveTarget) -> Result<SessionMoveResult, RpcError> {
+        self.move_tab_checked(id, target, None).map(|(result, _)| result)
+    }
+
+    fn move_tab_checked(
+        &self,
+        id: &str,
+        target: SessionMoveTarget,
+        overlay_generation: Option<u64>,
+    ) -> Result<(SessionMoveResult, TabRecord), RpcError> {
         let mut st = self.lock();
         if busy(&st.ops, id) {
             return Err(conflict("session lifecycle operation in flight"));
         }
         let mut catalog = st.catalog.clone();
         let (src, tab_idx) = tab_position(&catalog, id)?;
+        let source = &catalog.rooms[src].tabs[tab_idx];
+        if let Some(generation) = overlay_generation {
+            check_overlay(source, generation)?;
+            if source.pty_id.is_none() {
+                return Err(conflict("overlay is not running"));
+            }
+        } else if is_overlay(source) {
+            return Err(conflict("use plugin_overlay_promote to move an overlay"));
+        }
         if catalog.rooms[src].kind != RoomKind::Background {
             return Err(RpcError::permission_denied(
                 "only background sessions can be promoted",
@@ -1833,7 +2244,12 @@ impl HostService {
             }
         };
         // Room membership is the live catalog metadata; an existing process's environment is immutable.
-        let tab = remove_room_tab(&mut catalog.rooms[src], tab_idx);
+        let mut tab = remove_room_tab(&mut catalog.rooms[src], tab_idx);
+        if overlay_generation.is_some()
+            && let Some(PluginTabOrigin::ActionTui { mode, .. }) = &mut tab.plugin_origin
+        {
+            *mode = PluginTuiMode::Tab;
+        }
         append_room_tab(&mut catalog.rooms[dst], tab.clone());
         let session = self.summary(&catalog.rooms[dst], &tab);
         self.commit(&mut st, catalog)?;
@@ -1841,25 +2257,532 @@ impl HostService {
             .entry(tab.id.clone())
             .or_insert_with(|| blank_activity(&tab));
         Self::activity_changed(&mut st, &session.room_id, id);
-        Ok(SessionMoveResult { session })
+        Ok((SessionMoveResult { session }, tab))
     }
 
-    pub fn plugin_catalog(&self) -> Catalog {
-        let mut catalog = self.lock().catalog.clone();
-        catalog
+    pub(crate) async fn plugin_overlay_close(
+        &self,
+        p: PluginOverlayCloseParams,
+    ) -> Result<PluginOverlayCloseResult, RpcError> {
+        let (_close, _, tab) = self.reserve_checked_lifecycle(
+            &p.tab_id, false, false, Some(p.expected_run_generation),
+        )?;
+        self.close_reserved(&tab).await
+    }
+
+    pub(crate) fn plugin_overlay_promote(
+        &self,
+        p: PluginOverlayPromoteParams,
+    ) -> Result<PluginOverlayPromoteResult, RpcError> {
+        let (moved, tab) = self.move_tab_checked(
+            &p.tab_id,
+            SessionMoveTarget::ExistingRoom { room_id: p.target_room_id },
+            Some(p.expected_run_generation),
+        )?;
+        self.audit("plugin_overlay_promote", &tab.id);
+        Ok(PluginOverlayPromoteResult { room_id: moved.session.room_id, tab })
+    }
+
+    pub(crate) fn plugin_action_scope(
+        &self,
+        p: &PluginActionRunParams,
+        scope: PluginActionScope,
+    ) -> Result<Option<String>, RpcError> {
+        Self::plugin_action_scope_locked(&self.lock(), p, scope)
+    }
+
+    fn plugin_action_scope_locked(
+        st: &HostState,
+        p: &PluginActionRunParams,
+        scope: PluginActionScope,
+    ) -> Result<Option<String>, RpcError> {
+        match (scope, p.scope_room_id.as_deref(), p.scope_tab_id.as_deref(), p.expected_tab_gen) {
+            (PluginActionScope::Host, None, None, None) => Ok(None),
+            (PluginActionScope::Room, Some(id), None, None) => {
+                let room = st.catalog.rooms.iter().find(|room| room.id == id && plugin_room_visible(room))
+                    .ok_or_else(room_not_found)?;
+                Ok(room.tabs.first().and_then(plugin_context_cwd))
+            }
+            (PluginActionScope::Tab, Some(room_id), Some(id), Some(generation)) => {
+                let (_, tab) = plugin_visible_tab(&st.catalog, id)
+                    .filter(|(room, _)| room.id == room_id)
+                    .ok_or_else(|| RpcError::session_not_found("session not found in scope room"))?;
+                if tab.run_generation != generation || busy(&st.ops, id) {
+                    return Err(conflict("action scope tab generation or lifecycle changed"));
+                }
+                Ok(plugin_context_cwd(tab))
+            }
+            _ => Err(RpcError::invalid_params("invalid target IDs or generation for action scope")),
+        }
+    }
+
+    // The caller holds the plugin's name lock through validation and creation.
+    pub(crate) async fn plugin_action_tui(
+        &self,
+        p: PluginActionRunParams,
+        source_digest: String,
+        label: String,
+        argv: Vec<String>,
+        mode: PluginTuiMode,
+        scope: PluginActionScope,
+        eligible: impl Fn() -> bool,
+    ) -> Result<PluginActionRunResult, RpcError> {
+        let require_active = || {
+            if eligible() {
+                Ok(())
+            } else {
+                Err(RpcError::new(ErrorKind::PluginUnavailable, "plugin action no longer active", None))
+            }
+        };
+        let cwd = {
+            let st = self.lock();
+            require_active()?;
+            let cwd = Self::plugin_action_scope_locked(&st, &p, scope)?;
+            if mode == PluginTuiMode::Overlay {
+                for room in &st.catalog.rooms {
+                    if let Some(tab) = room.tabs.iter().find(|tab| {
+                        matches!(&tab.plugin_origin, Some(PluginTabOrigin::ActionTui {
+                            mode: PluginTuiMode::Overlay, plugin_name, action_id,
+                            scope_room_id, scope_tab_id, ..
+                        }) if plugin_name == &p.plugin && action_id == &p.action_id
+                            && scope_room_id == &p.scope_room_id && scope_tab_id == &p.scope_tab_id)
+                    }) {
+                        if busy(&st.ops, &tab.id) || tab.pty_id.is_none() {
+                            return Err(conflict("overlay lifecycle operation in flight"));
+                        }
+                        if tab.plugin_origin.as_ref().is_some_and(|o| origin_parts(o).1 != source_digest) {
+                            return Err(conflict("close or promote the overlay from the previous approval first"));
+                        }
+                        return Ok(PluginActionRunResult::Tui {
+                            room_id: room.id.clone(),
+                            tab: tab.clone(),
+                            mode,
+                        });
+                    }
+                }
+            }
+            cwd
+        };
+        let target = match (mode, &p.scope_room_id) {
+            (PluginTuiMode::Overlay, _) => self.create_target(None)?,
+            (PluginTuiMode::Tab, Some(room_id)) => self.create_target(Some(room_id.clone()))?,
+            (PluginTuiMode::Tab, None) => CreateTarget::Standard {
+                id: generate_room_id().map_err(internal)?,
+                name: Some(label.clone()),
+            },
+        };
+        let mut tab = new_tab(
+            cwd,
+            ExecutorSpec::Command { argv, env: Default::default() },
+            Some(label),
+            None,
+            None,
+        )?;
+        tab.plugin_origin = Some(PluginTabOrigin::ActionTui {
+            plugin_name: p.plugin.clone(),
+            source_digest,
+            action_id: p.action_id.clone(),
+            mode,
+            scope_room_id: p.scope_room_id.clone(),
+            scope_tab_id: p.scope_tab_id.clone(),
+        });
+        let mut room = self.create_checked(
+            target,
+            tab,
+            (p.cols.unwrap_or(80), p.rows.unwrap_or(24)),
+            false,
+            mode == PluginTuiMode::Tab,
+            |st| {
+                require_active()?;
+                Self::plugin_action_scope_locked(st, &p, scope).map(|_| ())
+            },
+        ).await?;
+        Ok(PluginActionRunResult::Tui {
+            room_id: room.id,
+            tab: room.tabs.pop().expect("created tab"),
+            mode,
+        })
+    }
+
+    pub(crate) fn plugin_inventory_start(&self, plugins: impl IntoIterator<Item = PluginInfo>) {
+        let mut st = self.lock();
+        st.ops.plugin.inventory.extend(plugins.into_iter().map(|p| (p.name.clone(), (None, p))));
+        st.ops.plugin.publish();
+    }
+
+    pub(crate) fn plugin_subscribe(
+        &self,
+        channel: u32,
+    ) -> (PluginSubscribeResult, watch::Receiver<Option<Arc<PluginStreamEvent>>>) {
+        let st = self.lock();
+        let plugin = &st.ops.plugin;
+        (
+            PluginSubscribeResult {
+                plugins_rev: plugin.rev,
+                plugins: plugin.inventory.values().map(|(_, p)| p.clone()).collect(),
+                badges: plugin.badges.iter().map(|(_, b)| b.clone()).collect(),
+                channel,
+            },
+            plugin.stream.subscribe(),
+        )
+    }
+
+    pub(crate) fn plugin_badges_get(&self) -> PluginBadgesGetResult {
+        let st = self.lock();
+        PluginBadgesGetResult {
+            plugins_rev: st.ops.plugin.rev,
+            badges: st.ops.plugin.badges.iter().map(|(_, b)| b.clone()).collect(),
+        }
+    }
+
+    pub(crate) fn plugin_transition(
+        &self,
+        retired: Option<u64>,
+        candidate: Option<(u64, &[PluginEventTopic], &Arc<PluginOutbox>, &AtomicBool)>,
+        publish: impl FnOnce(),
+    ) {
+        self.plugin_transition_with_inventory(retired, candidate, None, publish);
+    }
+
+    pub(crate) fn plugin_transition_with_inventory(
+        &self,
+        retired: Option<u64>,
+        candidate: Option<(u64, &[PluginEventTopic], &Arc<PluginOutbox>, &AtomicBool)>,
+        inventory: Option<(String, Option<PluginInfo>)>,
+        publish: impl FnOnce(),
+    ) {
+        let mut st = self.lock();
+        let badge_count = st.ops.plugin.badges.len();
+        if let Some(generation) = retired {
+            st.ops.plugin.instances.remove(&generation);
+            st.ops
+                .plugin
+                .badges
+                .retain(|(owner, _)| *owner != generation);
+        }
+        let mut initial = None;
+        if let Some((generation, topics, outbox, alive)) = candidate
+            && alive.load(Ordering::Acquire)
+        {
+            if !topics.is_empty() {
+                st.ops.plugin.topology = visible_topology(&st.catalog);
+                initial = Some((outbox, generation));
+            }
+            st.ops.plugin.instances.insert(
+                generation,
+                PluginSub {
+                    topics: topics.to_vec(),
+                    outbox: outbox.clone(),
+                },
+            );
+        }
+        publish();
+        let mut changed = badge_count != st.ops.plugin.badges.len();
+        if let Some((name, update)) = inventory {
+            if let Some(mut info) = update {
+                let generation = candidate.map(|(generation, _, _, alive)| {
+                    if !alive.load(Ordering::Acquire) {
+                        info.status = PluginStatus::Failed;
+                        info.methods.clear();
+                    }
+                    generation
+                });
+                st.ops.plugin.inventory.insert(name, (generation, info));
+            } else {
+                st.ops.plugin.inventory.remove(&name);
+            }
+            changed = true;
+        } else if let Some(generation) = retired {
+            for (owner, p) in st.ops.plugin.inventory.values_mut() {
+                if *owner == Some(generation) {
+                    *owner = None;
+                    p.status = PluginStatus::Failed;
+                    p.methods.clear();
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            st.ops.plugin.publish();
+        }
+        if let Some((outbox, generation)) = initial {
+            outbox.initial(generation, st.ops.plugin.seq);
+        }
+    }
+
+    fn plugin_catalog_changed(st: &mut HostState) {
+        let catalog = &st.catalog;
+        let plugin = &mut st.ops.plugin;
+        let badge_count = plugin.badges.len();
+        plugin.badges.retain(|(_, badge)| {
+            plugin_target_visible(catalog, &badge.room_id, badge.tab_id.as_deref())
+        });
+        if plugin.badges.len() != badge_count {
+            plugin.publish();
+        }
+        if !plugin.instances.values().any(|s| !s.topics.is_empty()) {
+            return;
+        }
+        let next = visible_topology(catalog);
+        let previous = std::mem::replace(&mut plugin.topology, next);
+        let next = &plugin.topology;
+        let mut room_changes = Vec::new();
+        let mut tab_changes = Vec::new();
+        for (id, name) in &next.rooms {
+            match previous.rooms.get(id) {
+                None => room_changes.push((id.clone(), PluginRoomChange::Created)),
+                Some(old) if old != name => {
+                    room_changes.push((id.clone(), PluginRoomChange::Renamed))
+                }
+                _ => {}
+            }
+        }
+        for (id, tab) in &next.tabs {
+            let kind = match previous.tabs.get(id) {
+                None if previous.nonvisible_tabs.contains(id) => PluginTabChange::Moved,
+                None => PluginTabChange::Created,
+                Some(old) if old.room_id != tab.room_id => PluginTabChange::Moved,
+                Some(old) if old.generation != tab.generation => PluginTabChange::Restarted,
+                Some(old) if old.name != tab.name || old.title != tab.title => {
+                    PluginTabChange::Renamed
+                }
+                _ => continue,
+            };
+            tab_changes.push((id.clone(), tab.room_id.clone(), tab.generation, kind));
+        }
+        for (id, old) in &previous.tabs {
+            if !next.tabs.contains_key(id) {
+                let kind = if next.nonvisible_tabs.contains(id) {
+                    PluginTabChange::Hidden
+                } else {
+                    PluginTabChange::Closed
+                };
+                tab_changes.push((id.clone(), old.room_id.clone(), old.generation, kind));
+            }
+        }
+        let removed: Vec<_> = previous
             .rooms
-            .retain(|r| r.visibility == RoomVisibility::Visible);
-        catalog
+            .into_keys()
+            .filter(|id| !next.rooms.contains_key(id))
+            .collect();
+        let host_id = &catalog.host_id;
+        for (id, kind) in room_changes {
+            plugin.room_event(host_id, id, kind);
+        }
+        for (tab_id, room_id, run_generation, kind) in tab_changes {
+            plugin.event(PluginEventTopic::Tab, |instance_gen, event_seq| {
+                PluginEvent::TabChanged {
+                    instance_gen,
+                    event_seq,
+                    host_id: host_id.clone(),
+                    room_id: room_id.clone(),
+                    tab_id: tab_id.clone(),
+                    run_generation,
+                    kind: kind.clone(),
+                }
+            });
+        }
+        for id in removed {
+            plugin.room_event(host_id, id, PluginRoomChange::Removed);
+        }
     }
 
-    pub fn plugin_pty_visible(&self, pty: &PtyInfo) -> bool {
-        // Unmanaged v2 PTYs have no catalog visibility to prove they are safe to expose.
-        pty.session_id.is_empty()
-            || find_tab(&self.lock().catalog, &pty.session_id).is_ok_and(|(room, tab)| {
-                room.visibility == RoomVisibility::Visible
-                    && tab.pty_id == Some(pty.pty_id)
-                    && tab.run_generation == pty.run_generation
-            })
+    fn plugin_activity_changed(st: &mut HostState, tab_id: &str) {
+        if !st
+            .ops
+            .plugin
+            .instances
+            .values()
+            .any(|s| s.topics.contains(&PluginEventTopic::AgentStatus))
+        {
+            return;
+        }
+        let Some(activity) = projected_activity(&st.catalog, &st.activities[tab_id]) else {
+            return;
+        };
+        st.ops
+            .plugin
+            .event(PluginEventTopic::AgentStatus, |instance_gen, event_seq| {
+                PluginEvent::AgentStatusChanged {
+                    instance_gen,
+                    event_seq,
+                    host_id: st.catalog.host_id.clone(),
+                    room_id: activity.room_id.clone(),
+                    tab_id: activity.tab_id.clone(),
+                    run_generation: activity.run_generation,
+                    state: activity.state,
+                    activity_seq: activity.activity_seq,
+                    seen_seq: activity.seen_seq,
+                }
+            });
+    }
+
+    pub(crate) fn plugin_catalog(&self) -> Catalog {
+        project_catalog(&self.lock().catalog)
+    }
+
+    pub(crate) fn plugin_snapshot<F, T>(&self, instance_gen: u64, respond: F) -> T
+    where
+        F: FnOnce(PluginVisibleStateGetResult) -> T,
+    {
+        let st = self.lock();
+        // Keep snapshot publication ahead of subsequent event cookies.
+        respond(PluginVisibleStateGetResult {
+            instance_gen,
+            event_seq: st.ops.plugin.seq,
+            catalog: project_catalog(&st.catalog),
+            activities: st
+                .activities
+                .values()
+                .filter_map(|activity| projected_activity(&st.catalog, activity))
+                .collect(),
+        })
+    }
+
+    pub(crate) fn project_plugin_room(&self, room: &mut RoomRecord) -> Result<(), RpcError> {
+        let st = self.lock();
+        if !plugin_target_visible(&st.catalog, &room.id, None) {
+            return Err(room_not_found());
+        }
+        let mut i = room.tabs.len();
+        while i > 0 {
+            i -= 1;
+            if plugin_target_visible(&st.catalog, &room.id, Some(&room.tabs[i].id)) {
+                project_plugin_tab(&st.catalog, &mut room.tabs[i]);
+            } else {
+                remove_room_tab(room, i);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn project_plugin_tab(&self, tab: &mut TabRecord) -> Result<(), RpcError> {
+        let st = self.lock();
+        plugin_visible_tab(&st.catalog, &tab.id)
+            .ok_or_else(|| RpcError::session_not_found("session not found"))?;
+        project_plugin_tab(&st.catalog, tab);
+        Ok(())
+    }
+
+    pub(crate) fn project_plugin_ptys(
+        &self,
+        term: &Arc<TermConn>,
+        list: &mut PtyListResult,
+    ) -> Result<(), RpcError> {
+        let st = self.lock();
+        ensure_current_term(&st, term)?;
+        list.ptys.retain_mut(|pty| {
+            if !plugin_pty_visible(&st.catalog, pty) {
+                return false;
+            }
+            if let Some(status) = &mut pty.agent_status {
+                status.app = None;
+                status.title = None;
+                status.msg = None;
+                status.records.clear();
+            }
+            if let Some(foreground) = &mut pty.foreground {
+                foreground.script_hint = None;
+            }
+            true
+        });
+        Ok(())
+    }
+
+    pub(crate) fn check_plugin_pty(
+        &self,
+        term: &Arc<TermConn>,
+        pty: &PtyInfo,
+    ) -> Result<(), RpcError> {
+        let st = self.lock();
+        ensure_current_term(&st, term)?;
+        if !plugin_pty_visible(&st.catalog, pty) {
+            return Err(RpcError::not_found("PTY not found"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn plugin_badge_set(
+        &self,
+        instance_gen: u64,
+        plugin_name: &str,
+        params: PluginBadgeSetParams,
+    ) -> Result<(), RpcError> {
+        let mut st = self.lock();
+        Self::check_badge_target(&st, instance_gen, &params.room_id, params.tab_id.as_deref())?;
+        let badges = &mut st.ops.plugin.badges;
+        let target =
+            |badge: &PluginBadge| badge.room_id == params.room_id && badge.tab_id == params.tab_id;
+        let existing = badges.iter().position(|(generation, badge)| {
+            *generation == instance_gen && target(badge) && badge.key == params.key
+        });
+        if existing.is_none()
+            && (badges.len() >= 32 || badges.iter().filter(|(_, b)| target(b)).count() >= 4)
+        {
+            return Err(RpcError::with_code(
+                ErrorKind::Unavailable,
+                "plugin_badge_limit",
+                "plugin badge limit reached",
+                None,
+            ));
+        }
+        let new = (
+            instance_gen,
+            PluginBadge {
+                plugin_name: plugin_name.into(),
+                room_id: params.room_id,
+                tab_id: params.tab_id,
+                key: params.key,
+                icon: badge_text(&params.icon, usize::MAX),
+                label: badge_text(&params.label, 24),
+                detail: params.detail.as_deref().map(|value| badge_text(value, 120)),
+            },
+        );
+        if let Some(i) = existing {
+            if badges[i] == new {
+                return Ok(());
+            }
+            badges[i] = new;
+        } else {
+            badges.push(new);
+        }
+        st.ops.plugin.publish();
+        Ok(())
+    }
+
+    pub(crate) fn plugin_badge_clear(
+        &self,
+        instance_gen: u64,
+        params: PluginBadgeClearParams,
+    ) -> Result<(), RpcError> {
+        let mut st = self.lock();
+        Self::check_badge_target(&st, instance_gen, &params.room_id, params.tab_id.as_deref())?;
+        let badge_count = st.ops.plugin.badges.len();
+        st.ops.plugin.badges.retain(|(generation, badge)| {
+            *generation != instance_gen
+                || badge.room_id != params.room_id
+                || badge.tab_id != params.tab_id
+                || badge.key != params.key
+        });
+        if st.ops.plugin.badges.len() != badge_count {
+            st.ops.plugin.publish();
+        }
+        Ok(())
+    }
+
+    fn check_badge_target(
+        st: &HostState,
+        generation: u64,
+        room_id: &str,
+        tab_id: Option<&str>,
+    ) -> Result<(), RpcError> {
+        if !st.ops.plugin.instances.contains_key(&generation) {
+            return Err(crate::admin::draining());
+        }
+        if !plugin_target_visible(&st.catalog, room_id, tab_id) {
+            return Err(RpcError::not_found("badge target not found"));
+        }
+        Ok(())
     }
 
     pub fn audit(&self, event: &'static str, id: &str) {
@@ -1871,6 +2794,216 @@ impl HostService {
             sanitize_display_text(id, 80)
         );
     }
+}
+
+impl PluginState {
+    fn publish(&mut self) {
+        self.rev += 1;
+        self.stream.send_replace(Some(Arc::new(PluginStreamEvent::Snapshot {
+            plugins_rev: self.rev,
+            plugins: self.inventory.values().map(|(_, p)| p.clone()).collect(),
+            badges: self.badges.iter().map(|(_, b)| b.clone()).collect(),
+        })));
+    }
+
+    fn event(&mut self, topic: PluginEventTopic, make: impl Fn(u64, u64) -> PluginEvent) {
+        self.seq += 1;
+        for (&generation, sub) in &self.instances {
+            if sub.topics.contains(&topic) {
+                sub.outbox
+                    .event(generation, self.seq, make(generation, self.seq));
+            }
+        }
+    }
+
+    fn room_event(&mut self, host_id: &str, room_id: RoomId, kind: PluginRoomChange) {
+        self.event(PluginEventTopic::Room, |instance_gen, event_seq| {
+            PluginEvent::RoomChanged {
+                instance_gen,
+                event_seq,
+                host_id: host_id.to_owned(),
+                room_id: room_id.clone(),
+                kind: kind.clone(),
+            }
+        });
+    }
+}
+
+fn is_overlay(tab: &TabRecord) -> bool {
+    matches!(tab.plugin_origin, Some(PluginTabOrigin::ActionTui { mode: PluginTuiMode::Overlay, .. }))
+}
+
+fn check_overlay(tab: &TabRecord, generation: u64) -> Result<(), RpcError> {
+    if !is_overlay(tab) || tab.run_generation != generation {
+        return Err(conflict("overlay ownership or run generation changed"));
+    }
+    Ok(())
+}
+
+fn plugin_context_cwd(tab: &TabRecord) -> Option<String> {
+    if tab.plugin_origin.is_some() {
+        tab.space_cwd.clone()
+    } else {
+        tab.last_cwd.clone().or_else(|| tab.space_cwd.clone())
+    }
+}
+
+fn plugin_room_visible(room: &RoomRecord) -> bool {
+    room.visibility == RoomVisibility::Visible && room.kind != RoomKind::Background
+}
+
+fn plugin_visible_tab<'a>(
+    catalog: &'a Catalog,
+    tab_id: &str,
+) -> Option<(&'a RoomRecord, &'a TabRecord)> {
+    find_tab(catalog, tab_id)
+        .ok()
+        .filter(|(room, _)| plugin_room_visible(room))
+}
+
+fn plugin_target_visible(catalog: &Catalog, room_id: &str, tab_id: Option<&str>) -> bool {
+    match tab_id {
+        Some(tab_id) => {
+            plugin_visible_tab(catalog, tab_id).is_some_and(|(room, _)| room.id == room_id)
+        }
+        None => catalog
+            .rooms
+            .iter()
+            .any(|r| r.id == room_id && plugin_room_visible(r)),
+    }
+}
+
+fn plugin_pty_visible(catalog: &Catalog, pty: &PtyInfo) -> bool {
+    plugin_visible_tab(catalog, &pty.session_id).is_some_and(|(_, tab)| {
+        tab.pty_id == Some(pty.pty_id) && tab.run_generation == pty.run_generation
+    })
+}
+
+fn project_plugin_tab(catalog: &Catalog, tab: &mut TabRecord) {
+    if let ExecutorSpec::Command { env, .. } = &mut tab.executor {
+        env.clear();
+    }
+    if !tab
+        .parent_session_id
+        .as_ref()
+        .is_some_and(|id| plugin_visible_tab(catalog, id).is_some())
+        || tab
+            .parent_host_id
+            .as_ref()
+            .is_some_and(|host| host != &catalog.host_id)
+    {
+        tab.parent_session_id = None;
+        tab.parent_host_id = None;
+    }
+    if let Some(PluginTabOrigin::ActionTui {
+        scope_room_id,
+        scope_tab_id,
+        ..
+    }) = &mut tab.plugin_origin
+    {
+        if scope_room_id
+            .as_deref()
+            .is_some_and(|id| !plugin_target_visible(catalog, id, None))
+        {
+            *scope_room_id = None;
+        }
+        if scope_tab_id
+            .as_deref()
+            .is_some_and(|id| plugin_visible_tab(catalog, id).is_none())
+        {
+            *scope_tab_id = None;
+        }
+    }
+}
+
+fn project_catalog(catalog: &Catalog) -> Catalog {
+    Catalog {
+        schema_version: catalog.schema_version,
+        host_id: catalog.host_id.clone(),
+        rooms: catalog
+            .rooms
+            .iter()
+            .filter(|r| plugin_room_visible(r))
+            .map(|r| {
+                let mut room = r.clone();
+                for tab in &mut room.tabs {
+                    project_plugin_tab(catalog, tab);
+                }
+                room
+            })
+            .collect(),
+    }
+}
+
+fn projected_activity(catalog: &Catalog, activity: &TabActivity) -> Option<PluginActivity> {
+    let (room, tab) = plugin_visible_tab(catalog, &activity.tab_id)?;
+    (tab.run_generation == activity.run_generation).then(|| PluginActivity {
+        tab_id: activity.tab_id.clone(),
+        room_id: room.id.clone(),
+        run_generation: activity.run_generation,
+        state: activity.agent_status.as_ref().map(|status| status.state),
+        activity_seq: activity.activity_seq, seen_seq: activity.seen_seq,
+    })
+}
+
+fn visible_topology(catalog: &Catalog) -> VisibleTopology {
+    let mut visible = VisibleTopology::default();
+    for room in &catalog.rooms {
+        if !plugin_room_visible(room) {
+            visible.nonvisible_tabs.extend(room.tabs.iter().map(|tab| tab.id.clone()));
+            continue;
+        }
+        visible
+            .rooms
+            .insert(room.id.clone(), (room.name.clone(), room.auto_name.clone()));
+        for tab in &room.tabs {
+            visible.tabs.insert(
+                tab.id.clone(),
+                VisibleTab {
+                    room_id: room.id.clone(),
+                    generation: tab.run_generation,
+                    name: tab.name.clone(),
+                    title: tab.title.clone(),
+                },
+            );
+        }
+    }
+    visible
+}
+
+fn badge_text(value: &str, max_chars: usize) -> String {
+    let mut plain = String::new();
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        let command = match c {
+            '\x1b' => chars.next().unwrap_or_default(),
+            '\u{009b}' => '[',
+            '\u{0090}' | '\u{0098}' | '\u{009d}'..='\u{009f}' => ']',
+            _ => {
+                plain.push(c);
+                continue;
+            }
+        };
+        match command {
+            '[' => {
+                chars.by_ref().find(|&c| ('\x40'..='\x7e').contains(&c));
+            }
+            'P' | 'X' | ']' | '^' | '_' => {
+                let mut escape = false;
+                for c in chars.by_ref() {
+                    if matches!(c, '\x07' | '\u{009c}') || (escape && c == '\\') {
+                        break;
+                    }
+                    escape = c == '\x1b';
+                }
+            }
+            '\x20'..='\x2f' => {
+                chars.by_ref().find(|&c| ('\x30'..='\x7e').contains(&c));
+            }
+            _ => {}
+        }
+    }
+    sanitize_display_text(&plain, max_chars)
 }
 
 #[cfg(unix)]
@@ -1936,6 +3069,13 @@ fn record_exit_activity(st: &mut HostState, id: &str, exit_code: Option<i32>) {
     });
 }
 
+fn plugin_request_scope(origin: Option<&PluginTabOrigin>) -> String {
+    origin.map(|o| {
+        let (name, digest) = origin_parts(o);
+        format!("{name}:{digest}")
+    }).unwrap_or_default()
+}
+
 fn validate_launch(executor: &ExecutorSpec, profile: Option<&str>) -> Result<(), RpcError> {
     if let ExecutorSpec::Command { env, .. } = executor
         && env.iter().any(|(key, value)| {
@@ -1955,11 +3095,215 @@ fn validate_launch(executor: &ExecutorSpec, profile: Option<&str>) -> Result<(),
     Ok(())
 }
 
+fn with_home_default(cwd: Option<String>, default_home: bool) -> Result<Option<String>, RpcError> {
+    match cwd {
+        None if default_home => resolve_host_home_dir().map(Some),
+        cwd => Ok(cwd),
+    }
+}
+
+fn resolve_host_home_dir() -> Result<String, RpcError> {
+    let env = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    #[cfg(unix)]
+    let home = env("HOME").or_else(account_home);
+    #[cfg(windows)]
+    let home = env("USERPROFILE").or_else(|| {
+        let mut drive = env("HOMEDRIVE")?;
+        drive.push(env("HOMEPATH")?);
+        Some(drive)
+    });
+    #[cfg(not(any(unix, windows)))]
+    let home = env("HOME");
+
+    home.and_then(|dir| dir.into_string().ok())
+        .filter(|dir| valid_cwd(dir))
+        .ok_or_else(|| RpcError::invalid_params("cannot resolve home directory on this host"))
+}
+
+#[cfg(unix)]
+fn account_home() -> Option<std::ffi::OsString> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+
+    const MAX_PASSWD_BUF: usize = 1 << 20;
+    let mut buffer = vec![0u8; 1024];
+    loop {
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result = std::ptr::null_mut();
+        let status = unsafe {
+            libc::getpwuid_r(
+                libc::geteuid(),
+                entry.as_mut_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut result,
+            )
+        };
+        if status == libc::ERANGE {
+            let size = buffer.len().checked_mul(2)?;
+            if size > MAX_PASSWD_BUF {
+                return None;
+            }
+            buffer.try_reserve_exact(size - buffer.len()).ok()?;
+            buffer.resize(size, 0);
+            continue;
+        }
+        if status != 0 || result.is_null() {
+            return None;
+        }
+        let dir = unsafe { entry.assume_init().pw_dir };
+        return (!dir.is_null())
+            .then(|| OsStr::from_bytes(unsafe { CStr::from_ptr(dir) }.to_bytes()).to_owned());
+    }
+}
+
+fn valid_cwd(dir: &str) -> bool {
+    let path = Path::new(dir);
+    path.is_absolute() && path.is_dir()
+}
+
+fn same_canonical_dir(a: &str, b: &str) -> bool {
+    std::fs::canonicalize(a)
+        .ok()
+        .zip(std::fs::canonicalize(b).ok())
+        .is_some_and(|(a, b)| a == b)
+}
+
+fn reconcile_tab_cwd(
+    live: Option<String>,
+    last: Option<String>,
+    launch: Option<String>,
+) -> Option<String> {
+    let Some(live) = live else {
+        return last.or(launch);
+    };
+    if last
+        .as_deref()
+        .is_some_and(|last| same_canonical_dir(last, &live))
+        || (last != launch
+            && launch
+                .as_deref()
+                .is_some_and(|launch| same_canonical_dir(launch, &live))
+            && last.as_deref().is_some_and(valid_cwd))
+    {
+        last
+    } else {
+        Some(live)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn query_live_process_cwd(pty_pid: u32, fg_pid: Option<u32>) -> Option<String> {
+    fg_pid
+        .filter(|&pid| pid != pty_pid)
+        .and_then(|pid| process_cwd(pid, pty_pid))
+        .or_else(|| process_cwd(pty_pid, pty_pid))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn query_live_process_cwd(_: u32, _: Option<u32>) -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn process_cwd(pid: u32, pty_pid: u32) -> Option<String> {
+    fn proc_info<T>(pid: u32, flavor: libc::c_int) -> Option<T> {
+        let mut data = std::mem::MaybeUninit::<T>::uninit();
+        let size = std::mem::size_of::<T>() as libc::c_int;
+        let n = unsafe {
+            libc::proc_pidinfo(
+                pid.try_into().ok()?,
+                flavor,
+                0,
+                data.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        (n == size).then(|| unsafe { data.assume_init() })
+    }
+    let info = proc_info::<libc::proc_bsdinfo>(pid, libc::PROC_PIDTBSDINFO)?;
+    if info.pbi_uid != unsafe { libc::geteuid() }
+        || (pid == pty_pid && info.pbi_pid != pid)
+        || (pid != pty_pid && info.pbi_pgid != pid)
+    {
+        return None;
+    }
+    let vnode = proc_info::<libc::proc_vnodepathinfo>(pid, libc::PROC_PIDVNODEPATHINFO)?;
+    let chars = vnode.pvi_cdir.vip_path.as_flattened();
+    // The C array has the same layout as a byte slice.
+    let bytes = unsafe { std::slice::from_raw_parts(chars.as_ptr().cast(), chars.len()) };
+    let path = std::ffi::CStr::from_bytes_until_nul(bytes)
+        .ok()?
+        .to_str()
+        .ok()?;
+    Path::new(path).is_absolute().then(|| path.to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn process_cwd(pid: u32, pty_pid: u32) -> Option<String> {
+    use std::ffi::CStr;
+    use std::fs::File;
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    // Keep metadata and cwd bound to the same proc entry even if the PID is reused.
+    let proc = File::open(format!("/proc/{pid}")).ok()?;
+    let read = |name: &CStr| -> Option<String> {
+        let fd = unsafe {
+            libc::openat(
+                proc.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        unsafe { File::from_raw_fd(fd) }
+            .take(4096)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        String::from_utf8(bytes).ok()
+    };
+    let stat = read(c"stat")?;
+    let mut ids = stat.rsplit_once(')')?.1.split_ascii_whitespace();
+    let pgrp = ids.nth(2)?.parse::<u32>().ok()?;
+    let sid = ids.next()?.parse::<u32>().ok()?;
+    let status = read(c"status")?;
+    let euid = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))?
+        .split_ascii_whitespace()
+        .nth(1)?
+        .parse::<u32>()
+        .ok()?;
+    if euid != unsafe { libc::geteuid() } || sid != pty_pid || (pid != pty_pid && pgrp != pid) {
+        return None;
+    }
+    let mut buffer = [0u8; libc::PATH_MAX as usize];
+    let n = unsafe {
+        libc::readlinkat(
+            proc.as_raw_fd(),
+            c"cwd".as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+        )
+    };
+    let n = usize::try_from(n).ok()?;
+    if n == buffer.len() {
+        return None;
+    }
+    let path = std::str::from_utf8(&buffer[..n]).ok()?;
+    Path::new(path).is_absolute().then(|| path.to_owned())
+}
+
 fn new_tab(
     cwd: Option<String>,
     executor: ExecutorSpec,
     title: Option<String>,
     agent_profile: Option<String>,
+    name: Option<String>,
 ) -> Result<TabRecord, RpcError> {
     Ok(TabRecord {
         worktree_scope: None,
@@ -1968,9 +3312,10 @@ fn new_tab(
         agent_profile,
         parent_session_id: None,
         parent_host_id: None,
+        plugin_origin: None,
         space_cwd: cwd.clone(),
         last_cwd: cwd,
-        name: None,
+        name: display_name(name),
         title: sanitize_display_text(title.as_deref().unwrap_or_default(), 160),
         executor,
         pty_id: None,
@@ -1985,6 +3330,7 @@ fn standard_room(id: String, name: Option<String>, cwd: Option<&str>) -> RoomRec
         kind: RoomKind::Standard,
         visibility: RoomVisibility::Visible,
         name: display_name(name),
+        icon: None,
         auto_name: cwd
             .and_then(folder_basename)
             .unwrap_or_else(|| "Terminal".into()),
@@ -2111,3 +3457,365 @@ fn tab_limit() -> RpcError {
 
 #[cfg(all(test, unix))]
 pub(crate) mod tests;
+
+#[cfg(all(test, unix))]
+mod plugin_tests {
+    use super::*;
+    use tests::{Fixture, fixture_catalog};
+
+    fn register(
+        host: &HostService,
+        generation: u64,
+        topics: &[PluginEventTopic],
+    ) -> Arc<PluginOutbox> {
+        let out = Arc::new(PluginOutbox::default());
+        host.plugin_transition(
+            None,
+            Some((generation, topics, &out, &AtomicBool::new(true))),
+            || {},
+        );
+        out
+    }
+
+    fn receive(out: &PluginOutbox) -> Option<Value> {
+        out.next(&mut 0)
+            .map(|line| serde_json::from_slice(&line).unwrap())
+    }
+
+    fn snapshot(
+        host: &HostService,
+        generation: u64,
+        out: &PluginOutbox,
+    ) -> PluginVisibleStateGetResult {
+        let snap = host.plugin_snapshot(generation, |snapshot| {
+            assert!(out.priority(&json!(snapshot), true));
+            snapshot
+        });
+        assert_eq!(receive(out).unwrap(), json!(snap));
+        snap
+    }
+
+    fn status(state: AgentState) -> AgentStatus {
+        AgentStatus {
+            state,
+            kind: None,
+            progress: None,
+            records: Vec::new(),
+            status_ms: 0,
+            app: Some("raw-app".into()),
+            msg: Some("raw-msg".into()),
+            title: Some("raw-title".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn ut05_plugin_only_activity_is_fifo_and_requery_converges_from_10_12_11() {
+        let f = Fixture::new(fixture_catalog()).await;
+        let host = &f.host;
+        let first = host.lock().catalog.rooms[0].tabs[0].id.clone();
+        let room = host.lock().catalog.rooms[0].id.clone();
+        let second = host
+            .move_tab(
+                tests::CHILD,
+                SessionMoveTarget::ExistingRoom { room_id: room },
+            )
+            .unwrap()
+            .session
+            .session_id;
+        let write = |id: &str, state| {
+            let mut st = host.lock();
+            assert!(st.subs.is_empty());
+            update_status(st.activities.get_mut(id).unwrap(), Some(status(state)));
+            HostService::activity_changed(&mut st, "", id);
+        };
+        let out = register(host, 7, &[PluginEventTopic::AgentStatus]);
+        assert_eq!(receive(&out).unwrap()["params"]["reason"], "initial");
+        for i in 0..10 {
+            write(
+                &first,
+                if i % 2 == 0 {
+                    AgentState::Blocked
+                } else {
+                    AgentState::Working
+                },
+            );
+        }
+        assert!(
+            receive(&out).is_none(),
+            "events are held before the first snapshot"
+        );
+        let initial = snapshot(host, 7, &out);
+        assert_eq!(initial.event_seq, 10);
+        assert_eq!(initial.activities.len(), 2);
+        write(&first, AgentState::Blocked);
+        write(&first, AgentState::Working);
+        write(&second, AgentState::Blocked);
+        let earlier = receive(&out).unwrap()["params"].clone();
+        let latest = receive(&out).unwrap()["params"].clone();
+        let missed = receive(&out).unwrap()["params"].clone();
+        assert_eq!(
+            (earlier["event_seq"].as_u64(), latest["event_seq"].as_u64()),
+            (Some(11), Some(12))
+        );
+        assert_eq!(earlier["tab_id"], first);
+        assert_eq!(latest["tab_id"], first);
+        assert_eq!(missed["tab_id"], second);
+        assert_eq!(latest["instance_gen"], 7);
+        for event in [&earlier, &latest, &missed] {
+            assert!(!event.to_string().contains("raw-"));
+        }
+        let mut applied = initial.event_seq;
+        let mut requery = false;
+        for delta in [&latest, &earlier] {
+            let seq = delta["event_seq"].as_u64().unwrap();
+            if seq > applied {
+                applied = seq;
+            } else {
+                requery = true;
+            }
+        }
+        assert_eq!(applied, 12);
+        assert!(requery, "12→11 must lead to a fresh snapshot");
+        let refreshed = snapshot(host, 7, &out);
+        assert_eq!(refreshed.event_seq, 13);
+        for activity in refreshed.activities {
+            assert_eq!(
+                activity.state,
+                Some(if activity.tab_id == first {
+                    AgentState::Working
+                } else {
+                    AgentState::Blocked
+                })
+            );
+        }
+
+        {
+            let mut st = host.lock();
+            let tab = &mut st.catalog.rooms[0].tabs[0];
+            tab.run_generation += 1;
+            let blank = blank_activity(tab);
+            st.activities.insert(first.clone(), blank);
+            HostService::activity_changed(&mut st, "", &first);
+        }
+        let restarted = receive(&out).unwrap()["params"].clone();
+        assert_eq!(restarted["tab_id"], first);
+        assert_eq!(restarted["run_generation"], 2);
+        assert_eq!(restarted["activity_seq"], 0);
+        assert!(restarted["state"].is_null());
+
+        write(&first, AgentState::Working);
+        let new_run = receive(&out).unwrap()["params"].clone();
+        assert_eq!(new_run["activity_seq"], missed["activity_seq"]);
+        assert_ne!(new_run["tab_id"], missed["tab_id"]);
+        assert_ne!(new_run["run_generation"], missed["run_generation"]);
+    }
+
+    #[tokio::test]
+    async fn ut04_visible_projection_and_hide_use_only_previous_visible_identity() {
+        let mut catalog = fixture_catalog();
+        let hidden_id = catalog.rooms[1].id.clone();
+        let hidden_tab = catalog.rooms[1].tabs[0].id.clone();
+        let room = catalog.rooms[0].id.clone();
+        let visible = &mut catalog.rooms[0].tabs[0];
+        let tab_id = visible.id.clone();
+        visible.parent_session_id = Some(hidden_tab.clone());
+        visible.parent_host_id = Some(catalog.host_id.clone());
+        visible.plugin_origin = Some(PluginTabOrigin::ActionTui {
+            plugin_name: "test".into(),
+            source_digest: "digest".into(),
+            action_id: "test".into(),
+            mode: ddg_agents_proto::plugin::PluginTuiMode::Tab,
+            scope_room_id: Some(hidden_id.clone()),
+            scope_tab_id: Some(hidden_tab.clone()),
+        });
+        visible.executor = ExecutorSpec::Command {
+            argv: vec!["cat".into()],
+            env: BTreeMap::from([("TEST_PRIVATE".into(), "secret".into())]),
+        };
+        let f = Fixture::new(catalog).await;
+        let host = &f.host;
+        let out = register(
+            host,
+            7,
+            &[PluginEventTopic::Tab, PluginEventTopic::AgentStatus],
+        );
+        assert_eq!(receive(&out).unwrap()["params"]["reason"], "initial");
+        {
+            let mut st = host.lock();
+            let activity = st.activities.get_mut(&tab_id).unwrap();
+            update_status(activity, Some(status(AgentState::Working)));
+            activity.foreground = Some(ForegroundHint {
+                pid: 123,
+                comm: "test".into(),
+                script_hint: Some("script-secret".into()),
+            });
+            update_status(
+                st.activities.get_mut(&hidden_tab).unwrap(),
+                Some(status(AgentState::Blocked)),
+            );
+        }
+        let snap = snapshot(host, 7, &out);
+        assert_eq!(snap.catalog, host.plugin_catalog());
+        assert_eq!(snap.activities.len(), 1);
+        let text = json!(snap).to_string();
+        for secret in [
+            &hidden_id[..],
+            &hidden_tab,
+            "parent_host_id",
+            "scope_room_id",
+            "scope_tab_id",
+            "TEST_PRIVATE",
+            "raw-app",
+            "raw-msg",
+            "raw-title",
+            "script-secret",
+        ] {
+            assert!(!text.contains(secret), "{secret}: {text}");
+        }
+        host.plugin_badge_set(7, "test", badge(&room, Some(&tab_id), "x"))
+            .unwrap();
+        {
+            let mut st = host.lock();
+            let (room_pos, tab_pos) = tab_position(&st.catalog, &tab_id).unwrap();
+            let tab = remove_room_tab(&mut st.catalog.rooms[room_pos], tab_pos);
+            let destination = st
+                .catalog
+                .rooms
+                .iter_mut()
+                .find(|room| room.id == hidden_id)
+                .unwrap();
+            append_room_tab(destination, tab);
+            host.catalog_changed(&mut st);
+            HostService::activity_changed(&mut st, &hidden_id, &tab_id);
+            assert!(st.ops.plugin.badges.is_empty());
+        }
+        let event = receive(&out).unwrap()["params"].clone();
+        assert_eq!(
+            event,
+            json!({
+                "type":"tab_changed","instance_gen":7,"event_seq":1,"host_id":"test",
+                "room_id":room,"tab_id":tab_id,"run_generation":1,"kind":"hidden"
+            })
+        );
+        assert!(receive(&out).is_none());
+        {
+            let mut st = host.lock();
+            let (r, t) = tab_position(&st.catalog, &tab_id).unwrap();
+            let tab = remove_room_tab(&mut st.catalog.rooms[r], t);
+            let destination = st.catalog.rooms.iter_mut().find(|candidate| candidate.id == room).unwrap();
+            append_room_tab(destination, tab);
+            host.catalog_changed(&mut st);
+        }
+        let moved = receive(&out).unwrap()["params"].clone();
+        assert_eq!(moved["kind"], "moved");
+        assert_eq!(moved["room_id"], room);
+        assert!(!moved.to_string().contains(&hidden_id));
+    }
+
+    fn badge(room: &str, tab: Option<&str>, key: &str) -> PluginBadgeSetParams {
+        PluginBadgeSetParams {
+            room_id: room.into(),
+            tab_id: tab.map(str::to_owned),
+            key: key.into(),
+            icon: "icon".into(),
+            label: format!("\x1b[31m\u{202e}{}", "a".repeat(30)),
+            detail: Some(format!("\x1b]0;private\x07{}", "b".repeat(125))),
+        }
+    }
+
+    #[tokio::test]
+    async fn ut04_badge_caps_owner_cleanup_and_old_generation_are_independent() {
+        let f = Fixture::new(fixture_catalog()).await;
+        let host = &f.host;
+        let room = host.lock().catalog.rooms[0].id.clone();
+        let tab = host.lock().catalog.rooms[0].tabs[0].id.clone();
+        let targets = {
+            let mut st = host.lock();
+            let template = st.catalog.rooms[0].tabs[0].clone();
+            (0..9)
+                .map(|_| {
+                    let mut other = template.clone();
+                    other.id = generate_session_id().unwrap();
+                    let id = other.id.clone();
+                    st.catalog.rooms[0].tabs.push(other);
+                    id
+                })
+                .collect::<Vec<_>>()
+        };
+        register(host, 1, &[]);
+        register(host, 2, &[]);
+        let clear = PluginBadgeClearParams {
+            room_id: room.clone(),
+            tab_id: Some(tab.clone()),
+            key: "x".into(),
+        };
+        host.plugin_badge_set(1, "first", badge(&room, Some(&tab), "x"))
+            .unwrap();
+        host.plugin_badge_clear(2, clear.clone()).unwrap();
+        assert_eq!(host.lock().ops.plugin.badges[0].1.plugin_name, "first");
+        host.plugin_badge_set(2, "second", badge(&room, Some(&tab), "x"))
+            .unwrap();
+        for key in ["y", "z"] {
+            host.plugin_badge_set(2, "second", badge(&room, Some(&tab), key))
+                .unwrap();
+        }
+        let limit = host
+            .plugin_badge_set(1, "first", badge(&room, Some(&tab), "q"))
+            .unwrap_err();
+        assert_eq!(limit.data.code.as_deref(), Some("plugin_badge_limit"));
+        for target in &targets[..7] {
+            for key in ["1", "2", "3", "4"] {
+                host.plugin_badge_set(1, "first", badge(&room, Some(target), key))
+                    .unwrap();
+            }
+        }
+        assert_eq!(host.lock().ops.plugin.badges.len(), 32);
+        let limit = host
+            .plugin_badge_set(1, "first", badge(&room, Some(&targets[7]), "q"))
+            .unwrap_err();
+        assert_eq!(limit.data.code.as_deref(), Some("plugin_badge_limit"));
+        host.plugin_badge_set(1, "first", badge(&room, Some(&tab), "x")).unwrap();
+        let (hidden, hidden_tab) = {
+            let st = host.lock();
+            (
+                st.catalog.rooms[1].id.clone(),
+                st.catalog.rooms[1].tabs[0].id.clone(),
+            )
+        };
+        let hidden_err = host
+            .plugin_badge_set(1, "first", badge(&hidden, Some(&hidden_tab), "x"))
+            .unwrap_err();
+        let missing_err = host
+            .plugin_badge_set(1, "first", badge("missing", Some("missing"), "x"))
+            .unwrap_err();
+        assert_eq!(hidden_err.data.kind, ErrorKind::NotFound);
+        assert_eq!(json!(hidden_err), json!(missing_err));
+        let _ = register(host, 3, &[]);
+        host.plugin_transition(Some(1), None, || {});
+        host.plugin_badge_set(3, "first", badge(&room, Some(&tab), "x"))
+            .unwrap();
+        assert!(host.plugin_badge_clear(1, clear).is_err());
+        host.plugin_transition(Some(1), None, || {});
+        {
+            let mut st = host.lock();
+            assert_eq!(st.ops.plugin.badges.len(), 4);
+            let replacement = &st
+                .ops
+                .plugin
+                .badges
+                .iter()
+                .find(|(generation, _)| *generation == 3)
+                .unwrap()
+                .1;
+            assert_eq!(replacement.label, "a".repeat(24));
+            assert_eq!(
+                replacement.detail.as_deref(),
+                Some("b".repeat(120).as_str())
+            );
+            let (r, t) = tab_position(&st.catalog, &tab).unwrap();
+            remove_room_tab(&mut st.catalog.rooms[r], t);
+            host.catalog_changed(&mut st);
+            assert!(st.ops.plugin.badges.is_empty());
+        }
+    }
+}

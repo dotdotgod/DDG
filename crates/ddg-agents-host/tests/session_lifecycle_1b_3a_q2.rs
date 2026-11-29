@@ -3,13 +3,260 @@
 mod common;
 
 use common::{HostSandbox, code, control_note, executor};
-use ddg_agents_proto::frame::FrameKind;
+use ddg_agents_proto::frame::{Frame, FrameKind, decode_resize};
 use ddg_agents_proto::host::{
-    RoomVisibility, SessionCreateResult, SessionMoveResult, SessionRestartResult, TabRestartResult,
+    FEATURE_DEFAULT_SIZE_FIT_V1, RoomCreateResult, RoomVisibility, SessionCreateResult,
+    SessionMoveResult, SessionRestartResult, TabAttachResult, TabCreateResult, TabRestartResult,
+    TabSplitResult,
 };
 use ddg_agents_proto::id::encode_base64;
-use ddg_agents_proto::terminal::{SessionMessagePayload, SessionRecvResult};
+use ddg_agents_proto::terminal::{ControlMode, SessionMessagePayload, SessionRecvResult};
+use ddg_agents_vt::Vt;
 use serde_json::{Value, json};
+
+fn attach(
+    host: &mut common::HostClient,
+    id: &str,
+    want_control: bool,
+    fit: bool,
+    cols: u16,
+    rows: u16,
+) -> TabAttachResult {
+    host.call(
+        "host.tab_attach",
+        json!({
+            "tab_id": id, "want_control": want_control, "fit_initial_readonly": fit,
+            "cols": cols, "rows": rows,
+        }),
+    )
+    .unwrap()
+}
+
+fn readonly(reply: &TabAttachResult, size: (u16, u16), generation: u64) {
+    assert_eq!(reply.mode, ControlMode::Readonly);
+    assert_eq!((reply.cols, reply.rows), size);
+    assert_eq!(reply.run_generation, generation);
+}
+
+#[test]
+fn readonly_fit_resizes_default_child_once_and_restart_preserves_fitted_size() {
+    let mut sb = HostSandbox::new("readonly-fit");
+    sb.start_host();
+    let mut host = sb.connect();
+    assert!(
+        host.hello["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(FEATURE_DEFAULT_SIZE_FIT_V1))
+    );
+    let visible = host.visible();
+    let parent = &visible.room.tabs[0].id;
+    let (token, _) = sb.get_token(parent);
+    let child: SessionCreateResult = host.call("host.session_create", json!({
+        "session_token": token,
+        "executor": executor("stty -echo; printf 'initial '; stty size; while read line; do printf 'current '; stty size; done"),
+    })).unwrap();
+    assert_eq!(child.session.parent_session_id.as_ref(), Some(parent));
+    assert_eq!(child.session.visibility, RoomVisibility::Hidden);
+    let id = &child.session.session_id;
+
+    let passive: TabAttachResult = host
+        .call(
+            "host.tab_attach",
+            json!({
+                "tab_id": id, "want_control": false, "cols": 80, "rows": 24, "history_lines": 0,
+            }),
+        )
+        .unwrap();
+    readonly(&passive, (80, 24), 1);
+    let mut vt = Vt::new(80, 24).unwrap();
+    host.read_until(passive.channel, &mut vt, "initial 24 80");
+
+    let first = attach(&mut host, id, false, true, 124, 38);
+    readonly(&first, (124, 38), 1);
+    for size in [(80, 24), (124, 38)] {
+        let frame =
+            host.read_where(|f| f.channel == passive.channel && f.kind == FrameKind::Resize);
+        assert_eq!(decode_resize(&frame.payload).unwrap(), size);
+    }
+    let _: Value = host
+        .call(
+            "host.session_write",
+            json!({
+                "session_token": token, "session_id": id, "data_b64": encode_base64(b"size\n"),
+                "expect_run_generation": 1,
+            }),
+        )
+        .unwrap();
+    vt.resize(124, 38);
+    host.read_until(passive.channel, &mut vt, "current 38 124");
+
+    let second = attach(&mut host, id, false, true, 100, 30);
+    readonly(&second, (124, 38), 1);
+    for reply in [&passive, &first, &second] {
+        host.send(Frame::close(reply.channel, Vec::new()));
+    }
+    let reentry = attach(&mut host, id, false, true, 90, 20);
+    readonly(&reentry, (124, 38), 1);
+
+    let restarted: SessionRestartResult = host
+        .call(
+            "host.session_restart",
+            json!({"session_token": token, "session_id": id}),
+        )
+        .unwrap();
+    assert_eq!(restarted.session.run_generation, 2);
+    readonly(&attach(&mut host, id, false, true, 118, 36), (124, 38), 2);
+
+    let mut controller = sb.connect();
+    let control = attach(&mut controller, id, true, false, 144, 42);
+    assert_eq!(control.mode, ControlMode::Control);
+    assert_eq!((control.cols, control.rows), (144, 42));
+    readonly(&attach(&mut host, id, false, true, 99, 29), (144, 42), 2);
+}
+
+#[test]
+fn readonly_fit_protects_explicit_child_sizes() {
+    let mut sb = HostSandbox::new("readonly-explicit");
+    sb.start_host();
+    let mut host = sb.connect();
+    let visible = host.visible();
+    let (token, _) = sb.get_token(&visible.room.tabs[0].id);
+    for (axes, size) in [
+        (json!({"cols": 80, "rows": 24}), (80, 24)),
+        (json!({"cols": 132}), (132, 24)),
+        (json!({"rows": 40}), (80, 40)),
+    ] {
+        let mut params = axes;
+        params["session_token"] = json!(token);
+        params["executor"] = json!(executor("exec cat"));
+        let child: SessionCreateResult = host.call("host.session_create", params).unwrap();
+        readonly(
+            &attach(&mut host, &child.session.session_id, false, true, 124, 38),
+            size,
+            1,
+        );
+    }
+}
+
+#[test]
+fn readonly_fit_operator_create_and_tab_restart_follow_provenance() {
+    let mut sb = HostSandbox::new("readonly-operator");
+    sb.start_host();
+    let mut host = sb.connect();
+    for default_size in [false, true] {
+        let operator: TabCreateResult = host
+            .call(
+                "host.tab_create",
+                json!({
+                    "background": true, "cols": 80, "rows": 24, "default_size": default_size,
+                    "executor": executor("exec cat"),
+                }),
+            )
+            .unwrap();
+        assert!(operator.tab.parent_session_id.is_none());
+        let id = &operator.tab.id;
+        let initial = if default_size { (124, 38) } else { (80, 24) };
+        readonly(&attach(&mut host, id, false, true, 124, 38), initial, 1);
+        readonly(&attach(&mut host, id, false, true, 99, 29), initial, 1);
+
+        let restarted: TabRestartResult = host
+            .call(
+                "host.tab_restart",
+                json!({"tab_id": id, "cols": 80, "rows": 24, "default_size": !default_size}),
+            )
+            .unwrap();
+        assert_eq!(restarted.tab.run_generation, 2);
+        let replacement = if default_size { (80, 24) } else { (118, 36) };
+        readonly(&attach(&mut host, id, false, true, 118, 36), replacement, 2);
+    }
+}
+
+#[test]
+fn readonly_fit_room_create_and_tab_split_forward_default_size() {
+    let mut sb = HostSandbox::new("readonly-split");
+    sb.start_host();
+    let mut host = sb.connect();
+    let created: RoomCreateResult = host
+        .call(
+            "host.room_create",
+            json!({"cols": 80, "rows": 24, "default_size": true, "executor": executor("exec cat")}),
+        )
+        .unwrap();
+    let anchor = &created.room.tabs[0].id;
+    readonly(&attach(&mut host, anchor, false, true, 124, 38), (124, 38), 1);
+    let split: TabSplitResult = host
+        .call(
+            "host.tab_split",
+            json!({
+                "anchor_tab_id": anchor, "axis": "horizontal", "cols": 80, "rows": 24,
+                "default_size": true, "executor": executor("exec cat"),
+            }),
+        )
+        .unwrap();
+    readonly(
+        &attach(&mut host, &split.tab.id, false, true, 100, 30),
+        (100, 30),
+        1,
+    );
+}
+
+#[test]
+fn readonly_fit_session_restart_preserves_unviewed_or_rearms_exited() {
+    let mut sb = HostSandbox::new("readonly-restart");
+    sb.start_host();
+    let mut host = sb.connect();
+    let visible = host.visible();
+    let (token, _) = sb.get_token(&visible.room.tabs[0].id);
+    let unviewed = host.hidden(&token, "exec cat");
+    let id = &unviewed.session.session_id;
+    let restarted: SessionRestartResult = host
+        .call("host.session_restart", json!({"session_token": token, "session_id": id}))
+        .unwrap();
+    assert_eq!(restarted.session.run_generation, 2);
+    readonly(&attach(&mut host, id, false, true, 118, 36), (118, 36), 2);
+
+    // Visible sessions stay in the catalog after exit; hidden sessions are removed.
+    let exiting: SessionCreateResult = host
+        .call(
+            "host.session_create",
+            json!({
+                "session_token": token, "room_id": visible.room.id, "cols": 132, "rows": 40,
+                "executor": executor("read line"),
+            }),
+        )
+        .unwrap();
+    let id = &exiting.session.session_id;
+    let channel = host.catalog().channel.unwrap();
+    let _: Value = host
+        .call(
+            "host.session_write",
+            json!({
+                "session_token": token, "session_id": id, "data_b64": encode_base64(b"exit\n"),
+                "expect_run_generation": 1,
+            }),
+        )
+        .unwrap();
+    host.read_where(|frame| {
+        if frame.channel != channel || frame.kind != FrameKind::Data {
+            return false;
+        }
+        let note: Value = serde_json::from_slice(&frame.payload).unwrap();
+        note["method"] == "host.catalog_changed"
+            && note["params"]["catalog"]["rooms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|room| room["tabs"].as_array().unwrap())
+                .any(|tab| tab["id"] == *id && tab["runtime"]["state"] == "exited")
+    });
+    let restarted: SessionRestartResult = host
+        .call("host.session_restart", json!({"session_token": token, "session_id": id}))
+        .unwrap();
+    assert_eq!(restarted.session.run_generation, 2);
+    readonly(&attach(&mut host, id, false, false, 99, 29), (80, 24), 2);
+    readonly(&attach(&mut host, id, false, true, 124, 38), (124, 38), 2);
+}
 
 #[test]
 fn restart_rotates_token_and_inbox_promotion_keeps_identity_and_hidden_exit_notifies_parent() {

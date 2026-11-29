@@ -4,9 +4,11 @@ use ddg_agents_proto::{
     holder,
     id::encode_base64,
     rpc::{Request, Response},
+    terminal::{PtyInfo, PtyListResult},
 };
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
     os::{
@@ -62,15 +64,15 @@ impl Sandbox {
             host.env("PATH", &self.root);
         }
         self.core = Some(Process(core.arg("core").spawn().unwrap()));
-        eventually(|| UnixStream::connect(self.root.join("r/terminal.sock")).ok());
+        eventually(|| UnixStream::connect(self.root.join("run/terminal.sock")).ok());
         self.host = Some(Process(host.arg("serve").spawn().unwrap()));
-        eventually(|| UnixStream::connect(self.root.join("r/host.sock")).ok());
+        eventually(|| UnixStream::connect(self.root.join("run/host.sock")).ok());
     }
 
     fn command(&self, bin: impl AsRef<Path>) -> Command {
         let mut cmd = Command::new(bin.as_ref());
         cmd.env("DDG_STATE_DIR", self.root.join("state"))
-            .env("DDG_RUN_DIR", self.root.join("r"))
+            .env("DDG_RUN_DIR", self.root.join("run"))
             .env("DDG_CONFIG_DIR", self.root.join("config"))
             .env("DDG_PLUGINS_DIR", self.root.join("plugins"))
             .env("DDG_TERMINAL_SERVER_BIN", sibling("ddg-terminal-server"))
@@ -80,6 +82,10 @@ impl Sandbox {
             .env_remove("DDG_HUB_ENABLED")
             .env_remove("DDG_SESSION_TOKEN")
             .env_remove("DDG_HOST_SOCK")
+            .env_remove("DDG_TERMINAL_SOCK")
+            .env_remove("DDG_HOST_ID")
+            .env_remove("DDG_ROOM_ID")
+            .env_remove("DDG_SESSION_ID")
             .stdin(Stdio::null());
         cmd
     }
@@ -125,6 +131,25 @@ impl Sandbox {
         self.json(&argv)
     }
 
+    fn catalog(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.root.join("state/catalog.json")).unwrap()).unwrap()
+    }
+
+    fn ptys(&self) -> Vec<PtyInfo> {
+        let mut socket = UnixStream::connect(self.root.join("run/terminal.sock")).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        serde_json::to_writer(&mut socket, &Request::new(1, "pty.list", json!({}))).unwrap();
+        socket.write_all(b"\n").unwrap();
+        let mut line = String::new();
+        BufReader::new(socket).read_line(&mut line).unwrap();
+        let mut response: Value = serde_json::from_str(&line).unwrap();
+        serde_json::from_value::<PtyListResult>(response["result"].take())
+            .unwrap()
+            .ptys
+    }
+
     fn start_cli(&self, argv: &[&str]) -> Process {
         Process(
             self.command(DDG)
@@ -152,7 +177,7 @@ impl Drop for Sandbox {
     fn drop(&mut self) {
         drop(self.host.take());
         drop(self.core.take());
-        if let Ok(mut socket) = UnixStream::connect(self.root.join("r/holder.sock")) {
+        if let Ok(mut socket) = UnixStream::connect(self.root.join("run/holder.sock")) {
             let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
             let _ = socket.write_all(&holder::encode_json(
                 holder::HELLO,
@@ -233,7 +258,7 @@ fn termios(slave: &File) -> libc::termios {
     attributes
 }
 
-fn attach_and_detach(sb: &Sandbox, id: &str) {
+fn tty_pair() -> (File, File) {
     let (mut master, mut slave) = (-1, -1);
     assert_eq!(
         unsafe {
@@ -247,13 +272,54 @@ fn attach_and_detach(sb: &Sandbox, id: &str) {
         },
         0
     );
-    let (mut master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+    let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
     for fd in [&master, &slave] {
         assert_eq!(
             unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) },
             0
         );
     }
+    (master, slave)
+}
+
+fn run_and_detach(mut cmd: Command, argv: &[&str]) {
+    let (mut master, slave) = tty_pair();
+    let mut child = Process(
+        cmd.args(argv)
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    eventually(|| {
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "run exited before attaching: {argv:?}"
+        );
+        (termios(&slave).c_lflag & libc::ICANON == 0).then_some(())
+    });
+    master.write_all(b"\x1d").unwrap();
+    let status = eventually(|| child.0.try_wait().unwrap());
+    assert!(status.success(), "isolated tty run failed: {argv:?}");
+}
+
+fn catalog_tabs(catalog: &Value) -> impl Iterator<Item = (&Value, &Value)> {
+    catalog["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|room| {
+            room["tabs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(move |tab| (room, tab))
+        })
+}
+
+fn attach_and_detach(sb: &Sandbox, id: &str) {
+    let (mut master, slave) = tty_pair();
     let before = termios(&slave);
     let flags = unsafe { libc::fcntl(slave.as_raw_fd(), libc::F_GETFL) };
     assert_ne!(before.c_lflag & libc::ICANON, 0);
@@ -338,7 +404,7 @@ fn skill_prints_and_installs_without_host_or_config() -> io::Result<()> {
         skill
     );
     assert!(!sb.root.join("config").exists());
-    assert!(!sb.root.join("r").exists());
+    assert!(!sb.root.join("run").exists());
     Ok(())
 }
 
@@ -364,7 +430,7 @@ fn preset_workflow_uses_holder_path_without_running_candidates() -> io::Result<(
     assert_eq!(rows.len(), 5);
     assert!(rows.iter().all(|row| row["status"] == "unknown"));
     assert!(!agents.exists());
-    assert!(!sb.root.join("r").exists());
+    assert!(!sb.root.join("run").exists());
 
     sb.start_daemons(Some(&bins));
     let detected = sb.json(&["agent", "presets", "--host", "local"]);
@@ -766,12 +832,15 @@ fn operator_workflow_uses_the_local_host_end_to_end() -> io::Result<()> {
     assert_eq!(sb.json(&["m", "ls", "--probe"])[0]["host_id"], host_id);
 
     let room = sb.json(&["room", "create", "--name", "dev"]);
+    assert_eq!(room["room"]["name"], "dev");
+    assert!(room["room"]["tabs"][0]["name"].is_null());
     let room_id = room["room"]["id"].as_str().unwrap();
     let tab = sb.json(&[
         "session",
         "create",
         "--room",
         room_id,
+        "--name=operator-tab",
         "--title",
         "worker",
         "--",
@@ -781,6 +850,7 @@ fn operator_workflow_uses_the_local_host_end_to_end() -> io::Result<()> {
     ]);
     let id = tab["tab"]["id"].as_str().unwrap();
     assert_eq!(tab["tab"]["title"], "worker");
+    assert_eq!(tab["tab"]["name"], "operator-tab");
     eventually(|| {
         let screen = sb.json(&["session", "read", id]);
         screen["text"]
@@ -847,6 +917,7 @@ fn operator_workflow_uses_the_local_host_end_to_end() -> io::Result<()> {
         "session",
         "create",
         "--background",
+        "--name=move-me",
         "--title",
         "bgjob",
         "--",
@@ -879,6 +950,12 @@ fn operator_workflow_uses_the_local_host_end_to_end() -> io::Result<()> {
     let moved = sb.json(&["session", "move", bg_id, "--new-room", "promoted"]);
     assert_eq!(moved["session"]["session_id"], bg_id);
     assert_eq!(moved["session"]["visibility"], "visible");
+    assert_eq!(moved["session"]["name"], "move-me");
+    let catalog = sb.catalog();
+    let (destination, _) = catalog_tabs(&catalog)
+        .find(|(_, tab)| tab["id"] == bg_id)
+        .unwrap();
+    assert_eq!(destination["name"], "promoted");
     let renamed = sb.json(&["room", "rename", room_id, "dev-renamed"]);
     assert_eq!(renamed["room"]["name"], "dev-renamed");
     sb.error(&["room", "close", room_id], "invalid_params");
@@ -1059,10 +1136,11 @@ fn in_session_creates_use_same_host_lineage_and_invalid_token_fallback() {
     sb.json(&["agent", "add", "worker", "--", "/bin/sleep", "30"]);
     let caller = sb.background(
         r#"set -e
-           "$1" run worker --bg --json > "$2/run.json"
-           "$1" session create --json -- /bin/sleep 30 > "$2/child.json"
+           "$1" run worker --bg --name=run-child --cols=97 --rows=31 --json > "$2/run.json"
+           "$1" session create --name=direct-child --title=live-child --json -- /bin/sleep 30 > "$2/child.json"
            DDG_HOST_ID=unrelated-host "$1" session create --json -- /bin/sleep 30 > "$2/foreign.json"
-           DDG_SESSION_TOKEN=invalid-test-token "$1" session create --json -- /bin/sleep 30 > "$2/fallback.json"
+           DDG_SESSION_TOKEN=invalid-test-token "$1" session create --json -- /bin/sleep 30 > "$2/fallback.json" 2> "$2/fallback.err"
+           DDG_SESSION_TOKEN=invalid-test-token "$1" run worker --bg --json > "$2/run-fallback.json" 2> "$2/run-fallback.err"
            printf 'LINEAGE_CHECK_READY\n'
            read stop"#,
         &[DDG, sb.root.to_str().unwrap()],
@@ -1094,12 +1172,435 @@ fn in_session_creates_use_same_host_lineage_and_invalid_token_fallback() {
         .find(|tab| tab["id"] == run["session_id"])
         .unwrap();
     assert_eq!(tab["parent_session_id"], caller);
-    assert_eq!(result("child")["tab"]["parent_session_id"], caller);
+    assert_eq!(tab["name"], "run-child");
+    let pty = sb
+        .ptys()
+        .into_iter()
+        .find(|pty| tab["id"] == pty.session_id)
+        .unwrap();
+    assert_eq!((pty.cols, pty.rows, pty.awaiting_initial_fit), (97, 31, false));
+    let child = result("child");
+    assert_eq!(child["tab"]["parent_session_id"], caller);
+    assert_eq!(child["tab"]["name"], "direct-child");
+    assert_eq!(child["tab"]["title"], "live-child");
     for name in ["foreign", "fallback"] {
         let created = result(name);
         assert!(created["tab"]["id"].is_string());
         assert!(created["tab"]["parent_session_id"].is_null());
     }
+    let run_fallback = result("run-fallback");
+    let (_, tab) = catalog_tabs(&catalog)
+        .find(|(_, tab)| tab["id"] == run_fallback["session_id"])
+        .unwrap();
+    assert!(tab["parent_session_id"].is_null());
+    assert!(tab["name"].is_null());
+    for path in ["fallback.err", "run-fallback.err"] {
+        assert!(fs::read(sb.root.join(path)).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn run_names_room_and_tab_independently_in_an_isolated_tty() {
+    let sb = Sandbox::start();
+    sb.json(&[
+        "agent",
+        "add",
+        "worker",
+        "--default",
+        "--",
+        "/bin/sh",
+        "-c",
+        "exec /bin/sleep 60",
+        "fixture",
+    ]);
+    for (flags, room_name, tab_name, title) in [
+        (&["--room-name=lab"][..], json!("lab"), Value::Null, None),
+        (
+            &["--name=legacy-lab"][..],
+            Value::Null,
+            json!("legacy-lab"),
+            None,
+        ),
+        (
+            &["--room-name=both-room", "--name=both-tab"][..],
+            json!("both-room"),
+            json!("both-tab"),
+            None,
+        ),
+        (
+            &["--room-name=title-room", "--title=live-title"][..],
+            json!("title-room"),
+            Value::Null,
+            Some("live-title"),
+        ),
+    ] {
+        let mut argv = vec!["run", "--new-room", "--cols=97", "--rows=31"];
+        argv.extend_from_slice(flags);
+        argv.extend(["--", "--name=literal-argv"]);
+        run_and_detach(sb.command(DDG), &argv);
+        let after = sb.catalog();
+        let new: Vec<_> = catalog_tabs(&after).collect();
+        assert_eq!(new.len(), 1, "{flags:?}");
+        let (room, tab) = new[0];
+        assert_eq!(room["visibility"], "visible");
+        assert_eq!(room["name"], room_name, "{flags:?}");
+        assert_eq!(tab["name"], tab_name, "{flags:?}");
+        if room_name.is_null() {
+            assert!(!room["auto_name"].as_str().unwrap().is_empty());
+        }
+        if let Some(title) = title {
+            assert_eq!(tab["title"], title);
+        }
+        assert!(tab["parent_session_id"].is_null());
+        assert_eq!(tab["agent_profile"], "worker");
+        assert_eq!(tab["run_generation"], 1);
+        assert_eq!(
+            tab["executor"]["argv"],
+            json!([
+                "/bin/sh",
+                "-c",
+                "exec /bin/sleep 60",
+                "fixture",
+                "--name=literal-argv"
+            ])
+        );
+        let pty = sb
+            .ptys()
+            .into_iter()
+            .find(|pty| tab["id"] == pty.session_id)
+            .unwrap();
+        // Controlling attach resizes the PTY independently of its launch dimensions.
+        assert!(!pty.awaiting_initial_fit);
+        sb.json(&["room", "close", room["id"].as_str().unwrap()]);
+    }
+}
+
+// Only the disposable host's PTY emits its credential, to a private file, never to its screen.
+fn fixture_parent(sb: &Sandbox) -> (String, String, String) {
+    let path = sb.root.join("fixture-credential");
+    let parent = sb.json(&[
+        "room", "create", "--name=parent-room", "--", "/bin/sh", "-c",
+        r#"set -e; umask 077; printf '%s' "$DDG_SESSION_TOKEN" > "$1"; printf 'FIXTURE_READY\n'; exec /bin/sleep 60"#,
+        "fixture", path.to_str().unwrap(),
+    ]);
+    let id = parent["room"]["tabs"][0]["id"].as_str().unwrap();
+    assert_eq!(
+        sb.json(&[
+            "session",
+            "wait",
+            id,
+            "--output",
+            "FIXTURE_READY",
+            "--timeout",
+            "5"
+        ])["reason"],
+        "output"
+    );
+    let token = fs::read_to_string(&path).unwrap();
+    fs::remove_file(path).unwrap();
+    assert!(!token.is_empty());
+    (
+        parent["room"]["id"].as_str().unwrap().into(),
+        id.into(),
+        token,
+    )
+}
+
+#[test]
+fn named_run_keeps_default_explicit_and_parent_placement() {
+    let sb = Sandbox::start();
+    sb.json(&[
+        "agent",
+        "add",
+        "worker",
+        "--default",
+        "--",
+        "/bin/sleep",
+        "60",
+    ]);
+    let bg = sb.json(&["run", "--bg", "--name=owner-bg"]);
+    assert_eq!(bg["background"], true);
+    let bg_id = bg["session_id"].as_str().unwrap();
+    let catalog = sb.catalog();
+    let (room, tab) = catalog_tabs(&catalog)
+        .find(|(_, tab)| tab["id"] == bg_id)
+        .unwrap();
+    assert_eq!(room["visibility"], "hidden");
+    assert_eq!(tab["name"], "owner-bg");
+    assert!(tab["parent_session_id"].is_null());
+    let pty = sb
+        .ptys()
+        .into_iter()
+        .find(|pty| pty.session_id == bg_id)
+        .unwrap();
+    assert_eq!(
+        (pty.cols, pty.rows, pty.awaiting_initial_fit),
+        (80, 24, true)
+    );
+    sb.json(&["session", "close", bg_id]);
+
+    run_and_detach(sb.command(DDG), &["run", "--name=standalone"]);
+    let catalog = sb.catalog();
+    let (standalone, tab) = catalog_tabs(&catalog).next().unwrap();
+    assert_eq!(standalone["visibility"], "visible");
+    assert!(standalone["name"].is_null());
+    assert_eq!(tab["name"], "standalone");
+    assert!(tab["parent_session_id"].is_null());
+    let destination = standalone["id"].as_str().unwrap();
+    let host = sb.json(&["machine", "test", "local"]);
+    let (parent_room, parent, token) = fixture_parent(&sb);
+    for (placement, name, room) in [
+        (&["--room", destination][..], "explicit", Some(destination)),
+        (&[][..], "sibling", Some(parent_room.as_str())),
+        (
+            &["--new-room", "--room-name=child-room"][..],
+            "promoted-child",
+            None,
+        ),
+    ] {
+        let mut cmd = sb.command(DDG);
+        cmd.env("DDG_HOST_ID", host["host_id"].as_str().unwrap())
+            .env("DDG_SESSION_ID", &parent)
+            .env("DDG_SESSION_TOKEN", &token);
+        let mut argv = vec!["run", "--name", name];
+        argv.extend_from_slice(placement);
+        run_and_detach(cmd, &argv);
+        let after = sb.catalog();
+        let (actual_room, tab) = catalog_tabs(&after)
+            .find(|(_, tab)| tab["name"] == name)
+            .unwrap();
+        assert_eq!(tab["parent_session_id"], parent);
+        assert_eq!(tab["agent_profile"], "worker");
+        assert_eq!(actual_room["visibility"], "visible");
+        if let Some(room) = room {
+            assert_eq!(actual_room["id"], room);
+        } else {
+            assert_eq!(actual_room["name"], "child-room");
+        }
+    }
+}
+
+#[test]
+fn named_invalid_and_all_revoked_creates_fail_without_pty_or_token_echo() {
+    let sb = Sandbox::start();
+    let host = sb.json(&["machine", "test", "local"]);
+    let (_, parent, revoked) = fixture_parent(&sb);
+    sb.json(&["session", "close", &parent]);
+    sb.json(&[
+        "agent",
+        "add",
+        "worker",
+        "--default",
+        "--",
+        "/bin/sleep",
+        "60",
+    ]);
+    let get_ids = || {
+        sb.ptys()
+            .into_iter()
+            .map(|pty| pty.pty_id)
+            .collect::<BTreeSet<_>>()
+    };
+    let before = get_ids();
+    let catalog = sb.catalog();
+    for (token, code, options, message) in [
+        (
+            "invalid-fixture-token",
+            "token_invalid",
+            &["--name=worker"][..],
+            "invalid session token; rerun from an operator shell",
+        ),
+        (
+            "invalid-fixture-token",
+            "token_invalid",
+            &["--name="][..],
+            "invalid session token; rerun from an operator shell",
+        ),
+        (
+            revoked.as_str(),
+            "token_revoked",
+            &["--name=worker"][..],
+            "session token revoked",
+        ),
+        (
+            revoked.as_str(),
+            "token_revoked",
+            &[][..],
+            "session token revoked",
+        ),
+    ] {
+        for (command, tail) in [
+            (&["session", "create"][..], &["--", "/bin/sleep", "60"][..]),
+            (&["run", "--bg"][..], &[][..]),
+        ] {
+            let output = sb
+                .command(DDG)
+                .env("DDG_HOST_ID", host["host_id"].as_str().unwrap())
+                .env("DDG_SESSION_TOKEN", token)
+                .arg("--json")
+                .args(command)
+                .args(options)
+                .args(tail)
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{command:?} {options:?}");
+            assert!(output.stdout.is_empty());
+            assert!(
+                !String::from_utf8_lossy(&output.stderr).contains(token),
+                "credential leaked"
+            );
+            let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(err["error"], json!({"code": code, "message": message}));
+            assert_eq!(get_ids(), before, "failed create must not spawn a PTY");
+            assert_eq!(
+                sb.catalog(),
+                catalog,
+                "failed create must not alter the catalog"
+            );
+        }
+    }
+}
+
+#[test]
+fn naming_help_matches_embedded_migration_manual() {
+    let sb = Sandbox::new();
+    let help = sb.checked(&["--help"]);
+    let skill = sb.checked(&["--skill"]);
+    for contract in [
+        "tab_create_name_v1",
+        "ddg run pi --new-room --name lab",
+        "ddg run pi --new-room --room-name lab",
+        "--new-room [--room-name <room>]",
+        "--name <alias>",
+        "--title <title>",
+        "room create [--name <name>]",
+        "session move <session_id> (--room <room_id> | --new-room [name])",
+    ] {
+        assert!(help.contains(contract), "missing from help: {contract}");
+        assert!(skill.contains(contract), "missing from skill: {contract}");
+    }
+    assert!(help.contains("run --name sets the tab"));
+    assert!(!help.contains("--new-room [--name <name>]"));
+}
+
+#[test]
+fn readonly_tty_fits_only_operator_sessions_launched_without_a_size() {
+    let sb = Sandbox::start();
+    for explicit in [false, true] {
+        let mut args = vec!["session", "create", "--background"];
+        if explicit {
+            args.extend(["--cols", "80", "--rows", "24"]);
+        }
+        args.extend([
+            "--",
+            "/bin/sh",
+            "-c",
+            "stty -echo; while read line; do printf 'actual '; stty size; done",
+        ]);
+        let created = sb.json(&args);
+        assert!(created["tab"]["parent_session_id"].is_null());
+        let id = created["tab"]["id"].as_str().unwrap();
+        let (mut master, slave) = tty_pair();
+        let size = libc::winsize {
+            ws_col: 132,
+            ws_row: 40,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        assert_eq!(
+            unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, &size) },
+            0
+        );
+        let mut viewer = Process(
+            sb.command(DDG)
+                .args(["session", "attach", id, "--readonly"])
+                .stdin(slave.try_clone().unwrap())
+                .stdout(slave.try_clone().unwrap())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        eventually(|| (termios(&slave).c_lflag & libc::ICANON == 0).then_some(()));
+        sb.json(&["session", "send", id, "size", "--enter"]);
+        let expected = if explicit {
+            "actual 24 80"
+        } else {
+            "actual 40 132"
+        };
+        eventually(|| {
+            sb.json(&["session", "read", id])["text"]
+                .as_str()
+                .unwrap()
+                .contains(expected)
+                .then_some(())
+        });
+        master.write_all(b"\x1d").unwrap();
+        assert!(eventually(|| viewer.0.try_wait().unwrap()).success());
+    }
+}
+
+#[test]
+fn wait_output_leaves_child_viewport_unchanged() {
+    let sb = Sandbox::start();
+    let parent = sb.background(
+        r#"set -e
+           "$1" session create --cols 132 --rows 40 --json -- /bin/sh -c \
+               'stty -echo; printf "SIZE_READY\n"; while read line; do printf "actual "; stty size; done' > "$2/child.json"
+           printf 'CHILD_CREATED\n'
+           read stop"#,
+        &[DDG, sb.root.to_str().unwrap()],
+    );
+    let parent_id = parent["tab"]["id"].as_str().unwrap();
+    assert_eq!(
+        sb.json(&[
+            "session",
+            "wait",
+            parent_id,
+            "--output",
+            "CHILD_CREATED",
+            "--timeout",
+            "5"
+        ])["reason"],
+        "output"
+    );
+    let child: Value =
+        serde_json::from_slice(&fs::read(sb.root.join("child.json")).unwrap()).unwrap();
+    let id = child["tab"]["id"].as_str().unwrap();
+    assert_eq!(child["tab"]["parent_session_id"], parent_id);
+    assert_eq!(
+        sb.json(&[
+            "session",
+            "wait",
+            id,
+            "--output",
+            "SIZE_READY",
+            "--timeout",
+            "5"
+        ])["reason"],
+        "output"
+    );
+    // A missing pattern forces wait to attach, even when a screen snapshot is available.
+    assert_eq!(
+        sb.json(&[
+            "session",
+            "wait",
+            id,
+            "--output",
+            "NEVER_PRINTED",
+            "--timeout",
+            "1"
+        ])["reason"],
+        "timeout"
+    );
+    sb.json(&["session", "send", id, "size", "--enter"]);
+    let screen = eventually(|| {
+        let screen = sb.json(&["session", "read", id]);
+        screen["text"]
+            .as_str()
+            .filter(|s| s.contains("actual "))
+            .map(str::to_owned)
+    });
+    assert!(screen.contains("actual 40 132"), "unexpected child PTY size: {screen}");
 }
 
 #[test]
@@ -1111,7 +1612,7 @@ fn session_sender_wait_message_and_inbox_subscription() {
     fs::write(
         &config,
         serde_json::to_vec(&json!({"schema_version": 1, "default_host_id": "local", "hosts": [
-            {"id": "local", "label": "Local", "transport": {"kind": "local", "sock_path": sb.root.join("r/host.sock")}}
+            {"id": "local", "label": "Local", "transport": {"kind": "local", "sock_path": sb.root.join("run/host.sock")}}
         ]})).unwrap(),
     ).unwrap();
     let caller = sb.background(
@@ -1175,4 +1676,546 @@ fn session_sender_wait_message_and_inbox_subscription() {
     assert_eq!(handled["reason"], "output");
     sb.json(&["session", "close", caller]);
     sb.json(&["session", "close", target]);
+}
+
+#[test]
+fn plugin_management_needs_both_ttys_before_boot_or_contact() {
+    let sb = Sandbox::new();
+    fs::create_dir_all(&sb.root).unwrap();
+    // If an invalid config is read, or boot is attempted, the error won't be approval_required.
+    let config = sb.root.join("bad.json");
+    fs::write(&config, "not json").unwrap();
+    for (op, target) in [
+        ("link", "nonexistent"),
+        ("trust", "demo"),
+        ("reload", "demo"),
+        ("revoke", "demo"),
+        ("unlink", "demo"),
+        ("install", "acme/demo@v1"),
+        ("uninstall", "demo"),
+    ] {
+        for tty_on in [None, Some("stdin"), Some("stderr")] {
+            let (mut master, slave) = tty_pair();
+            let mut cmd = sb.command(DDG);
+            cmd.args([
+                "--json",
+                "plugin",
+                op,
+                target,
+                "--config",
+                config.to_str().unwrap(),
+            ]);
+            if tty_on == Some("stdin") {
+                cmd.stdin(Stdio::from(slave.try_clone().unwrap()));
+            }
+            if tty_on == Some("stderr") {
+                cmd.stderr(Stdio::from(slave.try_clone().unwrap()));
+            }
+            let out = cmd.output().unwrap();
+            assert!(!out.status.success(), "{op} with {tty_on:?}");
+            assert!(out.stdout.is_empty());
+            let error: Value = if tty_on == Some("stderr") {
+                assert_eq!(
+                    unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
+                    0
+                );
+                let mut buf = String::new();
+                BufReader::new(&mut master).read_line(&mut buf).unwrap();
+                serde_json::from_str(&buf).unwrap()
+            } else {
+                serde_json::from_slice(&out.stderr).unwrap()
+            };
+            assert_eq!(error["error"]["code"], "approval_required");
+        }
+    }
+    assert_eq!(fs::read_dir(&sb.root).unwrap().count(), 1);
+    assert!(!sb.root.join("state").exists());
+    assert!(!sb.root.join("run").exists());
+}
+
+fn plugin_tty(
+    sb: &Sandbox,
+    argv: &[&str],
+    prompt: &str,
+    answer: &str,
+    before_answer: impl FnOnce(),
+) -> (String, Output) {
+    plugin_tty_command(sb.command(DDG).args(argv), prompt, answer, before_answer)
+}
+
+fn plugin_tty_command(
+    cmd: &mut Command,
+    prompt: &str,
+    answer: &str,
+    before_answer: impl FnOnce(),
+) -> (String, Output) {
+    let (mut master, slave) = tty_pair();
+    assert_eq!(
+        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
+        0
+    );
+    let mut child = Process(
+        cmd.stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let drain = |master: &mut File, text: &mut Vec<u8>| {
+        let mut bytes = [0; 4096];
+        loop {
+            match master.read(&mut bytes) {
+                Ok(0) => break,
+                Ok(n) => text.extend_from_slice(&bytes[..n]),
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.raw_os_error() == Some(libc::EIO) =>
+                {
+                    break;
+                }
+                Err(e) => panic!("PTY read: {e}"),
+            }
+        }
+    };
+    let mut text = Vec::new();
+    if !prompt.is_empty() {
+        eventually(|| {
+            drain(&mut master, &mut text);
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "{}",
+                String::from_utf8_lossy(&text)
+            );
+            String::from_utf8_lossy(&text)
+                .contains(prompt)
+                .then_some(())
+        });
+        before_answer();
+        master.write_all(answer.as_bytes()).unwrap();
+    }
+    let status = eventually(|| child.0.try_wait().unwrap());
+    drain(&mut master, &mut text);
+    let mut stdout = Vec::new();
+    child
+        .0
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut stdout)
+        .unwrap();
+    (
+        String::from_utf8(text).unwrap(),
+        Output {
+            status,
+            stdout,
+            stderr: Vec::new(),
+        },
+    )
+}
+
+#[test]
+fn plugin_approval_reviews_full_fields_cas_and_replacement() {
+    use sha2::{Digest, Sha256};
+    let sb = Sandbox::start();
+    let dir = sb.root.join("mutable\n\u{202e}");
+    fs::create_dir(&dir).unwrap();
+    let backend = include_str!("../../ddg-agents-host/examples/demo_plugin.py");
+    let spec = json!({"name":"demo", "version":"0.1.0", "command":["python3", "./demo.py", "bad\n\u{202e}\x1b[31m"], "capabilities":["host_read"]});
+    fs::write(dir.join("demo.py"), backend).unwrap();
+    let manifest_path = dir.join("plugin.json");
+    let spec_bytes = serde_json::to_vec(&spec).unwrap();
+    fs::write(&manifest_path, &spec_bytes).unwrap();
+    let link = ["--json", "plugin", "link", dir.to_str().unwrap()];
+    let prompt = "Approve and activate? [y/N]";
+    let (review, failed) = plugin_tty(&sb, &link, prompt, "y\n", || {
+        fs::write(&manifest_path, [&spec_bytes[..], b"\n"].concat()).unwrap();
+    });
+    assert!(!failed.status.success());
+    assert!(review.contains("manifest_changed"), "{review}");
+    assert!(review.contains(&format!("{:x}", Sha256::digest(&spec_bytes))));
+    assert!(review.contains(r"bad\n\u202e\u001b[31m"));
+    assert!(!review.contains(['\u{202e}', '\x1b']));
+    assert!(review.contains("same OS user (UID)") && review.contains("Mutable development link"));
+    assert_eq!(
+        sb.json(&["plugin", "ls", "-H", "all"])["hosts"][0]["plugins"],
+        json!([])
+    );
+
+    let (review, approved) = plugin_tty(&sb, &link, prompt, "y\n", || {});
+    assert!(approved.status.success(), "{review}");
+    let out = sb
+        .command(DDG)
+        .args(["--json", "plugin", "call", "ext.demo.echo", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut child = Process(out);
+    child
+        .0
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"text":"noninteractive\u202e\n\u001b"}"#)
+        .unwrap();
+    let status = eventually(|| child.0.try_wait().unwrap());
+    let mut stdout = String::new();
+    child
+        .0
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(stdout.lines().count(), 1);
+    assert!(!stdout.contains(['\u{202e}', '\x1b']));
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap()["echo"],
+        "noninteractive\u{202e}\n\x1b"
+    );
+    assert_eq!(
+        sb.json(&["plugin", "inspect", "demo"])["plugin"]["status"],
+        "running"
+    );
+    sb.error(
+        &[
+            "plugin",
+            "call",
+            "ext.demo.echo",
+            "--params",
+            "{}",
+            "--stdin",
+        ],
+        "invalid_params",
+    );
+
+    let replacement = sb.root.join("replacement");
+    fs::create_dir(&replacement).unwrap();
+    let v2 = json!({"name":"demo", "version":"0.2.0", "protocol_version":2,
+    "command":["python3", "./demo.py"], "capabilities":["host_read", "ui_badge"],
+    "subscriptions":["tab"], "methods":["ext.demo.echo"], "actions":[
+        {"kind":"rpc", "id":"echo", "label":"Echo", "scope":"host", "method":"ext.demo.echo", "default_params":{"text":"review\n\u{202e}"}},
+        {"kind":"tui", "id":"view", "label":"View", "scope":"room", "mode":"overlay", "argv":["python3","tui\nargv"]}
+    ]});
+    fs::write(replacement.join("plugin.json"), v2.to_string()).unwrap();
+    let replace = ["--json", "plugin", "link", replacement.to_str().unwrap()];
+    let (review, rejected) = plugin_tty(&sb, &replace, "retype \"demo\"", "demo \n", || {});
+    assert!(!rejected.status.success());
+    for text in [
+        "Old source",
+        "New source",
+        "Old capabilities",
+        "New capabilities",
+        "ui_badge",
+        "Subscriptions: [\"tab\"]",
+        r#""default_params":{"text":"review\n\u202e"}"#,
+        r#""argv":["python3","tui\nargv"]"#,
+        r#""mode":"overlay""#,
+        "approval_rejected",
+    ] {
+        assert!(review.contains(text), "missing {text:?} in {review}");
+    }
+    let (review, accepted_name) = plugin_tty(&sb, &replace, "retype \"demo\"", "demo\n", || {});
+    assert!(
+        !accepted_name.status.success(),
+        "fixture backend is intentionally missing"
+    );
+    assert!(!review.contains("approval_rejected"), "{review}");
+    assert_eq!(
+        sb.json(&[
+            "plugin",
+            "call",
+            "ext.demo.echo",
+            "--params",
+            r#"{"text":"still running"}"#
+        ])["echo"],
+        "still running"
+    );
+
+    fs::write(
+        dir.join("demo.py"),
+        backend.replace("params.get(\"text\", \"\")", "\"reloaded\""),
+    )
+    .unwrap();
+    let (review, reloaded) = plugin_tty(&sb, &["plugin", "reload", "demo"], "", "", || {});
+    assert!(reloaded.status.success(), "{review}");
+    assert_eq!(
+        sb.json(&["plugin", "call", "ext.demo.echo"])["echo"],
+        "reloaded"
+    );
+    let (review, unlinked) = plugin_tty(&sb, &["plugin", "unlink", "demo"], "", "", || {});
+    assert!(unlinked.status.success(), "{review}");
+    assert!(dir.join("demo.py").exists());
+}
+
+#[test]
+fn plugin_trust_freezes_approved_bytes_and_aborts_rejected_stage() {
+    let sb = Sandbox::start();
+    let dir = sb.root.join("plugins/manual");
+    fs::create_dir_all(&dir).unwrap();
+    let backend = include_str!("../../ddg-agents-host/examples/demo_plugin.py");
+    let script = dir.join("demo.py");
+    fs::write(&script, backend).unwrap();
+    fs::write(
+        dir.join("plugin.toml"),
+        "name='demo'\nversion='0.1.0'\ncommand=['python3', './demo.py']\n",
+    )
+    .unwrap();
+    let args = ["plugin", "trust", "demo"];
+    let prompt = "Approve and activate? [y/N]";
+    let staging = sb.root.join("state/plugins/staging");
+    assert_eq!(
+        sb.json(&["plugin", "inspect", "demo"])["plugin"]["status"],
+        "unapproved"
+    );
+    let (review, rejected) = plugin_tty(&sb, &args, prompt, "n\n", || {
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 1);
+    });
+    assert!(!rejected.status.success(), "{review}");
+    let digest = review
+        .lines()
+        .find_map(|line| line.strip_prefix("Package tree SHA256: "))
+        .unwrap();
+    assert_eq!(digest.len(), 64);
+    assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+    let (review, approved) = plugin_tty(&sb, &args, prompt, "y\n", || {
+        fs::write(&script, "raise RuntimeError('unapproved source')\n").unwrap();
+    });
+    assert!(approved.status.success(), "{review}");
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+    assert_eq!(
+        sb.json(&[
+            "plugin",
+            "call",
+            "ext.demo.echo",
+            "--params",
+            r#"{"text":"frozen"}"#
+        ])["echo"],
+        "frozen"
+    );
+    let (review, revoked) = plugin_tty(&sb, &["plugin", "revoke", "demo"], "", "", || {});
+    assert!(revoked.status.success(), "{review}");
+    assert_eq!(
+        sb.json(&["plugin", "inspect", "demo"])["plugin"]["status"],
+        "revoked"
+    );
+    let (review, uninstalled) = plugin_tty(&sb, &["plugin", "uninstall", "demo"], "", "", || {});
+    assert!(uninstalled.status.success(), "{review}");
+    assert_eq!(sb.json(&["plugin", "inspect", "demo"])["plugin"]["status"], "unapproved");
+    assert!(script.exists());
+}
+
+#[test]
+fn plugin_v2_example_keeps_interleaved_calls_and_refreshes_out_of_order() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../ddg-agents-host/examples/visible_demo/watch.py");
+    let sb = Sandbox::new();
+    let mut child = Process(
+        sb.command("python3")
+            .arg(script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let call = |id| json!({"id":id,"method":"ext.visible_demo.state"});
+    let activity = |instance_gen, event_seq, run_generation, activity_seq, state: &str| {
+        json!({
+            "method":"plugin.event", "params":{"type":"agent_status_changed", "host_id":"host-1",
+            "instance_gen":instance_gen, "event_seq":event_seq, "tab_id":"ses_1", "room_id":"rm_1",
+            "run_generation":run_generation, "activity_seq":activity_seq,"seen_seq":0,"state":state}
+        })
+    };
+    let notice = |seq, reason: &str| {
+        json!({"method":"plugin.event", "params":{
+            "type":"state_resync_required", "instance_gen":7,"event_seq":seq,"reason":reason}
+        })
+    };
+    let snap = |id: &str, event_seq, state: &str| {
+        json!({"id":id,"result":{
+            "instance_gen":7,"event_seq":event_seq,"catalog":{"rooms":[{
+                "id":"rm_1","tabs":[{"id":"ses_1","run_generation":2}]}]},
+            "activities":[{"tab_id":"ses_1","room_id":"rm_1","run_generation":2,
+                "state":state,"activity_seq":event_seq,"seen_seq":0}]}
+        })
+    };
+    let mut input = child.0.stdin.take().unwrap();
+    for message in [
+        json!({"id":1,"method":"plugin.hello","params":{"protocol_version":2,
+            "instance_gen":7,"subscribed_topics":["room","tab","agent_status"]}}),
+        notice(10, "initial"),
+        activity(7, 12, 2, 12, "done"),
+        call(2),
+        snap("snapshot-1", 10, "working"),
+        activity(7, 11, 2, 11, "working"),
+        activity(6, 90, 2, 90, "working"),
+        call(3),
+        snap("snapshot-2", 12, "done"),
+        activity(7, 13, 1, 90, "working"),
+        call(4),
+        notice(16, "overflow"),
+        call(5),
+        snap("snapshot-3", 16, "working"),
+        call(6),
+    ] {
+        let mut wire = message;
+        wire["jsonrpc"] = json!("2.0");
+        writeln!(input, "{wire}").unwrap();
+    }
+    drop(input);
+    let result = finish(child);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let requests: Vec<_> = lines
+        .iter()
+        .filter(|l| l["method"] == "host.visible_state_get")
+        .map(|l| l["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(requests, ["snapshot-1", "snapshot-2", "snapshot-3"]);
+    let result = |id| &lines.iter().find(|line| line["id"] == id).unwrap()["result"];
+    assert_eq!(result(2)["ready"], false);
+    assert_eq!(result(3)["event_seq"], 12);
+    assert_eq!(result(3)["activities"][0]["state"], "done");
+    assert_eq!(result(4)["event_seq"], 12);
+    assert_eq!(result(4)["ready"], true);
+    assert_eq!(result(5)["ready"], false);
+    assert_eq!(result(6)["event_seq"], 16);
+    assert_eq!(result(6)["ready"], true);
+}
+
+#[test]
+fn plugin_ssh_management_only_uses_pinned_and_fixed_helpers() {
+    let sb = Sandbox::new();
+    fs::create_dir_all(sb.root.join("config")).unwrap();
+    let config = sb.root.join("config/hosts.json");
+    fs::write(&config, json!({"schema_version":1, "default_host_id":"local", "hosts":[
+        {"id":"local", "label":"Local", "transport":{"kind":"local"}},
+        {"id":"fixture", "label":"Fixture", "transport":{"kind":"ssh", "target":"fixture.invalid"}, "expected_host_id":"host-123"},
+        {"id":"unpinned", "label":"Unpinned", "transport":{"kind":"ssh", "target":"fixture.invalid"}},
+        {"id":"container", "label":"Container", "transport":{"kind":"docker_exec", "container":"fixture"}},
+        {"id":"container-ssh", "label":"Container SSH", "transport":{"kind":"container_ssh", "host":"fixture.invalid", "port":22, "user":"fixture"}}
+    ]}).to_string()).unwrap();
+    let ssh = sb.root.join("ssh");
+    let capture = sb.root.join("captured");
+    fs::write(&ssh, r#"#!/bin/sh
+printf '%s\n' "$@" > "$HOME/captured"
+IFS= read -r params || exit 1
+printf '%s\n' "$params" >> "$HOME/captured"
+printf '%s\n' 'ddg-agents-host: {"code":-32004,"message":"down\n\u001b[31m\u202e","data":{"kind":"unavailable","code":"host_not_running"}}' >&2
+exit 1
+"#).unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    for (op, name, host, code) in [
+        ("reload", "demo", "unpinned", "host_security_blocked"),
+        ("install", "acme/demo", "container", "container_plugin_install_unsupported"),
+        ("install", "acme/demo", "container-ssh", "container_plugin_install_unsupported"),
+        ("install", "acme/demo", "all", "multi_host_write_unsupported"),
+        ("uninstall", "demo", "all", "multi_host_write_unsupported"),
+        ("link", ".", "fixture", "host_security_blocked"),
+        ("unlink", "demo", "fixture", "host_security_blocked"),
+    ] {
+        let (text, failed) = plugin_tty_command(
+            sb.command(DDG)
+                .env("PATH", &sb.root)
+                .args(["plugin", op, name, "-H", host]),
+            "",
+            "",
+            || {},
+        );
+        assert!(!failed.status.success());
+        assert!(text.contains(code), "{text}");
+        assert!(!capture.exists());
+    }
+    for (command, operation) in [
+        ("reload", "reload"), ("revoke", "revoke"),
+        ("uninstall", "uninstall"), ("trust", "trust-prepare"),
+    ] {
+        let (error, failed) = plugin_tty_command(
+            sb.command(DDG).env("PATH", &sb.root)
+                .args(["plugin", command, "demo", "-H", "fixture"]),
+            "", "", || {},
+        );
+        assert!(!failed.status.success());
+        assert_eq!(error.lines().count(), 1);
+        assert!(error.contains(r"host_not_running: down\u000a\u001b[31m\u202e"), "{error}");
+        assert!(!error.contains(['\u{202e}', '\x1b']));
+        let wire = fs::read_to_string(&capture).unwrap();
+        assert!(wire.contains("StrictHostKeyChecking=yes\n"));
+        assert!(wire.contains("ControlPath=none\n"));
+        assert!(wire.contains("ClearAllForwardings=yes\n"));
+        let remote = format!(
+            r#"sh -c 'PATH="$HOME/.local/bin:$PATH"; p=$(command -v ddg-agents-host 2>/dev/null) || p="$HOME/.local/bin/ddg-agents-host"; [ -x "$p" ] || {{ echo "DDG_HOST_NOT_INSTALLED" >&2; exit 127; }}; exec "$p" plugin-admin {operation} --expected-host-id host-123'"#
+        );
+        assert!(wire.ends_with(&format!(
+            "--\nfixture.invalid\n{remote}\n{{\"name\":\"demo\"}}\n"
+        )));
+    }
+    assert!(!sb.root.join("run").exists());
+}
+
+#[test]
+fn ut07_fixed_plugin_admin_home_is_bound_before_mutation() {
+    let intended = Sandbox::start();
+    let other = Sandbox::start();
+    let id = |sb: &Sandbox| {
+        serde_json::from_slice::<Value>(&fs::read(sb.root.join("state/server.json")).unwrap())
+            .unwrap()["server_id"].as_str().unwrap().to_owned()
+    };
+    let pin = id(&intended);
+    let other_id = id(&other);
+    assert_ne!(pin, other_id);
+
+    let source = other.root.join("linked");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("demo.py"), include_str!("../../ddg-agents-host/examples/demo_plugin.py")).unwrap();
+    fs::write(source.join("plugin.json"), r#"{"name":"demo","version":"1","command":["python3","./demo.py"]}"#).unwrap();
+    let (text, linked) = plugin_tty(&other, &["plugin", "link", source.to_str().unwrap()], "Approve and activate?", "y\n", || {});
+    assert!(linked.status.success(), "{text}");
+
+    let xdg = other.root.join("xdg");
+    fs::create_dir(&xdg).unwrap();
+    std::os::unix::fs::symlink(other.root.join("run"), xdg.join("ddg")).unwrap();
+    let helper = |operation: &str, host_pin: &str| {
+        let mut child = other.command(sibling("ddg-agents-host"))
+            .args(["plugin-admin", operation, "--expected-host-id", host_pin])
+            .env_remove("DDG_RUN_DIR").env("XDG_RUNTIME_DIR", &xdg)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().unwrap();
+        let _ = child.stdin.take().unwrap().write_all(b"{\"name\":\"demo\"}\n");
+        finish(Process(child))
+    };
+
+    let control = helper("inspect-readonly", &other_id);
+    assert!(control.status.success(), "{:?}", control.stderr);
+    let before: Value = serde_json::from_slice(&control.stdout).unwrap();
+    assert_eq!(before["plugin"]["status"], "running");
+    let journal = other.root.join("state/plugins/trust.json");
+    let prior = fs::read(&journal).unwrap();
+    for (operation, host_pin, code) in [
+        ("revoke", pin.as_str(), "host_id_mismatch"),
+        ("uninstall", pin.as_str(), "host_id_mismatch"),
+        ("link-prepare", other_id.as_str(), "invalid_params"),
+        ("link-commit", other_id.as_str(), "invalid_params"),
+        ("unlink", other_id.as_str(), "invalid_params"),
+    ] {
+        let denied = helper(operation, host_pin);
+        assert!(!denied.status.success());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains(code));
+    }
+    assert_eq!(fs::read(journal).unwrap(), prior);
+    let after = helper("inspect-readonly", &other_id);
+    assert!(after.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&after.stdout).unwrap(), before);
+    assert!(source.join("demo.py").exists());
 }

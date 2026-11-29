@@ -1,6 +1,9 @@
 //! Explicit SSH bootstrap and pinned upgrades for DDG hosts.
 
-use crate::AGENT_ACTIVITY_V1;
+use crate::{
+    AGENT_ACTIVITY_V1, BuildPhase, BuildStage, ByteProgressTracker, InstallProgress,
+    InstallProgressDetail, InstallStep, TransferItem, canonical_platform_slug,
+};
 use crate::dial::{
     DialError, DialErrorKind, DialPolicy, build_ssh_command, classify_ssh_stderr,
     dial_and_handshake, dial_with_policy,
@@ -242,6 +245,17 @@ impl ResolvedBinaries {
         })
     }
 
+    fn cached_in(dir: &Path) -> Option<Self> {
+        if [HOST_BIN, TERMINAL_BIN]
+            .iter()
+            .all(|name| dir.join(format!("{name}.sha256")).is_file())
+        {
+            Self::in_dir(dir)
+        } else {
+            None
+        }
+    }
+
     fn in_dir(dir: &Path) -> Option<Self> {
         Self::if_present(dir.join(HOST_BIN), dir.join(TERMINAL_BIN))
     }
@@ -295,7 +309,7 @@ pub fn resolve_cached_or_local_binaries_in(
             }
         }
     }
-    ResolvedBinaries::in_dir(&dist_dir?.join(platform.slug()))
+    ResolvedBinaries::cached_in(&dist_dir?.join(platform.slug()))
 }
 
 pub fn resolve_cached_or_local_binaries(platform: RemotePlatform) -> Option<ResolvedBinaries> {
@@ -310,10 +324,131 @@ fn unavailable(message: impl Into<String>) -> DialError {
     DialError::new(DialErrorKind::Unavailable, message)
 }
 
-fn progress_stage(progress: Option<&mpsc::UnboundedSender<String>>, stage: impl Into<String>) {
+fn emit(progress: Option<&mpsc::UnboundedSender<InstallProgress>>, event: InstallProgress) {
     if let Some(tx) = progress {
-        let _ = tx.send(stage.into());
+        let _ = tx.send(event);
     }
+}
+
+async fn forward_full_progress(
+    mut rx: mpsc::UnboundedReceiver<InstallProgress>,
+    tx: &mpsc::UnboundedSender<String>,
+) {
+    while let Some(event) = rx.recv().await {
+        let _ = tx.send(event.format_full());
+    }
+}
+
+fn build_progress(phase: BuildPhase) -> InstallProgressDetail {
+    InstallProgressDetail::BuildKit {
+        stage: None,
+        step: None,
+        phase,
+    }
+}
+
+#[derive(Default)]
+struct BuildKitPlainParser {
+    stage: Option<(u8, Option<u16>)>,
+    metadata: bool,
+    exporting: bool,
+}
+
+impl BuildKitPlainParser {
+    fn parse(&mut self, line: &[u8]) -> Option<InstallProgressDetail> {
+        if self.exporting {
+            return None;
+        }
+        let line = std::str::from_utf8(line.trim_ascii_end())
+            .ok()?
+            .strip_prefix('#')?;
+        let (vertex, header) = line.split_once(' ')?;
+        if vertex.is_empty() || !vertex.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if header
+            .get(..10)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("exporting "))
+        {
+            self.exporting = true;
+            return Some(build_progress(BuildPhase::Exporting));
+        }
+        let (bracket, _) = header.strip_prefix('[')?.split_once(']')?;
+        let stage = bracket
+            .split_ascii_whitespace()
+            .find_map(|token| match token {
+                "vt-builder" => Some((1, BuildStage::VtBuilder)),
+                "rust-builder" => Some((2, BuildStage::RustBuilder)),
+                "binaries" => Some((3, BuildStage::Binaries)),
+                _ => None,
+            });
+        let Some((rank, stage)) = stage else {
+            if bracket == "internal" && self.stage.is_none() && !self.metadata {
+                self.metadata = true;
+                return Some(build_progress(BuildPhase::LoadingMetadata));
+            }
+            return None;
+        };
+        let step = bracket.split_ascii_whitespace().find_map(|token| {
+            let (i, n) = token.split_once('/')?;
+            let ordinal = |s: &str| {
+                s.bytes()
+                    .all(|b| b.is_ascii_digit())
+                    .then(|| s.parse::<u16>().ok())
+                    .flatten()
+            };
+            let (i, n) = (ordinal(i)?, ordinal(n)?);
+            (1 <= i && i <= n && n <= 999).then_some((i, n))
+        });
+        let key = (rank, step.map(|(i, _)| i));
+        if self.stage.is_some_and(|prior| key <= prior) {
+            return None;
+        }
+        self.stage = Some(key);
+        Some(InstallProgressDetail::BuildKit {
+            stage: Some(stage),
+            step,
+            phase: BuildPhase::BuildingStage,
+        })
+    }
+}
+
+async fn drain_buildkit(
+    mut stderr: impl AsyncRead + Unpin,
+    mut observe: impl FnMut(InstallProgressDetail),
+) -> io::Result<Vec<u8>> {
+    const TAIL_LIMIT: usize = 4096;
+    const LINE_LIMIT: usize = 8192;
+    let mut tail = Vec::with_capacity(TAIL_LIMIT);
+    let mut line = Vec::with_capacity(LINE_LIMIT);
+    let mut chunk = [0; TAIL_LIMIT];
+    let mut oversized = false;
+    let mut parser = BuildKitPlainParser::default();
+    loop {
+        let read = stderr.read(&mut chunk).await?;
+        if read == 0 {
+            break;
+        }
+        tail.drain(..(tail.len() + read).saturating_sub(TAIL_LIMIT));
+        tail.extend_from_slice(&chunk[..read]);
+        for &byte in &chunk[..read] {
+            if byte == b'\n' {
+                if !oversized && let Some(detail) = parser.parse(&line) {
+                    observe(detail);
+                }
+                line.clear();
+                oversized = false;
+            } else if line.len() == LINE_LIMIT {
+                oversized = true;
+            } else {
+                line.push(byte);
+            }
+        }
+    }
+    if !oversized && let Some(detail) = parser.parse(&line) {
+        observe(detail);
+    }
+    Ok(tail)
 }
 
 fn stderr_tail(stderr: &[u8]) -> String {
@@ -328,11 +463,41 @@ pub async fn resolve_or_build_binaries(
     platform: RemotePlatform,
     progress: Option<&mpsc::UnboundedSender<String>>,
 ) -> Result<ResolvedBinaries, DialError> {
+    let Some(progress) = progress else {
+        return resolve_or_build_binaries_with_progress(platform, 3, None, None).await;
+    };
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (result, ()) = tokio::join!(
+        async move { resolve_or_build_binaries_with_progress(platform, 3, None, Some(&tx)).await },
+        forward_full_progress(rx, progress),
+    );
+    result
+}
+
+pub async fn resolve_or_build_binaries_with_progress(
+    platform: RemotePlatform,
+    step_index: u8,
+    total_steps: Option<u8>,
+    progress: Option<&mpsc::UnboundedSender<InstallProgress>>,
+) -> Result<ResolvedBinaries, DialError> {
+    let notify = |detail| {
+        emit(
+            progress,
+            InstallProgress {
+                step: InstallStep::ResolvingBinaries,
+                step_index,
+                total_steps,
+                platform: canonical_platform_slug(platform.slug()),
+                detail,
+            },
+        )
+    };
     if platform.requires_verified_release() {
         return Err(unavailable(
             "cross-architecture macOS remote install requires a verified release resolver",
         ));
     }
+    notify(InstallProgressDetail::None);
     if let Some(bins) = resolve_cached_or_local_binaries(platform) {
         return Ok(bins);
     }
@@ -350,13 +515,7 @@ pub async fn resolve_or_build_binaries(
         destination.display()
     )))?;
 
-    progress_stage(
-        progress,
-        format!(
-            "{} Building remote binary (first time only, Docker BuildKit)...",
-            platform.slug()
-        ),
-    );
+    notify(build_progress(BuildPhase::Starting));
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -376,10 +535,11 @@ pub async fn resolve_or_build_binaries(
         } else {
             dest_field
         };
-        let output = Command::new("docker")
+        let mut child = Command::new("docker")
             .args([
                 "buildx",
                 "build",
+                "--progress=plain",
                 "--platform",
                 docker_platform,
                 "--target",
@@ -392,17 +552,20 @@ pub async fn resolve_or_build_binaries(
             .arg(&workspace)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .output()
-            .await
+            .spawn()
             .map_err(|e| unavailable(format!("run docker buildx: {e}")))?;
-        if !output.status.success() {
+        let stderr = child.stderr.take().expect("BuildKit stderr is piped");
+        let (status, tail) = tokio::try_join!(child.wait(), drain_buildkit(stderr, notify))
+            .map_err(|e| unavailable(format!("run docker buildx: {e}")))?;
+        if !status.success() {
             return Err(unavailable(format!(
-                "docker buildx failed ({}): {}",
-                output.status,
-                stderr_tail(&output.stderr)
+                "docker buildx failed ({status}): {}",
+                stderr_tail(&tail)
             )));
         }
+        notify(build_progress(BuildPhase::Caching));
         publish_binaries(&staging, &destination)
             .await
             .map_err(|e| unavailable(format!("cache built binaries: {e}")))
@@ -433,7 +596,7 @@ async fn publish_binaries(staging: &Path, destination: &Path) -> io::Result<Reso
     }
 
     if let Err(err) = fs::rename(staging, destination).await {
-        if let Some(cached) = ResolvedBinaries::in_dir(destination) {
+        if let Some(cached) = ResolvedBinaries::cached_in(destination) {
             return Ok(cached);
         }
         if !destination.is_dir() {
@@ -447,7 +610,7 @@ async fn publish_binaries(staging: &Path, destination: &Path) -> io::Result<Reso
             fs::rename(staging.join(&checksum), destination.join(&checksum)).await?;
         }
     }
-    ResolvedBinaries::in_dir(destination)
+    ResolvedBinaries::cached_in(destination)
         .ok_or_else(|| io::Error::other("binary cache is incomplete"))
 }
 
@@ -592,10 +755,28 @@ pub(crate) async fn run_ssh(
 }
 
 pub(crate) async fn run_ssh_with_stderr(
+    cmd: Command,
+    payload: Option<&[u8]>,
+    timeout: Duration,
+    step: &str,
+) -> Result<Vec<u8>, SshFailure> {
+    run_ssh_with_stderr_progress(cmd, payload, timeout, step, None).await
+}
+
+const SSH_UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UploadEvent {
+    Written(u64),
+    Flushed,
+}
+
+async fn run_ssh_with_stderr_progress(
     mut cmd: Command,
     payload: Option<&[u8]>,
     timeout: Duration,
     step: &str,
+    mut on_upload: Option<&mut (dyn FnMut(UploadEvent) + Send)>,
 ) -> Result<Vec<u8>, SshFailure> {
     if payload.is_none() {
         cmd.stdin(Stdio::null());
@@ -611,7 +792,17 @@ pub(crate) async fn run_ssh_with_stderr(
     let send = async move {
         if let Some(payload) = payload {
             let mut stdin = stdin.ok_or_else(|| io::Error::other("missing SSH stdin"))?;
-            stdin.write_all(payload).await?;
+            let mut written = 0u64;
+            for chunk in payload.chunks(SSH_UPLOAD_CHUNK_BYTES) {
+                stdin.write_all(chunk).await?;
+                written += chunk.len() as u64;
+                if let Some(notify) = on_upload.as_deref_mut() {
+                    notify(UploadEvent::Written(written));
+                }
+            }
+            if let Some(notify) = on_upload.as_deref_mut() {
+                notify(UploadEvent::Flushed);
+            }
             stdin.shutdown().await?;
         }
         Ok::<_, io::Error>(())
@@ -713,15 +904,23 @@ async fn release_payload(path: &Path, digest: String) -> Result<(Vec<u8>, String
 
 async fn resolve_install_payloads<F, Fut>(
     platform: RemotePlatform,
-    progress: Option<&mpsc::UnboundedSender<String>>,
+    total_steps: Option<u8>,
+    progress: Option<&mpsc::UnboundedSender<InstallProgress>>,
     cross_darwin_resolver: F,
 ) -> Result<Vec<(&'static str, (Vec<u8>, String))>, DialError>
 where
-    F: FnOnce(RemotePlatform, Option<mpsc::UnboundedSender<String>>) -> Fut,
+    F: FnOnce(RemotePlatform, u8, Option<u8>, Option<mpsc::UnboundedSender<InstallProgress>>) -> Fut,
     Fut: std::future::Future<Output = Result<VerifiedDaemonPair, DialError>>,
 {
     if platform.requires_verified_release() {
-        let pair = cross_darwin_resolver(platform, progress.cloned()).await?;
+        emit(progress, InstallProgress {
+            step: InstallStep::ResolvingBinaries,
+            step_index: 3,
+            total_steps,
+            platform: canonical_platform_slug(platform.slug()),
+            detail: InstallProgressDetail::None,
+        });
+        let pair = cross_darwin_resolver(platform, 3, total_steps, progress.cloned()).await?;
         return Ok(vec![
             (
                 TERMINAL_BIN,
@@ -733,7 +932,7 @@ where
             ),
         ]);
     }
-    let bins = resolve_or_build_binaries(platform, progress).await?;
+    let bins = resolve_or_build_binaries_with_progress(platform, 3, total_steps, progress).await?;
     let cache = default_dist_dir().filter(|root| bins.host_bin.starts_with(root));
     let cache_dir = if let Some(root) = &cache {
         let dir = root.join(platform.slug());
@@ -784,6 +983,37 @@ where
     F: FnOnce(RemotePlatform, Option<mpsc::UnboundedSender<String>>) -> Fut,
     Fut: std::future::Future<Output = Result<VerifiedDaemonPair, DialError>>,
 {
+    let Some(progress) = progress else {
+        return install_remote_host_with_progress(profile, None, |platform, _, _, _| {
+            cross_darwin_resolver(platform, None)
+        })
+        .await;
+    };
+    let (tx, rx) = mpsc::unbounded_channel();
+    let legacy = progress.clone();
+    let (result, ()) = tokio::join!(
+        install_remote_host_with_progress(profile, Some(tx), |platform, _, _, _| {
+            cross_darwin_resolver(platform, Some(legacy))
+        }),
+        forward_full_progress(rx, &progress),
+    );
+    result
+}
+
+pub async fn install_remote_host_with_progress<F, Fut>(
+    profile: &HostProfile,
+    progress: Option<mpsc::UnboundedSender<InstallProgress>>,
+    cross_darwin_resolver: F,
+) -> Result<RemoteInstallInfo, DialError>
+where
+    F: FnOnce(
+        RemotePlatform,
+        u8,
+        Option<u8>,
+        Option<mpsc::UnboundedSender<InstallProgress>>,
+    ) -> Fut,
+    Fut: std::future::Future<Output = Result<VerifiedDaemonPair, DialError>>,
+{
     profile
         .validate()
         .map_err(|e| DialError::new(DialErrorKind::InvalidProfile, e))?;
@@ -815,9 +1045,16 @@ where
     };
     let ssh = |command: &str| build_ssh_command(port, known_hosts, identity, &target, command);
     let progress = progress.as_ref();
-    progress_stage(progress, "Verifying remote host identity...");
+    let mut snapshot = InstallProgress::preparing();
+    emit(progress, snapshot.clone());
+    snapshot.step = InstallStep::VerifyingIdentity;
+    snapshot.step_index = 1;
+    emit(progress, snapshot.clone());
     let upgrade = verify_install_target(profile).await?;
-    progress_stage(progress, "Detecting remote platform...");
+    snapshot.total_steps = Some(if upgrade { 6 } else { 5 });
+    snapshot.step = InstallStep::DetectingPlatform;
+    snapshot.step_index = 2;
+    emit(progress, snapshot.clone());
     let output = run_ssh(
         ssh(PROBE_COMMAND),
         None,
@@ -826,21 +1063,70 @@ where
     )
     .await?;
     let platform = parse_uname_output(&String::from_utf8_lossy(&output)).map_err(unavailable)?;
-    let payloads = resolve_install_payloads(platform, progress, cross_darwin_resolver).await?;
-    for (name, (bytes, digest)) in payloads {
-        progress_stage(progress, format!("Uploading {name}..."));
+    snapshot.platform = canonical_platform_slug(platform.slug());
+    let payloads = resolve_install_payloads(
+        platform,
+        snapshot.total_steps,
+        progress,
+        cross_darwin_resolver,
+    )
+    .await?;
+    snapshot.step = InstallStep::Uploading;
+    snapshot.step_index = 4;
+    let file_count = payloads.len() as u8;
+    for (idx, (name, (bytes, digest))) in payloads.into_iter().enumerate() {
         let script =
             atomic_upload_script_with_hash(name, bytes.len(), &digest).map_err(unavailable)?;
-        run_ssh(
+        let total = bytes.len() as u64;
+        let item = if name == TERMINAL_BIN {
+            TransferItem::TerminalServer
+        } else {
+            TransferItem::HostDaemon
+        };
+        let report = |transferred, total, finalizing| {
+            emit(
+                progress,
+                InstallProgress {
+                    detail: InstallProgressDetail::Bytes {
+                        item,
+                        item_index: Some((idx as u8 + 1, file_count)),
+                        transferred,
+                        total,
+                        finalizing,
+                    },
+                    ..snapshot.clone()
+                },
+            )
+        };
+        let mut tracker = ByteProgressTracker::new(Some(total), None);
+        let mut previous = 0;
+        if let Some((transferred, total)) = tracker.advance(0) {
+            report(transferred, total, false);
+        }
+        let mut observe = |event| match event {
+            UploadEvent::Written(written) => {
+                let delta = written - previous;
+                previous = written;
+                if let Some((transferred, total)) = tracker.advance(delta) {
+                    report(transferred, total, false);
+                }
+            }
+            UploadEvent::Flushed => report(total, Some(total), true),
+        };
+        run_ssh_with_stderr_progress(
             ssh(&script),
             Some(&bytes),
             Duration::from_secs(120),
             &format!("upload {name}"),
+            progress.map(|_| &mut observe as &mut (dyn FnMut(UploadEvent) + Send)),
         )
-        .await?;
+        .await
+        .map_err(|failure| failure.error)?;
     }
     if upgrade {
-        progress_stage(progress, "Restarting remote host and core...");
+        snapshot.step = InstallStep::Restarting;
+        snapshot.step_index = 5;
+        emit(progress, snapshot.clone());
         let script = format!("sh -c '{}'", RESTART_SERVICES.replace('\'', "'\\''"));
         run_ssh(
             ssh(&script),
@@ -850,7 +1136,9 @@ where
         )
         .await?;
     }
-    progress_stage(progress, "Verifying installation and connecting...");
+    snapshot.step = InstallStep::VerifyingConnection;
+    snapshot.step_index = if upgrade { 6 } else { 5 };
+    emit(progress, snapshot);
     Ok(RemoteInstallInfo {
         host_id: verify_installed_host(profile).await?,
         platform,
@@ -886,6 +1174,318 @@ mod tests {
             std::fs::write(dir.join(name), name).unwrap();
         }
         ResolvedBinaries::in_dir(dir).unwrap()
+    }
+
+    #[tokio::test]
+    async fn buildkit_progress_ignores_logs_regressions_and_oversized_lines() {
+        let mut log = b"#1 [internal] load metadata\r\n#1 [internal] retry\n#2 [vt-builder 1/3] FROM something\n#2 CACHED\n#3 [linux/amd64 rust-builder 6/7] RUN something\n#4 [vt-builder 3/3] COPY late\n#3 [rust-builder 6/7] RUN duplicate\n#3 0.123 [binaries 1/1] /secret\x1b[2J\n#9 [not-a-builder 2/3] /private\n#3 DONE 0.1s\n#3 ERROR secret\n#broken [binaries 1/1]\n#9 [binaries 1/1] ".to_vec();
+        log.extend(std::iter::repeat_n(b'!', 64 * 1024));
+        log.extend(b"\n#3 [rust-builder 7/7] COPY done\n#4 [binaries 1/2] COPY result\n#5 EXPORTING to client directory\n#5 exporting layers\n#7 [binaries 2/2] COPY late");
+        let mut events = Vec::new();
+        let tail = drain_buildkit(log.as_slice(), |event| events.push(event))
+            .await
+            .unwrap();
+        assert_eq!(tail, log[log.len() - 4096..]);
+        let stage = |stage, i, n| InstallProgressDetail::BuildKit {
+            stage: Some(stage),
+            step: Some((i, n)),
+            phase: BuildPhase::BuildingStage,
+        };
+        assert_eq!(
+            events,
+            [
+                build_progress(BuildPhase::LoadingMetadata),
+                stage(BuildStage::VtBuilder, 1, 3),
+                stage(BuildStage::RustBuilder, 6, 7),
+                stage(BuildStage::RustBuilder, 7, 7),
+                stage(BuildStage::Binaries, 1, 2),
+                build_progress(BuildPhase::Exporting),
+            ]
+        );
+        let mut parser = BuildKitPlainParser::default();
+        for ordinal in ["0/7", "8/7", "1/1000", "1/７", "+1/2"] {
+            assert_eq!(
+                BuildKitPlainParser::default()
+                    .parse(format!("#3 [rust-builder {ordinal}]").as_bytes()),
+                Some(InstallProgressDetail::BuildKit {
+                    stage: Some(BuildStage::RustBuilder),
+                    step: None,
+                    phase: BuildPhase::BuildingStage
+                })
+            );
+        }
+        assert_eq!(
+            parser.parse(b"#3 [rust-builder]"),
+            Some(InstallProgressDetail::BuildKit {
+                stage: Some(BuildStage::RustBuilder),
+                step: None,
+                phase: BuildPhase::BuildingStage,
+            })
+        );
+        assert_eq!(
+            parser.parse(b"#3 [rust-builder 1/2]"),
+            Some(stage(BuildStage::RustBuilder, 1, 2))
+        );
+    }
+
+    #[tokio::test]
+    async fn ssh_upload_counts_chunks_before_classifying_remote_failure() {
+        let tmp = TempDir::new("upload-chunks");
+        let path = tmp.0.join("received");
+        let chunk = SSH_UPLOAD_CHUNK_BYTES;
+        let payload: Vec<_> = (0..(2 * chunk + 1)).map(|i| (i % 251) as u8).collect();
+        for (script, expect, sent, times_out) in [
+            ("/bin/cat > \"$1\"", None, true, false),
+            (
+                "/bin/cat > \"$1\"; echo 'Permission denied (publickey).' >&2; exit 255",
+                Some(DialErrorKind::AuthRequired),
+                true,
+                false,
+            ),
+            (
+                "echo 'Host key verification failed.' >&2; exit 255",
+                Some(DialErrorKind::HostKeyMismatch),
+                false,
+                false,
+            ),
+            (
+                "/bin/cat > \"$1\"; exec /bin/sleep 10",
+                Some(DialErrorKind::Unavailable),
+                true,
+                true,
+            ),
+        ] {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", script, "fixture"])
+                .arg(&path)
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let mut events = Vec::new();
+            let outcome = run_ssh_with_stderr_progress(
+                cmd,
+                Some(&payload),
+                Duration::from_secs(if times_out { 1 } else { 5 }),
+                "upload fixture",
+                Some(&mut |event| events.push(event)),
+            )
+            .await;
+            match (outcome, expect) {
+                (Ok(_), None) => {}
+                (Err(e), Some(kind)) => {
+                    assert_eq!(e.error.kind, kind, "{}", e.error.message);
+                    if times_out {
+                        assert!(e.error.message.contains("timed out after 1s"));
+                    }
+                }
+                _ => panic!("unexpected upload outcome"),
+            }
+            if sent {
+                assert_eq!(std::fs::read(&path).unwrap(), payload);
+                assert_eq!(
+                    events,
+                    [
+                        UploadEvent::Written(chunk as u64),
+                        UploadEvent::Written((2 * chunk) as u64),
+                        UploadEvent::Written(payload.len() as u64),
+                        UploadEvent::Flushed
+                    ]
+                );
+            } else {
+                assert!(!events.contains(&UploadEvent::Flushed));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_install_cold_fresh_cached_upgrade_and_blocked_preflight() {
+        use ddg_agents_proto::terminal::PROTOCOL_VERSION;
+        use std::os::unix::fs::PermissionsExt;
+        const FIXTURE: &str = "DDG_TEST_TYPED_SSH";
+        if let Some(root) = std::env::var_os(FIXTURE) {
+            let root = PathBuf::from(root);
+            let install = |pin: Option<&str>, drop_observer| {
+                let profile = HostProfile {
+                    expected_host_id: pin.map(str::to_owned),
+                    transport: HostTransport::Ssh {
+                        target: "fixture.invalid".into(),
+                        port: None,
+                        known_hosts_file: None,
+                        identity_file: None,
+                    },
+                    ..HostProfile::local_default()
+                };
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                async move {
+                    if drop_observer {
+                        rx.close();
+                    }
+                    let result =
+                        install_remote_host_with_progress(&profile, Some(tx), |_, _, _, _| async {
+                            panic!("Linux must not use Darwin resolver")
+                        })
+                        .await;
+                    let mut events = Vec::new();
+                    while let Ok(event) = rx.try_recv() {
+                        events.push(event);
+                    }
+                    (result, events)
+                }
+            };
+            std::fs::write(root.join("fail-build"), b"").unwrap();
+            let (failed, events) = install(None, false).await;
+            assert!(failed.unwrap_err().message.contains("fixture build failed"));
+            assert_eq!(
+                events.last().unwrap().detail,
+                build_progress(BuildPhase::Starting)
+            );
+            assert_eq!(std::fs::read_dir(root.join("dist")).unwrap().count(), 0);
+            std::fs::remove_file(root.join("fail-build")).unwrap();
+            let (fresh, events) = install(None, false).await;
+            assert_eq!(fresh.unwrap().host_id, "fixture-host");
+            assert!(!root.join("restart").exists());
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.detail == build_progress(BuildPhase::Exporting))
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.detail == build_progress(BuildPhase::Caching))
+            );
+            assert_eq!(std::fs::read_dir(root.join("dist")).unwrap().count(), 1);
+            assert_eq!(
+                events.last().map(|e| (e.step, e.step_index, e.total_steps)),
+                Some((InstallStep::VerifyingConnection, 5, Some(5)))
+            );
+            assert!(events[2..].iter().all(|e| e.total_steps == Some(5)));
+            let uploads: Vec<_> = events
+                .iter()
+                .filter_map(|e| match e.detail {
+                    InstallProgressDetail::Bytes {
+                        item,
+                        transferred,
+                        total,
+                        item_index,
+                        finalizing,
+                    } => Some((
+                        item,
+                        item_index,
+                        transferred,
+                        total,
+                        finalizing,
+                        e.percent(),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(uploads.len(), 6);
+            for (idx, (item, len)) in [
+                (TransferItem::TerminalServer, 8),
+                (TransferItem::HostDaemon, 4),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let index = Some((idx as u8 + 1, 2));
+                assert_eq!(
+                    uploads[3 * idx..3 * idx + 3],
+                    [
+                        (item, index, 0, Some(len), false, Some(0)),
+                        (item, index, len, Some(len), false, Some(100)),
+                        (item, index, len, Some(len), true, None),
+                    ]
+                );
+            }
+            let (upgrade, events) = install(Some("fixture-host"), false).await;
+            assert!(upgrade.is_ok());
+            assert!(root.join("restart").is_file());
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.step == InstallStep::Restarting && e.step_index == 5)
+            );
+            assert!(
+                events
+                    .iter()
+                    .all(|e| !matches!(e.detail, InstallProgressDetail::BuildKit { .. }))
+            );
+            assert_eq!(
+                events.last().map(|e| (e.step, e.step_index, e.total_steps)),
+                Some((InstallStep::VerifyingConnection, 6, Some(6)))
+            );
+            assert!(install(Some("fixture-host"), true).await.0.is_ok());
+            let (blocked, events) = install(Some("other-host"), false).await;
+            assert_eq!(blocked.unwrap_err().kind, DialErrorKind::HostIdMismatch);
+            assert_eq!(
+                events.iter().map(|e| e.step).collect::<Vec<_>>(),
+                [InstallStep::Preparing, InstallStep::VerifyingIdentity]
+            );
+            return;
+        }
+        let tmp = TempDir::new("typed-flow");
+        let arch = if RemotePlatform::current() == Some(RemotePlatform::LinuxX86_64) {
+            "aarch64"
+        } else {
+            "x86_64"
+        };
+        let ssh = format!(
+            r#"#!/bin/sh
+case "$*" in
+    *DDG_HOST_NOT_INSTALLED*)
+        read -r hello
+        if [ ! -f "$DDG_TEST_TYPED_SSH/installed" ]; then echo DDG_HOST_NOT_INSTALLED >&2; exit 127; fi
+        printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocol_version":{PROTOCOL_VERSION},"host_id":"fixture-host","boot_generation":1,"conn_id":1,"features":["agent_activity_v1"]}}}}'
+        ;;
+    *DDG_UNAME*) echo 'DDG_UNAME:Linux:{arch}' ;;
+    *'DDG_RUN_DIR+x'*) : > "$DDG_TEST_TYPED_SSH/restart" ;;
+    *'.ddg-terminal-server.tmp.'*) /bin/cat > "$DDG_TEST_TYPED_SSH/terminal" ;;
+    *'.ddg-agents-host.tmp.'*) /bin/cat > "$DDG_TEST_TYPED_SSH/installed" ;;
+    *) exit 1 ;;
+esac
+"#
+        );
+        let docker = r#"#!/bin/sh
+set -eu
+case "$*" in *--progress=plain*) ;; *) exit 1;; esac
+if [ -f "$DDG_TEST_TYPED_SSH/fail-build" ]; then echo 'fixture build failed' >&2; exit 1; fi
+for arg do
+    case "$arg" in type=local,dest=*) dest=${arg#type=local,dest=};; esac
+done
+printf terminal > "$dest/ddg-terminal-server"
+printf host > "$dest/ddg-agents-host"
+printf '%s\n' '#1 [rust-builder 1/2] RUN compile' '#2 exporting to client directory' >&2
+"#;
+        for (name, script) in [("ssh", ssh.as_str()), ("docker", docker)] {
+            let path = tmp.0.join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::create_dir(tmp.0.join("docker-fixture")).unwrap();
+        // The workspace probe needs the Dockerfile path; the Docker stub never evaluates it.
+        let workspace = tmp.0.join("docker-fixture");
+        std::fs::write(workspace.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::create_dir(workspace.join("docker")).unwrap();
+        std::fs::write(workspace.join("docker/Dockerfile"), "").unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "install::tests::typed_install_cold_fresh_cached_upgrade_and_blocked_preflight",
+                "--nocapture",
+            ])
+            .env(FIXTURE, &tmp.0)
+            .env("PATH", &tmp.0)
+            .env("DDG_WORKSPACE_DIR", &workspace)
+            .env("DDG_DIST_DIR", tmp.0.join("dist"))
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
 
     #[tokio::test]
@@ -1142,6 +1742,15 @@ sleep() {
         std::fs::remove_file(&expected.terminal_server_bin).unwrap();
         assert!(lookup().is_none());
         let expected = write_pair(&cache);
+        assert!(lookup().is_none());
+        for name in [HOST_BIN, TERMINAL_BIN] {
+            assert!(lookup().is_none());
+            std::fs::write(
+                cache.join(format!("{name}.sha256")),
+                sha256_hex(name.as_bytes()),
+            )
+            .unwrap();
+        }
         assert_eq!(lookup(), Some(expected));
     }
 
@@ -1165,7 +1774,7 @@ sleep() {
             terminal_server_sha256: sha256_hex(TERMINAL_BIN.as_bytes()),
         };
         let resolve = || {
-            resolve_install_payloads(platform, None, |requested, _| {
+            resolve_install_payloads(platform, Some(5), None, |requested, _, _, _| {
                 assert_eq!(requested, platform);
                 std::future::ready(Ok(pair.clone()))
             })
@@ -1265,7 +1874,15 @@ esac
         let dist = tmp.0.join("dist");
         let lookup = || resolve_cached_or_local_binaries_in(platform, Some(&dist), Some(&tmp.0));
         let override_pair = lookup();
-        let cached = write_pair(&dist.join(platform.slug()));
+        let cache = dist.join(platform.slug());
+        let cached = write_pair(&cache);
+        for name in [HOST_BIN, TERMINAL_BIN] {
+            std::fs::write(
+                cache.join(format!("{name}.sha256")),
+                sha256_hex(name.as_bytes()),
+            )
+            .unwrap();
+        }
         let debug = write_pair(&tmp.0.join("target/debug"));
         let release = write_pair(&tmp.0.join("target/release"));
         assert_eq!(lookup().as_ref(), override_pair.as_ref().or(Some(&release)));
@@ -1310,8 +1927,14 @@ esac
         assert!(!destination.exists());
         std::fs::create_dir(&destination).unwrap();
         std::fs::write(destination.join(HOST_BIN), b"old host").unwrap();
+        std::fs::write(destination.join(TERMINAL_BIN), b"old server").unwrap();
         write_pair(&staging);
         let cached = publish_binaries(&staging, &destination).await.unwrap();
+        for name in [HOST_BIN, TERMINAL_BIN] {
+            verified_install_payload(&destination.join(name), Some(&destination), name)
+                .await
+                .unwrap();
+        }
         assert_eq!(
             std::fs::read(&cached.host_bin).unwrap(),
             HOST_BIN.as_bytes()

@@ -8,6 +8,7 @@ pub enum TabAddMenuItemId {
     Terminal,
     Agent(String),
     MoreLaunchOptions,
+    PluginCommands,
     AgentSettings,
 }
 

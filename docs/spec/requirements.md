@@ -69,3 +69,31 @@
 - **초기 실행 범위:** 자식 세션과 호출된 팀은 호출자와 같은 스페이스에서 실행한다. 명시적인 순차 흐름과 한도가 있는 루프부터 지원한다. 스킬 개선 및 임시 정의의 영구 등록은 사람이 검토한다.
 - **미결정:** Pi 외 실행기별 고수준 어댑터 연동 방식, 터미널 메시지의 구조화 전송 형식, 상시 대기 중 프로세스 유지 여부, 툴·파일 접근 제한을 런타임에서 강제하는 방식.
 - **장기 보류 (향후 검토):** GUI 3D 렌더링 지원 및 렌더링 라이브러리 선정.
+
+## Traceability
+
+아래는 현재 구현된 세션·CLI 계약의 근거다. 장기 보류 항목의 구현을 의미하지 않는다.
+
+
+
+<!-- dotdotgod:traceability-links:start version=1 source=json-dotdotgod -->
+<!-- generated: do not edit manually -->
+
+### Traceability Links
+
+- Implemented by:
+  - [crates/ddg-agents-host/src/host_service.rs](../../crates/ddg-agents-host/src/host_service.rs)
+  - [crates/ddg-agents-cli/src/session.rs](../../crates/ddg-agents-cli/src/session.rs)
+- Verified by:
+  - [crates/ddg-agents-host/tests/operator_tab_rpc.rs](../../crates/ddg-agents-host/tests/operator_tab_rpc.rs)
+  - [crates/ddg-agents-cli/tests/cli_e2e.rs](../../crates/ddg-agents-cli/tests/cli_e2e.rs)
+- Related docs:
+  - [README.md](../../README.md)
+- Design decisions:
+  - [docs/HANDOFF.md](../HANDOFF.md)
+
+<!-- dotdotgod:traceability-links:end -->
+
+```json dotdotgod
+{"kind":"spec","implementedBy":["crates/ddg-agents-host/src/host_service.rs","crates/ddg-agents-cli/src/session.rs"],"verifiedBy":["crates/ddg-agents-host/tests/operator_tab_rpc.rs","crates/ddg-agents-cli/tests/cli_e2e.rs"],"relatedDocs":["README.md"],"designDecisions":["docs/HANDOFF.md"]}
+```

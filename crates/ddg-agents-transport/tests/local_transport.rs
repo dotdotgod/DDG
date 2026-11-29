@@ -79,7 +79,7 @@ impl Sandbox {
             .env("DDG_RUN_DIR", &self.dir)
             .env("DDG_TERMINAL_SERVER_BIN", &term_bin)
             .env("DDG_CONFIG_DIR", &self.dir)
-            .env("DDG_PLUGINS_DIR", self.dir.join("plugins"))
+            .env("DDG_PLUGINS_DIR", self.dir.join("manual-plugins"))
             .env("DDG_HUB_ENABLED", "0")
             .stdin(Stdio::null())
             .stdout(Stdio::null())

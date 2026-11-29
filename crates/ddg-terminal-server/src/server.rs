@@ -9,8 +9,9 @@ use ddg_agents_proto::frame::{
 };
 use ddg_agents_proto::rpc::{ErrorKind, Request, Response, RpcError};
 use ddg_agents_proto::terminal::{
-    HelloParams, HelloResult, PROTOCOL_VERSION, PingResult, PtyAttachParams, PtyClaimControlParams,
-    PtyKillParams, PtyListResult, PtyProbeBinsParams, PtyReleaseControlParams, PtySpawnParams,
+    FEATURE_DEFAULT_SIZE_FIT_V1, FEATURE_NO_SESSION_BRIDGE_V1, HelloParams, HelloResult,
+    PROTOCOL_VERSION, PingResult, PtyAttachParams, PtyClaimControlParams, PtyKillParams,
+    PtyListResult, PtyProbeBinsParams, PtyReleaseControlParams, PtySpawnParams,
     SessionInboxSubscribeParams, SessionReadScreenParams, SessionRecvParams, SessionSendParams,
     SessionWriteInputParams,
 };
@@ -347,16 +348,21 @@ async fn dispatch_json(
             }
             Ok(p) => {
                 upgrade = p.framed && !is_framed;
+                let mut features = vec![
+                    "credit_v1".into(),
+                    "single_control_v1".into(),
+                    "agent_activity_v1".into(),
+                    FEATURE_DEFAULT_SIZE_FIT_V1.into(),
+                ];
+                if core.supports_no_session_bridge() {
+                    features.push(FEATURE_NO_SESSION_BRIDGE_V1.into());
+                }
                 Ok(json!(HelloResult {
                     protocol_version: PROTOCOL_VERSION,
                     server_id: core.identity.server_id.clone(),
                     boot_generation: core.identity.boot_generation,
                     conn_id: conn.id,
-                    features: vec![
-                        "credit_v1".into(),
-                        "single_control_v1".into(),
-                        "agent_activity_v1".into()
-                    ],
+                    features,
                     app_version: Some(env!("CARGO_PKG_VERSION").into()),
                     platform: Some(match (std::env::consts::OS, std::env::consts::ARCH) {
                         ("macos", "aarch64") => "darwin-arm64".into(),

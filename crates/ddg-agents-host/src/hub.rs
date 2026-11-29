@@ -298,6 +298,15 @@ impl Relay {
         caller: Caller,
     ) -> Result<Value, RpcError> {
         let target = target(method, &params)?;
+        let remote_target = target.filter(|&id| id != "local" && id != host.host_id);
+        if method == "host.session_create"
+            && remote_target.is_some()
+            && params.get("name").is_some_and(|name| !name.is_null())
+        {
+            return Err(RpcError::permission_denied(
+                "remote relay sessions cannot set tab name",
+            ));
+        }
         if let Some(peers) = &self.peers {
             if method == "host.list_hosts" {
                 return Ok(json!(self.summaries(&host.host_id)));
@@ -326,7 +335,7 @@ impl Relay {
                 }
                 return Ok(json!(result));
             }
-            if let Some(id) = target.filter(|&id| id != "local" && id != host.host_id) {
+            if let Some(id) = remote_target {
                 let peer = peers
                     .iter()
                     .find(|p| p.profile.id.trim().eq_ignore_ascii_case(id))
@@ -345,7 +354,7 @@ impl Relay {
                 return link.call(link.envelope(method, params, &caller)).await;
             }
             return Ok(json!(self.summaries(&host.host_id)));
-        } else if target.is_some_and(|id| id != "local" && id != host.host_id) {
+        } else if remote_target.is_some() {
             let link = self.upstream().ok_or_else(no_hub)?;
             return link.call(link.envelope(method, params, &caller)).await;
         }

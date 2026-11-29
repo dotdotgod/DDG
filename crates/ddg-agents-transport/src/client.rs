@@ -11,15 +11,20 @@ use ddg_agents_proto::frame::{
     decode_resize, encode_frame,
 };
 use ddg_agents_proto::host::{
-    AgentPresetDetection, FEATURE_AGENT_PRESETS_V1, HostAgentPresetsDetectParams,
-    HostAgentPresetsDetectResult, PresetDetectStatus,
+    AgentPresetDetection, FEATURE_AGENT_PRESETS_V1, FEATURE_DEFAULT_SIZE_FIT_V1,
+    FEATURE_PLUGINS_V1, FEATURE_ROOM_ICONS_V1, FEATURE_TAB_CREATE_NAME_V1,
+    HostAgentPresetsDetectParams, HostAgentPresetsDetectResult, PresetDetectStatus,
 };
 use ddg_agents_proto::host::{
     Catalog, CatalogSubscribeResult, ExecutorSpec, HostEvent as WireHostEvent, HostHelloResult,
     ListHostsParams, ListHostsResult, MsgRecvParams, MsgRecvResult, MsgSendParams, MsgSendResult,
-    MsgSubscribeParams, MsgSubscribeResult, RelayAttachResult, ResetNotice, RoomCreateParams,
-    RoomCreateResult, RoomId, RoomLayout, RoomRenameParams, RoomRenameResult, RoomSetLayoutParams,
-    RoomSetLayoutResult, SessionCloseParams, SessionCloseResult, SessionCreateParams,
+    MsgSubscribeParams, MsgSubscribeResult, PluginActionRunParams, PluginActionRunResult,
+    PluginBadgesGetParams, PluginBadgesGetResult, PluginOverlayCloseParams, PluginOverlayCloseResult,
+    PluginOverlayPromoteParams, PluginOverlayPromoteResult, PluginStreamEvent, PluginSubscribeResult,
+    RelayAttachResult, ResetNotice, RoomCreateParams,
+    RoomCreateResult, RoomIconGetParams, RoomIconGetResult, RoomId, RoomLayout, RoomRenameParams,
+    RoomRenameResult, RoomSetLayoutParams, RoomSetLayoutResult, RoomUpdateParams, RoomUpdateResult,
+    SessionCloseParams, SessionCloseResult, SessionCreateParams,
     SessionCreateResult, SessionListParams, SessionListResult, SessionMoveParams,
     SessionMoveResult, SessionMoveTarget, SessionRestartParams, SessionRestartResult,
     SessionScreenParams, SessionScreenResult, SessionWriteParams, SessionWriteResult, TabActivity,
@@ -47,7 +52,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Notify, broadcast, mpsc, oneshot};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 
 #[path = "stream.rs"]
 mod stream;
@@ -206,6 +211,58 @@ pub struct CatalogSubscription {
     pub events: broadcast::Receiver<CatalogChange>,
 }
 
+/// A connection-scoped plugin snapshot stream. Open a new subscription after
+/// reconnect; neither snapshots nor revision ordering survive the old connection.
+pub struct PluginSubscription {
+    conn: Weak<ActiveConn>,
+    channel: u32,
+    updates: watch::Receiver<Option<Arc<PluginStreamEvent>>>,
+    last_rev: u64,
+}
+
+impl PluginSubscription {
+    pub fn channel(&self) -> u32 {
+        self.channel
+    }
+
+    /// Latest complete snapshot, or `None` if the stream is no longer live.
+    pub fn snapshot(&self) -> Option<Arc<PluginStreamEvent>> {
+        let latest = self.updates.borrow().clone();
+        self.updates.has_changed().ok()?;
+        latest
+    }
+
+    /// Wait for a newer snapshot; intermediate revisions may coalesce.
+    pub async fn recv(&mut self) -> Result<Arc<PluginStreamEvent>, StreamError> {
+        loop {
+            self.updates.changed().await.map_err(|_| StreamError::Disconnected)?;
+            let snapshot = self.updates.borrow_and_update().clone();
+            if self.updates.has_changed().is_err() {
+                return Err(StreamError::Disconnected);
+            }
+            if let Some(snapshot) = snapshot {
+                let PluginStreamEvent::Snapshot { plugins_rev, .. } = *snapshot;
+                if plugins_rev > self.last_rev {
+                    self.last_rev = plugins_rev;
+                    return Ok(snapshot);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PluginSubscription {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.upgrade() {
+            let mut channels = conn.channels.lock().unwrap_or_else(|p| p.into_inner());
+            if matches!(channels.get(&self.channel), Some(ChannelKind::Plugin(_))) {
+                channels.remove(&self.channel);
+                send_close(&conn.tx, self.channel);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TabStreamHandle {
     pub tab_id: TabId,
@@ -227,6 +284,18 @@ enum ChannelKind {
         credit: Option<TabCreditWindow>,
     },
     Ndjson(StreamIngress),
+    Plugin(PluginIngress),
+}
+
+struct PluginIngress {
+    latest_rev: u64,
+    updates: watch::Sender<Option<Arc<PluginStreamEvent>>>,
+}
+
+impl Drop for PluginIngress {
+    fn drop(&mut self) {
+        self.updates.send_replace(None);
+    }
 }
 
 struct TabCreditWindow {
@@ -293,6 +362,7 @@ enum PendingAttach {
     CatalogSub(broadcast::Sender<CatalogChange>),
     TabStream(TabId),
     Ndjson(StreamIngress),
+    Plugin(watch::Sender<Option<Arc<PluginStreamEvent>>>),
 }
 
 type PendingCalls = Mutex<HashMap<u64, (oneshot::Sender<Response>, PendingAttach)>>;
@@ -323,6 +393,18 @@ struct ActiveConn {
 impl ActiveConn {
     fn supports_feature(&self, name: &str) -> bool {
         self.hello.features.iter().any(|feature| feature == name)
+    }
+
+    fn check_create_name(&self, name: Option<&str>) -> Result<(), RpcError> {
+        if name.is_some() && !self.supports_feature(FEATURE_TAB_CREATE_NAME_V1) {
+            return Err(RpcError::with_code(
+                ErrorKind::Unavailable,
+                "TAB_CREATE_NAME_UNSUPPORTED",
+                "host does not support setting a tab name at creation",
+                None,
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -515,6 +597,10 @@ impl HostClient {
     pub fn supports_feature(&self, name: &str) -> bool {
         self.connection()
             .is_some_and(|conn| conn.supports_feature(name))
+    }
+
+    pub fn supports_room_icons(&self) -> bool {
+        self.supports_feature(FEATURE_ROOM_ICONS_V1)
     }
 
     pub fn supports_agent_presets(&self) -> bool {
@@ -853,6 +939,25 @@ impl HostClient {
                                 FrameKind::Credit => {}
                             }
                         }
+                        Some(ChannelKind::Plugin(stream)) => match kind {
+                            FrameKind::Data => {
+                                match serde_json::from_slice::<PluginStreamEvent>(&payload) {
+                                    Ok(snapshot) => {
+                                        let PluginStreamEvent::Snapshot { plugins_rev, .. } = snapshot;
+                                        if plugins_rev > stream.latest_rev {
+                                            stream.latest_rev = plugins_rev;
+                                            stream.updates.send_replace(Some(Arc::new(snapshot)));
+                                        }
+                                    }
+                                    Err(_) => {
+                                        ch_guard.remove(&channel);
+                                        send_close(&tx, channel);
+                                    }
+                                }
+                            }
+                            FrameKind::Close => { ch_guard.remove(&channel); }
+                            _ => {}
+                        },
                         Some(ChannelKind::Ndjson(_)) | None => {}
                     }
                 }
@@ -1105,6 +1210,28 @@ impl HostClient {
         })
     }
 
+    pub async fn plugin_subscribe(&self) -> Result<PluginSubscription, RpcError> {
+        let conn = self.require_connection()?;
+        if !conn.supports_feature(FEATURE_PLUGINS_V1) {
+            return Err(RpcError::new(ErrorKind::Unavailable, "host does not support plugins_v1", None));
+        }
+        let (tx, updates) = watch::channel(None);
+        let (conn, value) = Self::call_on(
+            conn, "host.plugin_subscribe", json!({}), PendingAttach::Plugin(tx), RPC_TIMEOUT,
+        ).await?;
+        let result: PluginSubscribeResult = decode_result(value)?;
+        let sub = PluginSubscription {
+            conn: Arc::downgrade(&conn),
+            channel: result.channel,
+            updates,
+            last_rev: result.plugins_rev,
+        };
+        if sub.snapshot().is_none() {
+            return Err(RpcError::new(ErrorKind::Unavailable, "plugin stream disconnected", None));
+        }
+        Ok(sub)
+    }
+
     pub async fn relay_attach(&self) -> Result<RelayStreamHandle, RpcError> {
         self.open_ndjson("host.relay_attach", json!({}), |value| {
             decode_result::<RelayAttachResult>(value).map(|result| result.channel)
@@ -1153,6 +1280,8 @@ impl HostClient {
         request_id: Option<String>,
     ) -> Result<RoomCreateResult, RpcError> {
         self.room_create_with_agent(RoomCreateParams {
+            default_home_cwd: false,
+            default_size: false,
             agent_profile: None,
             request_id,
             name,
@@ -1172,6 +1301,7 @@ impl HostClient {
         if !conn.supports_feature(AGENT_ACTIVITY_V1) {
             params.agent_profile = None;
         }
+        params.default_size &= conn.supports_feature(FEATURE_DEFAULT_SIZE_FIT_V1);
         Self::call_typed_on(conn, "host.room_create", json!(params)).await
     }
 
@@ -1185,6 +1315,55 @@ impl HostClient {
             json!(RoomRenameParams { room_id, name }),
         )
         .await
+    }
+
+    pub async fn room_update(
+        &self,
+        params: RoomUpdateParams,
+    ) -> Result<RoomUpdateResult, RpcError> {
+        self.call_room_icons("host.room_update", params).await
+    }
+
+    pub async fn room_icon_get(
+        &self,
+        params: RoomIconGetParams,
+    ) -> Result<RoomIconGetResult, RpcError> {
+        self.call_room_icons("host.room_icon_get", params).await
+    }
+
+    async fn call_room_icons<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: impl serde::Serialize,
+    ) -> Result<T, RpcError> {
+        let conn = self.require_connection()?;
+        if !conn.supports_feature(FEATURE_ROOM_ICONS_V1) {
+            return Err(RpcError::new(
+                ErrorKind::Unavailable,
+                "host does not support room icons",
+                None,
+            ));
+        }
+        let (conn, value) = Self::call_on(
+            conn,
+            method,
+            json!(params),
+            PendingAttach::None,
+            Duration::from_secs(10),
+        )
+        .await?;
+        if !self
+            .connection()
+            .is_some_and(|active| Arc::ptr_eq(&active, &conn))
+        {
+            return Err(RpcError::new(
+                ErrorKind::Unavailable,
+                "host connection changed during room icon request",
+                None,
+            ));
+        }
+        serde_json::from_value(value)
+            .map_err(|_| RpcError::new(ErrorKind::Internal, "invalid room icon RPC result", None))
     }
 
     pub async fn tab_rename(
@@ -1220,6 +1399,7 @@ impl HostClient {
         if !conn.supports_feature(AGENT_ACTIVITY_V1) {
             params.agent_profile = None;
         }
+        params.default_size &= conn.supports_feature(FEATURE_DEFAULT_SIZE_FIT_V1);
         Self::call_typed_on(conn, "host.tab_split", json!(params)).await
     }
 
@@ -1258,6 +1438,10 @@ impl HostClient {
     ) -> Result<TabCreateResult, RpcError> {
         self.tab_create_with_agent(TabCreateParams {
             worktree_scope: None,
+            source_tab_id: None,
+            default_home_cwd: false,
+            name: None,
+            default_size: false,
             agent_profile: None,
             request_id,
             room_id,
@@ -1276,9 +1460,11 @@ impl HostClient {
         mut params: TabCreateParams,
     ) -> Result<TabCreateResult, RpcError> {
         let conn = self.require_connection()?;
+        conn.check_create_name(params.name.as_deref())?;
         if !conn.supports_feature(AGENT_ACTIVITY_V1) {
             params.agent_profile = None;
         }
+        params.default_size &= conn.supports_feature(FEATURE_DEFAULT_SIZE_FIT_V1);
         if params.worktree_scope.is_some() {
             return self
                 .worktree_call_on(conn, "host.tab_create", json!(params), RPC_TIMEOUT)
@@ -1291,8 +1477,9 @@ impl HostClient {
         &self,
         params: SessionCreateParams,
     ) -> Result<SessionCreateResult, RpcError> {
+        let conn = self.require_connection()?;
+        conn.check_create_name(params.name.as_deref())?;
         if params.worktree_scope.is_some() {
-            let conn = self.require_connection()?;
             if params
                 .host_id
                 .as_ref()
@@ -1306,7 +1493,7 @@ impl HostClient {
                 .worktree_call_on(conn, "host.session_create", json!(params), RPC_TIMEOUT)
                 .await;
         }
-        self.call("host.session_create", json!(params)).await
+        Self::call_typed_on(conn, "host.session_create", json!(params)).await
     }
 
     /// Returns `None` without an RPC when activity was not negotiated.
@@ -1401,20 +1588,37 @@ impl HostClient {
         rows: u16,
         history_lines: u32,
     ) -> Result<TabStreamHandle, RpcError> {
-        let (_, val) = self
-            .call_internal(
-                "host.tab_attach",
-                json!(TabAttachParams {
-                    tab_id: tab_id.clone(),
-                    want_control,
-                    cols,
-                    rows,
-                    history_lines,
-                }),
-                PendingAttach::TabStream(tab_id.clone()),
-                RPC_TIMEOUT,
-            )
-            .await?;
+        self.tab_attach_with_fit(tab_id, want_control, cols, rows, history_lines, false)
+            .await
+    }
+
+    pub async fn tab_attach_with_fit(
+        &self,
+        tab_id: TabId,
+        want_control: bool,
+        cols: u16,
+        rows: u16,
+        history_lines: u32,
+        fit_initial_readonly: bool,
+    ) -> Result<TabStreamHandle, RpcError> {
+        let conn = self.require_connection()?;
+        let fit_initial_readonly =
+            fit_initial_readonly && conn.supports_feature(FEATURE_DEFAULT_SIZE_FIT_V1);
+        let (_, val) = Self::call_on(
+            conn,
+            "host.tab_attach",
+            json!(TabAttachParams {
+                tab_id: tab_id.clone(),
+                want_control,
+                cols,
+                rows,
+                history_lines,
+                fit_initial_readonly,
+            }),
+            PendingAttach::TabStream(tab_id.clone()),
+            RPC_TIMEOUT,
+        )
+        .await?;
         let res: TabAttachResult = decode_result(val)?;
         Ok(TabStreamHandle {
             tab_id,
@@ -1465,9 +1669,28 @@ impl HostClient {
         cols: u16,
         rows: u16,
     ) -> Result<TabRestartResult, RpcError> {
-        self.call(
+        self.tab_restart_with_default_size(tab_id, cols, rows, false)
+            .await
+    }
+
+    pub async fn tab_restart_with_default_size(
+        &self,
+        tab_id: TabId,
+        cols: u16,
+        rows: u16,
+        default_size: bool,
+    ) -> Result<TabRestartResult, RpcError> {
+        let conn = self.require_connection()?;
+        let default_size = default_size && conn.supports_feature(FEATURE_DEFAULT_SIZE_FIT_V1);
+        Self::call_typed_on(
+            conn,
             "host.tab_restart",
-            json!(TabRestartParams { tab_id, cols, rows }),
+            json!(TabRestartParams {
+                tab_id,
+                cols,
+                rows,
+                default_size
+            }),
         )
         .await
     }
@@ -1494,6 +1717,10 @@ host_rpc_methods! { call;
     session_screen: SessionScreenParams => SessionScreenResult,
     session_write: SessionWriteParams => SessionWriteResult,
     msg_send: MsgSendParams => MsgSendResult,
+    plugin_badges_get: PluginBadgesGetParams => PluginBadgesGetResult,
+    plugin_action_run: PluginActionRunParams => PluginActionRunResult,
+    plugin_overlay_close: PluginOverlayCloseParams => PluginOverlayCloseResult,
+    plugin_overlay_promote: PluginOverlayPromoteParams => PluginOverlayPromoteResult,
 }
 
 host_rpc_methods! { worktree_call;
@@ -1575,6 +1802,13 @@ impl PendingAttach {
                 }
             }
             Self::Ndjson(stream) => ChannelKind::Ndjson(stream),
+            Self::Plugin(updates) => {
+                let PluginSubscribeResult { plugins_rev, plugins, badges, .. } =
+                    PluginSubscribeResult::deserialize(result)
+                        .map_err(|e| RpcError::new(ErrorKind::Internal, e.to_string(), None))?;
+                updates.send_replace(Some(Arc::new(PluginStreamEvent::Snapshot { plugins_rev, plugins, badges })));
+                ChannelKind::Plugin(PluginIngress { latest_rev: plugins_rev, updates })
+            },
         };
         if let Some(ch) = channel {
             channels.insert(ch, stream);
@@ -1852,6 +2086,123 @@ mod tests {
     const ROOM_ID: &str = "rm_00000000000000000000000001";
     const TAB_ID: &str = "ses_00000000000000000000000001";
     const SENDER_ID: &str = "ses_00000000000000000000000002";
+
+    #[tokio::test]
+    async fn room_icon_calls_require_feature_and_use_the_typed_wire_contract() {
+        let (client, _events, mut old_peer) = mock_client();
+        let get = RoomIconGetParams {
+            room_id: ROOM_ID.into(),
+            sha256: "a".repeat(64),
+        };
+        let update = RoomUpdateParams {
+            room_id: ROOM_ID.into(),
+            name: None,
+            icon: Some(ddg_agents_proto::host::RoomIconPatch::Clear),
+        };
+        assert!(!client.supports_room_icons());
+        assert_eq!(
+            client
+                .room_update(update.clone())
+                .await
+                .unwrap_err()
+                .data
+                .kind,
+            ErrorKind::Unavailable
+        );
+        assert_eq!(
+            client
+                .room_icon_get(get.clone())
+                .await
+                .unwrap_err()
+                .data
+                .kind,
+            ErrorKind::Unavailable
+        );
+        // Legacy rename and clear still use the original RPC on a legacy peer.
+        let room = json!({"id": ROOM_ID, "kind": "standard", "visibility": "visible", "auto_name": "room", "tabs": []});
+        let (result, _) = tokio::join!(
+            client.room_rename(ROOM_ID.into(), None),
+            rpc_reply(
+                &mut old_peer,
+                "host.room_rename",
+                json!({"room_id": ROOM_ID}),
+                json!({"room": room})
+            )
+        );
+        assert_eq!(result.unwrap().room.icon, None);
+
+        client.clear_active();
+        let mut peer = install_mock_connection(&client, vec![FEATURE_ROOM_ICONS_V1.into()]);
+        assert!(client.supports_room_icons());
+        let (result, _) = tokio::join!(
+            client.room_update(update),
+            rpc_reply(
+                &mut peer,
+                "host.room_update",
+                json!({"room_id": ROOM_ID, "icon": {"op": "clear"}}),
+                json!({"room": room, "catalog_seq": 2})
+            )
+        );
+        assert_eq!(result.unwrap().catalog_seq, 2);
+
+        let meta = json!({"sha256": get.sha256, "mime": "image/png", "width": 1, "height": 1, "bytes": 70});
+        let (result, _) = tokio::join!(
+            client.room_icon_get(get.clone()),
+            rpc_reply(
+                &mut peer,
+                "host.room_icon_get",
+                json!({"room_id": ROOM_ID, "sha256": get.sha256}),
+                json!({"icon": meta, "data_b64": "AA=="})
+            )
+        );
+        let result = result.unwrap();
+        assert_eq!(result.icon.sha256, get.sha256);
+        assert_eq!(result.data_b64, "AA==");
+        client.close();
+        assert!(!client.supports_room_icons());
+        assert_eq!(
+            client.room_icon_get(get).await.unwrap_err().data.kind,
+            ErrorKind::Unavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn room_icon_call_does_not_cross_connections_or_accept_a_stale_reply() {
+        let (client, _events, mut peer) =
+            mock_client_with_features(vec![FEATURE_ROOM_ICONS_V1.into()]);
+        let mut call = Box::pin(client.room_update(RoomUpdateParams {
+            room_id: ROOM_ID.into(),
+            name: None,
+            icon: Some(ddg_agents_proto::host::RoomIconPatch::Clear),
+        }));
+        let frame = tokio::select! {
+            frame = read_frame(&mut peer) => frame,
+            result = &mut call => panic!("completed before request: {result:?}"),
+        };
+        let request: Request = serde_json::from_slice(&frame.payload).unwrap();
+        assert_eq!(request.method, "host.room_update");
+
+        // Leave the previous peer alive to deliver a late reply after replacement,
+        // even with the same advertised host and connection IDs.
+        let mut replacement = install_mock_connection(&client, vec![FEATURE_ROOM_ICONS_V1.into()]);
+        let room = json!({"id": ROOM_ID, "kind": "standard", "visibility": "visible", "auto_name": "room", "tabs": []});
+        let response = Response::ok(request.id, json!({"room": room, "catalog_seq": 2}));
+        peer.write_all(
+            &Frame::data(CONTROL_CHANNEL, serde_json::to_vec(&response).unwrap())
+                .encode()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let err = call.await.unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::Unavailable);
+        assert!(err.message.contains("connection changed"));
+        let (ping, _) = tokio::join!(
+            client.call_raw("ping", json!({})),
+            rpc_reply(&mut replacement, "ping", json!({}), json!({"ok": true}))
+        );
+        ping.unwrap();
+    }
 
     #[tokio::test]
     async fn v2_ids_and_attached_run_generation() {
@@ -2355,6 +2706,170 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_name_is_only_sent_to_a_negotiated_peer() {
+        for supported in [false, true] {
+            let features = if supported {
+                vec!["tab_create_name_v1".into()]
+            } else {
+                vec![]
+            };
+            let (client, _events, mut peer) = mock_client_with_features(features);
+            let names = [Some("worker"), Some(""), None];
+            let payloads = |name| {
+                let mut tab = json!({"executor":{"kind":"default_shell"}, "cols":80, "rows":24});
+                let mut session = json!({"session_token":"test-token"});
+                if let Some(name) = name {
+                    tab["name"] = json!(name);
+                    session["name"] = json!(name);
+                }
+                (tab, session)
+            };
+            let serve = async {
+                for name in names {
+                    if name.is_some() && !supported {
+                        continue;
+                    }
+                    let (tab, session) = payloads(name);
+                    let runtime = json!({"state":"running", "pty_id":1, "pid":2});
+                    rpc_reply(
+                        &mut peer,
+                        "host.tab_create",
+                        tab,
+                        json!({"tab":{"id":TAB_ID, "run_generation":1, "runtime":runtime}}),
+                    )
+                    .await;
+                    rpc_reply(
+                        &mut peer,
+                        "host.session_create",
+                        session,
+                        json!({"session":{"session_id":TAB_ID, "room_id":ROOM_ID,
+                            "room_kind":"standard", "visibility":"visible", "host_id":"peer",
+                            "title":"", "run_generation":1, "runtime":runtime}}),
+                    )
+                    .await;
+                }
+                rpc_reply(
+                    &mut peer,
+                    "ping",
+                    json!({}),
+                    json!({"ok":true, "server_id":"peer", "boot_generation":1}),
+                )
+                .await;
+            };
+            let call = async {
+                for name in names {
+                    let (tab, session) = payloads(name);
+                    let tab = client
+                        .tab_create_with_agent(serde_json::from_value(tab).unwrap())
+                        .await
+                        .map(|result| result.tab.id);
+                    let session = client
+                        .session_create(serde_json::from_value(session).unwrap())
+                        .await
+                        .map(|result| result.session.session_id);
+                    for result in [tab, session] {
+                        if name.is_some() && !supported {
+                            let err = result.unwrap_err();
+                            assert_eq!(err.data.kind, ErrorKind::Unavailable);
+                            assert_eq!(
+                                err.data.code.as_deref(),
+                                Some("TAB_CREATE_NAME_UNSUPPORTED")
+                            );
+                        } else {
+                            assert_eq!(result.unwrap(), TAB_ID);
+                        }
+                    }
+                }
+                // Exact frame ordering through this ping also proves no extra requests were sent.
+                client.ping().await.unwrap();
+            };
+            tokio::join!(serve, call);
+        }
+    }
+
+    #[tokio::test]
+    async fn create_cwd_defaults_are_optional_on_the_wire() {
+        let (client, _events, mut peer) = mock_client_with_features(vec![]);
+        for opt_in in [true, false] {
+            let mut room = json!({"executor":{"kind":"default_shell"}, "cols":80, "rows":24});
+            if opt_in {
+                room["default_home_cwd"] = json!(true);
+            }
+            let mut tab = room.clone();
+            if opt_in {
+                tab["source_tab_id"] = json!(TAB_ID);
+            }
+            let serve = async {
+                rpc_reply(&mut peer, "host.room_create", room.clone(), Value::Null).await;
+                rpc_reply(&mut peer, "host.tab_create", tab.clone(), Value::Null).await;
+            };
+            let call = async {
+                let _ = client
+                    .room_create_with_agent(serde_json::from_value(room.clone()).unwrap())
+                    .await;
+                let _ = client
+                    .tab_create_with_agent(serde_json::from_value(tab.clone()).unwrap())
+                    .await;
+            };
+            tokio::join!(serve, call);
+        }
+    }
+
+    #[tokio::test]
+    async fn default_size_is_only_sent_to_a_negotiated_peer() {
+        for supported in [false, true] {
+            let features = if supported {
+                vec![FEATURE_DEFAULT_SIZE_FIT_V1.into()]
+            } else {
+                vec![]
+            };
+            let (client, _events, mut peer) = mock_client_with_features(features);
+            let room = json!({"executor":{"kind":"default_shell"}, "cols":80, "rows":24, "default_size":true});
+            let tab = room.clone();
+            let split = json!({"anchor_tab_id":TAB_ID, "axis":"horizontal", "request_id":null, "ratio_bp":null,
+                "space_cwd":null, "title":null, "executor":{"kind":"default_shell"}, "cols":80, "rows":24, "default_size":true});
+            let restart = json!({"tab_id":TAB_ID, "cols":80, "rows":24, "default_size":true});
+            let attach = json!({"tab_id":TAB_ID, "cols":80, "rows":24, "want_control":false, "history_lines":0, "fit_initial_readonly":true});
+            let serve = async {
+                for (method, mut params) in [
+                    ("host.room_create", room.clone()),
+                    ("host.tab_create", tab.clone()),
+                    ("host.tab_split", split.clone()),
+                    ("host.tab_restart", restart),
+                    ("host.tab_attach", attach),
+                ] {
+                    if !supported {
+                        params.as_object_mut().unwrap().remove("default_size");
+                        params
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("fit_initial_readonly");
+                    }
+                    rpc_reply(&mut peer, method, params, Value::Null).await;
+                }
+            };
+            let call = async {
+                let _ = client
+                    .room_create_with_agent(serde_json::from_value(room.clone()).unwrap())
+                    .await;
+                let _ = client
+                    .tab_create_with_agent(serde_json::from_value(tab.clone()).unwrap())
+                    .await;
+                let _ = client
+                    .tab_split_with_agent(serde_json::from_value(split.clone()).unwrap())
+                    .await;
+                let _ = client
+                    .tab_restart_with_default_size(TAB_ID.into(), 80, 24, true)
+                    .await;
+                let _ = client
+                    .tab_attach_with_fit(TAB_ID.into(), false, 80, 24, 0, true)
+                    .await;
+            };
+            tokio::join!(serve, call);
+        }
+    }
+
+    #[tokio::test]
     async fn client_and_install_feature_gates_requests_on_the_wire() {
         let feature = "agent_activity_v1";
         for supported in [false, true] {
@@ -2603,6 +3118,49 @@ mod tests {
         assert_eq!(close, Err(StreamError::Closed(CloseReason::RelayReplaced)));
         assert!(relay.send(&reply).is_err());
         serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ut06_plugin_subscription_discards_old_revisions_and_cache_across_reconnect() {
+        let (client, mut events, mut peer) = mock_client_with_features(vec!["plugins_v1".into()]);
+        async fn update(peer: &mut DuplexStream, channel: u32, rev: u64) {
+            let payload = serde_json::to_vec(&PluginStreamEvent::Snapshot {
+                plugins_rev: rev, plugins: vec![], badges: vec![],
+            }).unwrap();
+            peer.write_all(&Frame::data(channel, payload.clone()).encode().unwrap()).await.unwrap();
+            assert_eq!(read_frame(peer).await, Frame::credit(channel, payload.len() as u32));
+        }
+        let (old, _) = tokio::join!(client.plugin_subscribe(), async {
+            rpc_reply(&mut peer, "host.plugin_subscribe", json!({}),
+                json!({"plugins_rev":80,"plugins":[],"badges":[],"channel":3})).await;
+        });
+        let mut old = old.unwrap();
+        assert!(matches!(&*old.snapshot().unwrap(), PluginStreamEvent::Snapshot { plugins_rev: 80, .. }));
+        update(&mut peer, 3, 82).await;
+        update(&mut peer, 3, 81).await;
+        assert!(matches!(&*old.recv().await.unwrap(), PluginStreamEvent::Snapshot { plugins_rev: 82, .. }));
+        assert!(matches!(&*old.snapshot().unwrap(), PluginStreamEvent::Snapshot { plugins_rev: 82, .. }));
+        assert!(events.try_recv().is_err(), "plugin events must not enter HostEvent");
+
+        // Model the managed disconnect/reconnect path, reusing the channel ID
+        // and accepting the new daemon's revision even though it starts lower.
+        update(&mut peer, 3, 83).await;
+        client.clear_active();
+        assert!(old.snapshot().is_none());
+        assert_eq!(old.recv().await, Err(StreamError::Disconnected));
+        let mut peer = install_mock_connection(&client, vec!["plugins_v1".into()]);
+        let (new, _) = tokio::join!(client.plugin_subscribe(), async {
+            rpc_reply(&mut peer, "host.plugin_subscribe", json!({}),
+                json!({"plugins_rev":1,"plugins":[],"badges":[],"channel":3})).await;
+        });
+        let mut new = new.unwrap();
+        assert!(matches!(&*new.snapshot().unwrap(), PluginStreamEvent::Snapshot { plugins_rev: 1, .. }));
+        drop(old);
+        update(&mut peer, 3, 0).await;
+        update(&mut peer, 3, 2).await;
+        assert!(matches!(&*new.recv().await.unwrap(), PluginStreamEvent::Snapshot { plugins_rev: 2, .. }));
+        drop(new);
+        assert_eq!(read_frame(&mut peer).await, Frame::close(3, Vec::new()));
     }
 
     #[tokio::test]

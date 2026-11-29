@@ -7,6 +7,8 @@ pub type FreeFn = unsafe extern "C" fn(Handle);
 pub type NewFn = unsafe extern "C" fn(*const c_void, *mut Handle) -> i32;
 
 pub const SUCCESS: i32 = 0;
+pub const OUT_OF_MEMORY: i32 = -1;
+pub const INVALID_VALUE: i32 = -2;
 pub const OUT_OF_SPACE: i32 = -3;
 pub const NO_VALUE: i32 = -4;
 
@@ -54,7 +56,19 @@ pub const SCROLL_VIEWPORT_DELTA: i32 = 2;
 // GhosttyPointTag
 pub const POINT_TAG_ACTIVE: i32 = 0;
 pub const POINT_TAG_VIEWPORT: i32 = 1;
+pub const POINT_TAG_SCREEN: i32 = 2;
 pub const POINT_TAG_HISTORY: i32 = 3;
+
+pub const SEARCH_RUNNING: i32 = 0;
+pub const SEARCH_FEED_REQUIRED: i32 = 1;
+pub const SEARCH_COMPLETE: i32 = 2;
+pub const SEARCH_OPT_NEEDLE: i32 = 1;
+pub const SEARCH_DATA_STATUS: i32 = 1;
+pub const SEARCH_DATA_TOTAL_MATCHES: i32 = 3;
+pub const SEARCH_DATA_SELECTED_INDEX: i32 = 4;
+pub const SEARCH_DATA_SELECTED_MATCH: i32 = 5;
+pub const SEARCH_DATA_VIEWPORT_MATCHES: i32 = 7;
+pub const CELL_WIDE: i32 = 1;
 
 // GhosttyFormatterOption & Format & Extras
 pub const FORMATTER_OPT_EMIT: i32 = 1;
@@ -150,6 +164,13 @@ pub struct Selection {
     pub start: GridRef,
     pub end: GridRef,
     pub rectangle: bool,
+}
+
+#[repr(C)]
+pub struct SelectionBuffer {
+    pub ptr: *mut Selection,
+    pub cap: usize,
+    pub len: usize,
 }
 
 // selection.h: only the gesture retains a tracked anchor across VT mutations.
@@ -259,6 +280,18 @@ unsafe extern "C" {
     ) -> i32;
     pub fn ghostty_terminal_scroll_viewport(terminal: Handle, scroll: Scroll) -> i32;
     pub fn ghostty_terminal_grid_ref(terminal: Handle, point: Point, out_ref: *mut GridRef) -> i32;
+    pub fn ghostty_terminal_point_from_grid_ref(
+        terminal: Handle, reference: *const GridRef, tag: i32, out: *mut PointCoordinate,
+    ) -> i32;
+    pub fn ghostty_grid_ref_cell(reference: *const GridRef, out: *mut u64) -> i32;
+    pub fn ghostty_search_new(allocator: *const c_void, out: *mut Handle, terminal: Handle) -> i32;
+    pub fn ghostty_search_free(search: Handle);
+    pub fn ghostty_search_set(search: Handle, option: i32, value: *const c_void) -> i32;
+    pub fn ghostty_search_get(search: Handle, data: i32, value: *mut c_void) -> i32;
+    pub fn ghostty_search_feed(search: Handle) -> i32;
+    pub fn ghostty_search_tick(search: Handle, status: *mut i32) -> i32;
+    pub fn ghostty_search_select_next(search: Handle) -> i32;
+    pub fn ghostty_search_select_prev(search: Handle) -> i32;
 
     pub fn ghostty_formatter_terminal_new(
         alloc: *const c_void,
@@ -392,6 +425,7 @@ fn ghostty_1_0_1_abi_layout() {
     }
     layout!(GridRef, 16, 8, x: 8, y: 10);
     layout!(Selection, 40, 8, end: 16, rectangle: 32);
+    layout!(SelectionBuffer, 24, 8, cap: 8, len: 16);
     layout!(PointCoordinate, 8, 4, y: 4);
     layout!(Point, 24, 8, value: 8);
     layout!(Scroll, 24, 8, value: 8);

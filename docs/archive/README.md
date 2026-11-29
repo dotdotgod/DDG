@@ -9,6 +9,9 @@
 
 ## 보고서
 
+- [플러그인 시스템 1~3단계 보고 목차](report/2026-11-29/plugin-system/README.md) — [R0·I1–I10 구현 배치](report/2026-11-29/plugin-system/BATCH_I1_I10.md) · S1·S4·회귀 검증 완료 · S2·S3·머지 미수행
+- [에이전트 로컬 알림 계획 보고](report/2026-11-29/agent-local-notifications/README.md) — 계획 작성 완료 · 구현·검증·머지 미수행
+
 - [룸 전환 단축키 보고 목차](report/2026-11-28/room-switch-shortcut/README.md) — [최종 보고 (FINAL.md)](report/2026-11-28/room-switch-shortcut/FINAL.md) · `main` 통합·원격 push 미승인
 
 - [네이티브 UI 기준 크기 85% 계획 보고](report/2026-11-27/ui-base-scale-85/README.md) — 계획 작성 완료, 구현·머지 미수행
@@ -26,3 +29,7 @@
 - [터미널 렌더링 최적화 보고](report/2026-11-21/terminal-render-performance/README.md)
 
 - [GPUI 터미널 조사 보고](report/2026-11-21/gpui-terminal/README.md)
+
+- [Agents 사이드바 탭 별칭 계획 보고](report/2026-11-29/agent-sidebar-tab-name/README.md) — 계획 작성 완료 · 구현·검증·머지 미수행
+
+- [Windows·Linux 설치 패키지 계획 보고](report/2026-11-29/windows-linux-installers/PLANNING.md) — Phase F–G 완료 · 구현·실기·서명·릴리스·머지 미수행

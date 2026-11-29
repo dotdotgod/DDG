@@ -85,9 +85,11 @@ impl UiScale {
                 _ => (base * self.factor()).round().max(1.0),
             } };
         }
-        lengths!(1., 1.5, 2., 3., 3.5, 4.5, 5., 6., 7., 7.5, 9., 10., 10.5, 11., 12.,
-                 13., 14., 15., 17., 19., 20., 27., 28., 49., 95., 111., 136., 157.,
-                 170., 190., 204., 234., 306., 357., 391., 408., 429., 442., 544.)
+        lengths!(
+            1., 1.5, 2., 3., 3.5, 4.5, 5., 6., 7., 7.5, 9., 10., 10.5, 11., 12., 13., 14., 15.,
+            17., 19., 20., 27., 28., 49., 95., 111., 136., 157., 170., 190., 204., 234., 306.,
+            357., 391., 408., 429., 442., 544.
+        )
     }
 
     pub fn rem_px(self) -> f32 {
@@ -115,13 +117,30 @@ impl UiScale {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(crate = "serde", rename_all = "snake_case")]
-pub enum AgentSortMode {
-    #[default]
-    Priority,
-    Grouped,
-    Manual,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "serde", default)]
+pub struct NotificationPrefs {
+    pub background_os: bool,
+    pub foreground_in_app: bool,
+    pub sound_enabled: bool,
+}
+
+impl Default for NotificationPrefs {
+    fn default() -> Self {
+        Self {
+            background_os: true,
+            foreground_in_app: true,
+            sound_enabled: true,
+        }
+    }
+}
+
+fn deserialize_notification_prefs<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<NotificationPrefs, D::Error> {
+    // Require a JSON object; Serde's derived struct reader also accepts sequences.
+    let fields = serde_json::Map::deserialize(deserializer)?;
+    serde_json::from_value(serde_json::Value::Object(fields)).map_err(serde::de::Error::custom)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,15 +149,13 @@ pub struct UiPrefs {
     pub schema_version: u32,
     pub ui_scale_pct: u16,
     #[serde(default)]
-    pub agent_sort: AgentSortMode,
-    #[serde(default)]
     pub pinned_agents: Vec<String>,
-    #[serde(default)]
-    pub manual_agent_order: Vec<String>,
     #[serde(default)]
     pub collapsed_sections: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub seeded_preset_ids: BTreeSet<String>,
+    #[serde(default, deserialize_with = "deserialize_notification_prefs")]
+    pub notifications: NotificationPrefs,
 }
 
 impl Default for UiPrefs {
@@ -152,11 +169,10 @@ impl From<UiScale> for UiPrefs {
         Self {
             schema_version: UI_PREFS_SCHEMA_VERSION,
             ui_scale_pct: scale.percent(),
-            agent_sort: AgentSortMode::default(),
             pinned_agents: Vec::new(),
-            manual_agent_order: Vec::new(),
             collapsed_sections: BTreeSet::new(),
             seeded_preset_ids: BTreeSet::new(),
+            notifications: NotificationPrefs::default(),
         }
     }
 }
@@ -195,7 +211,6 @@ impl UiPrefs {
         }
         prefs.ui_scale_pct = UiScale::from_percent(prefs.ui_scale_pct).percent();
         prefs.pinned_agents.truncate(256);
-        prefs.manual_agent_order.truncate(512);
         Ok(prefs)
     }
 
@@ -211,7 +226,20 @@ impl UiPrefs {
         let latest = Self::load_or_missing(path)?;
         let mut next = self.clone();
         next.seeded_preset_ids.extend(latest.seeded_preset_ids);
+        next.notifications = latest.notifications;
         next.write_locked(path)
+    }
+
+    pub(crate) fn update_notifications(
+        path: Option<&Path>,
+        mutate: impl FnOnce(&mut NotificationPrefs),
+    ) -> io::Result<Self> {
+        let path = path.ok_or_else(|| io::Error::other("UI settings path unavailable"))?;
+        let _lock = Self::lock(path, Duration::ZERO)?;
+        let mut latest = Self::load_or_missing(path)?;
+        mutate(&mut latest.notifications);
+        latest.write_locked(path)?;
+        Ok(latest)
     }
 
     /// Append under the same lock as normal settings writes, retaining the
@@ -529,6 +557,157 @@ mod tests {
             assert_eq!(prefs.schema_version, 2);
             assert_eq!(prefs.ui_scale_pct, expected);
         }
+    }
+
+    #[test]
+    fn v2_legacy_order_keys_are_read_only_until_normal_save() {
+        let root = Scratch::new();
+        let path = root.0.join("ui.json");
+        let expected = UiPrefs {
+            ui_scale_pct: 120,
+            pinned_agents: vec!["local:t1".into()],
+            collapsed_sections: ["section:rooms".into()].into(),
+            seeded_preset_ids: ["pi".into()].into(),
+            notifications: NotificationPrefs {
+                background_os: false,
+                foreground_in_app: true,
+                sound_enabled: false,
+            },
+            ..UiPrefs::default()
+        };
+        for mode in ["priority", "manual", "grouped"] {
+            let raw = format!(
+                r#"{{"schema_version":2,"ui_scale_pct":120,"agent_sort":"{mode}",
+                     "manual_agent_order":["local:t2","local:t1"],"pinned_agents":["local:t1"],
+                     "collapsed_sections":["section:rooms"],"seeded_preset_ids":["pi"],
+                     "notifications":{{"background_os":false,"foreground_in_app":true,"sound_enabled":false}}}}"#
+            );
+            fs::write(&path, &raw).unwrap();
+            let mut loaded = UiPrefs::load(&path).unwrap();
+            assert_eq!(loaded, expected, "{mode}");
+            assert_eq!(fs::read(&path).unwrap(), raw.as_bytes());
+
+            loaded.ui_scale_pct = 130;
+            loaded.save(&path).unwrap();
+            let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let mut expected_json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let fields = expected_json.as_object_mut().unwrap();
+            fields.remove("agent_sort");
+            fields.remove("manual_agent_order");
+            fields.insert("ui_scale_pct".into(), 130.into());
+            assert_eq!(saved, expected_json, "{mode}");
+            assert_eq!(UiPrefs::load(&path).unwrap(), loaded);
+        }
+    }
+
+    #[test]
+    fn u07_notification_prefs_v2_defaults_and_validation() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("ui.json");
+        for (fields, expected) in [
+            ("", [true, true, true]),
+            (
+                r#","notifications":{"foreground_in_app":false}"#,
+                [true, false, true],
+            ),
+            (
+                r#","notifications":{"background_os":false,"foreground_in_app":false,"sound_enabled":false}"#,
+                [false, false, false],
+            ),
+        ] {
+            fs::write(
+                &path,
+                format!(r#"{{"schema_version":2,"ui_scale_pct":90{fields}}}"#),
+            )
+            .unwrap();
+            let json = serde_json::to_value(UiPrefs::load(&path).unwrap()).unwrap();
+            for (key, value) in ["background_os", "foreground_in_app", "sound_enabled"]
+                .into_iter()
+                .zip(expected)
+            {
+                assert_eq!(json["notifications"][key], value, "{key}");
+            }
+        }
+        for invalid in [
+            "null",
+            "false",
+            "[]",
+            "[true,true,true]",
+            r#"{"background_os":"off"}"#,
+            r#"{"foreground_in_app":null}"#,
+            r#"{"sound_enabled":1}"#,
+        ] {
+            fs::write(
+                &path,
+                format!(r#"{{"schema_version":2,"ui_scale_pct":90,"notifications":{invalid}}}"#),
+            )
+            .unwrap();
+            assert!(UiPrefs::load(&path).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn u07_notification_patch_preserves_latest_prefs_and_fails_without_mutating() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("ui.json");
+        fs::write(&path, br#"{"schema_version":2,"ui_scale_pct":90}"#).unwrap();
+        let mut external = UiPrefs::load(&path).unwrap();
+        external.ui_scale_pct = 140;
+        external.pinned_agents.push("local:pi".into());
+        external.seeded_preset_ids.insert("pi".into());
+        external.save(&path).unwrap();
+        let patched =
+            UiPrefs::update_notifications(Some(&path), |prefs| prefs.sound_enabled = false)
+                .unwrap();
+        external.notifications.sound_enabled = false;
+        assert_eq!(patched, external);
+        assert_eq!(UiPrefs::load(&path).unwrap(), external);
+        let bytes = fs::read(&path).unwrap();
+        let lock = UiPrefs::lock(&path, Duration::ZERO).unwrap();
+        assert_eq!(
+            UiPrefs::update_notifications(Some(&path), |_| panic!("locked"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(UiPrefs::update_notifications(None, |_| panic!("missing path")).is_err());
+        drop(lock);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+
+        // Valid at the read boundary, but adding the defaulted prefs exceeds the write limit.
+        let mut capped = format!(
+            r#"{{"schema_version":2,"ui_scale_pct":90,"collapsed_sections":["{}"]}}"#,
+            "x".repeat(UI_PREFS_MAX_BYTES - 70)
+        )
+        .into_bytes();
+        capped.resize(UI_PREFS_MAX_BYTES, b' ');
+        fs::write(&path, &capped).unwrap();
+        assert!(UiPrefs::load(&path).is_ok());
+        assert!(
+            UiPrefs::update_notifications(Some(&path), |prefs| prefs.background_os = false)
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), capped);
+    }
+
+    #[test]
+    fn u07_stale_scale_and_pin_save_preserves_completed_notification_toggle() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("ui.json");
+        fs::write(&path, br#"{"schema_version":2,"ui_scale_pct":90}"#).unwrap();
+        let mut stale = UiPrefs::load(&path).unwrap();
+        let toggled = UiPrefs::update_notifications(Some(&path), |prefs| {
+            prefs.background_os = false;
+            prefs.sound_enabled = false;
+        })
+        .unwrap();
+        stale.ui_scale_pct = 140;
+        stale.pinned_agents.push("local:pi".into());
+        stale.save(&path).unwrap();
+        let saved = UiPrefs::load(&path).unwrap();
+        assert_eq!(saved.ui_scale_pct, 140);
+        assert_eq!(saved.pinned_agents, ["local:pi"]);
+        assert_eq!(saved.notifications, toggled.notifications);
     }
 
     #[test]

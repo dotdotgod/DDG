@@ -54,6 +54,8 @@ fn two_clients_share_rooms_control_isolation_and_reboot_restore() {
         .call(
             "host.room_create",
             json!(RoomCreateParams {
+                default_home_cwd: false,
+                default_size: false,
                 request_id: Some("req-r1".into()),
                 agent_profile: None,
                 name: None,
@@ -74,6 +76,8 @@ fn two_clients_share_rooms_control_isolation_and_reboot_restore() {
         .call(
             "host.room_create",
             json!(RoomCreateParams {
+                default_home_cwd: false,
+                default_size: false,
                 request_id: Some("req-r1".into()),
                 agent_profile: None,
                 name: None,
@@ -108,6 +112,7 @@ fn two_clients_share_rooms_control_isolation_and_reboot_restore() {
                 cols: 80,
                 rows: 24,
                 history_lines: 100,
+                fit_initial_readonly: false,
             }),
         )
         .unwrap();
@@ -131,6 +136,7 @@ fn two_clients_share_rooms_control_isolation_and_reboot_restore() {
                 cols: 80,
                 rows: 24,
                 history_lines: 100,
+                fit_initial_readonly: false,
             }),
         )
         .unwrap();
@@ -162,6 +168,7 @@ fn two_clients_share_rooms_control_isolation_and_reboot_restore() {
         .call(
             "host.tab_restart",
             json!(TabRestartParams {
+                default_size: false,
                 tab_id: tab_id.clone(),
                 cols: 80,
                 rows: 24,
