@@ -5000,6 +5000,7 @@ impl Desktop {
                         )
                     })
                 });
+            let can_pin = entry.parent.is_none();
             let label = entry.sidebar_label();
             let text = div()
                 .min_w_0()
@@ -5023,11 +5024,11 @@ impl Desktop {
                         .when(depth > 0, |d| d.child(branch))
                         .child(self.display_agent_icon(&entry.host, &icon_style, self.ui_scale.px(13.))),
                 )
-                .when(row.pinned, |d| {
+                .when(row.pinned && can_pin, |d| {
                     d.child(icon(Icon::Pin, self.ui_scale.px(10.), rgb(0xe5c07b)))
                 })
                 .child(text.child(label));
-            if !compact && self.hovered_agent.as_deref() == Some(&entry.key) {
+            if !compact && can_pin && self.hovered_agent.as_deref() == Some(&entry.key) {
                 let pin = entry.key.clone();
                 let pin_sel = pin.clone();
                 let pinned = row.pinned;
@@ -5175,6 +5176,13 @@ impl Desktop {
     }
 
     fn toggle_agent_pin(&mut self, key: &str) {
+        if !self
+            .agent_rows()
+            .iter()
+            .any(|row| row.entry.key == key && row.entry.parent.is_none())
+        {
+            return;
+        }
         let pins = &mut self.ui_prefs.pinned_agents;
         if let Some(i) = pins.iter().position(|id| id == key) {
             pins.remove(i);
@@ -16780,6 +16788,7 @@ mod tests {
                     let grandchild = add(42, &child, AgentState::Blocked);
                     add(43, &root, AgentState::Idle);
 
+                    d.ui_prefs.pinned_agents.push(format!("local:{root}"));
                     d.ui_prefs_path = Some(prefs_path.clone());
                     d.ui_prefs.collapsed_sections.insert("section:rooms".into());
                     d.ui_prefs
@@ -16819,10 +16828,8 @@ mod tests {
                 })
             };
             assert_eq!(full_tree[0].entry.state, AgentState::Done);
-            assert_eq!(
-                full_tree[0].section,
-                AgentSection::Status(StatusGroup::NeedsAttention)
-            );
+            assert_eq!(full_tree[0].section, AgentSection::Pinned);
+            assert_eq!(full_tree[0].descendant_urgent, Some(StatusGroup::NeedsAttention));
             timer.advance_clock(std::time::Duration::from_secs(60));
             cx.run_until_parked();
             assert!(cx.update(|_, app| Rc::ptr_eq(&view.read(app).agent_rows(), &full_tree)));
@@ -16853,7 +16860,7 @@ mod tests {
             assert!(!visible(cx, &grandchild));
             click(cx, TOGGLE);
             assert!(visible(cx, &grandchild));
-            click(cx, "status:needs_attention");
+            click(cx, "section:pinned");
             assert!(!visible(cx, &root));
             cx.update(|_, app| {
                 let d = view.read(app);
@@ -16861,17 +16868,20 @@ mod tests {
                 assert_eq!(d.active_terminal_target().unwrap().1.id, selected);
             });
 
-            click(cx, "status:needs_attention");
+            click(cx, "section:pinned");
             click(cx, TOGGLE);
-            click(cx, "status:needs_attention");
+            click(cx, "section:pinned");
             assert!(!visible(cx, &root));
 
-            cx.update(|window, app| {
+            cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+                "cmd-shift-a"
+            } else {
+                "ctrl-shift-a"
+            });
+            cx.update(|_, app| {
                 view.update(app, |d, cx| {
-                    d.jump_urgent(window);
                     assert_eq!(d.peek.as_ref().unwrap().tab.id, grandchild);
                     d.close_peek(false);
-
                     cx.notify();
                 })
             });
@@ -16887,7 +16897,7 @@ mod tests {
             assert_eq!(saved.ui_scale_pct, 110);
             assert!(saved.seeded_preset_ids.contains("pi"));
             assert!(saved.collapsed_sections.contains("group:local:legacy"));
-            assert!(!saved.collapsed_sections.contains("status:needs_attention"));
+            assert!(!saved.collapsed_sections.contains("section:pinned"));
         }
 
         #[gpui::test]
@@ -16952,7 +16962,7 @@ mod tests {
                         assert_eq!(entry(&visible.id).room_label, "Destination");
                     }
 
-                    // A collapsed pinned ancestor is still in the catalog, outside the child's tree.
+                    // Collapsing Pinned hides the family without changing its catalog labels.
                     let root = &mut d.machines[0].rooms[0].tabs[0];
                     root.closing = false;
                     root.agent_profile = Some("pi".into());
@@ -16963,17 +16973,18 @@ mod tests {
                         .insert("section:pinned".into());
                     d.agent_ui.invalidate();
                     let rows = d.agent_rows();
-                    assert!(rows.iter().any(|r| r.entry.tab == root && r.pinned));
-                    let visible_rows: Vec<_> = d.visible_agent_rows(&rows).collect();
-                    assert!(!visible_rows.iter().any(|r| r.entry.tab == root));
-                    assert_eq!(
-                        visible_rows
-                            .iter()
-                            .find(|r| r.entry.tab == child.id)
-                            .unwrap()
-                            .entry
-                            .room_label,
-                        "Terminal"
+                    let family = [&root, &child.id, &grandchild.id, &visible.id];
+                    for id in family {
+                        let mut matching = rows.iter().filter(|r| &r.entry.tab == id);
+                        let row = matching.next().unwrap();
+                        assert!(row.pinned && matching.next().is_none());
+                        if id != &visible.id {
+                            assert_eq!(row.entry.room_label, "Terminal");
+                        }
+                    }
+                    assert!(
+                        !d.visible_agent_rows(&rows)
+                            .any(|r| family.contains(&&r.entry.tab))
                     );
 
                     // Promotion keeps the same tab and parent keys but uses the new physical room.
@@ -17313,7 +17324,7 @@ mod tests {
         fn agent_list_pinned_section_interactions_and_persistence(cx: &mut TestAppContext) {
             use crate::{
                 AgentState, BridgeMessage, ConnectionState, ControlMode, HostProfile, MachineView,
-                TabActivity, UiPrefs, agent_list::AgentSection,
+                StatusGroup, TabActivity, UiPrefs, agent_list::AgentSection,
             };
             use gpui::Modifiers;
             use std::{fs, rc::Rc, time::SystemTime};
@@ -17323,7 +17334,7 @@ mod tests {
             let legacy = br#"{
                 "schema_version":2,"ui_scale_pct":100,"agent_sort":"manual",
                 "manual_agent_order":["local:ses_00000000000000000000000042","local:ses_00000000000000000000000041"],
-                "pinned_agents":["local:ses_00000000000000000000000042"],
+                "pinned_agents":["local:ses_00000000000000000000000042","local:ses_00000000000000000000000041"],
                 "collapsed_sections":["section:pinned","section:rooms","section:agents","group:local:legacy"],
                 "seeded_preset_ids":["pi"],
                 "notifications":{"sound_enabled":false}
@@ -17346,7 +17357,7 @@ mod tests {
                 tab.activity = Some(activity(&tab, state));
                 ("rm_bg_pins".into(), tab)
             };
-            let (root, working, done, blocked, remote, selected) = cx.update(|window, app| {
+            let (root, working, grandchild, done, blocked, remote, selected) = cx.update(|window, app| {
                 view.update(app, |d, cx| {
                     window.activate_window();
                     d.window_active = true;
@@ -17357,6 +17368,9 @@ mod tests {
                     let root_id = root.id.clone();
                     let mut working = background(41, AgentState::Working);
                     working.1.parent = Some((None, root_id.clone()));
+                    let mut grandchild = background(46, AgentState::Idle);
+                    grandchild.1.parent = Some((None, working.1.id.clone()));
+                    let grandchild_key = format!("local:{}", grandchild.1.id);
                     let done = background(42, AgentState::Done);
                     let blocked = background(43, AgentState::Blocked);
                     let visible_parent = background(44, AgentState::Done);
@@ -17378,6 +17392,7 @@ mod tests {
                     d.machines.push(remote);
                     d.machines[0].background.extend([
                         working,
+                        grandchild,
                         done,
                         blocked,
                         visible_parent,
@@ -17391,6 +17406,7 @@ mod tests {
                     (
                         format!("local:{root_id}"),
                         working_key,
+                        grandchild_key,
                         done_key,
                         blocked_key,
                         remote_key,
@@ -17401,6 +17417,9 @@ mod tests {
             cx.run_until_parked();
             const WORK_ROW: &str = "agent-row:local:ses_00000000000000000000000041";
             const WORK_PIN: &str = "agent-pin:local:ses_00000000000000000000000041";
+            const ROOT_ROW: &str = "agent-row:local:ses_00000000000000000000000001";
+            const ROOT_PIN: &str = "agent-pin:local:ses_00000000000000000000000001";
+            const ROOT_TOGGLE: &str = "agent-tree-toggle:local:ses_00000000000000000000000001";
             const DONE_ROW: &str = "agent-row:local:ses_00000000000000000000000042";
             let click = |cx: &mut VisualTestContext, selector: &'static str| {
                 let bounds = cx
@@ -17437,47 +17456,59 @@ mod tests {
             assert_eq!(pinned_order(cx), [done.as_str()]);
             assert_eq!(fs::read(&prefs_path).unwrap(), legacy);
 
-            let assert_pin_without_move = |cx: &mut VisualTestContext, pin, moves| {
-                assert!(cx.debug_bounds(pin).is_some());
-                for selector in moves {
-                    assert!(cx.debug_bounds(selector).is_none(), "unexpected {selector}");
-                }
+            let hover = |cx: &mut VisualTestContext, selector: &'static str, id: &str| {
+                let bounds = cx.debug_bounds(selector).unwrap();
+                cx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
+                cx.run_until_parked();
+                cx.update(|_, app| {
+                    assert_eq!(view.read(app).hovered_agent.as_deref(), Some(id));
+                });
             };
-            const ROOT_PIN: &str = "agent-pin:local:ses_00000000000000000000000001";
             assert!(cx.debug_bounds(ROOT_PIN).is_none());
 
             let normal = cx.update(|window, _| window.viewport_size());
             cx.simulate_resize(size(px(260.), normal.height));
             assert!(cx.debug_bounds("sidebar").unwrap().size.width <= px(crate::SIDEBAR_COMPACT_MAX));
-            let work_bounds = cx.debug_bounds(WORK_ROW).unwrap();
-            cx.simulate_mouse_move(work_bounds.center(), None, Modifiers::none());
-            cx.run_until_parked();
-            cx.update(|_, app| {
-                assert_eq!(view.read(app).hovered_agent.as_deref(), Some(working.as_str()));
-            });
-            assert!(cx.debug_bounds(WORK_PIN).is_none());
+            hover(cx, ROOT_ROW, &root);
+            assert!(cx.debug_bounds(ROOT_PIN).is_none());
 
             cx.simulate_resize(normal);
-            let work_bounds = cx.debug_bounds(WORK_ROW).unwrap();
-            cx.simulate_mouse_move(work_bounds.center(), None, Modifiers::none());
-            cx.run_until_parked();
-            cx.update(|_, app| {
-                assert_eq!(view.read(app).hovered_agent.as_deref(), Some(working.as_str()));
-            });
+            hover(cx, WORK_ROW, &working);
+            assert!(cx.debug_bounds(WORK_PIN).is_none());
+            hover(cx, ROOT_ROW, &root);
+            for selector in [
+                "agent-move:local:ses_00000000000000000000000001:up",
+                "agent-move:local:ses_00000000000000000000000001:down",
+            ] {
+                assert!(cx.debug_bounds(selector).is_none(), "unexpected {selector}");
+            }
+            click(cx, ROOT_PIN);
 
-            assert_pin_without_move(cx, WORK_PIN, [
-                "agent-move:local:ses_00000000000000000000000041:up",
-                "agent-move:local:ses_00000000000000000000000041:down",
-            ]);
-            click(cx, WORK_PIN);
-
-            assert_eq!(pinned_order(cx), [working.as_str(), done.as_str()]);
+            let family_pinned_order = [
+                done.as_str(),
+                root.as_str(),
+                working.as_str(),
+                grandchild.as_str(),
+            ];
+            assert_eq!(pinned_order(cx), family_pinned_order);
+            hover(cx, WORK_ROW, &working);
+            assert!(cx.debug_bounds(WORK_PIN).is_none());
             let bytes = fs::read(&prefs_path).unwrap();
             let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert!(saved.get("agent_sort").is_none());
             assert!(saved.get("manual_agent_order").is_none());
             assert_eq!(saved["seeded_preset_ids"], serde_json::json!(["pi"]));
             assert_eq!(saved["notifications"]["sound_enabled"], false);
+            assert_eq!(saved["pinned_agents"], serde_json::json!([done, working, root]));
+            cx.update(|_, app| {
+                view.update(app, |d, _| {
+                    let rows = d.agent_rows();
+                    d.toggle_agent_pin(&working); // The legacy child pin is ignored, not removed.
+                    d.toggle_agent_pin(&grandchild); // An inherited pin cannot be toggled either.
+                    assert!(Rc::ptr_eq(&rows, &d.agent_rows()));
+                })
+            });
+            assert_eq!(fs::read(&prefs_path).unwrap(), bytes);
 
             // A raw reload with only retired fields changed leaves the cached tree intact.
             let mut legacy_reload = saved;
@@ -17498,7 +17529,7 @@ mod tests {
                 })
             });
             assert_eq!(fs::read(&prefs_path).unwrap(), legacy_bytes);
-            assert_eq!(pinned_order(cx), [working.as_str(), done.as_str()]);
+            assert_eq!(pinned_order(cx), family_pinned_order);
             cx.update(|_, app| {
                 let d = view.read(app);
                 assert!(d.peek.is_none() && d.spinner_task.is_some());
@@ -17515,9 +17546,56 @@ mod tests {
                 assert!(!d.section_collapsed("section:pinned"));
                 let rows = d.agent_rows();
                 let other = rows.iter().find(|row| row.entry.key == remote).unwrap();
-                assert_eq!(other.entry.tab, rows[0].entry.tab);
+                let local = rows.iter().find(|row| row.entry.key == working).unwrap();
+                assert_eq!(other.entry.tab, local.entry.tab);
                 assert!(!other.pinned);
             });
+
+            let late = cx.update(|_, app| {
+                view.update(app, |d, cx| {
+                    let mut child = background(47, AgentState::Idle);
+                    child.1.parent = Some((None, working.strip_prefix("local:").unwrap().into()));
+                    let key = format!("local:{}", child.1.id);
+                    d.machines[0].background.push(child);
+                    d.agent_ui.invalidate();
+                    cx.notify();
+                    key
+                })
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                pinned_order(cx),
+                [
+                    done.as_str(),
+                    root.as_str(),
+                    working.as_str(),
+                    grandchild.as_str(),
+                    late.as_str(),
+                ]
+            );
+            assert_eq!(fs::read(&prefs_path).unwrap(), legacy_bytes);
+
+            // GPUI's debug bounds can retain selectors from earlier frames.
+            let visible_descendants = |cx: &mut VisualTestContext| {
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    d.visible_agent_rows(&d.agent_rows())
+                        .filter(|row| [&working, &grandchild, &late].contains(&&row.entry.key))
+                        .count()
+                })
+            };
+            click(cx, ROOT_TOGGLE);
+            assert_eq!(visible_descendants(cx), 0);
+            cx.update(|_, app| {
+                let d = view.read(app);
+                assert!(d.collapsed_agent_parents.contains(&root));
+                let rows = d.agent_rows();
+                let root = rows.iter().find(|row| row.entry.key == root).unwrap();
+                assert_eq!(root.descendant_urgent, Some(StatusGroup::Working));
+                assert!(d.spinner_task.is_none());
+            });
+            click(cx, ROOT_TOGGLE);
+            assert_eq!(visible_descendants(cx), 3);
 
             click(cx, "section:pinned");
             let assert_pinned_collapsed = |cx: &mut VisualTestContext| {
@@ -17574,30 +17652,41 @@ mod tests {
                 assert_eq!(input.borrow().len(), previous_inputs + 1, "{shortcut}");
             }
 
-            let click_work_pin = |cx: &mut VisualTestContext| {
-                let row = cx.debug_bounds(WORK_ROW).unwrap();
-                cx.simulate_mouse_move(row.center(), None, Modifiers::none());
-                cx.run_until_parked();
-                click(cx, WORK_PIN);
+            let click_root_pin = |cx: &mut VisualTestContext| {
+                hover(cx, ROOT_ROW, &root);
+                click(cx, ROOT_PIN);
             };
             cx.update(|_, app| {
                 view.update(app, |d, _| {
                     d.ui_prefs.collapsed_sections.insert("status:working".into());
-                    d.collapsed_agent_parents.insert(root.clone());
                 })
             });
-            click_work_pin(cx);
+            click_root_pin(cx);
             cx.update(|_, app| {
                 let d = view.read(app);
                 assert!(!d.section_collapsed("status:working"));
-                assert!(!d.collapsed_agent_parents.contains(&root));
                 let rows = d.agent_rows();
-                let row = rows.iter().find(|row| row.entry.key == working).unwrap();
-                assert_eq!(row.depth, 1);
-                assert!(!row.pinned);
+                let family = rows
+                    .iter()
+                    .filter(|r| r.section == AgentSection::Status(StatusGroup::Working))
+                    .map(|r| (r.entry.key.as_str(), r.depth, r.pinned))
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    family,
+                    [
+                        (root.as_str(), 0, false),
+                        (working.as_str(), 1, false),
+                        (grandchild.as_str(), 2, false),
+                        (late.as_str(), 2, false),
+                    ]
+                );
             });
             assert_eq!(pinned_order(cx), [done.as_str()]);
-            click_work_pin(cx);
+            assert_eq!(
+                UiPrefs::load(&prefs_path).unwrap().pinned_agents,
+                [done.as_str(), working.as_str()]
+            );
+            click_root_pin(cx);
 
             // Pinned Working is ahead in display order, but unpinned Blocked wins the jump.
             let jump = |cx: &mut VisualTestContext, pin_blocked: bool| {
@@ -17635,7 +17724,12 @@ mod tests {
             let saved = UiPrefs::load(&prefs_path).unwrap();
             assert_eq!(
                 saved.pinned_agents,
-                [done.as_str(), working.as_str(), blocked.as_str()]
+                [
+                    done.as_str(),
+                    working.as_str(),
+                    root.as_str(),
+                    blocked.as_str(),
+                ]
             );
             assert_eq!(
                 saved.collapsed_sections,
@@ -17656,7 +17750,7 @@ mod tests {
                     assert_eq!(UiPrefs::load(&prefs_path).unwrap(), saved);
 
                     let mut reloaded = saved.clone();
-                    reloaded.pinned_agents.clear();
+                    reloaded.pinned_agents.retain(|key| key == &working);
                     assert!(d.apply_bridge_message(
                         BridgeMessage::UiPrefsReloaded(reloaded),
                         &mut inbox,
