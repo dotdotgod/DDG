@@ -10,21 +10,23 @@ ddg-agents-proto = { path = "../crates/ddg-agents-proto" }
 ddg-agents-transport = { path = "../crates/ddg-agents-transport" }
 ddg-agents-update = { path = "../crates/ddg-agents-update" }
 ddg-agents-vt = { path = "../crates/ddg-agents-vt" }
+base64 = "0.22"
 gpui = "=0.2.2"
+image = { version = "0.25", default-features = false, features = ["ico", "jpeg", "png", "webp"] }
 notify = "8"
 libc = "0.2"
+png = "0.18"
+resvg = { version = "0.45", default-features = false }
 roxmltree = "0.20"
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.10"
 tempfile = "3"
 tokio = { workspace = true }
-
 unicode-segmentation = "1.13"
-base64 = "0.22"
-image = { version = "0.25", default-features = false, features = ["ico", "jpeg", "png", "webp"] }
-png = "0.18"
-resvg = { version = "0.45", default-features = false }
-sha2 = "0.10"
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1.11"
 
 [dev-dependencies]
 gpui = { version = "=0.2.2", features = ["test-support"] }

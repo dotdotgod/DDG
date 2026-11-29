@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const PROTOCOL_VERSION: u32 = 1;
+pub const FEATURE_DEFAULT_SIZE_FIT_V1: &str = "default_size_fit_v1";
+pub const FEATURE_NO_SESSION_BRIDGE_V1: &str = "no_session_bridge_v1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HelloParams {
@@ -58,6 +60,20 @@ pub struct ControlLease {
     pub epoch: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SpawnAuthPolicy {
+    #[default]
+    SessionBridge,
+    NoSessionBridge,
+}
+
+impl SpawnAuthPolicy {
+    pub(crate) fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PtySpawnParams {
     #[serde(default)]
@@ -66,12 +82,19 @@ pub struct PtySpawnParams {
     pub run_generation: u64,
     pub cols: u16,
     pub rows: u16,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(!skip_serializing_if)]
+    pub default_size: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argv: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<BTreeMap<String, String>>,
+    /// NoSessionBridge requires no_session_bridge_v1 at both Core and Holder.
+    #[serde(default, skip_serializing_if = "SpawnAuthPolicy::is_default")]
+    #[schemars(!skip_serializing_if)]
+    pub auth_policy: SpawnAuthPolicy,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -154,6 +177,9 @@ pub struct PtyInfo {
     pub pid: u32,
     pub cols: u16,
     pub rows: u16,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(!skip_serializing_if)]
+    pub awaiting_initial_fit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(default)]
@@ -245,6 +271,29 @@ pub struct PtyAttachParams {
     pub rows: u16,
     #[serde(default = "default_history_lines")]
     pub history_lines: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(!skip_serializing_if)]
+    pub fit_initial_readonly: bool,
+}
+
+#[test]
+fn attach_fit_wire_compatibility() {
+    let mut wire = serde_json::json!({"pty_id": 1, "cols": 80, "rows": 24});
+    let legacy: PtyAttachParams = serde_json::from_value(wire.clone()).unwrap();
+    assert!(!legacy.fit_initial_readonly);
+    assert!(
+        serde_json::to_value(legacy)
+            .unwrap()
+            .get("fit_initial_readonly")
+            .is_none()
+    );
+    wire["fit_initial_readonly"] = true.into();
+    let opted_in: PtyAttachParams = serde_json::from_value(wire).unwrap();
+    assert!(opted_in.fit_initial_readonly);
+    assert_eq!(
+        serde_json::to_value(opted_in).unwrap()["fit_initial_readonly"],
+        true
+    );
 }
 
 fn default_true() -> bool {
@@ -497,6 +546,43 @@ pub struct SessionWriteInputResult {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn pty_spawn_auth_policy_defaults_to_legacy_wire_and_rejects_unknown() {
+        let mut wire = json!({
+            "session_id": "", "run_generation": 0, "cols": 80, "rows": 24
+        });
+        let spawn: PtySpawnParams = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(spawn.auth_policy, SpawnAuthPolicy::SessionBridge);
+        assert_eq!(json!(spawn), wire);
+        wire["auth_policy"] = json!("no_session_bridge");
+        let spawn: PtySpawnParams = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(spawn.auth_policy, SpawnAuthPolicy::NoSessionBridge);
+        assert_eq!(json!(spawn), wire);
+        for invalid in [serde_json::Value::Null, json!("unknown")] {
+            wire["auth_policy"] = invalid;
+            assert!(serde_json::from_value::<PtySpawnParams>(wire.clone()).is_err());
+        }
+    }
+
+    #[test]
+    fn default_size_fit_flags_are_optional_on_the_wire() {
+        for flag in [None, Some(false), Some(true)] {
+            let mut spawn = json!({"cols": 80, "rows": 24});
+            let mut info = json!({"pty_id": 1, "pid": 2, "cols": 80, "rows": 24});
+            if let Some(flag) = flag {
+                spawn["default_size"] = json!(flag);
+                info["awaiting_initial_fit"] = json!(flag);
+            }
+            let spawn: PtySpawnParams = serde_json::from_value(spawn).unwrap();
+            let info: PtyInfo = serde_json::from_value(info).unwrap();
+            assert_eq!(spawn.default_size, flag.unwrap_or_default());
+            assert_eq!(info.awaiting_initial_fit, flag.unwrap_or_default());
+            let expected = (flag == Some(true)).then(|| json!(true));
+            assert_eq!(json!(spawn).get("default_size"), expected.as_ref());
+            assert_eq!(json!(info).get("awaiting_initial_fit"), expected.as_ref());
+        }
+    }
 
     #[test]
     fn activity_types_and_catalog_v2_status_wire() {

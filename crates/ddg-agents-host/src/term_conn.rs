@@ -116,6 +116,10 @@ pub struct TermConn {
 }
 
 impl TermConn {
+    pub fn supports_feature(&self, feature: &str) -> bool {
+        self.hello.features.iter().any(|f| f == feature)
+    }
+
     pub async fn connect(paths: &Paths, client_id: &str) -> io::Result<Arc<Self>> {
         ensure_terminal_server(paths).await?;
         Self::connect_existing(paths, client_id).await

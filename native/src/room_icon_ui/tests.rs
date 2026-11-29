@@ -675,10 +675,15 @@ fn fetch_budget_prioritizes_active_daemon_and_respects_section_collapse(cx: &mut
             install(d, "remote", "daemon-b", &remote, true);
             d.active_host_id = "remote".into();
             d.active_room_id = Some(remote[0].id.clone());
-            d.ui_prefs.collapsed_sections.insert("section:rooms".into());
+            d.ui_prefs.collapsed_sections.insert("section:rooms".into()); // Legacy heading preference is inert.
+            for machine in &mut d.machines {
+                machine.collapsed = true;
+            }
             d.schedule_room_icons();
             assert!(d.room_icons.flights.is_empty());
-            d.ui_prefs.collapsed_sections.remove("section:rooms");
+            for machine in &mut d.machines {
+                machine.collapsed = false;
+            }
             d.schedule_room_icons();
             d.schedule_room_icons();
             assert_eq!(d.room_icons.wanted.len(), CACHE_ENTRIES);

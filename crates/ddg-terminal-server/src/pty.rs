@@ -1,5 +1,7 @@
 //! Native POSIX PTY spawn, resize, process-group signaling, and child reaping.
 
+use crate::holder::SESSION_BRIDGE_ENV;
+use ddg_agents_proto::terminal::SpawnAuthPolicy;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
@@ -63,6 +65,7 @@ pub fn spawn_pty(
     cwd: &str,
     cols: u16,
     rows: u16,
+    auth_policy: SpawnAuthPolicy,
 ) -> io::Result<(PtyHandle, Child)> {
     let mut master_fd: RawFd = -1;
     let mut slave_fd: RawFd = -1;
@@ -123,8 +126,19 @@ pub fn spawn_pty(
     cmd.env("TERM", "xterm-256color")
         .env("COLORTERM", "truecolor")
         .env("TERM_PROGRAM", "ddg")
-        .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))
-        .envs(env);
+        .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+    if auth_policy == SpawnAuthPolicy::NoSessionBridge {
+        for key in SESSION_BRIDGE_ENV {
+            cmd.env_remove(key);
+        }
+        // Command serializes a key containing '=' verbatim into the Unix envp.
+        cmd.envs(env.iter().filter(|(key, _)| {
+            let name = key.split_once('=').map_or(key.as_str(), |(name, _)| name);
+            !SESSION_BRIDGE_ENV.contains(&name)
+        }));
+    } else {
+        cmd.envs(env);
+    }
 
     let slave_raw = slave.as_raw_fd();
     cmd.stdin(Stdio::null())
@@ -225,7 +239,8 @@ mod tests {
                 "/usr/bin/env; printf 'ENV_END\\n'; read hold",
             ]
             .map(String::from);
-            let (pty, mut child) = spawn_pty(&argv, &env, "", 80, 24).unwrap();
+            let (pty, mut child) =
+                spawn_pty(&argv, &env, "", 80, 24, SpawnAuthPolicy::SessionBridge).unwrap();
             let mut reader = BufReader::new(pty.reader().unwrap());
             let mut output = Vec::new();
             loop {

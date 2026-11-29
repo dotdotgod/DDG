@@ -84,6 +84,7 @@ pub(super) fn verified_bundle(stage: &Path, artifact: &ReleaseArtifact) -> Resul
 pub(super) fn handoff(
     paths: &UpdatePaths,
     stage: tempfile::TempDir,
+    unpacked: &Path,
     bundle: PathBuf,
     target: &Path,
     verified: &VerifiedRelease,
@@ -96,7 +97,7 @@ pub(super) fn handoff(
         .binaries
         .values()
         .map(|bin| {
-            let path = stage.path().join(&bin.path);
+            let path = unpacked.join(&bin.path);
             let relative = path.strip_prefix(&bundle).map_err(|_| {
                 Error::update(Code::ArchiveUnsafe, "Binary is outside the staged bundle")
             })?;
@@ -110,6 +111,10 @@ pub(super) fn handoff(
         archive_sha256: verified.artifact().sha256.clone(),
         binary_sha256s: hashes,
     };
+    write_atomic(&stage.path().join("manifest.json"), &verified.raw)?;
+    if let Some(signature) = &verified.signature {
+        write_atomic(&stage.path().join("manifest.json.sig"), signature)?;
+    }
     let job_path = stage.path().join(JOB);
     write_atomic(&job_path, &serde_json::to_vec(&job)?)?;
     write_atomic(
@@ -436,10 +441,10 @@ impl Drop for RelaunchOnFailure<'_> {
     }
 }
 
-// A GUI job with a live runtime must retain the verified original manifest
-// beside the archive, with binary paths relative to that same staging root.
+// Read the original manifest beside the archive; its paths describe the extracted tree.
 fn verified_manifest(
     stage: &Path,
+    unpacked: &Path,
     job: &SwapJob,
     tag: &ReleaseTag,
 ) -> Result<Option<(ReleaseManifest, String)>> {
@@ -469,7 +474,7 @@ fn verified_manifest(
     if manifest.protocol_version != PROTOCOL_VERSION
         || asset.sha256 != job.archive_sha256
         || asset.binaries.values().any(|bin| {
-            let staged = stage.join(&bin.path);
+            let staged = unpacked.join(&bin.path);
             staged
                 .strip_prefix(&job.staging_app_path)
                 .ok()
@@ -623,6 +628,7 @@ pub(super) async fn run_helper(args: &Args<'_>) -> Result<ApplyOutcome> {
     job.archive_path = job.archive_path.canonicalize()?;
     let target = &job.target_app_path;
     let stage = job.archive_path.parent().expect("validated archive path");
+    let unpacked = stage.join("unpacked");
     let cli_stage = original == stage.join(JOB)
         && stage.parent() == Some(staging_root.as_path())
         && stage
@@ -648,7 +654,7 @@ pub(super) async fn run_helper(args: &Args<'_>) -> Result<ApplyOutcome> {
         .ok_or_else(|| security("App job omits the CLI digest"))?;
     let old = app_version(target, cli)?;
     let new = app_version(&job.staging_app_path, cli)?;
-    let manifest = verified_manifest(stage, &job, &new)?;
+    let manifest = verified_manifest(stage, &unpacked, &job, &new)?;
     validate_apply_consent(
         old.version(),
         new.version(),
@@ -683,7 +689,7 @@ pub(super) async fn run_helper(args: &Args<'_>) -> Result<ApplyOutcome> {
         .map(|(manifest, digest)| {
             let artifact = selected_artifact(manifest)?;
             Ok::<_, Error>((
-                app_daemons(&paths, target, stage, artifact)?,
+                app_daemons(&paths, target, &unpacked, artifact)?,
                 artifact,
                 digest.clone(),
             ))
@@ -695,7 +701,7 @@ pub(super) async fn run_helper(args: &Args<'_>) -> Result<ApplyOutcome> {
             .as_ref()
             .map(|(manifest, _)| selected_artifact(manifest))
             .transpose()?,
-        stage,
+        &unpacked,
     )?;
     let root = backup_root(&state_dir);
     ensure_private_dir(&root)?;
@@ -749,7 +755,7 @@ pub(super) async fn run_helper(args: &Args<'_>) -> Result<ApplyOutcome> {
     let finish = async {
         relink(&links, false)?;
         if let Some((install, artifact, digest)) = daemon {
-            let mut command = daemon_apply(&paths, &install, stage, artifact, &tag, &digest);
+            let mut command = daemon_apply(&paths, &install, &unpacked, artifact, &tag, &digest);
             command.env("DDG_RUN_DIR", &run_dir);
             for (enabled, flag) in [
                 (restart, "--restart-sessions"),

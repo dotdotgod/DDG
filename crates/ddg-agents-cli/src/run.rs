@@ -41,7 +41,7 @@ fn caller_session_token(
     }
 }
 
-/// Returns None only when there is no same-host credential or the host rejected it before creation.
+/// Returns None for no same-host credential, or an invalid credential on an unnamed create.
 pub(crate) async fn create_with_parent(
     client: &HostClient,
     params: &TabCreateParams,
@@ -59,17 +59,24 @@ pub(crate) async fn create_with_parent(
             host_id: None,
             cwd: params.space_cwd.clone(),
             executor: Some(params.executor.clone()),
+            name: params.name.clone(),
             title: params.title.clone(),
             idempotency_key: None,
             session_token: Some(token),
-            cols: Some(params.cols),
-            rows: Some(params.rows),
+            cols: (!params.default_size).then_some(params.cols),
+            rows: (!params.default_size).then_some(params.rows),
         })
         .await
     {
         Ok(result) => Ok(Some(result.session)),
-        Err(error) if error.data.code.as_deref() == Some(TOKEN_INVALID) => Ok(None),
-        Err(error) => Err(error.into()),
+        Err(error) => match error.data.code.as_deref() {
+            Some(TOKEN_INVALID) if params.name.is_none() => Ok(None),
+            Some(TOKEN_INVALID) => Err(Error::new(
+                TOKEN_INVALID,
+                "invalid session token; rerun from an operator shell",
+            )),
+            _ => Err(error.into()),
+        },
     }
 }
 
@@ -91,7 +98,7 @@ pub async fn run(args: &Args<'_>, out: Output) -> Result {
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         args.json,
     )?;
-    let (cols, rows) = dimensions(args)?;
+    let size = dimensions(args)?;
     let config = load_config(&config_path(args)?)?;
     let host: &HostProfile = selected(args, &config)?;
     let launch = agent::resolve(&agent::load(args)?, args.pos.first().copied(), args, host)?;
@@ -109,33 +116,38 @@ pub async fn run(args: &Args<'_>, out: Output) -> Result {
             client.detach_channel(channel);
         }
     }
-    let name = args.string("name");
-    let title = args.string("title");
+    let room_name = args.string("room-name");
     let in_new_room = !background && room_id.is_none();
     let params = TabCreateParams {
+        source_tab_id: None,
+        default_home_cwd: false,
         agent_profile: launch.agent_profile,
         request_id: None,
         room_id,
         background: false,
         space_cwd: launch.cwd,
-        title,
+        name: args.string("name"),
+        title: args.string("title"),
         executor: launch.executor,
-        cols,
-        rows,
+        cols: size.cols,
+        rows: size.rows,
+        default_size: size.default_size,
     };
     let session = create_with_parent(&client, &params).await?;
     let (id, promote) = if let Some(session) = session {
         (session.session_id, in_new_room)
-    } else if in_new_room && params.title.is_none() {
+    } else if in_new_room && params.title.is_none() && params.name.is_none() {
         let room = client
             .room_create_with_agent(RoomCreateParams {
+                default_home_cwd: false,
                 agent_profile: params.agent_profile,
                 request_id: None,
-                name: name.clone(),
+                name: room_name.clone(),
                 space_cwd: params.space_cwd,
                 executor: params.executor,
-                cols,
-                rows,
+                cols: size.cols,
+                rows: size.rows,
+                default_size: size.default_size,
             })
             .await?
             .room;
@@ -146,13 +158,13 @@ pub async fn run(args: &Args<'_>, out: Output) -> Result {
             .ok_or_else(|| Error::new("internal", "created room has no session"))?;
         (tab.id, false)
     } else {
-        // shortcut: room_create cannot set the first tab's title; use atomic creation once the RPC can carry a title.
+        // shortcut: room_create cannot set the first tab's title or alias; promote after creating it.
         let result = client.tab_create_with_agent(params).await?;
         (result.tab.id, in_new_room)
     };
     if promote {
         client
-            .tab_move(id.clone(), SessionMoveTarget::NewRoom { name })
+            .tab_move(id.clone(), SessionMoveTarget::NewRoom { name: room_name })
             .await
             .map_err(|error| {
                 let mut error = tab_error(error, &host.id);

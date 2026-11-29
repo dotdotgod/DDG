@@ -7,10 +7,11 @@
 use ddg_agents_proto::frame::{CONTROL_CHANNEL, Frame, FrameKind, read_frame, write_frame};
 use ddg_agents_proto::rpc::{Request, Response};
 use ddg_agents_proto::terminal::{
-    ControlMode, HelloParams, HelloResult, PROTOCOL_VERSION, PtyAttachParams, PtyAttachResult,
-    PtyClaimControlParams, PtyClaimControlResult, PtyKillParams, PtyKillResult, PtyListResult,
-    PtySpawnParams, PtySpawnResult, SessionInboxSubscribeResult, SessionMessage,
-    SessionReadScreenResult, SessionRecvResult, SessionSendResult, SessionWriteInputResult,
+    ControlMode, FEATURE_NO_SESSION_BRIDGE_V1, HelloParams, HelloResult, PROTOCOL_VERSION,
+    PtyAttachParams, PtyAttachResult, PtyClaimControlParams, PtyClaimControlResult, PtyKillParams,
+    PtyKillResult, PtyListResult, PtySpawnParams, PtySpawnResult, SessionInboxSubscribeResult,
+    SessionMessage, SessionReadScreenResult, SessionRecvResult, SessionSendResult,
+    SessionWriteInputResult, SpawnAuthPolicy,
 };
 use ddg_agents_vt::Vt;
 use serde::de::DeserializeOwned;
@@ -190,7 +191,8 @@ fn ut_term_03_probes_holder_path_without_running_candidates() {
     sb.children.push(
         sb.cmd(&["holder", "--socket"])
             .arg(sb.run.join("holder.sock"))
-            .args(["--bin-path", Sandbox::bin()])
+            .arg("--bin-path")
+            .arg(std::fs::canonicalize(Sandbox::bin()).unwrap())
             .env("PATH", &bin)
             .spawn()
             .unwrap(),
@@ -370,6 +372,7 @@ fn spawn_detach_reattach_same_pid_and_explicit_kill() {
         .call(
             "pty.spawn",
             json!(PtySpawnParams {
+                default_size: false,
                 session_id: String::new(),
                 run_generation: 0,
                 cols: 80,
@@ -377,6 +380,7 @@ fn spawn_detach_reattach_same_pid_and_explicit_kill() {
                 cwd: None,
                 argv: Some(vec!["/bin/sh".into()]),
                 env: None,
+                auth_policy: SpawnAuthPolicy::SessionBridge,
             }),
         )
         .unwrap();
@@ -390,6 +394,7 @@ fn spawn_detach_reattach_same_pid_and_explicit_kill() {
                 cols: 80,
                 rows: 24,
                 history_lines: 100,
+                fit_initial_readonly: false,
             }),
         )
         .unwrap();
@@ -426,6 +431,7 @@ fn spawn_detach_reattach_same_pid_and_explicit_kill() {
                 cols: 80,
                 rows: 24,
                 history_lines: 100,
+                fit_initial_readonly: false,
             }),
         )
         .unwrap();
@@ -459,6 +465,83 @@ fn spawn_detach_reattach_same_pid_and_explicit_kill() {
 
 const KILL_TEST_SESSION: &str = "ses_00000000000000000000000001";
 const KILL_TEST_SIBLING: &str = "ses_00000000000000000000000002";
+
+#[test]
+fn ut_04_final_child_session_bridge_policy() {
+    const KEYS: [&str; 7] = [
+        "DDG_SESSION_TOKEN",
+        "DDG_SESSION_ID",
+        "DDG_ROOM_ID",
+        "DDG_HOST_ID",
+        "DDG_HOST_SOCK",
+        "DDG_TERMINAL_SOCK",
+        "DDG_ADMIN_SOCK",
+    ];
+    let mut sb = Sandbox::new("bridge");
+    sb.children.push(
+        sb.cmd(&["core"])
+            .envs(KEYS.map(|key| (key, "synthetic-inherited")))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    sb.wait_for_terminal_sock(Duration::from_secs(15));
+    let mut client = sb.connect_stdio();
+    let hello: HelloResult = client
+        .call(
+            "hello",
+            json!({"protocol_version": PROTOCOL_VERSION, "framed": true}),
+        )
+        .unwrap();
+    assert!(
+        hello
+            .features
+            .iter()
+            .any(|f| f == FEATURE_NO_SESSION_BRIDGE_V1)
+    );
+
+    for restricted in [false, true] {
+        for explicit in [false, true] {
+            let expected = if explicit {
+                "synthetic-explicit"
+            } else {
+                "synthetic-inherited"
+            };
+            let mut script = String::from("set -e; ");
+            let mut env = serde_json::Map::new();
+            for key in KEYS {
+                if explicit {
+                    env.insert(key.into(), json!(expected));
+                    if restricted {
+                        // Unix Command also accepts '=', which would alias this key in envp.
+                        env.insert(format!("{key}=alias"), json!(expected));
+                    }
+                }
+                if restricted {
+                    script.push_str(&format!(r#"test -z "${{{key}+present}}"; "#));
+                } else {
+                    script.push_str(&format!(r#"test "${{{key}-}}" = "{expected}"; "#));
+                }
+            }
+            env.insert("DDG_TEST_UNRELATED".into(), json!("kept"));
+            script.push_str(
+                r#"test "$DDG_TEST_UNRELATED" = kept; printf 'BRIDGE_CHECK_OK\n'; read hold"#,
+            );
+            let mut params = json!({
+                "session_id": KILL_TEST_SESSION, "run_generation": 1, "cols": 80, "rows": 24,
+                "cwd": sb.root, "argv": ["/bin/sh", "-c", script.as_str()], "env": env,
+            });
+            if restricted {
+                params["auth_policy"] = json!("no_session_bridge");
+            }
+            let spawned: PtySpawnResult = client.call("pty.spawn", params).unwrap();
+            wait_for_kill_test_screen(&mut client, KILL_TEST_SESSION, "BRIDGE_CHECK_OK");
+            kill_test_pty(&mut client, spawned.pty_id);
+        }
+    }
+}
 
 fn spawn_kill_test_pty(
     client: &mut StdioClient,
@@ -644,6 +727,7 @@ fn single_controller_rejects_readonly_and_stale_epoch_after_takeover() {
         .call(
             "pty.spawn",
             json!(PtySpawnParams {
+                default_size: false,
                 session_id: String::new(),
                 run_generation: 0,
                 cols: 80,
@@ -651,6 +735,7 @@ fn single_controller_rejects_readonly_and_stale_epoch_after_takeover() {
                 cwd: None,
                 argv: Some(vec!["/bin/sh".into()]),
                 env: None,
+                auth_policy: SpawnAuthPolicy::SessionBridge,
             }),
         )
         .unwrap();
@@ -664,6 +749,7 @@ fn single_controller_rejects_readonly_and_stale_epoch_after_takeover() {
                 cols: 80,
                 rows: 24,
                 history_lines: 50,
+                fit_initial_readonly: false,
             }),
         )
         .unwrap();
@@ -680,6 +766,7 @@ fn single_controller_rejects_readonly_and_stale_epoch_after_takeover() {
                 cols: 80,
                 rows: 24,
                 history_lines: 50,
+                fit_initial_readonly: false,
             }),
         )
         .unwrap();
@@ -744,6 +831,7 @@ fn core_detach_and_sigkill_recovery_preserve_same_pid_and_screen_via_holder() {
         .call(
             "pty.spawn",
             json!(PtySpawnParams {
+                default_size: false,
                 session_id: "ses_00000000000000000000000001".into(),
                 run_generation: 7,
                 cols: 80,
@@ -751,6 +839,7 @@ fn core_detach_and_sigkill_recovery_preserve_same_pid_and_screen_via_holder() {
                 cwd: None,
                 argv: Some(vec!["/bin/sh".into()]),
                 env: None,
+                auth_policy: SpawnAuthPolicy::SessionBridge,
             }),
         )
         .unwrap();
@@ -763,6 +852,7 @@ fn core_detach_and_sigkill_recovery_preserve_same_pid_and_screen_via_holder() {
                 cols: 80,
                 rows: 24,
                 history_lines: 50,
+                fit_initial_readonly: false,
             }),
         )
         .unwrap();
@@ -848,6 +938,7 @@ fn core_detach_and_sigkill_recovery_preserve_same_pid_and_screen_via_holder() {
                 cols: 80,
                 rows: 24,
                 history_lines: 50,
+                fit_initial_readonly: false,
             }),
         )
         .unwrap();

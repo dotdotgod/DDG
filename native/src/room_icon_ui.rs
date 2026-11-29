@@ -231,10 +231,6 @@ impl Desktop {
             self.bridge.room_connection(&fetch.target.profile).as_ref()
                 == Some(&fetch.target.connection)
         });
-        if self.section_collapsed("section:rooms") {
-            self.room_icons.wanted.clear();
-            return;
-        }
         let mut wanted = HashSet::new();
         let mut wanted_bytes = 0;
         let mut candidates = Vec::new();

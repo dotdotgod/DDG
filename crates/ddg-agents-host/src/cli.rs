@@ -1,4 +1,4 @@
-use ddg_agents_proto::host::{MsgRecvParams, MsgSubscribeParams, SessionMoveTarget};
+use ddg_agents_proto::host::{MsgRecvParams, MsgSubscribeParams, SessionCreateParams, SessionMoveTarget};
 use ddg_agents_proto::id::encode_base64;
 use ddg_agents_proto::rpc::RpcError;
 use ddg_agents_transport::{HostClient, HostProfile, HostTransport, StreamError};
@@ -40,7 +40,7 @@ fn parse(args: &[String]) -> Result<Command, RpcError> {
         ("host", "list") => ("host.list_hosts", &[], &[]),
         ("session", "create") => (
             "host.session_create",
-            &["room", "host", "cwd", "title"],
+            &["room", "host", "cwd", "title", "name"],
             &[],
         ),
         ("session", "list") => ("host.session_list", &["host", "room"], &["include-hidden"]),
@@ -134,7 +134,12 @@ fn parse(args: &[String]) -> Result<Command, RpcError> {
     }
     match method {
         "host.session_create" => {
-            for (option, key) in [("room", "room_id"), ("cwd", "cwd"), ("title", "title")] {
+            for (option, key) in [
+                ("room", "room_id"),
+                ("cwd", "cwd"),
+                ("title", "title"),
+                ("name", "name"),
+            ] {
                 if let Some(value) = flag(option) {
                     params[key] = json!(value);
                 }
@@ -291,6 +296,11 @@ pub fn run(args: &[String]) -> io::Result<()> {
                 "host.msg_recv" => {
                     let params: MsgRecvParams = serde_json::from_value(command.params)?;
                     let result = client.msg_recv(params).await.map_err(error)?;
+                    print_result(&mut out, command.method, json!(result))?;
+                }
+                "host.session_create" => {
+                    let params: SessionCreateParams = serde_json::from_value(command.params)?;
+                    let result = client.session_create(params).await.map_err(error)?;
                     print_result(&mut out, command.method, json!(result))?;
                 }
                 method => {

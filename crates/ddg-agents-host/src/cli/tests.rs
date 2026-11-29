@@ -26,6 +26,23 @@ fn refuses_tokens_and_host_all_on_every_write() {
 }
 
 #[test]
+fn create_name_is_independent_of_title_and_command_arguments() {
+    let command = parse(&args(&[
+        "session", "create", "--title", "live", "--name", "별칭", "--", "cat", "--name",
+    ]))
+    .unwrap();
+    let params: SessionCreateParams = serde_json::from_value(command.params).unwrap();
+    assert_eq!(params.name.as_deref(), Some("별칭"));
+    assert_eq!(params.title.as_deref(), Some("live"));
+    assert_eq!(json!(params.executor)["argv"], json!(["cat", "--name"]));
+
+    let command = parse(&args(&["session", "create", "--name="])).unwrap();
+    assert_eq!(command.params["name"], "");
+    assert!(!parse(&args(&["session", "create"])).unwrap().params.as_object().unwrap().contains_key("name"));
+    assert!(parse(&args(&["session", "create", "--name"])).is_err());
+}
+
+#[test]
 fn write_parses_enter_stdin_and_expected_generation() {
     let command = parse(&args(&[
         "session",

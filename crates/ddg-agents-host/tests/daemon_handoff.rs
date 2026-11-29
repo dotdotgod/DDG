@@ -246,6 +246,42 @@ fn daemon_swap_apply_rollback_and_failed_core_health_leave_tokens_live() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_swap_rejects_managed_destinations_before_coordination() {
+    let package_binary = Path::new("/usr/bin/dpkg-query");
+    if !package_binary.is_file() {
+        return;
+    }
+    let sandbox = HostSandbox::new("managed");
+    let root = &sandbox.space;
+    let install = root.join("bin");
+    fs::create_dir(&install).unwrap();
+    let managed = install.join("ddg-terminal-server");
+    std::os::unix::fs::symlink(package_binary, &managed).unwrap();
+    for action in ["__apply-daemon-swap", "__rollback-daemon-swap"] {
+        let mut cmd = Command::new(HOST);
+        cmd.arg(action).arg("--install-dir").arg(&install)
+            .env("DDG_STATE_DIR", root.join("state"))
+            .env("DDG_RUN_DIR", root.join("run"))
+            .env("DDG_CONFIG_DIR", root.join("config"))
+            .env("DPKG_ADMINDIR", root.join("bogus"));
+        if action == "__apply-daemon-swap" {
+            cmd.args(["--version", "v2.0.0", "--staging-dir"]).arg(root.join("stage"));
+        }
+        let result = cmd.output().unwrap();
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(result.stdout.is_empty());
+        let err: Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert_eq!(err["code"], "managed_by_package_manager");
+        assert!(err["message"].as_str().unwrap().contains("managed by dpkg"));
+        assert_eq!(fs::read_link(&managed).unwrap(), package_binary);
+        for unexpected in ["state", "run", "config", "stage"] {
+            assert!(!root.join(unexpected).exists());
+        }
+    }
+}
+
 fn prep(sb: &HostSandbox) {
     let response = plain_rpc(&sb.run.join("host-admin.sock"), "prepare_reload", json!({}));
     assert_eq!(

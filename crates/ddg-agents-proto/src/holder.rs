@@ -3,8 +3,9 @@
 
 use crate::frame::MAX_PAYLOAD;
 pub use crate::terminal::{
-    BinProbeItem as HolderBinStatus, BinProbeStatus, PtyProbeBinsParams as HolderProbeBins,
-    PtyProbeBinsResult as HolderProbeBinsResult,
+    BinProbeItem as HolderBinStatus, BinProbeStatus, FEATURE_NO_SESSION_BRIDGE_V1,
+    PtyProbeBinsParams as HolderProbeBins, PtyProbeBinsResult as HolderProbeBinsResult,
+    SpawnAuthPolicy,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -55,6 +56,8 @@ pub struct HolderSpawn {
     pub cwd: String,
     pub cols: u16,
     pub rows: u16,
+    #[serde(default, skip_serializing_if = "SpawnAuthPolicy::is_default")]
+    pub auth_policy: SpawnAuthPolicy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -280,6 +283,22 @@ mod tests {
             read_frame(&mut &frame[..8]).unwrap_err().kind(),
             io::ErrorKind::UnexpectedEof,
         );
+    }
+
+    #[test]
+    fn holder_spawn_auth_policy_is_optional_but_explicit_policy_round_trips() {
+        let mut wire = json!({
+            "session_id": "", "run_generation": 0, "argv": ["sh"], "env": {},
+            "cwd": "/", "cols": 80, "rows": 24
+        });
+        let spawn: HolderSpawn = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(spawn.auth_policy, SpawnAuthPolicy::SessionBridge);
+        assert_eq!(json!(spawn), wire);
+        wire["auth_policy"] = json!("no_session_bridge");
+        let spawn: HolderSpawn = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(spawn.auth_policy, SpawnAuthPolicy::NoSessionBridge);
+        assert_eq!(json!(spawn), wire);
+        assert_eq!(FEATURE_NO_SESSION_BRIDGE_V1, "no_session_bridge_v1");
     }
 
     #[test]

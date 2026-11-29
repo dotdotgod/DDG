@@ -33,6 +33,57 @@ fn skill_flags_work_without_session_environment_and_reject_tokens() {
 }
 
 #[test]
+fn named_bridge_create_does_not_send_rpc_to_an_older_host() {
+    use ddg_agents_proto::frame::read_frame;
+    use ddg_agents_proto::rpc::{Request, Response};
+    use ddg_agents_proto::terminal::PROTOCOL_VERSION;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let sb = HostSandbox::new("old-bridge");
+    let socket = sb.run.join("old.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ddg-agents-host"));
+    sb.configure(&mut command);
+    let child = command
+        .args(["session", "create", "--name="])
+        .env("DDG_HOST_SOCK", &socket)
+        .env("DDG_SESSION_TOKEN", "fixture-only")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (stream, _) = eventually(|| match listener.accept() {
+        Ok(peer) => Some(peer),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
+        Err(e) => panic!("fixture accept: {e}"),
+    });
+    stream.set_nonblocking(false).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let hello: Request = serde_json::from_str(&line).unwrap();
+    assert_eq!(hello.method, "hello");
+    let response = Response::ok(hello.id, json!({
+        "protocol_version":PROTOCOL_VERSION, "host_id":"older-fixture-host",
+        "boot_generation":1, "conn_id":1, "features":[],
+    }));
+    writeln!(reader.get_mut(), "{}", json!(response)).unwrap();
+    assert!(read_frame(&mut reader).unwrap().is_none(), "named RPC leaked to old host");
+
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("TAB_CREATE_NAME_UNSUPPORTED"), "{error}");
+    assert!(!error.contains("fixture-only"));
+}
+
+#[test]
 fn shell_uses_injected_environment_to_run_bridge_commands() {
     let mut sb = HostSandbox::new("cli-e2e");
     sb.start_host();
@@ -57,7 +108,7 @@ done
 kill "$sub"
 wait "$sub" || true
 test -s "$OUT/subscription"
-"$BRIDGE" session create --host local --cwd "$OUT" --title 'worker' -- /bin/sh -c 'read input; printf "REPLIED:%s\n" "$input"; exec cat' > "$OUT/create"
+"$BRIDGE" session create --host local --cwd "$OUT" --title 'worker' --name 'Bridge alias' -- /bin/sh -c 'read input; printf "REPLIED:%s\n" "$input"; exec cat' > "$OUT/create"
 id=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["session"]["session_id"])' < "$OUT/create")
 "$BRIDGE" session list --include-hidden > "$OUT/list"
 printf 'cli write' | "$BRIDGE" session write "$id" --stdin --enter --expect-gen 1 > "$OUT/write"
@@ -104,6 +155,9 @@ echo ok > "$OUT/done"
     assert_eq!(read("subscription")["data_b64"], "c3RyZWFtZWQ=");
     let created = read("create");
     assert_eq!(created["session"]["title"], "worker");
+    assert_eq!(created["session"]["name"], "Bridge alias");
+    assert_eq!(read("move")["session"]["name"], "Bridge alias");
+    assert_eq!(read("restart")["session"]["name"], "Bridge alias");
     assert_eq!(created["session"]["visibility"], "hidden");
     assert_eq!(read("list")["sessions"].as_array().unwrap().len(), 2);
     assert_eq!(read("write")["byte_len"], 10);

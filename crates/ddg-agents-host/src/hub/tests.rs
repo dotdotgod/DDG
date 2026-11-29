@@ -94,6 +94,60 @@ fn outbound_relay_strips_credentials_and_canonicalizes_destination() {
     }
 }
 
+#[tokio::test]
+async fn named_remote_create_never_reaches_an_older_relay_peer() {
+    use crate::host_service::tests::{Fixture, fixture_catalog};
+
+    let f = Fixture::new(fixture_catalog()).await;
+    let caller = || Caller {
+        session_id: SESSION.into(),
+        host_id: f.host.host_id.clone(),
+        is_remote: false,
+    };
+    for upstream in [false, true] {
+        let mut relay = Relay::default();
+        let mut calls = if upstream {
+            let mut wire = relay.attach(1, 1, mpsc::unbounded_channel().0, true, || false).unwrap();
+            wire.calls.take().unwrap()
+        } else {
+            let (link, calls) = Link::new(false);
+            relay.peers = Some(vec![Peer {
+                profile: HostProfile {
+                    id: "alias".into(),
+                    expected_host_id: Some("peer".into()),
+                    ..HostProfile::local_default()
+                },
+                state: Mutex::new(PeerState::Connected { host_id: "peer".into(), link }),
+            }]);
+            calls
+        };
+        let params = json!({"host_id": if upstream {"peer"} else {"alias"}, "name":null});
+        let (result, _) = tokio::join!(
+            relay.route(&f.host, "host.session_create", params.clone(), caller()),
+            async {
+                let call = tokio::time::timeout(Duration::from_secs(2), calls.recv())
+                    .await.unwrap().unwrap();
+                assert_eq!(call.envelope.method, "host.session_create");
+                assert_eq!(call.envelope.params["name"], Value::Null);
+                // A permissive older peer would create for either request.
+                call.reply.send(Ok(json!({"spawned":true}))).unwrap();
+            },
+        );
+        assert_eq!(result.unwrap()["spawned"], true);
+        for name in ["worker", "   ", ""] {
+            let mut params = params.clone();
+            params["name"] = json!(name);
+            let denied = tokio::time::timeout(
+                Duration::from_secs(2),
+                relay.route(&f.host, "host.session_create", params, caller()),
+            )
+            .await.unwrap().unwrap_err();
+            assert_eq!(denied.data.code.as_deref(), Some("permission_denied"));
+            assert!(matches!(calls.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        }
+    }
+}
+
 #[test]
 fn relay_attach_requires_a_non_hub_token_free_framed_connection() {
     for (hub, token, framed, code) in [

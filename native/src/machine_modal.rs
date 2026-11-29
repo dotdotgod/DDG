@@ -1,7 +1,7 @@
 //! Add / Edit Machine modal state, SSH command paste parsing, and validation.
 
 use ddg_agents_transport::{
-    DialErrorKind, HostProfile, HostTransport, parse_docker_input, parse_ssh_input,
+    DialErrorKind, HostProfile, HostTransport, InstallProgress, parse_docker_input, parse_ssh_input,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +32,7 @@ pub enum TestState {
     },
     Installing {
         req_id: u64,
-        stage: String,
+        progress: InstallProgress,
     },
     Success {
         host_id: String,
@@ -520,7 +520,7 @@ mod tests {
         assert!(m.is_busy());
         m.test_state = TestState::Installing {
             req_id: 2,
-            stage: "upload".into(),
+            progress: InstallProgress::preparing(),
         };
         assert!(m.is_busy());
         m.switch_tab(MachineTab::Docker);
