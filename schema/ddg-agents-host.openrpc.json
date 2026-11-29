@@ -96,6 +96,43 @@
               }
             ]
           },
+          "RoomIconMeta": {
+            "additionalProperties": false,
+            "properties": {
+              "bytes": {
+                "format": "uint32",
+                "maximum": 131072,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "height": {
+                "format": "uint16",
+                "maximum": 256,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "mime": {
+                "type": "string"
+              },
+              "sha256": {
+                "type": "string"
+              },
+              "width": {
+                "format": "uint16",
+                "maximum": 256,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "sha256",
+              "mime",
+              "width",
+              "height",
+              "bytes"
+            ],
+            "type": "object"
+          },
           "RoomKind": {
             "enum": [
               "standard",
@@ -122,6 +159,16 @@
             "properties": {
               "auto_name": {
                 "type": "string"
+              },
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RoomIconMeta"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "id": {
                 "type": "string"
@@ -1671,6 +1718,43 @@
               ],
               "type": "object"
             },
+            "RoomIconMeta": {
+              "additionalProperties": false,
+              "properties": {
+                "bytes": {
+                  "format": "uint32",
+                  "maximum": 131072,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "height": {
+                  "format": "uint16",
+                  "maximum": 256,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "mime": {
+                  "type": "string"
+                },
+                "sha256": {
+                  "type": "string"
+                },
+                "width": {
+                  "format": "uint16",
+                  "maximum": 256,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "sha256",
+                "mime",
+                "width",
+                "height",
+                "bytes"
+              ],
+              "type": "object"
+            },
             "RoomKind": {
               "enum": [
                 "standard",
@@ -1697,6 +1781,16 @@
               "properties": {
                 "auto_name": {
                   "type": "string"
+                },
+                "icon": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RoomIconMeta"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "id": {
                   "type": "string"
@@ -2250,6 +2344,43 @@
                 }
               ]
             },
+            "RoomIconMeta": {
+              "additionalProperties": false,
+              "properties": {
+                "bytes": {
+                  "format": "uint32",
+                  "maximum": 131072,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "height": {
+                  "format": "uint16",
+                  "maximum": 256,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "mime": {
+                  "type": "string"
+                },
+                "sha256": {
+                  "type": "string"
+                },
+                "width": {
+                  "format": "uint16",
+                  "maximum": 256,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "sha256",
+                "mime",
+                "width",
+                "height",
+                "bytes"
+              ],
+              "type": "object"
+            },
             "RoomKind": {
               "enum": [
                 "standard",
@@ -2276,6 +2407,16 @@
               "properties": {
                 "auto_name": {
                   "type": "string"
+                },
+                "icon": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RoomIconMeta"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "id": {
                   "type": "string"
@@ -2611,6 +2752,43 @@
                 }
               ]
             },
+            "RoomIconMeta": {
+              "additionalProperties": false,
+              "properties": {
+                "bytes": {
+                  "format": "uint32",
+                  "maximum": 131072,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "height": {
+                  "format": "uint16",
+                  "maximum": 256,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "mime": {
+                  "type": "string"
+                },
+                "sha256": {
+                  "type": "string"
+                },
+                "width": {
+                  "format": "uint16",
+                  "maximum": 256,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "sha256",
+                "mime",
+                "width",
+                "height",
+                "bytes"
+              ],
+              "type": "object"
+            },
             "RoomKind": {
               "enum": [
                 "standard",
@@ -2637,6 +2815,16 @@
               "properties": {
                 "auto_name": {
                   "type": "string"
+                },
+                "icon": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RoomIconMeta"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "id": {
                   "type": "string"
@@ -2846,6 +3034,609 @@
         }
       },
       "summary": "Rename a room (null reverts to auto folder name)."
+    },
+    {
+      "name": "host.room_update",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$defs": {
+              "RoomIconPatch": {
+                "oneOf": [
+                  {
+                    "properties": {
+                      "op": {
+                        "const": "keep",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "op"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "properties": {
+                      "op": {
+                        "const": "clear",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "op"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "properties": {
+                      "data_b64": {
+                        "type": "string"
+                      },
+                      "mime": {
+                        "type": "string"
+                      },
+                      "op": {
+                        "const": "set",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "op",
+                      "mime",
+                      "data_b64"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
+              "RoomNamePatch": {
+                "oneOf": [
+                  {
+                    "properties": {
+                      "op": {
+                        "const": "keep",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "op"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "properties": {
+                      "name": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "op": {
+                        "const": "set",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "op"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "icon": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RoomIconPatch"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "name": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RoomNamePatch"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "room_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "room_id"
+            ],
+            "title": "RoomUpdateParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "ExecutorSpec": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "default_shell",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "argv": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "env": {
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "type": "object"
+                    },
+                    "kind": {
+                      "const": "command",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "argv"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PaneNode": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "leaf",
+                      "type": "string"
+                    },
+                    "tab_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "tab_id"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "axis": {
+                      "$ref": "#/$defs/SplitAxis"
+                    },
+                    "first": {
+                      "$ref": "#/$defs/PaneNode"
+                    },
+                    "kind": {
+                      "const": "split",
+                      "type": "string"
+                    },
+                    "ratio_bp": {
+                      "description": "Share of the first pane, in basis points.",
+                      "format": "uint16",
+                      "maximum": 8500,
+                      "minimum": 1500,
+                      "type": "integer"
+                    },
+                    "second": {
+                      "$ref": "#/$defs/PaneNode"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "axis",
+                    "ratio_bp",
+                    "first",
+                    "second"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "RoomIconMeta": {
+              "additionalProperties": false,
+              "properties": {
+                "bytes": {
+                  "format": "uint32",
+                  "maximum": 131072,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "height": {
+                  "format": "uint16",
+                  "maximum": 256,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "mime": {
+                  "type": "string"
+                },
+                "sha256": {
+                  "type": "string"
+                },
+                "width": {
+                  "format": "uint16",
+                  "maximum": 256,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "sha256",
+                "mime",
+                "width",
+                "height",
+                "bytes"
+              ],
+              "type": "object"
+            },
+            "RoomKind": {
+              "enum": [
+                "standard",
+                "background"
+              ],
+              "type": "string"
+            },
+            "RoomLayout": {
+              "additionalProperties": false,
+              "properties": {
+                "groups": {
+                  "items": {
+                    "$ref": "#/$defs/PaneNode"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "groups"
+              ],
+              "type": "object"
+            },
+            "RoomRecord": {
+              "properties": {
+                "auto_name": {
+                  "type": "string"
+                },
+                "icon": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RoomIconMeta"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "$ref": "#/$defs/RoomKind"
+                },
+                "layout": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RoomLayout"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "tabs": {
+                  "items": {
+                    "$ref": "#/$defs/TabRecord"
+                  },
+                  "type": "array"
+                },
+                "visibility": {
+                  "$ref": "#/$defs/RoomVisibility"
+                }
+              },
+              "required": [
+                "id",
+                "kind",
+                "visibility",
+                "auto_name",
+                "tabs"
+              ],
+              "type": "object"
+            },
+            "RoomVisibility": {
+              "enum": [
+                "visible",
+                "hidden"
+              ],
+              "type": "string"
+            },
+            "SplitAxis": {
+              "oneOf": [
+                {
+                  "const": "horizontal",
+                  "description": "Side by side: first on the left, second on the right.",
+                  "type": "string"
+                },
+                {
+                  "const": "vertical",
+                  "description": "Stacked: first on top, second on the bottom.",
+                  "type": "string"
+                }
+              ]
+            },
+            "TabRecord": {
+              "properties": {
+                "agent_profile": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "executor": {
+                  "$ref": "#/$defs/ExecutorSpec",
+                  "default": {
+                    "kind": "default_shell"
+                  }
+                },
+                "id": {
+                  "type": "string"
+                },
+                "last_cwd": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "parent_host_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "parent_session_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pty_id": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "run_generation": {
+                  "format": "uint64",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "runtime": {
+                  "$ref": "#/$defs/TabRuntimeState"
+                },
+                "space_cwd": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "title": {
+                  "default": "",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "run_generation",
+                "runtime"
+              ],
+              "type": "object"
+            },
+            "TabRuntimeState": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "pid": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "pty_id": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "state": {
+                      "const": "running",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "pty_id",
+                    "pid"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "state": {
+                      "const": "exited",
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "status"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "state": {
+                      "const": "stopped_after_reboot",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state"
+                  ],
+                  "type": "object"
+                }
+              ]
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "catalog_seq": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "room": {
+              "$ref": "#/$defs/RoomRecord"
+            }
+          },
+          "required": [
+            "room",
+            "catalog_seq"
+          ],
+          "title": "RoomUpdateResult",
+          "type": "object"
+        }
+      },
+      "summary": "Atomically update a visible room's name and icon as the framed operator. Omitted patches keep existing values."
+    },
+    {
+      "name": "host.room_icon_get",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "room_id": {
+                "type": "string"
+              },
+              "sha256": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "room_id",
+              "sha256"
+            ],
+            "title": "RoomIconGetParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "RoomIconMeta": {
+              "additionalProperties": false,
+              "properties": {
+                "bytes": {
+                  "format": "uint32",
+                  "maximum": 131072,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "height": {
+                  "format": "uint16",
+                  "maximum": 256,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "mime": {
+                  "type": "string"
+                },
+                "sha256": {
+                  "type": "string"
+                },
+                "width": {
+                  "format": "uint16",
+                  "maximum": 256,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "sha256",
+                "mime",
+                "width",
+                "height",
+                "bytes"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "data_b64": {
+              "type": "string"
+            },
+            "icon": {
+              "$ref": "#/$defs/RoomIconMeta"
+            }
+          },
+          "required": [
+            "icon",
+            "data_b64"
+          ],
+          "title": "RoomIconGetResult",
+          "type": "object"
+        }
+      },
+      "summary": "Fetch the canonical PNG of a visible room's current icon by SHA-256 as the framed operator."
     },
     {
       "name": "host.tab_rename",
@@ -3283,6 +4074,43 @@
                 }
               ]
             },
+            "RoomIconMeta": {
+              "additionalProperties": false,
+              "properties": {
+                "bytes": {
+                  "format": "uint32",
+                  "maximum": 131072,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "height": {
+                  "format": "uint16",
+                  "maximum": 256,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "mime": {
+                  "type": "string"
+                },
+                "sha256": {
+                  "type": "string"
+                },
+                "width": {
+                  "format": "uint16",
+                  "maximum": 256,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "sha256",
+                "mime",
+                "width",
+                "height",
+                "bytes"
+              ],
+              "type": "object"
+            },
             "RoomKind": {
               "enum": [
                 "standard",
@@ -3309,6 +4137,16 @@
               "properties": {
                 "auto_name": {
                   "type": "string"
+                },
+                "icon": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RoomIconMeta"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "id": {
                   "type": "string"
@@ -3755,6 +4593,43 @@
                 }
               ]
             },
+            "RoomIconMeta": {
+              "additionalProperties": false,
+              "properties": {
+                "bytes": {
+                  "format": "uint32",
+                  "maximum": 131072,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "height": {
+                  "format": "uint16",
+                  "maximum": 256,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "mime": {
+                  "type": "string"
+                },
+                "sha256": {
+                  "type": "string"
+                },
+                "width": {
+                  "format": "uint16",
+                  "maximum": 256,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "sha256",
+                "mime",
+                "width",
+                "height",
+                "bytes"
+              ],
+              "type": "object"
+            },
             "RoomKind": {
               "enum": [
                 "standard",
@@ -3781,6 +4656,16 @@
               "properties": {
                 "auto_name": {
                   "type": "string"
+                },
+                "icon": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RoomIconMeta"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "id": {
                   "type": "string"

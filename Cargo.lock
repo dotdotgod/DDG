@@ -1345,6 +1345,7 @@ dependencies = [
 name = "ddg-agents-host"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "ddg-agents-os",
  "ddg-agents-proto",
  "ddg-agents-transport",
@@ -1362,19 +1363,25 @@ dependencies = [
 name = "ddg-agents-native"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "ddg-agents-os",
  "ddg-agents-proto",
  "ddg-agents-transport",
  "ddg-agents-update",
  "ddg-agents-vt",
  "gpui",
+ "image",
  "libc",
  "notify",
+ "png 0.18.1",
+ "resvg",
  "roxmltree",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -1392,7 +1399,10 @@ name = "ddg-agents-proto"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "crc32fast",
+ "flate2",
  "libc",
+ "png 0.18.1",
  "schemars",
  "serde",
  "serde_json",

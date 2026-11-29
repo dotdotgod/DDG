@@ -9,6 +9,8 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// Stable values of `ErrorData::code` (distinct from the numeric JSON-RPC code).
 pub mod error_code {
     pub const ROOM_TAB_LIMIT: &str = "room_tab_limit";
+    pub const ROOM_ICON_QUOTA_EXCEEDED: &str = "room_icon_quota_exceeded";
+    pub const ROOM_ICON_BUSY: &str = "room_icon_busy";
     pub const ROOM_NOT_FOUND: &str = "room_not_found";
     pub const SESSION_NOT_FOUND: &str = "session_not_found";
     pub const SESSION_NOT_RUNNING: &str = "session_not_running";
@@ -106,6 +108,8 @@ impl RpcError {
 
     coded_errors! {
         room_tab_limit: Conflict, ROOM_TAB_LIMIT;
+        room_icon_quota_exceeded: InvalidParams, ROOM_ICON_QUOTA_EXCEEDED;
+        room_icon_busy: Unavailable, ROOM_ICON_BUSY;
         room_not_found: NotFound, ROOM_NOT_FOUND;
         session_not_found: NotFound, SESSION_NOT_FOUND;
         session_not_running: Conflict, SESSION_NOT_RUNNING;
@@ -208,6 +212,29 @@ impl Notification {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn room_icon_error_codes_have_stable_kinds() {
+        for (error, code, kind, number) in [
+            (
+                RpcError::room_icon_quota_exceeded("quota exceeded"),
+                "room_icon_quota_exceeded",
+                ErrorKind::InvalidParams,
+                -32602,
+            ),
+            (
+                RpcError::room_icon_busy("too many concurrent room icon requests"),
+                "room_icon_busy",
+                ErrorKind::Unavailable,
+                -32004,
+            ),
+        ] {
+            let wire = json!(error);
+            assert_eq!(wire["data"]["code"], code);
+            assert_eq!(wire["data"]["kind"], json!(kind));
+            assert_eq!(wire["code"], number);
+        }
+    }
 
     #[test]
     fn stable_error_codes_coexist_with_numeric_codes_and_legacy_errors() {

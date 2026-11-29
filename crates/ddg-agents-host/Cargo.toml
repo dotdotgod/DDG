@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 ddg-agents-os = { path = "../ddg-agents-os" }
 ddg-agents-update = { path = "../ddg-agents-update", default-features = false }
+base64 = "0.22"
 sha2 = "0.10"
 zeroize = "1"
 ddg-agents-proto = { path = "../ddg-agents-proto" }

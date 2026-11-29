@@ -9,10 +9,10 @@ use crate::paths::{self, Paths};
 use crate::term_conn::TermConn;
 use ddg_agents_os::ipc::{self, AsyncStream};
 use ddg_agents_proto::frame::{
-    CONTROL_CHANNEL, Frame, FrameKind, HEADER_LEN, decode_header, encode_frame,
+    CONTROL_CHANNEL, Frame, FrameKind, HEADER_LEN, MAX_PAYLOAD, decode_header, encode_frame,
 };
 use ddg_agents_proto::host::{
-    FEATURE_AGENT_PRESETS_V1, HostAgentPresetsDetectParams, HostHelloResult, MsgRecvParams,
+    FEATURE_AGENT_PRESETS_V1, FEATURE_ROOM_ICONS_V1, HostAgentPresetsDetectParams, HostHelloResult, MsgRecvParams,
     RelayAttachResult, RoomCreateParams, RoomRenameParams, RoomSetLayoutParams, TabAttachParams,
     TabAttachResult, TabClaimControlParams, TabCloseParams, TabCreateParams, TabMarkSeenParams,
     TabMoveParams, TabMsgSendParams, TabReleaseControlParams, TabRestartParams, TabScreenParams,
@@ -35,6 +35,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, mpsc};
+
+mod room_icon_rpc;
+use room_icon_rpc::{
+    ICON_OUTPUT_SLOTS, IconOutput, is_icon_method, response_id, start_icon_rpc, write_icon_reply,
+};
 
 pub struct HostPid(PathBuf);
 
@@ -103,7 +108,7 @@ pub fn serve(restoring: bool) -> io::Result<()> {
             let binding = Binding::bind(&paths)?;
             admin::ready(&mut output)?;
             drop(output);
-            if let Err(e) = host.flush_catalog() {
+            if let Err(e) = host.flush_startup_catalog() {
                 eprintln!("ddg-agents-host: could not flush restored catalog: {e}");
             }
             host.plugins
@@ -154,6 +159,8 @@ struct ClientSession {
     closed: AtomicBool,
     token_seen: AtomicBool,
     operator_revoked: Notify,
+    relay_seen: AtomicBool,
+    icon_relay_revoked: Notify,
     /// Per-client connection to `ddg-terminal-server` so single-controller leases
     /// natively isolate every client connection!
     term: tokio::sync::Mutex<Option<Arc<TermConn>>>,
@@ -170,6 +177,8 @@ impl ClientSession {
             closed: AtomicBool::new(false),
             token_seen: AtomicBool::new(false),
             operator_revoked: Notify::new(),
+            relay_seen: AtomicBool::new(false),
+            icon_relay_revoked: Notify::new(),
             term: tokio::sync::Mutex::new(None),
             passthrough: Mutex::new(HashMap::new()),
         }
@@ -235,20 +244,18 @@ async fn handle_client(
     let mut reader = BufReader::new(read_half);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let session = Arc::new(ClientSession::new(host.next_conn_id(), out_tx));
-    let mut line = String::new();
+    let mut line = Vec::new();
 
     // Phase 1: Plain NDJSON JSON-RPC 2.0 until `hello { framed: true }`.
     let negotiate = async {
         loop {
-            line.clear();
-            if reader.read_line(&mut line).await? == 0 {
+            if !read_plain_line(&mut reader, &mut line).await? {
                 return Ok(false);
             }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
+            if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            let request = session.parse_request(&host, trimmed.as_bytes());
+            let request = session.parse_request(&host, &line);
             let (resp, upgrade, after_reply) = dispatch_rpc(&host, &session, request, false).await;
             let out = format!("{}\n", serde_json::to_string(&resp).expect("serializable"));
             write_half.write_all(out.as_bytes()).await?;
@@ -270,30 +277,32 @@ async fn handle_client(
     if !upgraded {
         return Ok(());
     }
+    drop(line);
 
     // Phase 2: 9-byte binary framed mode.
     host.register_client(session.conn_id, session.out_tx.clone());
-    let writer = async move {
-        while let Some(frame) = out_rx.recv().await {
-            if write_half.write_all(&frame).await.is_err() {
-                break;
+    let (icon_tx, mut icon_rx) = mpsc::channel(ICON_OUTPUT_SLOTS);
+    let icon_output_failed = Arc::new(Notify::new());
+    let writer = async {
+        loop {
+            tokio::select! {
+                Some(frame) = out_rx.recv() => write_half.write_all(&frame).await?,
+                Some(reply) = icon_rx.recv() => write_icon_reply(&session, &mut write_half, reply).await?,
+                else => return Ok(()),
             }
         }
     };
     #[cfg(unix)]
-    let mut writer_task = tokio::spawn(writer);
-
-    #[cfg(unix)]
-    let read_res = tokio::select! {
-        res = read_framed(&host, &session, &mut reader) => res,
-        _ = &mut writer_task => Ok(()),
-    };
+    let closing = std::future::pending::<()>();
     #[cfg(windows)]
+    let closing = async { let _ = closing.wait_for(|close| *close).await; };
     let read_res = tokio::select! {
-        res = read_framed(&host, &session, &mut reader) => res,
-        _ = writer => Ok(()),
-        _ = closing.wait_for(|close| *close) => Ok(()),
+        res = read_framed(&host, &session, &mut reader, &icon_tx, &icon_output_failed) => res,
+        res = writer => res,
+        _ = icon_output_failed.notified() => Ok(()),
+        _ = closing => Ok(()),
     };
+    drop(icon_rx);
 
     session.closed.store(true, Ordering::Release);
     session.operator_revoked.notify_waiters();
@@ -308,15 +317,29 @@ async fn handle_client(
     if let Some(term) = session.term.lock().await.take() {
         term.close();
     }
-    #[cfg(unix)]
-    writer_task.abort();
     read_res
+}
+
+async fn read_plain_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+) -> io::Result<bool> {
+    line.clear();
+    // Stop before accepting more than a framed request could carry, even
+    // without a newline. Do not parse or dispatch a truncated request.
+    let read = reader.take(MAX_PAYLOAD as u64 + 1).read_until(b'\n', line).await?;
+    if read > MAX_PAYLOAD {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "plain RPC too large"));
+    }
+    Ok(read != 0)
 }
 
 async fn read_framed(
     host: &Arc<HostService>,
     session: &Arc<ClientSession>,
     reader: &mut BufReader<ipc::ReadHalf>,
+    icon_tx: &mpsc::Sender<IconOutput>,
+    icon_output_failed: &Arc<Notify>,
 ) -> io::Result<()> {
     let mut header = [0u8; HEADER_LEN];
     loop {
@@ -331,6 +354,13 @@ async fn read_framed(
 
         if channel == CONTROL_CHANNEL && kind == FrameKind::Data {
             let request = session.parse_request(host, &payload);
+            let request = match request {
+                Ok(req) if is_icon_method(&req.method) => {
+                    start_icon_rpc(host, session, req, len, icon_tx, icon_output_failed);
+                    continue;
+                }
+                request => request,
+            };
             let h = host.clone();
             let s = session.clone();
             tokio::spawn(async move {
@@ -392,15 +422,19 @@ async fn dispatch_rpc(
 ) -> (Response, bool, Option<tokio::sync::oneshot::Sender<()>>) {
     let req = match request {
         Ok(r) => r,
-        Err(e) => {
+        Err(_) => {
             return (
-                Response::err(Value::Null, RpcError::invalid_params(e.to_string())),
+                Response::err(Value::Null, RpcError::invalid_params("invalid RPC request")),
                 false,
                 None,
             );
         }
     };
-    let id = req.id.clone();
+    let id = if is_icon_method(&req.method) {
+        response_id(&req.id)
+    } else {
+        req.id.clone()
+    };
     let Ok(_op) = host.reload_gate.try_read() else {
         return (Response::err(id, admin::draining()), false, None);
     };
@@ -435,6 +469,7 @@ async fn dispatch_rpc(
                         "passthrough_v1".into(),
                         "agent_activity_v1".into(),
                         FEATURE_AGENT_PRESETS_V1.into(),
+                        FEATURE_ROOM_ICONS_V1.into(),
                     ],
                     app_version: Some(env!("CARGO_PKG_VERSION").into()),
                     platform: Some(crate::daemon_swap::platform()),
@@ -507,6 +542,9 @@ async fn dispatch_rpc(
                 });
                 Ok(json!(host.catalog_subscribe(session.conn_id, ch, ev_tx)))
             }
+        }
+        "host.room_update" | "host.room_icon_get" => {
+            Err(RpcError::invalid_params("room icon RPCs require framed mode"))
         }
         "host.room_create" => match parse_params::<RoomCreateParams>(req.params) {
             Ok(p) => host.room_create(p).await.map(|r| json!(r)),
@@ -604,6 +642,8 @@ async fn dispatch_rpc(
                 },
             ) {
                 Ok(wire) => {
+                    session.relay_seen.store(true, Ordering::Release);
+                    session.icon_relay_revoked.notify_waiters();
                     let (go, ready) = tokio::sync::oneshot::channel();
                     after_reply = Some(go);
                     tokio::spawn(wire.run(host.clone(), session.conn_id, ready));
