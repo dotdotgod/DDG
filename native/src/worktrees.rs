@@ -469,6 +469,7 @@ impl Desktop {
         key: &RoomKey,
         scope: Option<WorktreeScope>,
         window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
         if self.pane_drag.is_some() {
             return;
@@ -477,12 +478,13 @@ impl Desktop {
         self.active_host_id.clone_from(&key.host_id);
         self.close_peek(false);
         self.active_room_id = Some(key.room_id.clone());
-        self.dismiss_rename(true);
+        self.dismiss_rename(true, cx);
         self.active_overlay = None;
         if let Some(room) = self.room_mut() {
             room.select_scope(scope);
         }
         self.sync_worktree_context();
+        self.schedule_room_icons();
         self.ensure_selected_attached();
         self.focus.focus(window);
     }
@@ -829,7 +831,7 @@ impl Desktop {
             .tooltip(move |_, cx| cx.new(|_| AgentTooltip(display_path.clone(), 280.)).into())
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.worktrees.keyboard = false;
-                this.select_sidebar_scope(&key_click, Some(scope.clone()), window);
+                this.select_sidebar_scope(&key_click, Some(scope.clone()), window, cx);
                 cx.notify();
             }))
     }
@@ -1399,7 +1401,7 @@ impl Desktop {
                     } else {
                         (index + 1).min(scopes.len() - 1)
                     };
-                    self.select_sidebar_scope(&target, scopes.swap_remove(next), window);
+                    self.select_sidebar_scope(&target, scopes.swap_remove(next), window, cx);
                 }
                 _ => return false,
             }

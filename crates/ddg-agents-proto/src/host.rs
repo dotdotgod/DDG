@@ -21,9 +21,7 @@ pub const FEATURE_ROOM_ICONS_V1: &str = "room_icons_v1";
 pub const MAX_ROOM_ICON_BYTES: usize = 128 * 1024;
 pub const MAX_ROOM_ICON_DIM: u16 = 256;
 pub const MAX_ROOM_ICON_B64_BYTES: usize = MAX_ROOM_ICON_BYTES.div_ceil(3) * 4;
-pub const ROOM_ICON_MIME: &str = "image/png";
-pub const ROOM_ICON_QUOTA_EXCEEDED: &str = "room_icon_quota_exceeded";
-pub const ROOM_ICON_BUSY: &str = "room_icon_busy";
+
 pub const CATALOG_SCHEMA_VERSION: u32 = 2;
 pub const MAX_TABS_PER_ROOM: usize = 16;
 pub const MAX_BACKGROUND_TABS: usize = 64;
@@ -464,19 +462,6 @@ impl Catalog {
             if !room_ids.insert(room.id.as_str()) {
                 return Err(format!("duplicate room id: {}", room.id));
             }
-            if let Some(icon) = &room.icon {
-                if room.kind == RoomKind::Background {
-                    return Err("background room cannot have an icon".into());
-                }
-                if !is_room_icon_sha256(&icon.sha256)
-                    || icon.mime != ROOM_ICON_MIME
-                    || !(1..=MAX_ROOM_ICON_DIM).contains(&icon.width)
-                    || !(1..=MAX_ROOM_ICON_DIM).contains(&icon.height)
-                    || !(1..=MAX_ROOM_ICON_BYTES as u32).contains(&icon.bytes)
-                {
-                    return Err("invalid room icon metadata".into());
-                }
-            }
             let (visibility, tab_bounds) = match room.kind {
                 RoomKind::Standard => {
                     parse_standard_room_id(&room.id)
@@ -499,6 +484,16 @@ impl Catalog {
                     (RoomVisibility::Hidden, 0..=MAX_BACKGROUND_TABS)
                 }
             };
+            if let Some(icon) = &room.icon
+                && (room.kind == RoomKind::Background
+                    || !is_room_icon_sha256(&icon.sha256)
+                    || icon.mime != "image/png"
+                    || !(1..=MAX_ROOM_ICON_DIM).contains(&icon.width)
+                    || !(1..=MAX_ROOM_ICON_DIM).contains(&icon.height)
+                    || !(1..=MAX_ROOM_ICON_BYTES as u32).contains(&icon.bytes))
+            {
+                return Err("invalid room icon metadata".into());
+            }
             if room.visibility != visibility {
                 return Err(format!("room {} must be {visibility:?}", room.id));
             }
@@ -2110,6 +2105,118 @@ mod tests {
     }
 
     #[test]
+    fn room_icon_wire_patches_and_legacy_rename() {
+        fn round_trip<T: serde::de::DeserializeOwned + Serialize>(wire: Value) -> T {
+            let value: T = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(json!(value), wire);
+            value
+        }
+
+        let room_id = "rm_00000000000000000000000001";
+        let omitted = round_trip::<RoomUpdateParams>(json!({"room_id": room_id}));
+        assert_eq!((omitted.name, omitted.icon), (None, None));
+        let explicit_null: RoomUpdateParams = serde_json::from_value(json!({
+            "room_id": room_id, "name": null, "icon": null
+        }))
+        .unwrap();
+        assert_eq!(json!(explicit_null), json!({"room_id": room_id}));
+        let keep = round_trip::<RoomUpdateParams>(json!({
+            "room_id": room_id, "name": {"op":"keep"}, "icon": {"op":"keep"}
+        }));
+        assert_eq!(keep.name, Some(RoomNamePatch::Keep));
+        assert_eq!(keep.icon, Some(RoomIconPatch::Keep));
+        let clear = round_trip::<RoomUpdateParams>(json!({
+            "room_id": room_id, "name": {"op":"set"}, "icon": {"op":"clear"}
+        }));
+        assert_eq!(clear.name, Some(RoomNamePatch::Set { name: None }));
+        assert_eq!(clear.icon, Some(RoomIconPatch::Clear));
+        let set = round_trip::<RoomUpdateParams>(json!({
+            "room_id": room_id, "name": {"op":"set", "name":"프로젝트"},
+            "icon": {"op":"set", "mime":"image/png", "data_b64":"YQ=="}
+        }));
+        assert!(matches!(set.icon, Some(RoomIconPatch::Set { .. })));
+        for bad in [
+            json!({"room_id": room_id, "path":"icon.png"}),
+            json!({"room_id": room_id, "icon":{"op":"replace"}}),
+            json!({"room_id": room_id, "icon":{"op":"set", "mime":"image/png"}}),
+            json!({"room_id": room_id, "name":{"op":"clear"}}),
+        ] {
+            assert!(serde_json::from_value::<RoomUpdateParams>(bad).is_err());
+        }
+        for wire in [
+            json!({"room_id": room_id}),
+            json!({"room_id": room_id, "name": "new"}),
+        ] {
+            round_trip::<RoomRenameParams>(wire);
+        }
+        let hash = "a".repeat(64);
+        round_trip::<RoomIconGetParams>(json!({"room_id": room_id, "sha256": hash}));
+        assert!(serde_json::from_value::<RoomIconGetParams>(json!({
+            "room_id": room_id, "sha256": hash, "url":"unexpected"
+        })).is_err());
+        let icon = json!({"sha256": hash, "mime":"image/png", "width":1, "height":256, "bytes":72});
+        round_trip::<RoomIconGetResult>(json!({"icon": icon, "data_b64":"YQ=="}));
+        let mut invalid_icon = icon.clone();
+        invalid_icon["path"] = json!("unexpected");
+        assert!(serde_json::from_value::<RoomIconMeta>(invalid_icon).is_err());
+        let room = json!({
+            "id": room_id, "kind":"standard", "visibility":"visible",
+            "auto_name":"folder", "tabs":[], "icon":icon,
+        });
+        let result = round_trip::<RoomUpdateResult>(json!({"room":room, "catalog_seq":9}));
+        assert_eq!(result.catalog_seq, 9);
+        assert!(serde_json::from_value::<RoomUpdateResult>(json!({"room":room})).is_err());
+        #[derive(Deserialize)]
+        struct LegacyRoom {
+            id: RoomId,
+        }
+        assert_eq!(
+            serde_json::from_value::<LegacyRoom>(room).unwrap().id,
+            room_id
+        );
+    }
+
+    #[test]
+    fn room_icon_catalog_metadata_bounds_and_visibility() {
+        let mut wire = json!({
+            "schema_version":2, "host_id":"host-1",
+            "rooms":[{
+                "id":"rm_00000000000000000000000001", "kind":"standard", "visibility":"visible",
+                "auto_name":"folder", "tabs":[sample_tab(1)],
+            }],
+        });
+        let validate = |value: &Value| Catalog::from_json_bytes(&serde_json::to_vec(value).unwrap());
+        let legacy = validate(&wire).unwrap();
+        assert_eq!(legacy.rooms[0].icon, None);
+        assert_eq!(json!(legacy), wire);
+        let icon = json!({"sha256": "a".repeat(64), "mime":"image/png", "width":1, "height":256, "bytes":131072});
+        wire["rooms"][0]["icon"] = icon.clone();
+        assert_eq!(json!(validate(&wire).unwrap()), wire);
+        for (field, bad) in [
+            ("sha256", json!("a".repeat(63))),
+            ("sha256", json!("A".repeat(64))),
+            ("sha256", json!("é".repeat(32))),
+            ("mime", json!("image/jpeg")),
+            ("width", json!(0)),
+            ("width", json!(257)),
+            ("height", json!(0)),
+            ("height", json!(257)),
+            ("bytes", json!(0)),
+            ("bytes", json!(131073)),
+        ] {
+            let mut bad_wire = wire.clone();
+            bad_wire["rooms"][0]["icon"][field] = bad;
+            assert!(validate(&bad_wire).is_err(), "{field}");
+        }
+        wire["rooms"][0] = json!({
+            "id":"rm_bg_host1", "kind":"background", "visibility":"hidden", "auto_name":"Background", "tabs":[],
+        });
+        assert!(validate(&wire).is_ok());
+        wire["rooms"][0]["icon"] = icon;
+        assert!(validate(&wire).is_err());
+    }
+
+    #[test]
     fn room_icon_catalog_is_v2_compatible_and_validates_metadata() {
         #[derive(Deserialize)]
         struct LegacyRoom {
@@ -2255,10 +2362,10 @@ mod tests {
             kind: RoomKind::Standard,
             visibility: RoomVisibility::Visible,
             name: Some("작업".into()),
-            icon: None,
             auto_name: "룸 1".into(),
             tabs: vec![sample_tab(1)],
             layout: None,
+            icon: None,
         });
         let bytes = serde_json::to_vec(&cat).unwrap();
         assert!(json!(cat)["rooms"][0].get("layout").is_none());

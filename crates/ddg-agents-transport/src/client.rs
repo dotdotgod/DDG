@@ -599,10 +599,6 @@ impl HostClient {
             .is_some_and(|conn| conn.supports_feature(name))
     }
 
-    pub fn supports_room_icons(&self) -> bool {
-        self.supports_feature(FEATURE_ROOM_ICONS_V1)
-    }
-
     pub fn supports_agent_presets(&self) -> bool {
         self.supports_feature(FEATURE_AGENT_PRESETS_V1)
     }
@@ -1317,24 +1313,34 @@ impl HostClient {
         .await
     }
 
-    pub async fn room_update(
-        &self,
-        params: RoomUpdateParams,
-    ) -> Result<RoomUpdateResult, RpcError> {
-        self.call_room_icons("host.room_update", params).await
+    /// Whether the current connection negotiated room icon support.
+    pub fn supports_room_icons(&self) -> bool {
+        self.supports_feature(FEATURE_ROOM_ICONS_V1)
+    }
+
+    pub async fn room_update(&self, params: RoomUpdateParams) -> Result<RoomUpdateResult, RpcError> {
+        self.call_room_icons("host.room_update", json!(params), RPC_TIMEOUT)
+            .await
     }
 
     pub async fn room_icon_get(
         &self,
         params: RoomIconGetParams,
     ) -> Result<RoomIconGetResult, RpcError> {
-        self.call_room_icons("host.room_icon_get", params).await
+        self.call_room_icons(
+            "host.room_icon_get",
+            json!(params),
+            Duration::from_secs(10),
+        )
+        .await
     }
 
+    // Negotiate and send on one connection, without retrying across reconnects.
     async fn call_room_icons<T: DeserializeOwned>(
         &self,
         method: &str,
-        params: impl serde::Serialize,
+        params: Value,
+        timeout: Duration,
     ) -> Result<T, RpcError> {
         let conn = self.require_connection()?;
         if !conn.supports_feature(FEATURE_ROOM_ICONS_V1) {
@@ -1344,26 +1350,24 @@ impl HostClient {
                 None,
             ));
         }
-        let (conn, value) = Self::call_on(
-            conn,
-            method,
-            json!(params),
-            PendingAttach::None,
-            Duration::from_secs(10),
-        )
-        .await?;
+        let result = Self::call_on(conn.clone(), method, params, PendingAttach::None, timeout)
+            .await
+            .and_then(|(_, value)| {
+                serde_json::from_value(value).map_err(|_| {
+                    RpcError::new(ErrorKind::Internal, "invalid room icon RPC reply", None)
+                })
+            });
         if !self
             .connection()
             .is_some_and(|active| Arc::ptr_eq(&active, &conn))
         {
             return Err(RpcError::new(
                 ErrorKind::Unavailable,
-                "host connection changed during room icon request",
+                "host connection changed during room icon RPC",
                 None,
             ));
         }
-        serde_json::from_value(value)
-            .map_err(|_| RpcError::new(ErrorKind::Internal, "invalid room icon RPC result", None))
+        result
     }
 
     pub async fn tab_rename(
@@ -2584,6 +2588,109 @@ mod tests {
         );
         assert_eq!(json!(a.unwrap()), ssh_result);
         assert_eq!(json!(b.unwrap()), docker_result);
+    }
+
+    #[tokio::test]
+    async fn room_icons_require_capability_and_use_typed_wire_contract() {
+        let (client, _events, mut peer) = mock_client();
+        let update = RoomUpdateParams {
+            room_id: ROOM_ID.into(),
+            name: None,
+            icon: Some(ddg_agents_proto::host::RoomIconPatch::Clear),
+        };
+        let get = RoomIconGetParams {
+            room_id: ROOM_ID.into(),
+            sha256: "a".repeat(64),
+        };
+        assert!(!client.supports_room_icons());
+        assert_eq!(
+            client.room_update(update.clone()).await.unwrap_err().data.kind,
+            ErrorKind::Unavailable
+        );
+        assert_eq!(
+            client.room_icon_get(get.clone()).await.unwrap_err().data.kind,
+            ErrorKind::Unavailable
+        );
+        let (ping, _) = tokio::join!(
+            client.call_raw("ping", json!({})),
+            rpc_reply(&mut peer, "ping", json!({}), json!({"ok": true}))
+        );
+        ping.unwrap();
+        client.close();
+
+        let (client, _events, mut peer) =
+            mock_client_with_features(vec![FEATURE_ROOM_ICONS_V1.into()]);
+        assert!(client.supports_room_icons());
+        let room = json!({
+            "id": ROOM_ID, "kind": "standard", "visibility": "visible",
+            "auto_name": "folder", "tabs": []
+        });
+        let (updated, _) = tokio::join!(
+            client.room_update(update),
+            rpc_reply(&mut peer, "host.room_update", json!({"room_id": ROOM_ID, "icon":{"op":"clear"}}),
+                json!({"room": room, "catalog_seq":7}))
+        );
+        let updated = updated.unwrap();
+        assert_eq!(updated.catalog_seq, 7);
+        assert_eq!(updated.room.id, ROOM_ID);
+        assert!(updated.room.icon.is_none());
+
+        let wire = json!({"room_id": ROOM_ID, "sha256": get.sha256});
+        let icon = json!({"sha256": get.sha256, "mime":"image/png", "width":1, "height":1, "bytes":1});
+        let (fetched, _) = tokio::join!(
+            client.room_icon_get(get.clone()),
+            rpc_reply(&mut peer, "host.room_icon_get", wire.clone(), json!({"icon":icon, "data_b64": "YQ=="}))
+        );
+        let fetched = fetched.unwrap();
+        assert_eq!(fetched.icon.sha256, get.sha256);
+        assert_eq!(fetched.data_b64, "YQ==");
+        let (malformed, _) = tokio::join!(
+            client.room_icon_get(get),
+            rpc_reply(&mut peer, "host.room_icon_get", wire, json!("private icon payload"))
+        );
+        assert_eq!(malformed.unwrap_err().message, "invalid room icon RPC reply");
+    }
+
+    #[tokio::test]
+    async fn room_icon_update_drops_a_late_reply_without_retrying_on_replacement() {
+        let features = vec![FEATURE_ROOM_ICONS_V1.into()];
+        let (client, _events, mut peer) = mock_client_with_features(features.clone());
+        let old = client.require_connection().unwrap();
+        let mut update = Box::pin(client.room_update(RoomUpdateParams {
+            room_id: ROOM_ID.into(),
+            name: None,
+            icon: Some(ddg_agents_proto::host::RoomIconPatch::Clear),
+        }));
+        let frame = tokio::select! {
+            frame = read_frame(&mut peer) => frame,
+            result = &mut update => panic!("replied before request: {result:?}"),
+        };
+        let request: Request = serde_json::from_slice(&frame.payload).unwrap();
+        assert_eq!(request.method, "host.room_update");
+        // Queue the reply as the old reader would, then replace the connection before
+        // the caller can observe it. The mock replacement reuses the same wire IDs.
+        let id = request.id.as_u64().unwrap();
+        let (reply, _) = old.pending.lock().unwrap().remove(&id).unwrap();
+        reply
+            .send(Response::ok(
+                request.id,
+                json!({
+                    "room": {"id":ROOM_ID, "kind":"standard", "visibility":"visible", "auto_name":"folder", "tabs":[]},
+                    "catalog_seq":7,
+                }),
+            ))
+            .unwrap();
+        client.clear_active();
+        let mut replacement = install_mock_connection(&client, features);
+        let error = update.await.unwrap_err();
+        assert_eq!(error.data.kind, ErrorKind::Unavailable);
+        assert!(error.message.contains("connection changed"));
+
+        let (ping, _) = tokio::join!(
+            client.call_raw("ping", json!({})),
+            rpc_reply(&mut replacement, "ping", json!({}), json!({"ok": true}))
+        );
+        ping.unwrap();
     }
 
     // UT-PRESET-03

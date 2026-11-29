@@ -437,5 +437,8 @@ pub fn executor(script: &str) -> Value {
 }
 
 pub fn code(error: RpcError) -> String {
-    error.data.code.unwrap()
+    match &error.data.code {
+        Some(code) => code.clone(),
+        None => panic!("RPC error has no string code: {error:?}"),
+    }
 }

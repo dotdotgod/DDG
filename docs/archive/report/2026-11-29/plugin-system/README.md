@@ -4,3 +4,4 @@
 - [활성 계획](../../../../plan/plugin-system/README.md) · [실행 태스크](../../../../plan/plugin-system/TASKS.md) · [전체 보고서 인덱스](../../../README.md)
 
 - [BATCH_I1_I10.md — 구현 배치 완료](BATCH_I1_I10.md): R0·I1–I10 승인, UT-01..08·S1·S4·7개 크레이트 회귀(621 통과/0 실패/1 제외) 및 Windows 크로스 체크. S2·S3 실기 NOT RUN, 제품 전체 완료 보고·머지 없음.
+- [VERIFY_V3.md — V3/S3 원격 SSH 검증 완료](VERIFY_V3.md): `dotdot-embedding` 실제 SSH 검증 PASS, 비대화형 SSH `PATH` 실버그(`V3-FIX-1`) 수정 및 transport(62)·cli(66) 재검증. `V2/S2` macOS 실창 확인 진행 중, 실네트워크 공개 GitHub Release·Windows/모바일 실기 NOT RUN.
