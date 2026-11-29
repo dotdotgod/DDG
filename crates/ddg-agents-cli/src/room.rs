@@ -5,7 +5,10 @@ use crate::{
     output::{Error, Output, Result, cell, table},
     partial_errors, room_name, running, selected, snapshots, visible,
 };
-use ddg_agents_proto::host::{RoomCreateParams, RoomKind, RoomVisibility};
+use ddg_agents_proto::host::{
+    RoomCreateParams, RoomIconPatch, RoomKind, RoomNamePatch, RoomRenameResult, RoomUpdateParams,
+    RoomVisibility,
+};
 use ddg_agents_transport::HostsConfig;
 use serde::Serialize;
 use serde_json::json;
@@ -77,11 +80,26 @@ pub async fn run(mut args: Args<'_>, config: &HostsConfig, out: Output) -> Resul
     } else {
         None
     };
+    let icon = if let Some(path) = args.value("icon") {
+        let image = ddg_room_image::read(path.as_ref()).map_err(Error::usage)?;
+        Some(RoomIconPatch::Set {
+            mime: image.meta.mime,
+            data_b64: ddg_agents_proto::id::encode_base64(&image.png),
+        })
+    } else {
+        args.has("clear-icon").then_some(RoomIconPatch::Clear)
+    };
     let (client, _events) = connect(profile).await?;
+    if icon.is_some() && !client.supports_room_icons() {
+        return Err(Error::new(
+            "unavailable",
+            "host does not support room icons",
+        ));
+    }
     match args.action {
         Action::RoomCreate => {
             let (size, launch) = create.unwrap();
-            let result = client
+            let mut result = client
                 .room_create_with_agent(RoomCreateParams {
                     default_home_cwd: false,
                     agent_profile: launch.agent_profile,
@@ -94,6 +112,27 @@ pub async fn run(mut args: Args<'_>, config: &HostsConfig, out: Output) -> Resul
                     default_size: size.default_size,
                 })
                 .await?;
+            if icon.is_some() {
+                let id = &result.room.id;
+                result.room = client
+                    .room_update(RoomUpdateParams {
+                        room_id: id.clone(),
+                        name: None,
+                        icon,
+                    })
+                    .await
+                    .map_err(|err| {
+                        let err = Error::from(err);
+                        Error::new(
+                            &err.code,
+                            format!(
+                                "created room {id}, but icon update was not confirmed: {}",
+                                err.message
+                            ),
+                        )
+                    })?
+                    .room;
+            }
             out.show(&result, || {
                 format!(
                     "{}\t{}\n",
@@ -106,10 +145,23 @@ pub async fn run(mut args: Args<'_>, config: &HostsConfig, out: Output) -> Resul
                 )
             })
         }
-        Action::RoomRename => {
-            let result = client
-                .room_rename(args.pos[0].into(), args.pos.get(1).map(|s| (*s).into()))
-                .await?;
+        Action::RoomEdit | Action::RoomRename => {
+            let id = args.pos[0].into();
+            let name = args
+                .string("name")
+                .or_else(|| args.pos.get(1).map(|s| (*s).into()));
+            let result = if icon.is_some() {
+                let update = client
+                    .room_update(RoomUpdateParams {
+                        room_id: id,
+                        name: name.map(|name| RoomNamePatch::Set { name: Some(name) }),
+                        icon,
+                    })
+                    .await?;
+                RoomRenameResult { room: update.room }
+            } else {
+                client.room_rename(id, name).await?
+            };
             out.show(&result, || {
                 format!(
                     "{}\t{}\n",

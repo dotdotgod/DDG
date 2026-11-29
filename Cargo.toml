@@ -9,6 +9,7 @@ members = [
     "crates/ddg-agents-host",
     "crates/ddg-agents-transport",
     "crates/ddg-agents-cli",
+    "crates/ddg-room-image",
     "native",
 ]
 

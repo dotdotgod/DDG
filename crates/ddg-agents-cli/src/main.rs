@@ -146,7 +146,7 @@ async fn run(raw: &[String]) -> Result {
         Overview => overview(&args, &config, out).await,
         MachineLs | MachineAdd | MachineRm | MachineDefault | MachineTest | MachineInstall
         | MachineDiscover => machine::run(&args, config, &path, out).await,
-        RoomLs | RoomCreate | RoomRename | RoomClose => room::run(args, &config, out).await,
+        RoomLs | RoomCreate | RoomEdit | RoomRename | RoomClose => room::run(args, &config, out).await,
         RepoAttach | RepoDetach | WorktreeLs | WorktreeAdd | WorktreeRm => {
             worktree::run(&args, &config, out).await
         }

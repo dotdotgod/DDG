@@ -28,7 +28,8 @@ Commands:
   machine rm | default | test | install <id>
   machine discover
   room (r) ls [--include-hidden]
-  room create [--name <name>] [--agent <id>] [--cwd <dir>] [--cols <n>] [--rows <n>] [-- <cmd-or-args...>]
+  room create [--name <name>] [--icon <file>] [--agent <id>] [--cwd <dir>] [--cols <n>] [--rows <n>] [-- <cmd-or-args...>]
+  room edit <room_id> [--name <name>] [--icon <file> | --clear-icon]
   room rename <room_id> (<name> | --clear)
   room close <room_id> [--yes]                       --yes required for multiple tabs
   repo attach <room_id> <path> [--label <name>]
@@ -107,6 +108,7 @@ pub enum Action {
     MachineDiscover,
     RoomLs,
     RoomCreate,
+    RoomEdit,
     RoomRename,
     RoomClose,
     RepoAttach,
@@ -302,6 +304,7 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
                 match *sub {
                     "ls" => RoomLs,
                     "create" => RoomCreate,
+                    "edit" => RoomEdit,
                     "rename" => RoomRename,
                     "close" => RoomClose,
                     _ => return Err(Error::usage("unknown room command; see ddg --help")),
@@ -357,9 +360,22 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
     if host.is_some_and(|id| id.trim().eq_ignore_ascii_case("all"))
         && !matches!(
             action,
-            Overview | RoomLs | SessionLs | PluginLs | PluginReload | PluginLink | PluginUnlink
-                | PluginTrust | PluginRevoke | PluginInstall | PluginUninstall
-                | UpdateStatus | UpdateCheck | Help | Version | Skill
+            Overview
+                | RoomLs
+                | SessionLs
+                | PluginLs
+                | PluginReload
+                | PluginLink
+                | PluginUnlink
+                | PluginTrust
+                | PluginRevoke
+                | PluginInstall
+                | PluginUninstall
+                | UpdateStatus
+                | UpdateCheck
+                | Help
+                | Version
+                | Skill
         )
     {
         return Err(Error::usage(
@@ -371,9 +387,7 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
         SkillInstall => (&["dir"], &[], 0, 0),
         PluginCall => (&["params"], &["stdin"], 1, 1),
         PluginInspect | PluginReload | PluginLink | PluginUnlink | PluginTrust | PluginRevoke
-        | PluginInstall | PluginUninstall => {
-            (&[], &[], 1, 1)
-        }
+        | PluginInstall | PluginUninstall => (&[], &[], 1, 1),
         UpdateApply => (
             &["channel", "version", "expected-manifest-sha256"],
             &["allow-downgrade", "restart-sessions", "force", "yes"],
@@ -433,7 +447,8 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
             (&[], &[], 1, 1)
         }
         RoomLs => (&[], &["include-hidden"], 0, 0),
-        RoomCreate => (&["name", "cwd", "cols", "rows", "agent"], &[], 0, 0),
+        RoomCreate => (&["name", "icon", "cwd", "cols", "rows", "agent"], &[], 0, 0),
+        RoomEdit => (&["name", "icon"], &["clear-icon"], 1, 1),
         RoomRename => (&[], &["clear"], 1, 2),
         RoomClose => (&[], &["yes"], 1, 1),
         RepoAttach => (&["label"], &[], 2, 2),
@@ -443,7 +458,9 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
         WorktreeRm => (&[], &["force", "force-locked"], 3, 3),
         SessionLs => (&["room"], &["include-hidden"], 0, 0),
         SessionCreate => (
-            &["room", "cwd", "name", "title", "cols", "rows", "agent", "repo", "worktree"],
+            &[
+                "room", "cwd", "name", "title", "cols", "rows", "agent", "repo", "worktree",
+            ],
             &["background"],
             0,
             0,
@@ -629,6 +646,12 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
             Some("specify one SSH target, --docker, or --container-ssh")
         }
         MachineAdd if has("ssh-host") && !has("docker") => Some("--ssh-host requires --docker"),
+        RoomEdit if has("icon") && has("clear-icon") => {
+            Some("--icon and --clear-icon cannot be combined")
+        }
+        RoomEdit if !has("name") && !has("icon") && !has("clear-icon") => {
+            Some("specify --name, --icon or --clear-icon")
+        }
         RoomRename if has("clear") == (args.pos.len() == 2) => {
             Some("specify a room name or --clear, not both")
         }
@@ -1090,6 +1113,9 @@ mod tests {
             "m add",
             "m add host --docker other",
             "m add host --ssh-host foo",
+            "r edit id",
+            "r edit id --icon file --clear-icon",
+            "r create --icon",
             "r rename id foo --clear",
             "r rename id",
             "s create --room id --background",

@@ -821,6 +821,29 @@ fn operator_repo_worktree_workflow_uses_real_git_and_daemons() {
 }
 
 #[test]
+fn room_icons_create_edit_and_clear() {
+    let sb = Sandbox::start();
+    let before = sb.json(&["room", "ls"]);
+    sb.error(&["room", "create", "--icon", "/nonexistent/icon"], "invalid_params");
+    assert_eq!(sb.json(&["room", "ls"]), before);
+
+    let image = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/ddg-icon.png");
+    let created = sb.json(&["room", "create", "--name", "lab", "--icon", image]);
+    let id = created["room"]["id"].as_str().unwrap();
+    let icon = &created["room"]["icon"];
+    assert_eq!(icon["mime"], "image/png");
+    let renamed = sb.json(&["room", "edit", id, "--name", "dev"]);
+    assert_eq!(&renamed["room"]["icon"], icon);
+    let cleared = sb.json(&["room", "edit", id, "--clear-icon"]);
+    assert!(cleared["room"]["icon"].is_null());
+    assert_eq!(cleared["room"]["name"], "dev");
+    let restored = sb.json(&["room", "edit", id, "--icon", image]);
+    assert_eq!(&restored["room"]["icon"], icon);
+    assert_eq!(restored["room"]["name"], "dev");
+    sb.json(&["room", "close", id]);
+}
+
+#[test]
 fn operator_workflow_uses_the_local_host_end_to_end() -> io::Result<()> {
     let sb = Sandbox::start();
     let list = sb.json(&["machine", "ls"]);
