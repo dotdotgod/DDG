@@ -457,7 +457,7 @@ async fn manage_peer(host: Arc<HostService>, idx: usize) {
                             *peer.state.lock().unwrap() = PeerState::Offline(error);
                             host.audit("relay_replaced", &peer.profile.id);
                             eprintln!(
-                                "ddg-agents-host: relay replaced for peer {}; reconnect stopped",
+                                "ddg-host: relay replaced for peer {}; reconnect stopped",
                                 peer.profile.id.trim()
                             );
                             return;

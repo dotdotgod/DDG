@@ -17,7 +17,7 @@ printf '%s  %s\n' c0f9631277f726154c8f521954d17cdc41aac4626fc0df8cf925a19ee58e82
 unzip -q "$vt/vt.zip" -d "$vt"
 lib="$vt/ghostty-vt.xcframework/macos-arm64_x86_64"
 test -f "$lib/libghostty-vt.a"
-lipo -verify_arch "$target_arch" "$lib/libghostty-vt.a"
+lipo "$lib/libghostty-vt.a" -verify_arch "$target_arch"
 otool -arch "$target_arch" -l "$lib/libghostty-vt.a" | grep -A 3 LC_BUILD_VERSION | head -n 12 || true
 printf 'GHOSTTY_VT_LIB_DIR=%s\nMACOSX_DEPLOYMENT_TARGET=11.0\n' "$lib" >> "${GITHUB_ENV:?}"
 if ! xcrun -sdk macosx metal --version; then

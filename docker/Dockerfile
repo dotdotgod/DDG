@@ -58,7 +58,7 @@ RUN set -eux; \
     ls -la /out/lib
 
 # =============================================================================
-# Stage 2: Compile ddg-terminal-server and ddg-agents-host
+# Stage 2: Compile ddg-terminal-server and ddg-host
 # =============================================================================
 FROM --platform=$BUILDPLATFORM rust:1-bookworm AS rust-builder
 ARG BUILDARCH
@@ -97,13 +97,13 @@ RUN set -eux; \
         RELEASE_DIR="target/${RUST_TARGET}/release"; \
         STRIP="${CROSS_PREFIX}-strip"; \
     fi; \
-    cargo build --release "$@" --bin ddg-terminal-server --bin ddg-agents-host; \
-    install -Dt /out/bin "${RELEASE_DIR}/ddg-terminal-server" "${RELEASE_DIR}/ddg-agents-host"; \
-    "${STRIP}" /out/bin/ddg-terminal-server /out/bin/ddg-agents-host
+    cargo build --release "$@" --bin ddg-terminal-server --bin ddg-host; \
+    install -Dt /out/bin "${RELEASE_DIR}/ddg-terminal-server" "${RELEASE_DIR}/ddg-host"; \
+    "${STRIP}" /out/bin/ddg-terminal-server /out/bin/ddg-host
 
 FROM scratch AS binaries
 COPY --from=rust-builder /out/bin/ddg-terminal-server /ddg-terminal-server
-COPY --from=rust-builder /out/bin/ddg-agents-host /ddg-agents-host
+COPY --from=rust-builder /out/bin/ddg-host /ddg-host
 
 # Release jobs use native amd64/arm64 runners; reuse the Bookworm build cache.
 FROM rust-builder AS release-builder
@@ -140,7 +140,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && chmod 700 /home/ddg/.local/state/ddg /home/ddg/.ssh /etc/ddg/ssh
 
 COPY --from=rust-builder /out/bin/ddg-terminal-server /usr/local/bin/ddg-terminal-server
-COPY --from=rust-builder /out/bin/ddg-agents-host /usr/local/bin/ddg-agents-host
+COPY --from=rust-builder /out/bin/ddg-host /usr/local/bin/ddg-host
 COPY docker/sshd_config /etc/ddg/sshd_config
 COPY --chmod=755 docker/entrypoint.sh /usr/local/bin/ddg-entrypoint.sh
 
@@ -157,6 +157,6 @@ WORKDIR /workspace
 EXPOSE 2222
 
 HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
-    CMD ["ddg-agents-host", "health"]
+    CMD ["ddg-host", "health"]
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/ddg-entrypoint.sh"]

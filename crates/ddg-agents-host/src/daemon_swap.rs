@@ -44,9 +44,9 @@ use std::{
 
 type Result<T> = std::result::Result<T, UpdateError>;
 #[cfg(unix)]
-const HOST: &str = "ddg-agents-host";
+const HOST: &str = "ddg-host";
 #[cfg(windows)]
-const HOST: &str = "ddg-agents-host.exe";
+const HOST: &str = "ddg-host.exe";
 #[cfg(unix)]
 const CORE: &str = "ddg-terminal-server";
 #[cfg(windows)]

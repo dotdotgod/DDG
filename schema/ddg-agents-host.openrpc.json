@@ -2073,7 +2073,7 @@
   },
   "info": {
     "description": "DDG Agents entry point: room/tab catalog v2, terminal streams, authenticated session messaging and I/O, optional cross-host relay, and ext.<plugin>.* plugins.",
-    "title": "ddg-agents-host",
+    "title": "ddg-host",
     "version": "0.1.0"
   },
   "methods": [

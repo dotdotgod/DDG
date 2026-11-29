@@ -187,7 +187,7 @@ fn managed_local_mutations_fail_offline_without_state_or_prompt() {
         if !Path::new("/usr/bin/dpkg-query").is_file() {
             return;
         }
-        std::os::unix::fs::symlink("/usr/bin/dpkg-query", managed.join("ddg-agents-host")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/dpkg-query", managed.join("ddg-host")).unwrap();
     }
     let mut hosts = HostsConfig::default();
     hosts.hosts.push(HostProfile {

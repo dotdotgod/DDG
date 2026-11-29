@@ -1,4 +1,4 @@
-//! Custom backend plugin extension contracts (`ext.<plugin_name>.*`) for `ddg-agents-host`.
+//! Custom backend plugin extension contracts (`ext.<plugin_name>.*`) for `ddg-host`.
 
 use crate::host::{Catalog, RoomId, TabId};
 use crate::terminal::AgentState;

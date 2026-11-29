@@ -21,7 +21,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
-pub(crate) const HOST_BIN: &str = "ddg-agents-host";
+pub(crate) const HOST_BIN: &str = "ddg-host";
 pub(crate) const TERMINAL_BIN: &str = "ddg-terminal-server";
 pub(crate) const PROBE_COMMAND: &str =
     r#"sh -c 'printf "DDG_UNAME:%s:%s\n" "$(uname -s)" "$(uname -m)"'"#;
@@ -121,9 +121,9 @@ stop_service() {
     done
 }
 
-host=$(find_service host ddg-agents-host serve) || { echo 'cannot verify host PID' >&2; exit 1; }
+host=$(find_service host ddg-host serve) || { echo 'cannot verify host PID' >&2; exit 1; }
 core=$(find_service core ddg-terminal-server core) || { echo 'cannot verify core PID' >&2; exit 1; }
-stop_service "$host" ddg-agents-host serve host.sock || { echo 'host did not stop safely' >&2; exit 1; }
+stop_service "$host" ddg-host serve host.sock || { echo 'host did not stop safely' >&2; exit 1; }
 stop_service "$core" ddg-terminal-server core terminal.sock || { echo 'core did not stop safely' >&2; exit 1; }
 "#;
 
@@ -1441,7 +1441,7 @@ case "$*" in
     *DDG_UNAME*) echo 'DDG_UNAME:Linux:{arch}' ;;
     *'DDG_RUN_DIR+x'*) : > "$DDG_TEST_TYPED_SSH/restart" ;;
     *'.ddg-terminal-server.tmp.'*) /bin/cat > "$DDG_TEST_TYPED_SSH/terminal" ;;
-    *'.ddg-agents-host.tmp.'*) /bin/cat > "$DDG_TEST_TYPED_SSH/installed" ;;
+    *'.ddg-host.tmp.'*) /bin/cat > "$DDG_TEST_TYPED_SSH/installed" ;;
     *) exit 1 ;;
 esac
 "#
@@ -1454,7 +1454,7 @@ for arg do
     case "$arg" in type=local,dest=*) dest=${arg#type=local,dest=};; esac
 done
 printf terminal > "$dest/ddg-terminal-server"
-printf host > "$dest/ddg-agents-host"
+printf host > "$dest/ddg-host"
 printf '%s\n' '#1 [rust-builder 1/2] RUN compile' '#2 exporting to client directory' >&2
 "#;
         for (name, script) in [("ssh", ssh.as_str()), ("docker", docker)] {
@@ -1556,29 +1556,29 @@ printf '%s\n' '#1 [rust-builder 1/2] RUN compile' '#2 exporting to client direct
 ps() {
     case "$*" in
         *'-p 42 '*) [ "$FORMAT" != busybox ] || return 1
-            if [ "$FORMAT" = wrong_comm ]; then printf '%s\n' sleep; else printf '%s\n' '/bin/ddg-agents-host'; fi ;;
+            if [ "$FORMAT" = wrong_comm ]; then printf '%s\n' sleep; else printf '%s\n' '/bin/ddg-host'; fi ;;
         *'-p 43 '*) [ "$FORMAT" != busybox ] || return 1
             printf '%s\n' "$CORE_COMM" ;;
         *'-p 44 '*) printf '%s\n' ddg-terminal-se ;;
         *'-p 45 '*) printf '%s\n' sleep ;;
-        *'-p 46 '*) printf '%s\n' ddg-agents-host ;;
+        *'-p 46 '*) printf '%s\n' ddg-host ;;
         *'-o pid,user,comm'*)
             [ "$FORMAT" = busybox ] || return 1
             owner=$(id -un)
-            printf 'PID USER COMMAND\n42 %s ddg-agents-host\n43 %s ddg-terminal-server\n' "$owner" "$owner" ;;
+            printf 'PID USER COMMAND\n42 %s ddg-host\n43 %s ddg-terminal-server\n' "$owner" "$owner" ;;
         *'-o pid,user,args'*)
             [ "$FORMAT" = busybox ] || return 1
             owner=$(id -un)
-            printf 'PID USER COMMAND\n 99 other ddg-agents-host serve\n'
-            [ -e "$DDG_RUN_DIR/42.stopped" ] || printf '42 %s {ddg-agents-host} /home/user/.local/bin/ddg-agents-host serve\n' "$owner"
+            printf 'PID USER COMMAND\n 99 other ddg-host serve\n'
+            [ -e "$DDG_RUN_DIR/42.stopped" ] || printf '42 %s {ddg-host} /home/user/.local/bin/ddg-host serve\n' "$owner"
             [ -e "$DDG_RUN_DIR/43.stopped" ] || printf '43 %s {ddg-terminal-server} /bin/ddg-terminal-server core\n' "$owner"
             printf '44 %s ddg-terminal-server holder\n' "$owner" ;;
         *'-o pid=,args='*)
             [ "$FORMAT" != busybox ] || return 1
-            printf '%s ddg-agents-host serve\n' "$$"
-            [ -e "$DDG_RUN_DIR/42.stopped" ] || printf '%s\n' '   42 /home/user/.local/bin/ddg-agents-host serve'
+            printf '%s ddg-host serve\n' "$$"
+            [ -e "$DDG_RUN_DIR/42.stopped" ] || printf '%s\n' '   42 /home/user/.local/bin/ddg-host serve'
             [ -e "$DDG_RUN_DIR/43.stopped" ] || printf '   43\t/bin/ddg-terminal-server core\n'
-            printf '%s\n' '44 ddg-terminal-server holder' '45 sleep 60' '46 ddg-agents-host serve-extra' '47 sh -c ddg-agents-host serve' ;;
+            printf '%s\n' '44 ddg-terminal-server holder' '45 sleep 60' '46 ddg-host serve-extra' '47 sh -c ddg-host serve' ;;
         *) return 1 ;;
     esac
 }

@@ -1,4 +1,4 @@
-//! `ddg-agents-host` catalog, room/tab/space/executor, and standard client RPC types.
+//! `ddg-host` catalog, room/tab/space/executor, and standard client RPC types.
 
 use crate::id::{parse_session_id, parse_standard_room_id, validate_background_room_id};
 use crate::plugin::{PluginBadge, PluginInfo, PluginTabOrigin, PluginTuiMode};
@@ -1487,7 +1487,7 @@ pub enum PluginActionRunResult {
     },
     Tui {
         room_id: RoomId,
-        tab: TabRecord,
+        tab: Box<TabRecord>,
         mode: PluginTuiMode,
     },
 }

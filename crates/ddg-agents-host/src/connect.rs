@@ -1,4 +1,4 @@
-//! `ddg-agents-host connect` (stdin/stdout ↔ host.sock bridge) and `health`.
+//! `ddg-host connect` (stdin/stdout ↔ host.sock bridge) and `health`.
 
 use crate::paths::Paths;
 use ddg_agents_os::ipc::{LocalStream, connect};
@@ -35,7 +35,7 @@ pub fn connect_or_start(paths: &Paths) -> io::Result<LocalStream> {
         std::thread::sleep(Duration::from_millis(20));
     }
     Err(io::Error::other(format!(
-        "ddg-agents-host did not listen within 6s at {}",
+        "ddg-host did not listen within 6s at {}",
         paths.host_sock.display()
     )))
 }
@@ -98,6 +98,6 @@ pub fn run_health() -> io::Result<()> {
     if resp.result.and_then(|v| v["ok"].as_bool()) == Some(true) {
         Ok(())
     } else {
-        Err(io::Error::other("ddg-agents-host health check failed"))
+        Err(io::Error::other("ddg-host health check failed"))
     }
 }

@@ -128,7 +128,7 @@ fn macos_and_rollback_preflight_and_pinned_requirement() {
         r#"anchor apple generic and identifier "com.acme.ddg" and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "ABCDE12345""#
     );
     assert_eq!(EXPECTED_APPLE_TEAM_ID, "PLACEHOLDER_TEAM_ID");
-    assert_eq!(EXPECTED_BUNDLE_ID, "com.dotdotgod.agents");
+    assert_eq!(EXPECTED_BUNDLE_ID, "com.dotdotgod.ddg");
     assert_eq!(
         verify_macos_app_bundle(&app, "ATTACKTEAM", EXPECTED_BUNDLE_ID)
             .unwrap_err()

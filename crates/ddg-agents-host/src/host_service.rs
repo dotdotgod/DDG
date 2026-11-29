@@ -347,9 +347,9 @@ impl HostService {
         mpsc::UnboundedReceiver<Frame>,
     )> {
         let term = if start {
-            TermConn::connect(paths, "ddg-agents-host-control").await?
+            TermConn::connect(paths, "ddg-host-control").await?
         } else {
-            TermConn::connect_existing(paths, "ddg-agents-host-control").await?
+            TermConn::connect_existing(paths, "ddg-host-control").await?
         };
         // Subscribe before using the snapshot so exits between snapshot and restore are not lost.
         let (tx, rx) = mpsc::unbounded_channel();
@@ -2502,7 +2502,7 @@ impl HostService {
                         }
                         return Ok(PluginActionRunResult::Tui {
                             room_id: room.id.clone(),
-                            tab: tab.clone(),
+                            tab: Box::new(tab.clone()),
                             mode,
                         });
                     }
@@ -2546,7 +2546,7 @@ impl HostService {
         ).await?;
         Ok(PluginActionRunResult::Tui {
             room_id: room.id,
-            tab: room.tabs.pop().expect("created tab"),
+            tab: Box::new(room.tabs.pop().expect("created tab")),
             mode,
         })
     }

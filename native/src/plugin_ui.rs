@@ -2071,7 +2071,7 @@ mod tests {
                     req,
                     Ok(PluginReply::Action(PluginActionRunResult::Tui {
                         room_id: added.id.clone(),
-                        tab: tab.clone(),
+                        tab: Box::new(tab.clone()),
                         mode: PluginTuiMode::Tab,
                     })),
                     None,
@@ -2106,7 +2106,7 @@ mod tests {
                 let rec = tab_rec(5, true);
                 d.plugin_event("local", connection.clone(), req,
                     Ok(PluginReply::Action(PluginActionRunResult::Tui {
-                        room_id: "rm_bg_test".into(), tab: rec.clone(), mode: PluginTuiMode::Overlay,
+                        room_id: "rm_bg_test".into(), tab: Box::new(rec.clone()), mode: PluginTuiMode::Overlay,
                     })), None, inbox);
                 let attach = d.peek.as_ref().unwrap().tab.attach_request.unwrap();
                 d.plugin_event("local", connection.clone(), attach, Ok(PluginReply::Attached(TabStreamHandle {
