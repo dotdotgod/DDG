@@ -9,7 +9,7 @@
 
 ## 보고서
 
-- [플러그인 시스템 1~3단계 보고 목차](report/2026-11-29/plugin-system/README.md) — [R0·I1–I10 구현 배치](report/2026-11-29/plugin-system/BATCH_I1_I10.md) · S1·[S3 원격 SSH](report/2026-11-29/plugin-system/VERIFY_V3.md)·S4·회귀 검증 완료 · S2 진행 중 · 실네트워크 Release/머지 미수행
+- [플러그인 시스템 1~3단계 보고 목차](report/2026-11-29/plugin-system/README.md) — [R0·I1–I10 구현 배치](report/2026-11-29/plugin-system/BATCH_I1_I10.md) · S1·[S2 macOS 실창](report/2026-11-29/plugin-system/VERIFY_V2.md)·[S3 원격 SSH](report/2026-11-29/plugin-system/VERIFY_V3.md)·S4·회귀 검증 완료 · 실네트워크 Release/Windows·모바일 실기 NOT RUN
 - [에이전트 로컬 알림 계획 보고](report/2026-11-29/agent-local-notifications/README.md) — 계획 작성 완료 · 구현·검증·머지 미수행
 
 - [룸 전환 단축키 보고 목차](report/2026-11-28/room-switch-shortcut/README.md) — [최종 보고 (FINAL.md)](report/2026-11-28/room-switch-shortcut/FINAL.md) · `main` 통합·원격 push 미승인
