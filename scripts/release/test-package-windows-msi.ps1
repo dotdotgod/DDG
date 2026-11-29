@@ -93,7 +93,7 @@ function Read-Msi([string]$Path, [string]$Query, [int]$Columns) {
     $view = $null
     try {
         $view = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @($Query))
-        $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
+        [void]$view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
         while ($record = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)) {
             try {
                 ,@(for ($i = 1; $i -le $Columns; $i++) {
@@ -108,6 +108,7 @@ function Read-Msi([string]$Path, [string]$Query, [int]$Columns) {
 }
 function ProductCode([string]$Path) {
     $row = @(Read-Msi $Path 'SELECT `Value` FROM `Property` WHERE `Property` = ''ProductCode''' 1)
+    Assert ($row.Count -eq 1 -and $row[0].Count -eq 1 -and $row[0][0] -match '^\{[0-9A-Fa-f-]{36}\}$') "Expected one ProductCode in $Path"
     [string]$row[0][0]
 }
 function IsInstalled([string]$Code) {
