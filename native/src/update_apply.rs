@@ -31,6 +31,8 @@ pub async fn apply(
             return macos::handoff(paths, version, tag, repo, restart, downgrade).await;
             #[cfg(not(target_os = "macos"))]
             {
+                #[cfg(windows)]
+                reject_managed_windows_install(&std::env::current_exe().map_err(storage)?)?;
                 let _ = (paths, version, tag, repo, downgrade);
                 Err(UpdateError::new(
                     Code::InstallDirNotWritable,
@@ -39,6 +41,10 @@ pub async fn apply(
             }
         }
         Change::ApplyRemote | Change::Rollback => {
+            #[cfg(windows)]
+            if remote.is_none() && matches!(change, Change::Rollback) {
+                reject_managed_windows_install(&std::env::current_exe().map_err(storage)?)?;
+            }
             if let Some(profile) = &remote {
                 if !matches!(profile.transport, HostTransport::Ssh { .. }) {
                     return Err(UpdateError::new(
@@ -120,6 +126,31 @@ pub async fn apply(
             ))
         }
     }
+}
+
+#[cfg(windows)]
+fn reject_managed_windows_install(exe: &std::path::Path) -> Result<(), UpdateError> {
+    use ddg_agents_update::managed::{DAEMON_TARGETS, check_managed_target};
+    let dir = exe
+        .parent()
+        .ok_or_else(|| storage("Executable has no install directory"))?;
+    let mut targets = DAEMON_TARGETS.to_vec();
+    targets.push("ddg-agents-native.exe");
+    if let Some(managed) = check_managed_target(dir, &targets)? {
+        return Err(managed.into_error());
+    }
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn update_apply_windows_msi_reports_package_manager_error() {
+    let install = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join(".ddg-msi-managed"), []).unwrap();
+    let error = reject_managed_windows_install(&install.path().join("ddg-agents-native.exe"))
+        .unwrap_err();
+    assert_eq!(error.code, Code::ManagedByPackageManager);
+    assert!(error.message().contains("DDG Agents MSI"));
 }
 
 #[cfg(target_os = "macos")]
@@ -315,6 +346,7 @@ mod macos {
             .map_err(storage)?;
         ensure_private_dir(stage.path()).map_err(storage)?;
         let archive = stage.path().join("release.archive");
+        let unpacked = stage.path().join("unpacked");
         github::download_archive(
             &format!("{base}/{}", artifact.name),
             &archive,
@@ -323,9 +355,9 @@ mod macos {
         .await?;
         let file = File::open(&archive).map_err(storage)?;
         if artifact.name.ends_with(".zip") {
-            extract_zip(file, stage.path())?;
+            extract_zip(file, &unpacked)?;
         } else if artifact.name.ends_with(".tar.gz") {
-            extract_tar_gz(file, stage.path())?;
+            extract_tar_gz(file, &unpacked)?;
         } else {
             return Err(UpdateError::new(
                 Code::ArchiveUnsafe,
@@ -334,14 +366,14 @@ mod macos {
         }
         let unsafe_path =
             || UpdateError::new(Code::ArchiveUnsafe, "Invalid app bundle path.");
-        let bundle = stage.path().join(
+        let bundle = unpacked.join(
             enclosing_app(Path::new(&artifact.binaries["ddg"].path)).ok_or_else(unsafe_path)?,
         );
         let binary_sha256s: BTreeMap<_, _> = artifact
             .binaries
             .values()
             .map(|binary| {
-                let path = stage.path().join(&binary.path);
+                let path = unpacked.join(&binary.path);
                 let relative = path
                     .strip_prefix(&bundle)
                     .ok()
@@ -357,18 +389,24 @@ mod macos {
             })
             .collect::<Result<_, UpdateError>>()?;
         verify_macos_app_bundle(&bundle, EXPECTED_APPLE_TEAM_ID, EXPECTED_BUNDLE_ID)?;
+        let require_absent = |path: &Path| match path.symlink_metadata() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(unsafe_path()),
+        };
+        for name in ["manifest.json", "manifest.json.sig"] {
+            require_absent(&unpacked.join(name))?;
+        }
         let write = |name: &str, bytes: &[u8]| {
             let dest = stage.path().join(name);
-            if !matches!(dest.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-            {
-                return Err(unsafe_path());
-            }
+            require_absent(&dest)?;
             write_atomic(&dest, bytes).map_err(storage)
         };
-        // Retain the original verified bytes for the helper's live daemon replacement.
+        // The app helper reads the root metadata; the daemon helper reads the extracted tree.
         write("manifest.json", &raw)?;
-        if let Some(signature) = signature {
-            write("manifest.json.sig", &signature)?;
+        write_atomic(&unpacked.join("manifest.json"), &raw).map_err(storage)?;
+        if let Some(signature) = &signature {
+            write("manifest.json.sig", signature)?;
+            write_atomic(&unpacked.join("manifest.json.sig"), signature).map_err(storage)?;
         }
         let job = SwapJob {
             staging_app_path: bundle,

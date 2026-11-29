@@ -224,6 +224,7 @@ fn error_card(code: Code, message: &str, reset_at: Option<u64>) -> ErrorCard {
         Code::NotarizationInvalid => ("App notarization verification failed", false, false),
         Code::AppTranslocated => ("Run the app from its installed location", false, false),
         Code::InstallDirNotWritable => ("Install location is not writable", false, false),
+        Code::ManagedByPackageManager => ("Update with your package manager", false, false),
         Code::InsufficientDiskSpace => ("Not enough disk space", false, false),
         Code::ArchiveUnsafe => ("Unsafe archive", false, false),
         Code::ConfirmationRequired => ("Confirmation required", false, false),
@@ -351,7 +352,13 @@ mod tests {
 
     #[test]
     fn update_controller_cards() {
-        assert_eq!(Code::ALL.len(), 31);
+        assert_eq!(Code::ALL.len(), 32);
+        let managed = card(&ddg_agents_update::managed::ManagedInstall::WindowsMsi {
+            install_dir: "DDG Agents".into(),
+        }.into_error());
+        assert_eq!(managed.title, "Update with your package manager");
+        assert!(managed.message.contains("DDG Agents MSI"));
+        assert!(!managed.can_retry);
         assert_eq!(
             error_card(Code::RateLimited, "", None).title,
             "GitHub rate limit"
