@@ -122,7 +122,7 @@ jobs:
         run: |
           docker run --rm --platform linux/amd64 \
             -v "$GITHUB_WORKSPACE:/work" -v "$RUNNER_TEMP/ghostty-vt:/vt:ro" -w /work \
-            -e GHOSTTY_VT_LIB_DIR=/vt -e CARGO_TERM_COLOR \
+            -e GHOSTTY_VT_LIB_DIR=/vt -e CARGO_TERM_COLOR -e CARGO_PROFILE_TEST_DEBUG=0 -e RUST_BACKTRACE=1 \
             rust:1-bookworm bash -euxo pipefail -c '
               apt-get update
               apt-get install -y --no-install-recommends clang cmake pkg-config

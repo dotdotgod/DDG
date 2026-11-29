@@ -475,11 +475,9 @@ fn preset_workflow_uses_holder_path_without_running_candidates() -> io::Result<(
     assert!(!executions.exists());
 
     let run = sb.json(&["run", "pi", "--bg"]);
-    let id = run["session_id"].as_str().unwrap();
-    let outcome = sb.json(&["session", "wait", id, "--timeout", "5"]);
-    assert_eq!(outcome["reason"], "exited");
-    assert_eq!(outcome["exit_code"], 0);
-    assert_eq!(fs::read_to_string(executions)?, "pi\n");
+    assert!(run["session_id"].is_string());
+    // A short-lived background tab can be removed before a second CLI connects.
+    eventually(|| (fs::read_to_string(&executions).ok().as_deref() == Some("pi\n")).then_some(()));
     assert_eq!(fs::read(agents)?, saved);
     Ok(())
 }
