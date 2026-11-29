@@ -7,6 +7,7 @@ mod host_service;
 mod hub;
 mod paths;
 mod plugin_host;
+mod room_icons;
 mod plugin_store;
 mod server;
 mod term_conn;
