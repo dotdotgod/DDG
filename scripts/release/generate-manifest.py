@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Hash release archives and sign the exact manifest bytes when enabled."""
+"""Generate the updater manifest and canonical SHA256SUMS from final release assets."""
 import argparse
 import base64
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -75,24 +76,41 @@ def inspect_archive(path, platform, prefix, extension, binaries):
     return {"platform": platform, "name": path.name, "sha256": digest, "size": size, "binaries": hashes}
 
 
-def detached_signature(manifest, key, key_id):
-    # Rust verifies the raw manifest bytes and reads the raw 64-byte signature from a JSON envelope.
-    with tempfile.TemporaryDirectory(prefix="ddg-sign-") as directory:
-        manifest_path = Path(directory) / "manifest.json"
-        key_path = Path(directory) / "release.pem"
-        manifest_path.write_bytes(manifest)
-        key_path.write_bytes(key)
-        public_key = subprocess.check_output([
-            "openssl", "pkey", "-in", str(key_path), "-pubout", "-outform", "DER",
-        ], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if len(public_key) != 44 or not public_key.startswith(bytes.fromhex("302a300506032b6570032100")):
-            raise ValueError("expected an Ed25519 PEM private key")
-        signature = subprocess.check_output([
-            "openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(key_path), "-in", str(manifest_path),
-        ], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def openssl(*args):
+    return subprocess.check_output(["openssl", *args], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def ed25519_public(key_path):
+    public = openssl("pkey", "-in", key_path, "-pubout", "-outform", "DER")
+    if len(public) != 44 or not public.startswith(bytes.fromhex("302a300506032b6570032100")):
+        raise ValueError("expected an Ed25519 PEM private key")
+    return public
+
+
+def detached_signature(payload_path, key_path, key_id):
+    signature = openssl("pkeyutl", "-sign", "-rawin", "-inkey", key_path, "-in", payload_path)
     if len(signature) != 64:
         raise ValueError("expected a 64-byte Ed25519 signature")
     return json_bytes({"algorithm": "ed25519", "key_id": key_id, "value": base64.b64encode(signature).decode("ascii")})
+
+
+def installer_hashes(outputs, version, channel):
+    names = [f"ddg-agents-{version}-install.sh"]
+    if channel == "stable":
+        names += [f"ddg-agents-{version}-windows-x86_64.msi",
+                  f"ddg-agents_{version}_amd64.deb", f"ddg-agents_{version}_arm64.deb"]
+    candidates = {p.name: p for p in outputs.iterdir()
+                  if re.fullmatch(r"ddg-agents[-_].*(?:\.msi|\.deb|[-_]install\.sh)", p.name, re.I)}
+    if extra := sorted(candidates.keys() - set(names)):
+        raise ValueError(f"unexpected installer(s) for {channel}: {', '.join(extra)}")
+    digests = {}
+    for name in names:
+        path = candidates.get(name)
+        if path is None or path.is_symlink() or not path.is_file():
+            raise ValueError(f"missing regular installer file: {name}")
+        with path.open("rb") as stream:
+            digests[name] = sha256(stream)
+    return digests
 
 
 def json_bytes(value):
@@ -103,12 +121,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifacts-dir", type=Path, required=True, help="read archives and write metadata here")
     parser.add_argument("--tag", required=True)
-    parser.add_argument("--require-all", action="store_true", help="require every release platform")
+    parser.add_argument("--require-all", action="store_true", help="require every updater archive")
+    parser.add_argument("--require-installers", action="store_true", help="require the exact channel installer set")
     parser.add_argument("--holder-restart-required", action="store_true")
     parser.add_argument("--release-notes-summary", default="")
     parser.add_argument("--ed25519-key-file", type=Path, help="PEM private key for Phase 1 dry runs only")
     parser.add_argument("--ed25519-key-id", default=os.environ.get("RELEASE_ED25519_KEY_ID"))
+    sums_source = parser.add_mutually_exclusive_group()
+    sums_source.add_argument("--sums-ed25519-key-env", action="store_true",
+                             help="sign SUMS with INSTALLER_ED25519_PRIVATE_KEY and INSTALLER_ED25519_KEY_ID")
+    sums_source.add_argument("--sums-ed25519-key-file", type=Path, help="PEM key for test fixtures only")
+    parser.add_argument("--sums-ed25519-key-id", help="test key ID for --sums-ed25519-key-file (default: dry-run)")
     args = parser.parse_args()
+    outputs = args.artifacts_dir
+    for name in ("manifest.json.sig", "SHA256SUMS.sig", "SHA256SUMS.asc"):
+        (outputs / name).unlink(missing_ok=True)
+
     match = TAG.fullmatch(args.tag)
     if not match or any(int(n) >= 2**64 for n in match[1].split(".")):
         parser.error("--tag must be a SemVer release tag")
@@ -118,12 +146,29 @@ def main():
     signing_required = not re.search(
         r"^pub const RELEASE_PUBKEYS:\s*&\[\(&str,\s*\[u8;\s*32\]\)\]\s*=\s*&\[\s*\]\s*;", source, re.M,
     )
-    key = os.environ.get("RELEASE_ED25519_PRIVATE_KEY", "").strip()
-    if signing_required and (not key or args.ed25519_key_file or not (args.ed25519_key_id or "").strip()):
+    release_env = os.environ.get("RELEASE_ED25519_PRIVATE_KEY", "").strip()
+    if signing_required and (not release_env or args.ed25519_key_file or not (args.ed25519_key_id or "").strip()):
         parser.error("Phase 2 requires RELEASE_ED25519_PRIVATE_KEY (PEM) and RELEASE_ED25519_KEY_ID")
+    release_key = (release_env.encode("utf-8") + b"\n" if signing_required else
+                   args.ed25519_key_file.read_bytes() if args.ed25519_key_file else None)
+
+    sums_key = None
+    sums_id = "dry-run" if args.sums_ed25519_key_id is None else args.sums_ed25519_key_id.strip()
+    if args.sums_ed25519_key_id is not None and not args.sums_ed25519_key_file:
+        parser.error("--sums-ed25519-key-id requires --sums-ed25519-key-file")
+    if args.sums_ed25519_key_env:
+        sums_env = os.environ.get("INSTALLER_ED25519_PRIVATE_KEY", "").strip()
+        sums_id = os.environ.get("INSTALLER_ED25519_KEY_ID", "").strip()
+        if not sums_env or not sums_id:
+            parser.error("--sums-ed25519-key-env requires INSTALLER_ED25519_PRIVATE_KEY (PEM) and INSTALLER_ED25519_KEY_ID")
+        sums_key = sums_env.encode("utf-8") + b"\n"
+    elif args.sums_ed25519_key_file:
+        if not sums_id:
+            parser.error("--sums-ed25519-key-id must not be blank")
+        sums_key = args.sums_ed25519_key_file.read_bytes()
 
     version = args.tag.removeprefix("v")
-    outputs = args.artifacts_dir
+    channel = "prerelease" if match[2] else "stable"
     artifacts = []
     for platform, (format_, prefix, extension, binaries) in PLATFORMS.items():
         path = outputs / f"ddg-agents-{version}-{platform}.{format_}"
@@ -136,7 +181,7 @@ def main():
         "schema_version": 1,
         "version": version,
         "tag": args.tag,
-        "channel": "prerelease" if match[2] else "stable",
+        "channel": channel,
         "published_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
         "protocol_version": 1,
         "holder_protocol_version": 1,
@@ -145,24 +190,54 @@ def main():
         "release_notes_summary": args.release_notes_summary,
         "artifacts": artifacts,
     })
-    signature = None
-    if signing_required or args.ed25519_key_file:
-        signature = detached_signature(
-            manifest, key.encode("utf-8") + b"\n" if signing_required else args.ed25519_key_file.read_bytes(),
-            args.ed25519_key_id or "dry-run",
-        )
-    sig_path = outputs / "manifest.json.sig"
-    sig_path.unlink(missing_ok=True)
-    (outputs / "manifest.json").write_bytes(manifest)
-    (outputs / "SHA256SUMS").write_text("".join(f"{a['sha256']}  {a['name']}\n" for a in artifacts), encoding="ascii")
-    if signature is not None:
-        sig_path.write_bytes(signature)
+    # T6 can consume these exact basenames, then explicitly add SUMS and verified signatures.
+    digests = {a["name"]: a["sha256"] for a in artifacts}
+    digests["manifest.json"] = hashlib.sha256(manifest).hexdigest()
+    if args.require_installers:
+        digests.update(installer_hashes(outputs, version, channel))
+    sums = "".join(f"{digest}  {name}\n" for name, digest in digests.items()).encode("ascii")
+
+    with tempfile.TemporaryDirectory(prefix=".ddg-metadata-", dir=outputs) as directory, ExitStack() as stack:
+        staging = Path(directory)
+        names = ["manifest.json", "SHA256SUMS"]
+        (staging / "manifest.json").write_bytes(manifest)
+        (staging / "SHA256SUMS").write_bytes(sums)
+        if release_key is not None or sums_key is not None:
+            temp_root = Path(tempfile.gettempdir()).resolve()
+            if temp_root.is_relative_to(outputs.resolve()):
+                raise ValueError("the signing temp directory must be outside the artifact tree")
+            # An interrupted signing job must not leave PEMs where artifact collection can pick them up.
+            secrets = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ddg-sign-", dir=temp_root)))
+        if release_key is not None:
+            manifest_pem = secrets / "manifest.pem"
+            manifest_pem.write_bytes(release_key)
+            manifest_public = ed25519_public(manifest_pem)
+            (staging / "manifest.json.sig").write_bytes(detached_signature(
+                staging / "manifest.json", manifest_pem, args.ed25519_key_id or "dry-run",
+            ))
+            names.append("manifest.json.sig")
+        if sums_key is not None:
+            sums_pem = secrets / "sums.pem"
+            sums_pem.write_bytes(sums_key)
+            sums_public = ed25519_public(sums_pem)
+            if release_key is not None and sums_public == manifest_public:
+                raise ValueError("SUMS requires an independent Ed25519 key (not the manifest signing key)")
+            if release_env and not signing_required:
+                # A Phase 1 release key is not used to sign the manifest, but must not sign SUMS either.
+                release_pem = secrets / "release-env.pem"
+                release_pem.write_bytes(release_env.encode("utf-8") + b"\n")
+                if sums_public == ed25519_public(release_pem):
+                    raise ValueError("SUMS requires an independent Ed25519 key (not RELEASE_ED25519_PRIVATE_KEY)")
+            (staging / "SHA256SUMS.sig").write_bytes(detached_signature(staging / "SHA256SUMS", sums_pem, sums_id))
+            names.append("SHA256SUMS.sig")
+        for name in names:
+            (staging / name).replace(outputs / name)
 
 
 if __name__ == "__main__":
     try:
         main()
     except subprocess.CalledProcessError:
-        raise SystemExit("OpenSSL could not sign the manifest (expected an Ed25519 PEM private key)") from None
+        raise SystemExit("OpenSSL could not sign release metadata (expected an Ed25519 PEM private key)") from None
     except (OSError, ValueError, tarfile.TarError, zipfile.BadZipFile) as error:
         raise SystemExit(str(error)) from None
