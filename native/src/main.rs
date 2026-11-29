@@ -13135,10 +13135,7 @@ mod tests {
                     let rows = d.agent_rows();
                     let row = rows.iter().find(|r| r.entry.tab == record.id).unwrap();
                     assert_eq!(row.entry.title, alias.unwrap_or("Task title"));
-                    assert_eq!(row.entry.sidebar_label(), alias.map_or_else(
-                        || "룸 1".to_owned(),
-                        |name| format!("{name} · 룸 1"),
-                    ));
+                    assert_eq!(row.entry.sidebar_label(), alias.unwrap_or("룸 1"));
                     assert_eq!(row.entry.key, format!("local:{}", record.id));
                     assert!(row.pinned && row.entry.unread);
                     assert_eq!(row.entry.state, AgentState::Working);
@@ -13209,7 +13206,7 @@ mod tests {
             }));
             flush(cx);
             assert_labels(cx, Some("Alias"));
-            assert!(cx.debug_bounds("agent-row-text:local:ses_00000000000000000000000002:Alias · 룸 1").is_some());
+            assert!(cx.debug_bounds("agent-row-text:local:ses_00000000000000000000000002:Alias").is_some());
             cx.update(|window, app| view.update(app, |d, cx| {
                 assert!(d.active_overlay.is_none() && d.rename_input.is_none());
                 assert!(d.focus.is_focused(window));
@@ -16995,7 +16992,7 @@ mod tests {
                     assert_eq!(promoted.room_label, "Destination");
                     assert_eq!(promoted.location, "Destination · Host");
                     assert_eq!(promoted.title, "rules-sol");
-                    assert_eq!(promoted.sidebar_label(), "rules-sol · Destination");
+                    assert_eq!(promoted.sidebar_label(), "rules-sol");
                     let machine = d.active_machine().unwrap();
                     let tab = machine.rooms[1].tabs.iter().find(|t| t.id == child.id).unwrap();
                     assert_eq!(d.top_tab_label(machine, tab).name.as_ref(), "rules-sol");
@@ -17025,7 +17022,7 @@ mod tests {
                     assert!(!rows.iter().any(|r| r.entry.tab == grandchild.id));
                     let moved = &rows.iter().find(|r| r.entry.tab == status_only.id).unwrap().entry;
                     assert!(!moved.background);
-                    assert_eq!(moved.sidebar_label(), "status-only · Destination");
+                    assert_eq!(moved.sidebar_label(), "status-only");
                     let machine = d.active_machine().unwrap();
                     let tab = machine.rooms[1].tabs.iter().find(|t| t.id == grandchild.id).unwrap();
                     assert_eq!(d.top_tab_label(machine, tab).name.as_ref(), "plain-shell");
@@ -17112,7 +17109,7 @@ mod tests {
         }
 
         #[gpui::test]
-        fn agent_list_renders_room_label_and_physical_location_in_tooltip(cx: &mut TestAppContext) {
+        fn agent_list_renders_alias_or_room_and_preserves_tooltip_and_selection(cx: &mut TestAppContext) {
             use gpui::Modifiers;
             use std::time::Duration;
 
@@ -17153,9 +17150,9 @@ mod tests {
             let labels = |cx: &mut VisualTestContext| {
                 for selector in [
                     "agent-row-text:local:ses_00000000000000000000000001:Workspace",
-                    "agent-row-text:local:ses_00000000000000000000000041:Child session · Workspace",
-                    "agent-row-text:local:ses_00000000000000000000000042:rules-sol · Workspace",
-                    "agent-row-text:local:ses_00000000000000000000000043:plan-sol · Workspace",
+                    "agent-row-text:local:ses_00000000000000000000000041:Child session",
+                    "agent-row-text:local:ses_00000000000000000000000042:rules-sol",
+                    "agent-row-text:local:ses_00000000000000000000000043:plan-sol",
                     "agent-row-text:local:ses_00000000000000000000000044:Workspace",
                 ] {
                     assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
@@ -17163,7 +17160,7 @@ mod tests {
             };
             labels(cx);
             let row = cx
-                .debug_bounds("agent-row-text:local:ses_00000000000000000000000041:Child session · Workspace")
+                .debug_bounds("agent-row-text:local:ses_00000000000000000000000041:Child session")
                 .unwrap();
             cx.simulate_mouse_move(row.center(), None, Modifiers::none());
             cx.run_until_parked();
@@ -17181,7 +17178,7 @@ mod tests {
             cx.run_until_parked();
             labels(cx);
             let compact_row = cx
-                .debug_bounds("agent-row-text:local:ses_00000000000000000000000041:Child session · Workspace")
+                .debug_bounds("agent-row-text:local:ses_00000000000000000000000041:Child session")
                 .unwrap();
             assert!(compact_row.size.width < row.size.width);
 
@@ -17260,10 +17257,7 @@ mod tests {
                         assert_eq!(tab.name.as_deref(), alias);
                         assert_eq!(row.name.as_deref(), alias);
                         assert_eq!(row.title, alias.unwrap_or(osc));
-                        assert_eq!(row.sidebar_label(), match alias {
-                            Some(name) => format!("{name} · Workspace"),
-                            None => "Workspace".into(),
-                        });
+                        assert_eq!(row.sidebar_label(), alias.unwrap_or("Workspace"));
                         assert_eq!(d.top_tab_label(machine, tab).name.as_ref(), alias.unwrap_or("pi"));
                     }
                     if i == 0 {
