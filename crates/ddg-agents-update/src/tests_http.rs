@@ -95,6 +95,92 @@ async fn http_guard_urls_redirects_and_opt_out() {
 }
 
 #[tokio::test]
+async fn byte_observer_reports_only_successful_writes() {
+    let mut output = Vec::new();
+    let mut observed = Vec::new();
+    let mut input = [b"abc".as_slice(), b"de", b"extra"].into_iter();
+    let error = read_bounded_with_progress(
+        &mut output,
+        5,
+        async || Ok(input.next()),
+        Some(|size| observed.push(size)),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, Code::ResponseTooLarge);
+    assert_eq!(output, b"abcde");
+    assert_eq!(observed, [3, 5]);
+
+    let (mut writer, reader) = tokio::io::duplex(16);
+    drop(reader);
+    let error = read_bounded_with_progress(
+        &mut writer,
+        5,
+        async || Ok(Some(b"abc")),
+        Some(|_| panic!("failed write reported")),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, Code::InstallDirNotWritable);
+    let error = read_bounded_with_progress::<&[u8]>(
+        &mut output,
+        6,
+        async || Err(network("fixture read error")),
+        Some(|_| panic!("failed read reported")),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, Code::NetworkError);
+}
+
+#[tokio::test]
+async fn archive_observer_distinguishes_header_totals_and_preserves_checksum_cleanup() {
+    let staging = tempfile::tempdir().unwrap();
+    let path = staging.path().join("release.zip");
+    for (length, valid, dropped) in [
+        (None, true, false),
+        (Some(0), true, false),
+        (Some(5), true, false),
+        (Some(5), false, false),
+        (Some(5), true, true),
+    ] {
+        let mut chunks = [b"abc".as_slice(), b"de"].into_iter();
+        let digest = Sha256::digest(if valid { b"abcde" } else { b"other" }).into();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut rx = if dropped {
+            drop(rx);
+            None
+        } else {
+            Some(rx)
+        };
+        let result = write_verified_archive(
+            &path,
+            digest,
+            length,
+            async || Ok(chunks.next()),
+            Some(|written, total| {
+                let _ = tx.send((written, total));
+            }),
+        )
+        .await;
+        if valid {
+            result.unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"abcde");
+            std::fs::remove_file(&path).unwrap();
+        } else {
+            assert_eq!(result.unwrap_err().code, Code::ChecksumMismatch);
+            assert!(!path.exists());
+        }
+        if let Some(rx) = &mut rx {
+            for written in [0, 3, 5] {
+                assert_eq!(rx.try_recv().unwrap(), (written, length.filter(|&n| n > 0)));
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
+}
+
+#[tokio::test]
 async fn http_guard_bodies_and_status_without_network() {
     let chunk = vec![42; 1024 * 1024];
     let bytes = chunk.as_slice();

@@ -1,6 +1,6 @@
 //! Resolve signed, exact-version Darwin daemons for cross-architecture SSH installs.
 
-use crate::{UpdateError, UpdateErrorCode as Code, macos::macho_cpu};
+use crate::{UpdateError, UpdateErrorCode as Code, macos::macho_cpu, progress::InstallProgress};
 use std::path::PathBuf;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -18,10 +18,48 @@ pub async fn resolve_verified_darwin_daemons(
     client_version: &str,
     progress: Option<&UnboundedSender<String>>,
 ) -> Result<VerifiedBootstrapDaemons, UpdateError> {
+    let Some(progress) = progress else {
+        return resolve_verified_darwin_daemons_with_progress(
+            target_platform,
+            client_version,
+            3,
+            None,
+            None,
+        )
+        .await;
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<InstallProgress>();
+    let (result, ()) = tokio::join!(
+        async move {
+            resolve_verified_darwin_daemons_with_progress(
+                target_platform,
+                client_version,
+                3,
+                None,
+                Some(&tx),
+            )
+            .await
+        },
+        async {
+            while let Some(event) = rx.recv().await {
+                let _ = progress.send(event.format_full());
+            }
+        },
+    );
+    result
+}
+
+pub async fn resolve_verified_darwin_daemons_with_progress(
+    target_platform: &str,
+    client_version: &str,
+    step_index: u8,
+    total_steps: Option<u8>,
+    progress: Option<&UnboundedSender<InstallProgress>>,
+) -> Result<VerifiedBootstrapDaemons, UpdateError> {
     macho_cpu(target_platform)?;
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (client_version, progress);
+        let _ = (client_version, step_index, total_steps, progress);
         Err(UpdateError::new(
             Code::CodesignInvalid,
             "Darwin app artifacts require a macOS client for Apple code signature verification",
@@ -39,6 +77,13 @@ pub async fn resolve_verified_darwin_daemons(
             &repo,
             tag,
             target_platform,
+            InstallProgress {
+                step: crate::progress::InstallStep::ResolvingBinaries,
+                step_index,
+                total_steps,
+                platform: crate::progress::canonical_platform_slug(target_platform),
+                detail: crate::progress::InstallProgressDetail::None,
+            },
             progress,
             fetch_bytes,
             download_bytes,
@@ -71,6 +116,7 @@ mod resolver {
         integrity::{RELEASE_PUBKEYS, verify_manifest},
         macos::verify_macho_arch,
         manifest::{ReleaseArtifact, ReleaseManifest},
+        progress::{ByteProgressTracker, InstallProgressDetail, TransferItem},
         swap::{copy_verified, open_regular, storage_error, verify_file, verify_files},
         version::ReleaseTag,
     };
@@ -117,13 +163,16 @@ mod resolver {
         }
     }
 
+    pub(super) type DownloadObserver<'a> = Option<&'a mut dyn FnMut(u64, Option<u64>)>;
+
     #[cfg(target_os = "macos")]
     pub(super) async fn download_bytes(
         url: String,
         path: PathBuf,
         sha256: String,
+        progress: DownloadObserver<'_>,
     ) -> Result<(), UpdateError> {
-        crate::github::download_archive(&url, &path, &sha256).await
+        crate::github::download_archive_with_progress(&url, &path, &sha256, progress).await
     }
 
     #[cfg(target_os = "macos")]
@@ -459,24 +508,24 @@ mod resolver {
 
     // Hooks keep the cache and archive checks real while tests replace GitHub and Apple tools.
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn resolve<F, D>(
+    pub(super) async fn resolve<F>(
         paths: UpdatePaths,
         repo: &RepoSlug,
         tag: ReleaseTag,
         platform: &str,
-        progress: Option<&UnboundedSender<String>>,
+        snapshot: InstallProgress,
+        progress: Option<&UnboundedSender<InstallProgress>>,
         fetch: impl Fn(String) -> F,
-        download: impl Fn(String, PathBuf, String) -> D,
+        download: impl AsyncFnOnce(String, PathBuf, String, DownloadObserver<'_>) -> Result<(), UpdateError>,
         verify: BundleVerifier,
     ) -> Result<VerifiedBootstrapDaemons, UpdateError>
     where
         F: std::future::Future<Output = Result<Vec<u8>, UpdateError>>,
-        D: std::future::Future<Output = Result<(), UpdateError>>,
     {
         macho_cpu(platform)?;
-        let emit = |message| {
+        let emit = |detail| {
             if let Some(progress) = progress {
-                let _ = progress.send(message);
+                let _ = progress.send(InstallProgress { detail, ..snapshot.clone() });
             }
         };
         let tag_path = tag.as_str().replace('+', "%2B");
@@ -491,10 +540,7 @@ mod resolver {
             move || CacheSlot::prepare(paths, &tag, &target)
         })
         .await?;
-        emit(format!(
-            "Resolving verified {platform} release ({})...",
-            tag.as_str()
-        ));
+        emit(InstallProgressDetail::None);
         let raw = match fetch(format!("{base}/manifest.json")).await {
             Ok(raw) => raw,
             Err(error) if error.code == Code::NetworkError => {
@@ -545,19 +591,31 @@ mod resolver {
         ensure_private_dir(stage.path()).map_err(storage_error)?;
         let archive_path = stage.path().join("release.zip");
         let artifact = layout.artifact;
-        emit(format!(
-            "Downloading {platform} release archive ({})...",
-            tag.as_str()
-        ));
+        let mut tracker = None;
+        let mut previous = 0;
+        let mut observe = |transferred: u64, http_len| {
+            let tracker =
+                tracker.get_or_insert_with(|| ByteProgressTracker::new(http_len, artifact.size));
+            let delta = transferred - previous;
+            previous = transferred;
+            if let Some((transferred, total)) = tracker.advance(delta) {
+                emit(InstallProgressDetail::Bytes {
+                    item: TransferItem::ReleaseArchive,
+                    item_index: None,
+                    transferred,
+                    total,
+                    finalizing: false,
+                });
+            }
+        };
         download(
             format!("{base}/{}", artifact.name),
             archive_path.clone(),
             artifact.sha256.clone(),
+            progress.map(|_| &mut observe as &mut dyn FnMut(u64, Option<u64>)),
         )
         .await?;
-        emit(format!(
-            "Verifying macOS app signature and {platform} binaries..."
-        ));
+        emit(InstallProgressDetail::VerifyingArtifact);
         let publish = on_disk({
             let manifest = manifest.clone();
             let target = target.clone();
@@ -782,9 +840,10 @@ mod resolver {
                     &self.repo,
                     exact_tag(VERSION).unwrap(),
                     TARGET,
+                    InstallProgress::preparing(),
                     None,
                     fetch,
-                    download,
+                    async move |url, path, sha256, _: DownloadObserver<'_>| download(url, path, sha256).await,
                     bundle,
                 )
                 .await
@@ -950,6 +1009,118 @@ mod resolver {
                     f.entry().exists(),
                     "an invalid online manifest must not evict the cache"
                 );
+            }
+        }
+
+        #[tokio::test]
+        async fn bootstrap_progress_uses_only_credible_totals_and_never_claims_verification() {
+            use crate::progress::{InstallStep, canonical_platform_slug};
+            for (cached, offline, sized, mismatch, bad_signature, dropped) in [
+                (true, false, true, false, false, false),
+                (true, true, true, false, false, false),
+                (false, false, true, false, false, false),
+                (false, false, false, false, false, false),
+                (false, false, true, true, false, false),
+                (false, false, true, false, true, false),
+                (false, false, true, false, false, true),
+            ] {
+                let f = Fixture::valid();
+                if cached {
+                    f.seed();
+                }
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                let mut rx = if dropped {
+                    drop(rx);
+                    None
+                } else {
+                    Some(rx)
+                };
+                let mut manifest: serde_json::Value = serde_json::from_slice(&f.raw).unwrap();
+                if !sized {
+                    manifest["artifacts"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("size");
+                }
+                let total = f.archive.len() as u64;
+                let base = InstallProgress {
+                    step: InstallStep::ResolvingBinaries,
+                    step_index: 3,
+                    total_steps: Some(5),
+                    platform: canonical_platform_slug(TARGET),
+                    detail: InstallProgressDetail::None,
+                };
+                let verify = if bad_signature {
+                    BundleVerifier {
+                        assess: |_| {
+                            Err(UpdateError::new(Code::CodesignInvalid, "fixture rejected"))
+                        },
+                        ..TEST_BUNDLE
+                    }
+                } else {
+                    TEST_BUNDLE
+                };
+                let result = resolve(
+                    f.paths(),
+                    &f.repo,
+                    exact_tag(VERSION).unwrap(),
+                    TARGET,
+                    base.clone(),
+                    Some(&tx),
+                    |_| {
+                        std::future::ready(if offline {
+                            Err(UpdateError::new(Code::NetworkError, "offline fixture"))
+                        } else {
+                            Ok(serde_json::to_vec(&manifest).unwrap())
+                        })
+                    },
+                    async |_, path, hash, mut observer: DownloadObserver<'_>| {
+                        assert!(!cached);
+                        assert_eq!(hash, hex(&f.archive));
+                        let headers = mismatch.then_some(total + 1);
+                        let mut emit = |n| {
+                            if let Some(notify) = observer.as_deref_mut() {
+                                notify(n, headers);
+                            }
+                        };
+                        emit(0);
+                        emit(total / 2);
+                        fs::write(path, &f.archive).map_err(storage_error)?;
+                        emit(total);
+                        Ok(())
+                    },
+                    verify,
+                )
+                .await;
+                if bad_signature {
+                    assert_eq!(result.unwrap_err().code, Code::CodesignInvalid);
+                    assert!(!f.entry().exists());
+                } else {
+                    assert!(result.unwrap().host_bin.is_file());
+                }
+                if let Some(rx) = &mut rx {
+                    assert_eq!(rx.try_recv().unwrap(), base);
+                    if !cached {
+                        let known = sized && !mismatch;
+                        let byte_event = |transferred| InstallProgressDetail::Bytes {
+                            item: TransferItem::ReleaseArchive,
+                            item_index: None,
+                            transferred,
+                            total: known.then_some(total),
+                            finalizing: false,
+                        };
+                        assert_eq!(rx.try_recv().unwrap().detail, byte_event(0));
+                        if known {
+                            assert_eq!(rx.try_recv().unwrap().detail, byte_event(total / 2));
+                            assert_eq!(rx.try_recv().unwrap().detail, byte_event(total));
+                        }
+                        assert_eq!(
+                            rx.try_recv().unwrap().detail,
+                            InstallProgressDetail::VerifyingArtifact
+                        );
+                    }
+                    assert!(rx.try_recv().is_err());
+                }
             }
         }
 
