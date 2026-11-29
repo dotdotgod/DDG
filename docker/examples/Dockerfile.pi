@@ -1,6 +1,6 @@
 # Example extension image layering Node.js + coding-agent CLI (e.g. pi) on top
-# of the minimal ddg-agents-host base image.
-FROM ddg-agents-host:latest
+# of the minimal ddg-host base image.
+FROM ddg-host:latest
 
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends \

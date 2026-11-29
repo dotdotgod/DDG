@@ -1,1 +1,1 @@
-DDG Agents: managed by Windows Installer.
+DDG: managed by Windows Installer.

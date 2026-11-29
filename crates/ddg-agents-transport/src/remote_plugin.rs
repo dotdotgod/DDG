@@ -132,7 +132,7 @@ impl<'a> PinnedPluginSsh<'a> {
 
     fn helper(&self, operation: &str) -> Command {
         self.ssh(&format!(
-            r#"sh -c 'PATH="$HOME/.local/bin:$PATH"; p=$(command -v ddg-agents-host 2>/dev/null) || p="$HOME/.local/bin/ddg-agents-host"; [ -x "$p" ] || {{ echo "DDG_HOST_NOT_INSTALLED" >&2; exit 127; }}; exec "$p" plugin-admin {operation} --expected-host-id {}'"#,
+            r#"sh -c 'PATH="$HOME/.local/bin:$PATH"; p=$(command -v ddg-host 2>/dev/null) || p="$HOME/.local/bin/ddg-host"; [ -x "$p" ] || {{ echo "DDG_HOST_NOT_INSTALLED" >&2; exit 127; }}; exec "$p" plugin-admin {operation} --expected-host-id {}'"#,
             self.id
         ))
     }
@@ -264,7 +264,7 @@ async fn run(
             let diagnostic = String::from_utf8_lossy(&diagnostic);
             if let Some(error) = diagnostic
                 .lines()
-                .filter_map(|line| line.strip_prefix("ddg-agents-host: "))
+                .filter_map(|line| line.strip_prefix("ddg-host: "))
                 .find_map(|wire| serde_json::from_str(wire).ok())
             {
                 return Err(AdminError::Rpc(error));
@@ -280,7 +280,7 @@ async fn run(
             if diagnostic.lines().any(|line| line == "DDG_HOST_NOT_INSTALLED") {
                 return Err(AdminError::Dial(DialError::new(
                     DialErrorKind::HostNotInstalled,
-                    "ddg-agents-host is not installed on the remote host",
+                    "ddg-host is not installed on the remote host",
                 )));
             }
             return Err(lost());
@@ -329,7 +329,7 @@ mod tests {
             [
                 "--",
                 "fixture.invalid",
-                r#"sh -c 'PATH="$HOME/.local/bin:$PATH"; p=$(command -v ddg-agents-host 2>/dev/null) || p="$HOME/.local/bin/ddg-agents-host"; [ -x "$p" ] || { echo "DDG_HOST_NOT_INSTALLED" >&2; exit 127; }; exec "$p" plugin-admin inspect-readonly --expected-host-id host_01-a'"#
+                r#"sh -c 'PATH="$HOME/.local/bin:$PATH"; p=$(command -v ddg-host 2>/dev/null) || p="$HOME/.local/bin/ddg-host"; [ -x "$p" ] || { echo "DDG_HOST_NOT_INSTALLED" >&2; exit 127; }; exec "$p" plugin-admin inspect-readonly --expected-host-id host_01-a'"#
             ]
         );
         assert_eq!(
@@ -368,7 +368,7 @@ mod tests {
                 assert_eq!(error.kind, DialErrorKind::HostNotInstalled);
                 assert_eq!(
                     error.message,
-                    "ddg-agents-host is not installed on the remote host"
+                    "ddg-host is not installed on the remote host"
                 );
             } else {
                 assert!(matches!(error, AdminError::CommitUncertain), "{error:?}");

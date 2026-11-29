@@ -1,10 +1,10 @@
-# DDG Agents — 개발·빌드·테스트·Docker 가이드
+# DDG — 개발·빌드·테스트·Docker 가이드
 
-macOS arm64의 GPUI 개발 실행과 멀티 호스트(`ddg-terminal-server` · `ddg-agents-host` · `docker/`) 빌드·검증 안내다. GPUI가 유일한 데스크톱 앱 실행 경로다.
+macOS arm64의 GPUI 개발 실행과 멀티 호스트(`ddg-terminal-server` · `ddg-host` · `docker/`) 빌드·검증 안내다. GPUI가 유일한 데스크톱 앱 실행 경로다.
 
 ## macOS 릴리스 설치
 
-Apple Silicon용 `darwin-arm64.app.zip` 또는 Intel용 `darwin-x86_64.app.zip`으로 끝나는 릴리스를 풀고, 쓰기 가능한 Applications 폴더로 `DDG Agents.app`을 옮긴다. 선언된 최소 macOS는 11.0이지만 Ghostty VT의 Intel 슬라이스는 13.0을 선언하므로 Intel 실기 검증 전에는 지원 하한을 보장하지 않는다.
+Apple Silicon용 `darwin-arm64.app.zip` 또는 Intel용 `darwin-x86_64.app.zip`으로 끝나는 릴리스를 풀고, 쓰기 가능한 Applications 폴더로 `DDG.app`을 옮긴다. 선언된 최소 macOS는 11.0이지만 Ghostty VT의 Intel 슬라이스는 13.0을 선언하므로 Intel 실기 검증 전에는 지원 하한을 보장하지 않는다.
 
 Apple Silicon에서 Intel Mac으로 `ddg machine add --install`, `ddg machine install` 또는 GUI 머신 설치를 실행하면 같은 버전의 릴리스에서 두 데몬만 SSH로 전송한다. 전송 전에 체크섬·앱 서명·Team ID·Gatekeeper·아키텍처를 검사한다. 오프라인에서도 검증을 통과하는 같은 버전 캐시가 필요하며, 미발행 버전이나 서명 없는 개발 바이너리로 우회할 수 없다.
 
@@ -24,7 +24,7 @@ cargo build -p ddg-terminal-server -p ddg-agents-host
 cargo run -p ddg-agents-native
 ```
 
-`ddg-agents-native`를 실행하면 기본 프로파일(`~/.config/ddg/hosts.json`, 미설정 시 `로컬`)의 `ddg-agents-host`에 자동 연결하며, 로컬 호스트가 꺼져 있으면 `ddg-agents-host serve` 및 `ddg-terminal-server core`를 분리 세션(`setsid`)으로 기동한다.
+`ddg-native`를 실행하면 기본 프로파일(`~/.config/ddg/hosts.json`, 미설정 시 `로컬`)의 `ddg-host`에 자동 연결하며, 로컬 호스트가 꺼져 있으면 `ddg-host serve` 및 `ddg-terminal-server core`를 분리 세션(`setsid`)으로 기동한다.
 
 ## UI 동작 및 단축키
 
@@ -76,7 +76,7 @@ cargo run -p ddg-agents-native
 - 기준 카탈로그를 받은 후 에이전트가 새로 Done, Blocked 또는 Error에 들어갈 때만 알린다. 일반 셸 종료, 구독 시점의 기존 상태, 최종 상태 신호 없이 삭제된 숨김 세션은 알리지 않는다.
 - 창이 비활성이면 macOS 알림 센터, 활성 상태에서 보이지 않는 탭은 인앱 토스트를 사용한다. 현재 보이는 분할 패널에는 소리도 나지 않는다. 채널을 꺼도 다른 채널로 대체하지 않는다.
 - 알림 센터에는 안전한 상태·이름만 표시한다. 정제한 메시지 한 줄은 인앱에만 표시한다. 클릭은 같은 실행 세대로 이동하며, 실행 중인 숨김 탭은 읽기 전용 Peek으로 연다. 삭제되었거나 재시작된 탭의 알림은 선택이나 편집 중인 폼을 바꾸지 않는다.
-- Notification Center는 패키징한 `DDG Agents.app`에서만 지원한다. 비번들 macOS 개발 실행에서도 토스트와 인앱 시스템음은 사용할 수 있다. 다른 플랫폼에서는 인앱 토스트를 사용할 수 있지만 시스템음은 지원하지 않는다. 실제 알림 표시와 소리는 macOS 알림 및 집중 모드 정책에 따른다.
+- Notification Center는 패키징한 `DDG.app`에서만 지원한다. 비번들 macOS 개발 실행에서도 토스트와 인앱 시스템음은 사용할 수 있다. 다른 플랫폼에서는 인앱 토스트를 사용할 수 있지만 시스템음은 지원하지 않는다. 실제 알림 표시와 소리는 macOS 알림 및 집중 모드 정책에 따른다.
 
 ## 내장 에이전트 프리셋
 
@@ -115,13 +115,13 @@ DDG_UPDATE_SCHEMA=1 cargo test -p ddg-agents-proto
 
 ```sh
 # 3-stage 비루트 최소 이미지 빌드 (Zig 0.17.1 + libghostty-vt 1.0.1 + Rust release)
-docker build -f docker/Dockerfile -t ddg-agents-host:latest .
+docker build -f docker/Dockerfile -t ddg-host:latest .
 
 # docker-compose 실행 (기본: docker exec -i 전용, SSHD 활성화 시 DDG_ENABLE_SSHD=1)
 docker compose -f docker/docker-compose.yml up -d
 
 # 컨테이너 E2E 통합 테스트 (docker exec -i + 컨테이너 SSHD + 호스트 키 차단 + docker restart 복원)
-DDG_DOCKER_IMAGE=ddg-agents-host:latest \
+DDG_DOCKER_IMAGE=ddg-host:latest \
   cargo test -p ddg-agents-transport --test docker_live -- --ignored --nocapture
 ```
 

@@ -8,7 +8,7 @@ usage() {
 
 fail() { echo "$*" >&2; exit 1; }
 
-app_zip= app_path= version= out_dir= mode= platform=darwin-arm64 volname='DDG Agents'
+app_zip= app_path= version= out_dir= mode= platform=darwin-arm64 volname='DDG'
 while (($#)); do
     case "$1" in
         --app-zip) [[ -z $app_zip && -z $app_path && -n ${2:-} ]] || usage; app_zip=$2; shift ;;
@@ -42,13 +42,13 @@ dmg_name="ddg-agents-$version-$platform.dmg"
 [[ ! -d $out_dir/$dmg_name ]] || fail "DMG destination is a directory: $out_dir/$dmg_name"
 staging=$(mktemp -d "$out_dir/.macos-dmg.XXXXXX")
 trap 'rm -rf "$staging"' EXIT
-app="$staging/dmg-root/DDG Agents.app"
+app="$staging/dmg-root/DDG.app"
 mkdir "$staging/dmg-root"
 if [[ -n $app_zip ]]; then
     [[ -f $app_zip ]] || fail "App ZIP not found: $app_zip"
     [[ $app_zip == /* ]] || app_zip="$PWD/$app_zip"
     ditto -x -k "$app_zip" "$staging/extract"
-    app_path="$staging/extract/DDG Agents.app"
+    app_path="$staging/extract/DDG.app"
 fi
 [[ -d $app_path && ! -L $app_path ]] || fail "App directory not found or is a symlink: $app_path"
 [[ $app_path == /* ]] || app_path="$PWD/$app_path"
@@ -59,9 +59,9 @@ plist="$app/Contents/Info.plist"
 bin_dir="$app/Contents/MacOS"
 [[ ! -L $app/Contents && ! -L $bin_dir && -f $plist && ! -L $plist ]] || fail 'Invalid app bundle structure'
 plutil -lint "$plist" >&2
-[[ $(plutil -extract CFBundleExecutable raw "$plist") == ddg-agents-native ]] || fail 'Invalid CFBundleExecutable'
+[[ $(plutil -extract CFBundleExecutable raw "$plist") == ddg-native ]] || fail 'Invalid CFBundleExecutable'
 [[ $(plutil -extract DDGReleaseVersion raw "$plist") == "$version" ]] || fail "DDGReleaseVersion does not match $version"
-binaries=(ddg ddg-agents-host ddg-terminal-server ddg-agents-native)
+binaries=(ddg ddg-host ddg-terminal-server ddg-native)
 for bin in "${binaries[@]}"; do
     candidate="$bin_dir/$bin"
     [[ -f $candidate && -x $candidate && ! -L $candidate ]] || fail "$bin: expected a regular executable"
@@ -71,7 +71,7 @@ for bin in "${binaries[@]}"; do
         fail "$bin: runner-local dylib dependency"
     fi
 done
-host_hash=$(shasum -a 256 < "$bin_dir/ddg-agents-host")
+host_hash=$(shasum -a 256 < "$bin_dir/ddg-host")
 terminal_hash=$(shasum -a 256 < "$bin_dir/ddg-terminal-server")
 [[ $(plutil -extract DDGBootstrapSHA256 raw "$plist") == "${host_hash%% *}:${terminal_hash%% *}" ]] || fail 'DDGBootstrapSHA256 does not match bundled executables'
 

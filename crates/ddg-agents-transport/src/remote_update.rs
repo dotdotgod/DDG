@@ -22,7 +22,7 @@ const HOME_GUARD: &str = r#"
 case ${HOME-} in /*) ;; *) exit 1 ;; esac
 case "$HOME/" in */../*|*/./*) exit 1 ;; esac
 "#;
-const ROLLBACK: &str = r#"exec "$HOME/.local/bin/ddg-agents-host" __rollback-daemon-swap --install-dir "$HOME/.local/bin""#;
+const ROLLBACK: &str = r#"exec "$HOME/.local/bin/ddg-host" __rollback-daemon-swap --install-dir "$HOME/.local/bin""#;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RemoteUpdateOptions {
@@ -244,7 +244,7 @@ pub async fn apply_remote_update(
 host="$stage"/'{host}'
 reported=$("$host" --version) || exit 1
 case "$reported" in
-    '{normalized}'|'v{normalized}'|'ddg-agents-host {normalized}'|'ddg-agents-host v{normalized}') ;;
+    '{normalized}'|'v{normalized}'|'ddg-host {normalized}'|'ddg-host v{normalized}') ;;
     *) exit 1 ;;
 esac
 exec "$host" __apply-daemon-swap --install-dir "$HOME/.local/bin" --staging-dir "$stage" --version '{version}' --manifest-sha256 '{digest}'{flags}

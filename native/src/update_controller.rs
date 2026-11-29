@@ -354,10 +354,10 @@ mod tests {
     fn update_controller_cards() {
         assert_eq!(Code::ALL.len(), 32);
         let managed = card(&ddg_agents_update::managed::ManagedInstall::WindowsMsi {
-            install_dir: "DDG Agents".into(),
+            install_dir: "DDG".into(),
         }.into_error());
         assert_eq!(managed.title, "Update with your package manager");
-        assert!(managed.message.contains("DDG Agents MSI"));
+        assert!(managed.message.contains("DDG MSI"));
         assert!(!managed.can_retry);
         assert_eq!(
             error_card(Code::RateLimited, "", None).title,

@@ -16,9 +16,9 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
-HEADLESS = ("ddg", "ddg-agents-host", "ddg-terminal-server")
-DESKTOP = (*HEADLESS, "ddg-agents-native")
-MAC_CONTENTS = "DDG Agents.app/Contents/"
+HEADLESS = ("ddg", "ddg-host", "ddg-terminal-server")
+DESKTOP = (*HEADLESS, "ddg-native")
+MAC_CONTENTS = "DDG.app/Contents/"
 PLATFORMS = {
     "darwin-arm64": ("app.zip", MAC_CONTENTS + "MacOS/", "", DESKTOP),
     "darwin-x86_64": ("app.zip", MAC_CONTENTS + "MacOS/", "", DESKTOP),

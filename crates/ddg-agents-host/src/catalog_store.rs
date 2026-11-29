@@ -123,7 +123,7 @@ pub fn load_catalog(path: &Path, host_id: &str) -> io::Result<(Catalog, Option<R
         Err(_) => {
             preserve(path, &bytes, "corrupt")?;
             fs::remove_file(path)?;
-            eprintln!("ddg-agents-host: preserved corrupt catalog");
+            eprintln!("ddg-host: preserved corrupt catalog");
             Ok((Catalog::empty(host_id), None))
         }
     }

@@ -133,7 +133,7 @@ mod resolver {
     };
 
     pub(super) use crate::manager::UpdatePaths;
-    const HOST: &str = "ddg-agents-host";
+    const HOST: &str = "ddg-host";
     const TERMINAL: &str = "ddg-terminal-server";
     #[derive(Clone, Copy)]
     pub(super) struct BundleVerifier {
@@ -677,9 +677,9 @@ mod resolver {
         const TARGET: &str = "darwin-x86_64";
         const VERSION: &str = "1.2.3-rc.1+build";
         const NAME: &str = "ddg-agents.app.zip";
-        const HOST_PATH: &str = "DDG Agents.app/Contents/MacOS/ddg-agents-host";
-        const TERMINAL_PATH: &str = "DDG Agents.app/Contents/MacOS/ddg-terminal-server";
-        const PLIST_PATH: &str = "DDG Agents.app/Contents/Info.plist";
+        const HOST_PATH: &str = "DDG.app/Contents/MacOS/ddg-host";
+        const TERMINAL_PATH: &str = "DDG.app/Contents/MacOS/ddg-terminal-server";
+        const PLIST_PATH: &str = "DDG.app/Contents/Info.plist";
         const BASE: &str = "https://github.com/dotdotgod/DDG/releases/download/v1.2.3-rc.1%2Bbuild";
 
         fn no_download(
@@ -1220,7 +1220,7 @@ mod resolver {
         #[test]
         fn bootstrap_reads_real_plist_pins_exactly_and_rejects_missing_keys() {
             let dir = tempfile::tempdir().unwrap();
-            let app = dir.path().join("DDG Agents.app");
+            let app = dir.path().join("DDG.app");
             fs::create_dir_all(app.join("Contents")).unwrap();
             let digests = format!("{}:{}", "a".repeat(64), "b".repeat(64));
             for (version, pins, passes) in [

@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-const HOST: &str = env!("CARGO_BIN_EXE_ddg-agents-host");
+const HOST: &str = env!("CARGO_BIN_EXE_ddg-host");
 
 #[test]
 fn detach_releases_core_lock_and_direct_reload_preserves_live_tokens() {
@@ -102,7 +102,7 @@ fn child_exit_after_bind_now_rebinds_old_host_and_resumes_events() {
     let token = sb.get_token(&live).0;
     let dead = client.hidden(&token, "exec cat").session.session_id;
     let doomed_token = sb.get_token(&dead).0;
-    let replacement = sb.root.join("ddg-agents-host");
+    let replacement = sb.root.join("ddg-host");
     let reached_bind = sb.root.join("bind-now");
     fs::write(
         &replacement,
@@ -175,7 +175,7 @@ fn daemon_swap_apply_rollback_and_failed_core_health_leave_tokens_live() {
     let host = Path::new(HOST);
     let mut binaries = serde_json::Map::new();
     for (name, source) in [
-        ("ddg-agents-host", host.to_owned()),
+        ("ddg-host", host.to_owned()),
         (
             "ddg-terminal-server",
             host.with_file_name("ddg-terminal-server"),
@@ -219,7 +219,7 @@ fn daemon_swap_apply_rollback_and_failed_core_health_leave_tokens_live() {
         }
     ));
     assert_eq!(sb.connect().hello["rollback_version"], ver);
-    let mut cmd = Command::new(install.join("ddg-agents-host"));
+    let mut cmd = Command::new(install.join("ddg-host"));
     sb.configure(&mut cmd);
     assert!(matches!(
         outcome(

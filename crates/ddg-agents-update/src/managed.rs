@@ -4,9 +4,9 @@ use crate::{UpdateError, UpdateErrorCode};
 use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
-pub const DAEMON_TARGETS: &[&str] = &["ddg.exe", "ddg-agents-host.exe", "ddg-terminal-server.exe"];
+pub const DAEMON_TARGETS: &[&str] = &["ddg.exe", "ddg-host.exe", "ddg-terminal-server.exe"];
 #[cfg(not(windows))]
-pub const DAEMON_TARGETS: &[&str] = &["ddg", "ddg-agents-host", "ddg-terminal-server"];
+pub const DAEMON_TARGETS: &[&str] = &["ddg", "ddg-host", "ddg-terminal-server"];
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum ManagedInstall {
@@ -19,7 +19,7 @@ impl ManagedInstall {
     pub fn into_error(self) -> UpdateError {
         let message = match self {
             Self::WindowsMsi { install_dir } => format!(
-                "DDG at {} is managed by Windows Installer. Close DDG and run the desired DDG Agents MSI.",
+                "DDG at {} is managed by Windows Installer. Close DDG and run the desired DDG MSI.",
                 install_dir.display()
             ),
             Self::DebianDpkg { package } => format!(
@@ -368,7 +368,7 @@ mod platform {
     };
 
     const MARKER: &str = ".ddg-msi-managed";
-    const REGISTRY_KEY: &str = "Software\\DotDotGod\\DDG Agents";
+    const REGISTRY_KEY: &str = "Software\\DotDotGod\\DDG";
 
     fn wide(value: &OsStr) -> Vec<u16> {
         value.encode_wide().chain([0]).collect()
@@ -607,8 +607,8 @@ mod platform {
 
         #[test]
         fn registry_and_marker_are_destination_scoped() {
-            let msi_dir = Path::new(r"C:\Users\Example\AppData\Local\Programs\DDG Agents");
-            let alias = Path::new(r"\\?\c:\USERS\example\APPDATA\LOCAL\PROGRAMS\ddg agents\");
+            let msi_dir = Path::new(r"C:\Users\Example\AppData\Local\Programs\DDG");
+            let alias = Path::new(r"\\?\c:\USERS\example\APPDATA\LOCAL\PROGRAMS\ddg\");
             let method = Some(OsStr::new("msi"));
             assert!(same_path(msi_dir, alias));
             assert!(registration(msi_dir, method, Some(alias)).unwrap());
@@ -616,7 +616,7 @@ mod platform {
             assert!(registration(msi_dir, method, None).is_err());
 
             let root = tempfile::tempdir().unwrap();
-            let msi = root.path().join("DDG Agents");
+            let msi = root.path().join("DDG");
             let portable = root.path().join("portable");
             fs::create_dir(&msi).unwrap();
             fs::create_dir(&portable).unwrap();
