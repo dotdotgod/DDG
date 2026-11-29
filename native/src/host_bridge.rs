@@ -8,7 +8,8 @@ use crate::plugin_ui::{PluginCall, PluginReply};
 use ddg_agents_proto::host::{FEATURE_PLUGINS_V1, PluginStreamEvent};
 use ddg_agents_proto::host::{
     Catalog, ExecutorSpec, FEATURE_AGENT_PRESETS_V1, HostHelloResult, PresetDetectStatus,
-    ResetNotice, RoomCreateParams, RoomId, RoomLayout, SessionMoveTarget, SplitAxis, TabActivity,
+    ResetNotice, RoomCreateParams, RoomIconGetParams, RoomIconMeta, RoomId, RoomLayout,
+    RoomNamePatch, RoomRecord, RoomUpdateParams, SessionMoveTarget, SplitAxis, TabActivity,
     TabCreateParams, TabId, TabRecord, TabSplitParams,
 };
 use ddg_agents_proto::rpc::ErrorKind;
@@ -194,6 +195,7 @@ pub enum BridgeMessage {
         machine_id: Option<String>,
         result: crate::update_controller::UpdateResult,
     },
+    RoomIcon(RoomRpcTarget, RoomRpcReply),
     TabRenamed {
         host_id: String,
         generation: u64,
@@ -259,6 +261,46 @@ impl PresetConnection {
         (epoch.load(Ordering::Acquire) == before).then(|| Self::from_hello(hello, before))
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomConnection {
+    identity: PresetConnection,
+    generation: u64,
+    pub supported: bool,
+}
+
+impl RoomConnection {
+    pub fn host_id(&self) -> &str {
+        &self.identity.host_id
+    }
+
+    fn is_live(&self, client: &HostClient, epoch: &AtomicU64, generation: u64) -> bool {
+        self.generation == generation
+            && PresetConnection::capture(client, epoch).as_ref() == Some(&self.identity)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomRpcTarget {
+    pub profile: String,
+    pub connection: RoomConnection,
+}
+
+pub enum RoomRpcReply {
+    Icon {
+        req_id: u64,
+        pixels: Result<image::RgbaImage, ()>,
+    },
+    Update {
+        room_id: RoomId,
+        instance_id: u64,
+        req_id: u64,
+        result: Result<Box<(RoomRecord, Option<u64>)>, &'static str>,
+        uploaded: Option<(RoomIconMeta, Arc<gpui::RenderImage>)>,
+        base_seq: Option<u64>,
+    },
+}
+
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginConnection {
@@ -412,6 +454,24 @@ impl BridgeSender {
             .map_err(|_| ())
     }
 
+    fn deliver_room_catalog_refresh(
+        &self,
+        target: RoomRpcTarget,
+        seq: u64,
+        catalog: Catalog,
+        channel: Option<u32>,
+        detach: impl FnOnce(u32),
+    ) {
+        let _ = self.send(BridgeMessage::Host(
+            target.profile,
+            Some(target.connection.generation),
+            BridgeEvent::CatalogUpdated { seq, catalog },
+        ));
+        if let Some(channel) = channel {
+            detach(channel);
+        }
+    }
+
     fn stream_data(
         &self,
         host: &str,
@@ -536,6 +596,8 @@ pub struct HostBridge {
     #[cfg(test)]
     pub(crate) test_rename: Option<TestRename>,
     #[cfg(test)]
+    pub(crate) test_room_icons: Option<TestRoomIcons>,
+    #[cfg(test)]
     pub(crate) test_terminal_requests: Option<std::cell::RefCell<Vec<TestTerminalRequest>>>,
     #[cfg(test)]
     pub(crate) test_attach_requests: Option<std::cell::RefCell<Vec<TestTerminalRequest>>>,
@@ -576,6 +638,25 @@ pub(crate) enum TestTerminalRequest {
 pub(crate) struct TestRename {
     pub generation: u64,
     pub requests: std::cell::RefCell<Vec<(u64, ddg_agents_proto::host::TabRenameParams)>>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestRoomIcons {
+    pub connections: HashMap<String, RoomConnection>,
+    pub updates: std::cell::RefCell<Vec<(RoomRpcTarget, u64, u64, RoomUpdateParams)>>,
+    pub gets: std::cell::RefCell<Vec<(RoomRpcTarget, u64, RoomIconGetParams)>>,
+}
+
+#[cfg(test)]
+impl TestRoomIcons {
+    pub fn connection(host_id: &str, epoch: u64, supported: bool) -> RoomConnection {
+        RoomConnection {
+            identity: PresetConnection { host_id: host_id.into(), epoch, conn_id: 1, boot_generation: 1, supported: false },
+            generation: 1,
+            supported,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -622,6 +703,8 @@ impl HostBridge {
             req_seq: AtomicU64::new(1),
             #[cfg(test)]
             test_rename: None,
+            #[cfg(test)]
+            test_room_icons: None,
             #[cfg(test)]
             test_terminal_requests: None,
             #[cfg(test)]
@@ -931,6 +1014,9 @@ impl HostBridge {
             ) => *generation == self.generation(id)
                 && self.plugin_connection(id).as_ref() == Some(connection),
             BridgeMessage::Host(id, generation, _) => *generation == self.generation(id),
+            BridgeMessage::RoomIcon(target, _) => {
+                self.room_connection(&target.profile).as_ref() == Some(&target.connection)
+            }
             BridgeMessage::TabRenamed { host_id, generation, connection, .. }
             | BridgeMessage::TabRenameFailed { host_id, generation, connection, .. } => {
                 #[cfg(test)]
@@ -1588,19 +1674,99 @@ impl HostBridge {
         });
     }
 
-    pub fn rename_room(&self, host_id: &str, room_id: RoomId, name: Option<String>) {
-        let Some(client) = self.client(host_id) else {
-            return;
-        };
-        let tx = self.tx.clone();
+    pub fn room_connection(&self, profile: &str) -> Option<RoomConnection> {
+        #[cfg(test)]
+        if let Some(test) = &self.test_room_icons {
+            return test.connections.get(profile).cloned();
+        }
+        let state = self.clients.get(profile)?;
+        let identity = state.preset_connection()?;
+        let supported = state.client.supports_room_icons();
+        (state.preset_connection().as_ref() == Some(&identity)).then_some(RoomConnection {
+            identity,
+            generation: state.generation,
+            supported,
+        })
+    }
+
+    pub fn get_room_icon(&self, target: RoomRpcTarget, room_id: RoomId, meta: RoomIconMeta) -> Option<u64> {
+        if self.room_connection(&target.profile).as_ref() != Some(&target.connection) { return None; }
+        let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        let params = RoomIconGetParams { room_id, sha256: meta.sha256.clone() };
+        #[cfg(test)]
+        if let Some(test) = &self.test_room_icons {
+            test.gets.borrow_mut().push((target, req_id, params));
+            return Some(req_id);
+        }
+        let state = self.clients.get(&target.profile)?;
+        let (client, epoch, generation, tx) = (state.client.clone(), state.preset_epoch.clone(), state.generation, self.tx.clone());
         self.rt.spawn(async move {
-            if let Err(e) = client.room_rename(room_id, name).await {
-                let _ = tx.send(BridgeMessage::Error(format!(
-                    "Failed to rename room: {}",
-                    e.message
-                )));
+            // The identity check and first RPC poll share the managed client's current-thread runtime.
+            let pixels = if target.connection.is_live(&client, &epoch, generation) {
+                match client.room_icon_get(params).await {
+                    Ok(result) => tokio::task::spawn_blocking(move || crate::room_icon::verify_download(&meta, result)).await.unwrap_or(Err(())),
+                    Err(_) => Err(()),
+                }
+            } else {
+                Err(())
+            };
+            let _ = tx.send(BridgeMessage::RoomIcon(target, RoomRpcReply::Icon { req_id, pixels }));
+        });
+        Some(req_id)
+    }
+
+    pub fn update_room(
+        &self,
+        target: RoomRpcTarget,
+        instance_id: u64,
+        params: RoomUpdateParams,
+        uploaded: Option<(RoomIconMeta, Arc<gpui::RenderImage>)>,
+        base_seq: Option<u64>,
+    ) -> Option<u64> {
+        if self.room_connection(&target.profile).as_ref() != Some(&target.connection) { return None; }
+        let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        if let Some(test) = &self.test_room_icons {
+            test.updates.borrow_mut().push((target, instance_id, req_id, params));
+            return Some(req_id);
+        }
+        let state = self.clients.get(&target.profile)?;
+        let (client, epoch, generation, tx) = (state.client.clone(), state.preset_epoch.clone(), state.generation, self.tx.clone());
+        self.rt.spawn(async move {
+            if !target.connection.is_live(&client, &epoch, generation) {
+                return;
+            }
+            let room_id = params.room_id.clone();
+            let result = if target.connection.supported {
+                client.room_update(params).await.map(|res| (res.room, Some(res.catalog_seq)))
+            } else if let Some(RoomNamePatch::Set { name }) = params.name {
+                client.room_rename(params.room_id, name).await.map(|res| (res.room, None))
+            } else {
+                return;
+            };
+            let uncertain = result.as_ref().is_err_and(|err| err.data.kind == ErrorKind::Unavailable && err.data.code.as_deref() != Some("room_icon_busy"));
+            let result = result.map(Box::new).map_err(|err| match (err.data.kind, err.data.code.as_deref()) {
+                (_, Some("room_icon_quota_exceeded")) => "Host room icon storage is full.",
+                (_, Some("room_icon_busy")) => "The host is busy. Try again.",
+                (ErrorKind::NotFound, _) => "The room is no longer available.",
+                _ if uncertain => "No confirmation from the host. Check the room state before retrying.",
+                _ => "The host did not save the room update.",
+            });
+            let _ = tx.send(BridgeMessage::RoomIcon(target.clone(), RoomRpcReply::Update {
+                room_id, instance_id, req_id, result, uploaded, base_seq,
+            }));
+            if uncertain && target.connection.is_live(&client, &epoch, generation)
+                && let Ok(subscription) = client.catalog_subscribe().await
+                && target.connection.is_live(&client, &epoch, generation)
+            {
+                // No await between the live check, snapshot delivery, and cleanup on this runtime.
+                tx.deliver_room_catalog_refresh(
+                    target, subscription.seq, subscription.catalog, subscription.channel,
+                    |channel| client.detach_channel(channel),
+                );
             }
         });
+        Some(req_id)
     }
 
     pub fn rename_tab(&self, host_id: &str, tab_id: TabId, name: Option<String>) -> Option<u64> {
@@ -2182,6 +2348,39 @@ async fn ut08_managed_bridge_refresh_reuses_subscription_and_old_connection_cann
         assert_eq!(req.method, "host.tab_release_control");
         assert_eq!(req.params["tab_id"], "overlay");
     }).await.expect("isolated bridge fixture timed out");
+}
+
+#[cfg(test)]
+#[test]
+fn room_catalog_refresh_delivers_snapshot_before_detach_and_without_channel() {
+    for channel in [Some(7), None] {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut catalog = Catalog::empty("daemon-a");
+        catalog.rooms.push(crate::tests::room_rec(1, vec![crate::tests::tab_rec(1, true)]));
+        catalog.rooms[0].name = Some("Committed during missing reply".into());
+        let target = RoomRpcTarget {
+            profile: "local".into(),
+            connection: TestRoomIcons::connection("daemon-a", 5, true),
+        };
+        let generation = target.connection.generation;
+        let assert_snapshot = |message| {
+            let BridgeMessage::Host(profile, Some(current), BridgeEvent::CatalogUpdated { seq, catalog }) = message else {
+                panic!("expected catalog snapshot");
+            };
+            assert_eq!((profile.as_str(), current, seq), ("local", generation, 42));
+            assert_eq!(catalog.rooms[0].name.as_deref(), Some("Committed during missing reply"));
+        };
+        let mut detached = None;
+        BridgeSender(tx).deliver_room_catalog_refresh(target, 42, catalog, channel, |channel| {
+            assert_snapshot(rx.try_recv().unwrap().message);
+            detached = Some(channel);
+        });
+        assert_eq!(detached, channel);
+        if channel.is_none() {
+            assert_snapshot(rx.try_recv().unwrap().message);
+        }
+        assert!(rx.try_recv().is_err());
+    }
 }
 
 #[cfg(test)]

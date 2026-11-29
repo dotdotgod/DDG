@@ -4660,7 +4660,7 @@
           "type": "object"
         }
       },
-      "summary": "Atomically patch the name and project icon of a visible room as a framed operator."
+      "summary": "Atomically update a visible room's name and icon as the framed operator. Omitted patches keep existing values."
     },
     {
       "name": "host.room_icon_get",
@@ -4749,7 +4749,7 @@
           "type": "object"
         }
       },
-      "summary": "Fetch a visible room's canonical PNG by its current SHA-256 as a framed operator."
+      "summary": "Fetch the canonical PNG of a visible room's current icon by SHA-256 as the framed operator."
     },
     {
       "name": "host.tab_rename",

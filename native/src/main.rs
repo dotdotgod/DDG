@@ -9,6 +9,8 @@ mod icons;
 mod layout;
 mod machine_modal;
 mod modal_input;
+mod room_icon;
+mod room_icon_ui;
 mod notifications;
 mod platform_ime;
 mod platform_notify;
@@ -31,9 +33,9 @@ use agent_list::{
 use agent_modal::{AgentSettingsModal, PresetDetectionState};
 use ddg_agents_proto::frame::MAX_PENDING;
 use ddg_agents_proto::host::{
-    Catalog, ExecutorSpec, MAX_TABS_PER_ROOM, PaneNode, ResetNotice, RoomId, RoomKind, RoomLayout,
-    RoomRecord, RoomVisibility, SessionMoveTarget, SplitAxis, TabActivity, TabId, TabRecord,
-    TabRuntimeState,
+    Catalog, ExecutorSpec, MAX_TABS_PER_ROOM, PaneNode, ResetNotice, RoomIconMeta, RoomId,
+    RoomKind, RoomLayout, RoomRecord, RoomVisibility, SessionMoveTarget, SplitAxis, TabActivity,
+    TabId, TabRecord, TabRuntimeState,
 };
 use ddg_agents_proto::id::{parse_session_id, sanitize_display_text};
 use ddg_agents_proto::process_name::strip_bare_backup_title;
@@ -64,6 +66,7 @@ use layout::{
 };
 use machine_modal::{MachineModal, MachineTab, ModalField, TestState};
 use modal_input::ModalTextInput;
+use room_icon_ui::{RoomEdit, RoomIcons, release_preview, room_badge};
 use notifications::{
     InAppNotifications, NotificationEffect, NotificationTab, NotificationTarget, NotificationTracker,
     catalog_is_newer, route_notification, status_label, toast_duration,
@@ -381,6 +384,8 @@ struct RoomView {
     zoomed_tab_id: Option<TabId>,
     name: Option<String>,
     auto_name: String,
+    icon: Option<RoomIconMeta>,
+    icon_ack_seq: u64,
 }
 
 fn first_leaf(node: &PaneNode) -> &str {
@@ -425,6 +430,8 @@ impl RoomView {
             zoomed_tab_id: None,
             name: rec.name.clone(),
             auto_name: rec.auto_name.clone(),
+            icon: rec.icon.as_ref().filter(|meta| room_icon::valid_meta(meta)).cloned(),
+            icon_ack_seq: 0,
         }
     }
 
@@ -912,11 +919,12 @@ struct RenameModalState {
     saving: bool,
     pending_req_id: Option<u64>,
     error: Option<String>,
+    room_edit: Option<Box<RoomEdit>>,
 }
 
 impl RenameModalState {
     fn new(target: RenameTarget) -> Self {
-        Self { target, saving: false, pending_req_id: None, error: None }
+        Self { target, saving: false, pending_req_id: None, error: None, room_edit: None }
     }
 }
 
@@ -1287,6 +1295,8 @@ struct Desktop {
     find: Option<FindSession>,
     find_frame: Option<FindFrame>,
     rename_input: Option<Entity<ModalTextInput>>,
+    next_rename_modal_id: u64,
+    room_icons: RoomIcons,
     terminal_mouse: Option<TerminalMouseState>,
     terminal_pointer: Point<Pixels>,
     terminal_autoscroll: Option<Task<()>>,
@@ -1791,6 +1801,8 @@ impl Desktop {
             find: None,
             find_frame: None,
             rename_input: None,
+            next_rename_modal_id: 0,
+            room_icons: RoomIcons::default(),
             terminal_mouse: None,
             terminal_pointer: Point::default(),
             terminal_autoscroll: None,
@@ -2031,7 +2043,7 @@ impl Desktop {
         }
     }
 
-    fn apply_hosts_config(&mut self, cfg: HostsConfig) -> bool {
+    fn apply_hosts_config(&mut self, cfg: HostsConfig, cx: &mut Context<Self>) -> bool {
         let Some(changes) = reconcile_hosts_config(
             &mut self.machines,
             &mut self.default_host_id,
@@ -2050,7 +2062,7 @@ impl Desktop {
                 RenameTarget::Tab(key) => &key.host_id,
             };
             if changes.removed.contains(host) || changes.reconnect.iter().any(|p| &p.id == host) {
-                self.dismiss_rename(true);
+                self.dismiss_rename(true, cx);
             }
         }
         self.dismiss_unavailable_tab_rename();
@@ -2076,15 +2088,18 @@ impl Desktop {
             }
         });
         for id in changes.removed {
+            self.forget_room_icon_connection(&id);
             self.plugins.invalidate_host(&id);
             self.notification_tracker.forget_host(&id);
             self.bridge.remove_machine(&id);
         }
         for profile in changes.reconnect {
+            self.forget_room_icon_connection(&profile.id);
             self.plugins.invalidate_host(&profile.id);
             self.notification_tracker.suspend_host(&profile.id);
             self.bridge.add_or_update_machine(profile);
         }
+        self.schedule_room_icons();
         if let Some(host) = detect_host {
             self.request_preset_detection(host);
         }
@@ -2394,7 +2409,7 @@ impl Desktop {
             self.notice = Some("This notification's session is no longer available.".into());
             return;
         };
-        self.dismiss_rename(false);
+        self.dismiss_rename(false, cx);
         self.close_settings_modal(window, cx);
         self.active_overlay = None;
         self.cancel_terminal_mouse();
@@ -2603,7 +2618,7 @@ impl Desktop {
         self.active_machine().is_some_and(MachineView::is_connected)
     }
 
-    fn new_room_on(&mut self, host_id: &str, window: &mut Window) {
+    fn new_room_on(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(m) = self.machine_mut(host_id) else {
             return;
         };
@@ -2613,16 +2628,18 @@ impl Desktop {
         m.collapsed = false;
         let (cols, rows) = self.viewport_grid;
         self.close_peek(false);
+        self.dismiss_rename(false, cx);
         self.active_overlay = None;
+        self.schedule_room_icons();
         #[cfg(test)]
         self.test_launch_requests.push(TestLaunchRequest::ShellRoom(host_id.into(), (cols, rows)));
         self.bridge.create_room(host_id, cols, rows);
         self.focus.focus(window);
     }
 
-    fn new_room(&mut self, window: &mut Window) {
+    fn new_room(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let hid = self.active_host_id.clone();
-        self.new_room_on(&hid, window);
+        self.new_room_on(&hid, window, cx);
     }
 
     fn add_tab(&mut self) {
@@ -3150,6 +3167,7 @@ impl Desktop {
         if let Some(machine) = self.machine_mut(&target.host_id) {
             machine.collapsed = false;
         }
+        self.schedule_room_icons();
         self.ensure_selected_attached();
         self.focus.focus(window);
         true
@@ -3175,10 +3193,11 @@ impl Desktop {
         self.active_room_id = Some(key.room_id.clone());
         self.observe_plugin_view();
         self.dismiss_unavailable_tab_rename();
+        self.schedule_room_icons();
         true
     }
 
-    fn apply_catalog(&mut self, host_id: &str, seq: u64, catalog: Catalog) {
+    fn apply_catalog(&mut self, host_id: &str, seq: u64, mut catalog: Catalog, cx: &mut Context<Self>) {
         let hold_empty_view = self.hold_empty_view_for_plugin(host_id, &catalog);
         let Some(machine) = self.machines.iter_mut().find(|m| m.profile.id == host_id) else {
             return;
@@ -3197,6 +3216,16 @@ impl Desktop {
             self.notification_tracker.suspend_host(host_id);
         }
         machine.catalog_seq = Some(seq);
+        let newer_acks: HashMap<_, _> = machine.rooms.iter().filter(|room| room.icon_ack_seq > seq)
+            .map(|room| (room.id.clone(), (room.name.clone(), room.auto_name.clone(), room.icon.clone(), room.icon_ack_seq)))
+            .collect();
+        for record in &mut catalog.rooms {
+            if let Some((name, auto_name, icon, _)) = newer_acks.get(&record.id) {
+                record.name.clone_from(name);
+                record.auto_name.clone_from(auto_name);
+                record.icon.clone_from(icon);
+            }
+        }
         self.agent_ui.invalidate();
         let mut prev: HashMap<_, _> = std::mem::take(&mut machine.background)
             .into_iter()
@@ -3263,6 +3292,11 @@ impl Desktop {
             self.test_tab_requests.push(TestTabRequest::Detach(host_id.to_owned(), ch));
             self.bridge.detach_channel(host_id, ch);
         }
+        for room in &mut machine.rooms {
+            if let Some((_, _, _, ack_seq)) = newer_acks.get(&room.id) {
+                room.icon_ack_seq = *ack_seq;
+            }
+        }
         if hold_empty_view {
             self.active_room_id = None;
         }
@@ -3280,11 +3314,7 @@ impl Desktop {
         if self.hovered_room.as_ref().is_some_and(removed) {
             self.hovered_room = None;
         }
-        if matches!(&self.active_overlay, Some(ActiveOverlay::RenameModal(RenameModalState {
-            target: RenameTarget::Room(key), ..
-        })) if removed(key)) {
-            self.dismiss_rename(false);
-        }
+        self.dismiss_unavailable_room_rename(cx);
         let ended = matches!(&self.active_overlay, Some(ActiveOverlay::PeekEnd(state))
             if state.host == host_id && state.identity == catalog.host_id
                 && (state.request.is_some() || state.error.is_some())
@@ -3302,6 +3332,7 @@ impl Desktop {
             self.pending_select = Some((key, tab_id));
         }
         self.dismiss_unavailable_tab_rename();
+        self.schedule_room_icons();
         self.resolve_plugin_tab();
         self.ensure_selected_attached();
     }
@@ -3396,6 +3427,7 @@ impl Desktop {
                         machine.catalog_seq = None;
                         machine.background.clear();
                         for room in &mut machine.rooms {
+                            room.icon_ack_seq = 0;
                             for tab in &mut room.tabs {
                                 if tab.closing {
                                     tab.closing = false;
@@ -3411,6 +3443,7 @@ impl Desktop {
                     }
                     machine.conn_state = state;
                 }
+                self.dismiss_unavailable_room_rename(cx);
                 if (lost_conn || new_connection)
                     && let Some(ActiveOverlay::PeekEnd(end)) = &mut self.active_overlay
                     && end.host == host_id && end.request.take().is_some()
@@ -3418,6 +3451,7 @@ impl Desktop {
                     end.error = Some("Connection changed before the host confirmed removal. Reconnect and reopen the confirmation to check the session.".into());
                 }
                 if lost_conn {
+                    self.forget_room_icon_connection(host_id);
                     self.dismiss_unavailable_tab_rename();
                     if let Some(peek) = self.peek.as_mut().filter(|peek| peek.host == host_id) {
                         peek.tab.channel = None;
@@ -3470,7 +3504,6 @@ impl Desktop {
                 activities,
             } => {
                 if let Some(machine) = self.machine_mut(host_id) {
-                    machine.catalog_seq = None;
                     machine.update_reset_notice(reset_notice);
                 }
                 if let Some(machine) = self.machines.iter().find(|m| m.profile.id == host_id)
@@ -3486,7 +3519,7 @@ impl Desktop {
                         &activities,
                     );
                 }
-                self.apply_catalog(host_id, seq, catalog);
+                self.apply_catalog(host_id, seq, catalog, cx);
                 for activity in activities {
                     self.apply_activity(host_id, activity);
                 }
@@ -3538,7 +3571,7 @@ impl Desktop {
                 }
             }
             BridgeEvent::CatalogUpdated { seq, catalog } => {
-                self.apply_catalog(host_id, seq, catalog)
+                self.apply_catalog(host_id, seq, catalog, cx)
             }
             BridgeEvent::SelectRoomAndTab { room_id, tab_id } => {
                 let key = RoomKey {
@@ -3929,7 +3962,7 @@ impl Desktop {
                 machine_id,
                 result,
             } => self.finish_update(req_id, machine_id, result, cx),
-            BridgeMessage::HostsConfigReloaded(cfg) => return self.apply_hosts_config(cfg),
+            BridgeMessage::HostsConfigReloaded(cfg) => return self.apply_hosts_config(cfg, cx),
             BridgeMessage::UiPrefsReloaded(prefs) => return self.apply_ui_prefs(prefs),
             BridgeMessage::AgentsReloaded(Ok(cfg)) => {
                 if self.agents != cfg
@@ -3959,6 +3992,7 @@ impl Desktop {
                     self.notice = Some(err);
                 }
             }
+            BridgeMessage::RoomIcon(target, reply) => self.apply_room_rpc(target, reply, cx),
             BridgeMessage::TabRenamed { host_id, req_id, tab, .. } => {
                 if !self.rename_request_matches(&host_id, req_id) {
                     return false;
@@ -3976,7 +4010,7 @@ impl Desktop {
                     peek.tab.name = name;
                 }
                 self.agent_ui.invalidate();
-                self.dismiss_rename(false);
+                self.dismiss_rename(false, cx);
             }
             BridgeMessage::TabRenameFailed { host_id, req_id, message, .. } => {
                 if !self.rename_request_matches(&host_id, req_id) {
@@ -5140,11 +5174,14 @@ impl Desktop {
             .cursor_pointer()
             .when(is_active, |row| row.bg(rgb(0x373737)))
             .hover(|s| s.bg(rgb(if is_active { 0x373737 } else { 0x262626 })))
+            .child(room_badge(scale, room.id.as_str(), &room.label(), self.room_badge_image(host_id, room), false)
+                .debug_selector(|| format!("room-icon:{}:{}", parts[0], parts[1])))
             .child(div().flex_1().min_w_0().truncate().child(room.label()))
             .children(self.aggregate_badge(room.tabs.iter().filter(|tab| tab.is_selectable()), compact))
             .child(
                 icon_box(px(scale.px(17.)))
                     .id(stable_elem_id("edit-room", &parts))
+                    .debug_selector(|| format!("room-edit:{}:{}", parts[0], parts[1]))
                     .when(is_hovered, |slot| {
                         slot.group(ICON_HOVER_GROUP)
                             .rounded_sm()
@@ -5171,8 +5208,9 @@ impl Desktop {
                 this.active_host_id = key_click.host_id.clone();
                 this.close_peek(false);
                 this.active_room_id = Some(key_click.room_id.clone());
-                this.dismiss_rename(true);
+                this.dismiss_rename(true, cx);
                 this.active_overlay = None;
+                this.schedule_room_icons();
                 this.ensure_selected_attached();
                 this.focus.focus(window);
                 cx.notify();
@@ -5201,7 +5239,7 @@ impl Desktop {
                         .hover(|s| s.bg(rgb(0x262626)))
                         .child(hover_icon(Icon::Plus, scale.px(12.), 0x9a9a9a))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.new_room(window);
+                            this.new_room(window, cx);
                             cx.notify();
                         })),
                 )
@@ -5308,7 +5346,7 @@ impl Desktop {
                                         .child(hover_icon(Icon::Plus, scale.px(12.), 0x888888))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             cx.stop_propagation();
-                                            this.new_room_on(&hid_add, window);
+                                            this.new_room_on(&hid_add, window, cx);
                                             cx.notify();
                                         })),
                                 )
@@ -5342,10 +5380,11 @@ impl Desktop {
                                     this.active_host_id.clone_from(&hid_toggle);
                                     this.active_room_id = None;
                                     this.observe_plugin_view();
-                                    this.dismiss_rename(true);
+                                    this.dismiss_rename(true, cx);
                                     this.active_overlay = None;
                                 }
                             }
+                            this.schedule_room_icons();
                             cx.notify();
                         }));
 
@@ -7394,9 +7433,19 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dismiss_rename(false, cx);
         let desktop = cx.weak_entity();
         self.rename_input = Some(cx.new(|_| ModalTextInput::new(desktop, &draft)));
-        self.active_overlay = Some(ActiveOverlay::RenameModal(RenameModalState::new(target)));
+        let mut state = RenameModalState::new(target);
+        if let RenameTarget::Room(key) = &state.target {
+            self.next_rename_modal_id += 1;
+            let initial = self.machine(&key.host_id).and_then(|m| m.rooms.iter().find(|r| r.id == key.room_id))
+                .and_then(|r| r.name.clone());
+            state.room_edit = Some(Box::new(RoomEdit::new(
+                self.next_rename_modal_id, initial, self.room_connection(&key.host_id),
+            )));
+        }
+        self.active_overlay = Some(ActiveOverlay::RenameModal(state));
         self.focus.focus(window);
         self.sync_terminal_interaction(Some(window), cx);
         cx.notify();
@@ -7421,25 +7470,39 @@ impl Desktop {
         self.open_rename(RenameTarget::Tab(key), tab.name.clone().unwrap_or_default(), window, cx);
     }
 
-    fn dismiss_rename(&mut self, target_lost: bool) {
-        if let Some(ActiveOverlay::RenameModal(state)) = &self.active_overlay {
+    fn dismiss_rename(&mut self, target_lost: bool, cx: &mut Context<Self>) {
+        if matches!(self.active_overlay, Some(ActiveOverlay::RenameModal(_)))
+            && let Some(ActiveOverlay::RenameModal(state)) = self.active_overlay.take()
+        {
             if target_lost && state.saving {
-                self.notice = Some("Stopped waiting for tab rename: tab no longer available.".into());
+                let message = match &state.target {
+                    RenameTarget::Tab(_) => "Stopped waiting for tab rename: tab no longer available.",
+                    RenameTarget::Room(key) if self.room_connection(&key.host_id).is_none() =>
+                        "Connection lost while saving. Check the room after reconnecting.",
+                    RenameTarget::Room(_) => "The room is no longer available.",
+                };
+                self.notice = Some(message.into());
             }
-            self.active_overlay = None;
+            if let Some(edit) = state.room_edit {
+                release_preview(edit.draft, cx);
+            }
             self.rename_input = None;
         }
     }
 
     fn dismiss_unavailable_tab_rename(&mut self) {
-        if matches!(&self.active_overlay, Some(ActiveOverlay::RenameModal(RenameModalState {
-            target: RenameTarget::Tab(key), ..
-        })) if key.host_id != self.active_host_id || !self.machine(&key.host_id).is_some_and(|machine| {
+        let Some(ActiveOverlay::RenameModal(state)) = &self.active_overlay else { return; };
+        let RenameTarget::Tab(key) = &state.target else { return; };
+        if key.host_id != self.active_host_id || !self.machine(&key.host_id).is_some_and(|machine| {
             machine.is_connected() && machine.rooms.iter().any(|room| {
                 room.id == key.room_id && room.tabs.iter().any(|tab| tab.id == key.tab_id && !tab.closing)
             })
-        })) {
-            self.dismiss_rename(true);
+        }) {
+            if state.saving {
+                self.notice = Some("Stopped waiting for tab rename: tab no longer available.".into());
+            }
+            self.active_overlay = None;
+            self.rename_input = None;
         }
     }
 
@@ -7460,12 +7523,7 @@ impl Desktop {
             let name = (!name.is_empty()).then(|| name.to_owned());
             match state.target.clone() {
                 RenameTarget::Room(key) => {
-                    if let Some(room) = self.machine_mut(&key.host_id)
-                        .and_then(|m| m.rooms.iter_mut().find(|r| r.id == key.room_id))
-                    {
-                        room.name = name.clone();
-                    }
-                    self.bridge.rename_room(&key.host_id, key.room_id, name);
+                    if self.save_room_edit(key, name, cx) { return; }
                 }
                 RenameTarget::Tab(key) => {
                     let req_id = self.bridge.rename_tab(&key.host_id, key.tab_id, name);
@@ -7478,8 +7536,10 @@ impl Desktop {
                     return;
                 }
             }
+        } else if let (RenameTarget::Room(key), Some(req_id)) = (&state.target, state.pending_req_id) {
+            self.note_room_update_sent(key.host_id.clone(), req_id);
         }
-        self.dismiss_rename(false);
+        self.dismiss_rename(false, cx);
         self.focus.focus(window);
         cx.notify();
     }
@@ -7495,7 +7555,7 @@ impl Desktop {
         let focus = self.focus.clone();
         let (title, current_label, helper) = match &state.target {
             RenameTarget::Room(key) => (
-                "Rename Room",
+                "Edit Room",
                 self.machine(&key.host_id)?.rooms.iter().find(|r| r.id == key.room_id)?.label(),
                 "Leave the name blank to use the folder name.",
             ),
@@ -7511,6 +7571,12 @@ impl Desktop {
             }
         };
         let saving = state.saving;
+        let room_edit = state.room_edit.is_some();
+        let save_enabled = !saving && !state.room_edit.as_ref().is_some_and(|edit| edit.picking);
+        let icon_controls = match &state.target {
+            RenameTarget::Room(key) => self.room_icon_controls(state, key, &text, cx),
+            RenameTarget::Tab(_) => None,
+        };
         Some(deferred(
             div()
                 .absolute()
@@ -7527,7 +7593,7 @@ impl Desktop {
                     div()
                         .id("rename-modal-panel")
                         .debug_selector(|| "rename-modal-panel".into())
-                        .w(px(self.ui_scale.px(306.)))
+                        .w(px(self.ui_scale.px(if room_edit { 340. } else { 306. })))
                         .max_w_full()
                         .max_h_full()
                         .min_h_0()
@@ -7547,6 +7613,7 @@ impl Desktop {
                                 .truncate()
                                 .child(current_label),
                         )
+                        .children(icon_controls)
                         .child(
                             div()
                                 .relative()
@@ -7582,13 +7649,13 @@ impl Desktop {
                                             .px_1p5()
                                             .py_0p5()
                                             .rounded_sm()
-                                            .when(!save || !saving, |b| b.cursor_pointer())
-                                            .when(save, |button| Self::primary_action(button, !saving))
+                                            .when(!save || save_enabled, |b| b.cursor_pointer())
+                                            .when(save, |button| Self::primary_action(button, save_enabled))
                                             .when(!save, |button| {
                                                 button.text_color(rgb(0xf2f2f2))
                                                     .hover(|s| s.bg(rgb(0x373737)))
                                             })
-                                            .when(!save || !saving, |button| {
+                                            .when(!save || save_enabled, |button| {
                                                 button.on_click(cx.listener(move |this, _, window, cx| {
                                                     cx.stop_propagation();
                                                     this.finish_rename(save, window, cx);
@@ -7612,7 +7679,7 @@ impl Desktop {
             self.close_find(window);
         }
         match action {
-            TabAction::NewRoom => self.new_room(window),
+            TabAction::NewRoom => self.new_room(window, cx),
             TabAction::Add => self.add_tab(),
             TabAction::Close => self.close_focused_tab(window, cx),
             TabAction::Rename => return self.open_tab_rename(window, cx),
@@ -9114,12 +9181,15 @@ impl Desktop {
             && let Some(ActiveOverlay::RenameModal(state)) = &self.active_overlay
         {
             let input = self.rename_input.clone();
-            if input.as_ref().is_some_and(|input| input.read(cx).has_marked()) {
+            let room_picking = state.room_edit.as_ref().is_some_and(|edit| edit.picking);
+            if input.as_ref().is_some_and(|input| input.read(cx).has_marked())
+                && !(room_picking && key.key == "escape")
+            {
                 return;
             }
             match key.key.as_str() {
                 "escape" => self.finish_rename(false, window, cx),
-                "enter" if !state.saving => self.finish_rename(true, window, cx),
+                "enter" if !state.saving && !room_picking => self.finish_rename(true, window, cx),
                 "backspace" if !state.saving => {
                     if let Some(input) = input {
                         input.update(cx, |input, _| input.pop_char());
@@ -11382,7 +11452,7 @@ impl Render for Desktop {
                                         .child(hover_icon(Icon::Plus, scale.px(11.), 0xf2f2f2))
                                         .child("New Room")
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.new_room(window);
+                                            this.new_room(window, cx);
                                             cx.notify();
                                         })),
                                 ),
@@ -11625,7 +11695,7 @@ mod tests {
         );
     }
 
-    pub(super) fn tab_rec(id: u32, running: bool) -> TabRecord {
+    pub(crate) fn tab_rec(id: u32, running: bool) -> TabRecord {
         TabRecord {
             id: format!("ses_{id:026}"),
             run_generation: 1,
@@ -11713,16 +11783,16 @@ mod tests {
         );
     }
 
-    pub(super) fn room_rec(id: u32, tabs: Vec<TabRecord>) -> RoomRecord {
+    pub(crate) fn room_rec(id: u32, tabs: Vec<TabRecord>) -> RoomRecord {
         RoomRecord {
             id: format!("rm_{id:026}"),
             kind: RoomKind::Standard,
             visibility: RoomVisibility::Visible,
             name: None,
-            icon: None,
             auto_name: format!("룸 {id}"),
             tabs,
             layout: None,
+            icon: None,
         }
     }
 
@@ -11865,7 +11935,7 @@ mod tests {
                 catalog.rooms = vec![split_room_rec(), hidden];
                 cx.update(|window, app| view.update(app, |d, cx| {
                     connected_terminals(d);
-                    d.apply_catalog("local", 1, catalog.clone());
+                    d.apply_catalog("local", 1, catalog.clone(), cx);
                     assert!(d.open_background_peek("local", HIDDEN, &catalog.rooms[1].tabs[0].id, window));
                     d.focus.focus(window);
                     cx.notify();
@@ -14488,14 +14558,14 @@ mod tests {
             fn new_tab_tracks_split_focus_and_closing_fallback(cx: &mut TestAppContext) {
                 let (view, cx) = fixture(cx);
                 cx.update(|_, app| {
-                    view.update(app, |d, _| {
+                    view.update(app, |d, cx| {
                         let record = crate::tests::split_room_rec();
                         let room_id = record.id.clone();
                         let left = record.tabs[1].id.clone();
                         let right = record.tabs[2].id.clone();
                         let mut catalog = crate::Catalog::empty("local");
                         catalog.rooms.push(record);
-                        d.apply_catalog("local", 1, catalog);
+                        d.apply_catalog("local", 1, catalog, cx);
                         d.viewport_grid = (80, 24);
                         for id in [left, right] {
                             assert!(d.room_mut().unwrap().select_tab_by_id(&id));
@@ -16657,7 +16727,7 @@ mod tests {
 
             let (view, cx) = desktop(cx);
             cx.update(|_, app| {
-                view.update(app, |d, _| {
+                view.update(app, |d, cx| {
                     connected_terminals(d);
                     d.machines[0].profile.label = "Host".into();
                     let mut source = split_room_rec();
@@ -16697,7 +16767,7 @@ mod tests {
                         source.name = name.map(str::to_owned);
                         catalog.rooms =
                             vec![source.clone(), destination.clone(), background.clone()];
-                        d.apply_catalog("local", i as u64 + 1, catalog.clone());
+                        d.apply_catalog("local", i as u64 + 1, catalog.clone(), cx);
                         // The nearest visible ancestor need not be selectable or emitted.
                         d.machines[0].rooms[0].tabs[0].closing = true;
                         let rows = d.agent_rows();
@@ -16740,7 +16810,7 @@ mod tests {
                     // Promotion keeps the same tab and parent keys but uses the new physical room.
                     catalog.rooms[2].tabs.retain(|t| t.id != child.id);
                     catalog.rooms[1].tabs.push(child.clone());
-                    d.apply_catalog("local", 5, catalog.clone());
+                    d.apply_catalog("local", 5, catalog.clone(), cx);
                     let rows = d.agent_rows();
                     let promoted = &rows.iter().find(|r| r.entry.tab == child.id).unwrap().entry;
                     assert_eq!(promoted.key, format!("local:{}", child.id));
@@ -16778,7 +16848,7 @@ mod tests {
                     });
                     catalog.rooms[1].tabs.extend([grandchild.clone(), status_only.clone()]);
                     catalog.rooms[2].tabs.clear();
-                    d.apply_catalog("local", 6, catalog);
+                    d.apply_catalog("local", 6, catalog, cx);
                     let rows = d.agent_rows();
                     assert!(!rows.iter().any(|r| r.entry.tab == grandchild.id));
                     let moved = &rows.iter().find(|r| r.entry.tab == status_only.id).unwrap().entry;
@@ -16975,7 +17045,7 @@ mod tests {
             use crate::{Catalog, RoomKind, RoomRecord, RoomVisibility};
 
             let (view, cx) = desktop(cx);
-            cx.update(|window, app| view.update(app, |d, _| {
+            cx.update(|window, app| view.update(app, |d, cx| {
                 connected_terminals(d);
                 d.bridge.test_attach_requests = Some(Default::default());
                 let mut source = super::room_rec(1, vec![super::tab_rec(40, true)]);
@@ -17006,7 +17076,7 @@ mod tests {
                     source.tabs[0].name = Some(raw.clone());
                     background.tabs[0].name = Some(raw);
                     catalog.rooms = vec![source.clone(), background.clone()];
-                    d.apply_catalog("local", i as u64 + 1, catalog.clone());
+                    d.apply_catalog("local", i as u64 + 1, catalog.clone(), cx);
 
                     let machine = d.active_machine().unwrap();
                     let visible = &machine.rooms[0].tabs[0];

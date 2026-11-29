@@ -72,8 +72,8 @@ pub fn agents_host_openrpc() -> Value {
             method::<host::HostAgentPresetsDetectParams, host::HostAgentPresetsDetectResult>("host.agent_presets_detect", "Check availability of the fixed built-in agent presets as the operator."),
             method::<host::RoomCreateParams, host::RoomCreateResult>("host.room_create", "Create a new room with its first tab."),
             method::<host::RoomRenameParams, host::RoomRenameResult>("host.room_rename", "Rename a room (null reverts to auto folder name)."),
-            method::<host::RoomUpdateParams, host::RoomUpdateResult>("host.room_update", "Atomically patch the name and project icon of a visible room as a framed operator."),
-            method::<host::RoomIconGetParams, host::RoomIconGetResult>("host.room_icon_get", "Fetch a visible room's canonical PNG by its current SHA-256 as a framed operator."),
+            method::<host::RoomUpdateParams, host::RoomUpdateResult>("host.room_update", "Atomically update a visible room's name and icon as the framed operator. Omitted patches keep existing values."),
+            method::<host::RoomIconGetParams, host::RoomIconGetResult>("host.room_icon_get", "Fetch the canonical PNG of a visible room's current icon by SHA-256 as the framed operator."),
             method::<host::TabRenameParams, host::TabRenameResult>("host.tab_rename", "Rename a tab (null reverts to the automatic tab name)."),
             method::<host::RoomSetLayoutParams, host::RoomSetLayoutResult>("host.room_set_layout", "Replace or reset a visible room's persisted pane layout as the operator."),
             method::<host::TabSplitParams, host::TabSplitResult>("host.tab_split", "Create a session alongside an anchor tab in a visible room as the operator."),
@@ -180,6 +180,51 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .join("schema")
+    }
+
+    #[test]
+    fn room_icon_method_schemas_expose_only_wire_fields() {
+        let doc = agents_host_openrpc();
+        let methods = doc["methods"].as_array().unwrap();
+        let method = |name: &str| methods.iter().find(|m| m["name"] == name).unwrap();
+
+        let update = method("host.room_update");
+        let params = &update["params"][0]["schema"];
+        assert_eq!(params["required"], json!(["room_id"]));
+        assert_eq!(params["additionalProperties"], false);
+        for (patch, ops) in [
+            ("RoomNamePatch", &["keep", "set"][..]),
+            ("RoomIconPatch", &["keep", "clear", "set"][..]),
+        ] {
+            let variants = params["$defs"][patch]["oneOf"].as_array().unwrap();
+            assert_eq!(variants.len(), ops.len());
+            for (variant, op) in variants.iter().zip(ops) {
+                assert_eq!(variant["properties"]["op"]["const"], *op);
+            }
+        }
+        let reply = &update["result"]["schema"];
+        assert_eq!(reply["required"], json!(["room", "catalog_seq"]));
+        let room = &reply["$defs"]["RoomRecord"];
+        assert!(room["properties"].get("icon").is_some());
+        assert!(!room["required"].as_array().unwrap().contains(&json!("icon")));
+
+        let get = method("host.room_icon_get");
+        let params = &get["params"][0]["schema"];
+        assert_eq!(params["required"], json!(["room_id", "sha256"]));
+        assert_eq!(params["additionalProperties"], false);
+        let reply = &get["result"]["schema"];
+        assert_eq!(reply["required"], json!(["icon", "data_b64"]));
+        let meta = &reply["$defs"]["RoomIconMeta"];
+        assert_eq!(meta["additionalProperties"], false);
+        assert_eq!(meta["required"], json!(["sha256", "mime", "width", "height", "bytes"]));
+        for (field, max) in [
+            ("width", u32::from(host::MAX_ROOM_ICON_DIM)),
+            ("height", u32::from(host::MAX_ROOM_ICON_DIM)),
+            ("bytes", host::MAX_ROOM_ICON_BYTES as u32),
+        ] {
+            assert_eq!(meta["properties"][field]["minimum"], 1);
+            assert_eq!(meta["properties"][field]["maximum"], max);
+        }
     }
 
     // UT-PROTO-02
