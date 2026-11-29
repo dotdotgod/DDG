@@ -1487,7 +1487,7 @@ pub enum PluginActionRunResult {
     },
     Tui {
         room_id: RoomId,
-        tab: TabRecord,
+        tab: Box<TabRecord>,
         mode: PluginTuiMode,
     },
 }
