@@ -14,7 +14,7 @@
 
 ### 확정 결정 출처 (`Phase B`–`Phase E`)
 - **요구사항 (`A1`–`A6`)**:
-  - `A1`: 전용 `ddg run [agent]`, `ddg agent ...`, 기존 `room create`/`session create`/`session split`의 `--agent <id>` 추가; 인자 생략 시 `DefaultShell` 100% 호환 유지; `docs/spec/requirements.md` §1 공식 갱신.
+  - `A1`: 전용 `ddg run [agent]`, `ddg agent ...`, 기존 `room create`/`session create`/`session split`의 `--agent <id>` 추가; 인자 생략 시 `DefaultShell` 100% 호환 유지; `docs/spec/REQUIREMENTS.md` §1 공식 갱신.
   - `A2`: `ddg run` 기본 가시 룸 + 즉시 대화형 attach, `--bg`/`--background` 시 숨김 백그라운드 생성.
   - `A3`: `~/.config/ddg/agents.json`(+ `host_overrides`)을 CLI·GPUI GUI 공유 저장소로 채택; 일반 `+` 탭은 `DefaultShell` 유지 + 별도 `AgentLauncher` 제공.
   - `A4`: OSC 7501 보고 세션 + `ddg` 에이전트 실행 세션을 리스트에 포함; 숨김 `rm_bg_*`는 실행 중만 노출·종료 즉시 제거.
