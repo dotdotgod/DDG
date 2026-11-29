@@ -10,6 +10,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
 pub const FEATURE_AGENT_PRESETS_V1: &str = "agent_presets_v1";
+pub const FEATURE_GIT_WORKTREES_V1: &str = "git_worktrees_v1";
+pub const MAX_REPOS_PER_ROOM: usize = 16;
 pub const CATALOG_SCHEMA_VERSION: u32 = 2;
 pub const MAX_TABS_PER_ROOM: usize = 16;
 pub const MAX_BACKGROUND_TABS: usize = 64;
@@ -80,6 +82,8 @@ pub struct TabRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pty_id: Option<u32>,
     pub runtime: TabRuntimeState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_scope: Option<WorktreeScope>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -188,16 +192,18 @@ impl PaneNode {
         }
     }
 
-    fn validate(&self, depth: usize, remaining: &mut HashSet<&str>) -> Result<(), String> {
+    fn validate<'a>(
+        &self,
+        depth: usize,
+        remaining: &mut BTreeMap<&str, &'a Option<WorktreeScope>>,
+    ) -> Result<&'a Option<WorktreeScope>, String> {
         if depth > MAX_SPLIT_DEPTH {
             return Err(format!("pane depth exceeds {MAX_SPLIT_DEPTH}"));
         }
         match self {
-            Self::Leaf { tab_id } => {
-                if !remaining.remove(tab_id.as_str()) {
-                    return Err(format!("unknown or duplicate pane tab: {tab_id}"));
-                }
-            }
+            Self::Leaf { tab_id } => remaining
+                .remove(tab_id.as_str())
+                .ok_or_else(|| format!("unknown or duplicate pane tab: {tab_id}")),
             Self::Split {
                 ratio_bp,
                 first,
@@ -205,11 +211,13 @@ impl PaneNode {
                 ..
             } => {
                 validate_split_ratio(*ratio_bp)?;
-                first.validate(depth + 1, remaining)?;
-                second.validate(depth + 1, remaining)?;
+                let scope = first.validate(depth + 1, remaining)?;
+                if scope != second.validate(depth + 1, remaining)? {
+                    return Err(crate::rpc::error_code::INVALID_LAYOUT_SCOPE.into());
+                }
+                Ok(scope)
             }
         }
-        Ok(())
     }
 }
 
@@ -248,7 +256,10 @@ impl RoomLayout {
         if self.groups.is_empty() {
             return Err("layout must have at least one group".into());
         }
-        let mut remaining: HashSet<_> = tabs.iter().map(|tab| tab.id.as_str()).collect();
+        let mut remaining: BTreeMap<_, _> = tabs
+            .iter()
+            .map(|tab| (tab.id.as_str(), &tab.worktree_scope))
+            .collect();
         if remaining.len() != tabs.len() {
             return Err("duplicate room tabs".into());
         }
@@ -337,6 +348,45 @@ pub struct RoomRecord {
     pub tabs: Vec<TabRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<RoomLayout>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = MAX_REPOS_PER_ROOM))]
+    pub repos: Vec<AttachedRepoRecord>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AttachedRepoRecord {
+    #[schemars(regex(pattern = "^repo_[0-9a-f]{16}$"))]
+    pub id: String,
+    /// Canonical absolute path on the host owning the catalog.
+    pub common_dir: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorktreeScope {
+    pub repo_id: String,
+    /// Canonical absolute path on the host owning the catalog.
+    pub worktree_path: String,
+}
+
+// Catalogs travel between platforms; never parse these with the client's Path rules.
+fn is_absolute_host_path(path: &str) -> bool {
+    if path.contains('\0') {
+        return false;
+    }
+    if path.starts_with('/') {
+        return true;
+    }
+    let drive_rooted = |s: &str| matches!(s.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic());
+    let unc_rooted = |s: &str| {
+        let mut parts = s.split(['\\', '/']);
+        matches!((parts.next(), parts.next()), (Some(server), Some(share))
+            if !matches!(server, "" | "." | "?" | "..") && !matches!(share, "" | "." | ".."))
+    };
+    if let Some(verbatim) = path.strip_prefix(r"\\?\") {
+        return drive_rooted(verbatim) || verbatim.strip_prefix(r"UNC\").is_some_and(unc_rooted);
+    }
+    drive_rooted(path) || path.strip_prefix(r"\\").is_some_and(unc_rooted)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -417,7 +467,42 @@ impl Catalog {
                     room.tabs.len()
                 ));
             }
+            if room.kind == RoomKind::Background
+                && (!room.repos.is_empty()
+                    || room.tabs.iter().any(|tab| tab.worktree_scope.is_some()))
+            {
+                return Err("background room cannot have repos or worktree scopes".into());
+            }
+            if room.repos.len() > MAX_REPOS_PER_ROOM {
+                return Err(format!(
+                    "room {} exceeds repo limit {MAX_REPOS_PER_ROOM}",
+                    room.id
+                ));
+            }
+            let mut repo_ids = HashSet::new();
+            let mut common_dirs = HashSet::new();
+            for repo in &room.repos {
+                if !repo.id.strip_prefix("repo_").is_some_and(|hex| {
+                    hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                }) || !repo_ids.insert(repo.id.as_str())
+                {
+                    return Err(format!("invalid or duplicate repo id: {}", repo.id));
+                }
+                if !is_absolute_host_path(&repo.common_dir) || !common_dirs.insert(&repo.common_dir)
+                {
+                    return Err(format!(
+                        "repo {} has an invalid or duplicate common_dir",
+                        repo.id
+                    ));
+                }
+            }
             for tab in &room.tabs {
+                if let Some(scope) = &tab.worktree_scope
+                    && (!repo_ids.contains(scope.repo_id.as_str())
+                        || !is_absolute_host_path(&scope.worktree_path))
+                {
+                    return Err(format!("tab {} has an invalid worktree scope", tab.id));
+                }
                 if parse_session_id(&tab.id).is_err() || !tab_ids.insert(tab.id.as_str()) {
                     return Err(format!("invalid or duplicate tab id: {}", tab.id));
                 }
@@ -577,6 +662,162 @@ pub struct RoomRenameResult {
     pub room: RoomRecord,
 }
 
+// Identical arguments on the operator and same-host routes, with a required token
+// only on the latter. Separate flat structs keep both schemas strict.
+macro_rules! worktree_params {
+    ($operator:ident, $session:ident { $($fields:tt)* }) => {
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+        #[serde(deny_unknown_fields)]
+        pub struct $operator {
+            pub room_id: RoomId,
+            $($fields)*
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+        #[serde(deny_unknown_fields)]
+        pub struct $session {
+            pub session_token: String,
+            pub room_id: RoomId,
+            $($fields)*
+        }
+    };
+}
+
+worktree_params!(RoomAttachRepoParams, SessionRoomAttachRepoParams {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+});
+
+worktree_params!(RoomDetachRepoParams, SessionRoomDetachRepoParams {
+    pub repo_id: String,
+});
+
+worktree_params!(WorktreeListParams, SessionWorktreeListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
+});
+
+worktree_params!(WorktreeCreateParams, SessionWorktreeCreateParams {
+    pub repo_id: String,
+    pub path: String,
+    pub branch_mode: WorktreeBranchMode,
+});
+
+worktree_params!(WorktreeRemoveParams, SessionWorktreeRemoveParams {
+    pub repo_id: String,
+    pub worktree_path: String,
+    #[serde(default, deserialize_with = "deserialize_force_level")]
+    #[schemars(range(max = 2))]
+    pub force_level: u8,
+});
+
+fn deserialize_force_level<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u8, D::Error> {
+    let level = u8::deserialize(deserializer)?;
+    if level > 2 {
+        return Err(serde::de::Error::custom("force_level must be 0, 1, or 2"));
+    }
+    Ok(level)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorktreeBranchMode {
+    ExistingBranch {
+        branch: String,
+    },
+    NewBranch {
+        branch: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_point: Option<String>,
+    },
+    Detached {
+        target: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RoomAttachRepoResult {
+    pub repo: AttachedRepoRecord,
+    pub room: RoomRecord,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RoomDetachRepoResult {
+    pub room: RoomRecord,
+    pub reclassified_tabs: Vec<TabId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorktreeInfo {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub is_main: bool,
+    pub detached: bool,
+    pub bare: bool,
+    /// An empty string denotes a lock without a reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked: Option<String>,
+    /// An empty string denotes a prunable worktree without a reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prunable: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoWorktreesErrorCode {
+    GitNotInstalled,
+    NotAGitRepo,
+    PathMissing,
+    PermissionDenied,
+    GitCommandFailed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RepoWorktreesStatus {
+    Ok {
+        items: Vec<WorktreeInfo>,
+    },
+    Error {
+        code: RepoWorktreesErrorCode,
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RepoWorktreesResult {
+    pub repo_id: String,
+    pub status: RepoWorktreesStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorktreeListResult {
+    pub repos: Vec<RepoWorktreesResult>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorktreeCreateResult {
+    pub worktree: WorktreeInfo,
+    pub repo_worktrees: RepoWorktreesResult,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorktreeRemoveResult {
+    pub removed_path: String,
+    pub git_removed: bool,
+    pub catalog_saved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_save_error: Option<String>,
+    pub reclassified_tabs: Vec<TabId>,
+    pub repo_worktrees: RepoWorktreesResult,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TabRenameParams {
@@ -608,6 +849,9 @@ pub struct RoomSetLayoutResult {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TabCreateParams {
+    /// Registered worktree in the specified visible room (requires git_worktrees_v1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_scope: Option<WorktreeScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -788,6 +1032,9 @@ pub struct TabReleaseControlParams {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionCreateParams {
+    /// Registered worktree in the specified visible room (same-host bridge only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_scope: Option<WorktreeScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1057,6 +1304,9 @@ pub enum HostEvent {
         exit_code: Option<i32>,
     },
 }
+
+#[cfg(test)]
+mod worktree_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1365,6 +1615,7 @@ mod tests {
 
     fn sample_tab(id: u64) -> TabRecord {
         TabRecord {
+            worktree_scope: None,
             id: format!("ses_{id:026}"),
             run_generation: 1,
             parent_session_id: None,
@@ -1513,6 +1764,7 @@ mod tests {
     fn validates_catalog_constraints_and_rejects_corruption() {
         let mut cat = Catalog::empty("host-1");
         cat.rooms.push(RoomRecord {
+            repos: Vec::new(),
             id: "rm_00000000000000000000000001".into(),
             kind: RoomKind::Standard,
             visibility: RoomVisibility::Visible,

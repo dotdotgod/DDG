@@ -3,6 +3,27 @@
     "schemas": {
       "Catalog": {
         "$defs": {
+          "AttachedRepoRecord": {
+            "properties": {
+              "common_dir": {
+                "description": "Canonical absolute path on the host owning the catalog.",
+                "type": "string"
+              },
+              "id": {
+                "pattern": "^repo_[0-9a-f]{16}$",
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "common_dir",
+              "label"
+            ],
+            "type": "object"
+          },
           "ExecutorSpec": {
             "oneOf": [
               {
@@ -145,6 +166,13 @@
                   "null"
                 ]
               },
+              "repos": {
+                "items": {
+                  "$ref": "#/$defs/AttachedRepoRecord"
+                },
+                "maxItems": 16,
+                "type": "array"
+              },
               "tabs": {
                 "items": {
                   "$ref": "#/$defs/TabRecord"
@@ -251,6 +279,16 @@
               "title": {
                 "default": "",
                 "type": "string"
+              },
+              "worktree_scope": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorktreeScope"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -315,6 +353,22 @@
                 "type": "object"
               }
             ]
+          },
+          "WorktreeScope": {
+            "properties": {
+              "repo_id": {
+                "type": "string"
+              },
+              "worktree_path": {
+                "description": "Canonical absolute path on the host owning the catalog.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "repo_id",
+              "worktree_path"
+            ],
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1507,6 +1561,27 @@
               ],
               "type": "object"
             },
+            "AttachedRepoRecord": {
+              "properties": {
+                "common_dir": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^repo_[0-9a-f]{16}$",
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "common_dir",
+                "label"
+              ],
+              "type": "object"
+            },
             "BlockedKind": {
               "enum": [
                 "permission",
@@ -1720,6 +1795,13 @@
                     "null"
                   ]
                 },
+                "repos": {
+                  "items": {
+                    "$ref": "#/$defs/AttachedRepoRecord"
+                  },
+                  "maxItems": 16,
+                  "type": "array"
+                },
                 "tabs": {
                   "items": {
                     "$ref": "#/$defs/TabRecord"
@@ -1875,6 +1957,16 @@
                 "title": {
                   "default": "",
                   "type": "string"
+                },
+                "worktree_scope": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/WorktreeScope"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "required": [
@@ -1939,6 +2031,22 @@
                   "type": "object"
                 }
               ]
+            },
+            "WorktreeScope": {
+              "properties": {
+                "repo_id": {
+                  "type": "string"
+                },
+                "worktree_path": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "repo_id",
+                "worktree_path"
+              ],
+              "type": "object"
             }
           },
           "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -2157,6 +2265,27 @@
         "name": "result",
         "schema": {
           "$defs": {
+            "AttachedRepoRecord": {
+              "properties": {
+                "common_dir": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^repo_[0-9a-f]{16}$",
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "common_dir",
+                "label"
+              ],
+              "type": "object"
+            },
             "ExecutorSpec": {
               "oneOf": [
                 {
@@ -2299,6 +2428,13 @@
                     "null"
                   ]
                 },
+                "repos": {
+                  "items": {
+                    "$ref": "#/$defs/AttachedRepoRecord"
+                  },
+                  "maxItems": 16,
+                  "type": "array"
+                },
                 "tabs": {
                   "items": {
                     "$ref": "#/$defs/TabRecord"
@@ -2405,6 +2541,16 @@
                 "title": {
                   "default": "",
                   "type": "string"
+                },
+                "worktree_scope": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/WorktreeScope"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "required": [
@@ -2469,6 +2615,22 @@
                   "type": "object"
                 }
               ]
+            },
+            "WorktreeScope": {
+              "properties": {
+                "repo_id": {
+                  "type": "string"
+                },
+                "worktree_path": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "repo_id",
+                "worktree_path"
+              ],
+              "type": "object"
             }
           },
           "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -2518,6 +2680,27 @@
         "name": "result",
         "schema": {
           "$defs": {
+            "AttachedRepoRecord": {
+              "properties": {
+                "common_dir": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^repo_[0-9a-f]{16}$",
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "common_dir",
+                "label"
+              ],
+              "type": "object"
+            },
             "ExecutorSpec": {
               "oneOf": [
                 {
@@ -2660,6 +2843,13 @@
                     "null"
                   ]
                 },
+                "repos": {
+                  "items": {
+                    "$ref": "#/$defs/AttachedRepoRecord"
+                  },
+                  "maxItems": 16,
+                  "type": "array"
+                },
                 "tabs": {
                   "items": {
                     "$ref": "#/$defs/TabRecord"
@@ -2766,6 +2956,16 @@
                 "title": {
                   "default": "",
                   "type": "string"
+                },
+                "worktree_scope": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/WorktreeScope"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "required": [
@@ -2830,6 +3030,22 @@
                   "type": "object"
                 }
               ]
+            },
+            "WorktreeScope": {
+              "properties": {
+                "repo_id": {
+                  "type": "string"
+                },
+                "worktree_path": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "repo_id",
+                "worktree_path"
+              ],
+              "type": "object"
             }
           },
           "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -2987,6 +3203,16 @@
                 "title": {
                   "default": "",
                   "type": "string"
+                },
+                "worktree_scope": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/WorktreeScope"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "required": [
@@ -3051,6 +3277,22 @@
                   "type": "object"
                 }
               ]
+            },
+            "WorktreeScope": {
+              "properties": {
+                "repo_id": {
+                  "type": "string"
+                },
+                "worktree_path": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "repo_id",
+                "worktree_path"
+              ],
+              "type": "object"
             }
           },
           "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -3190,6 +3432,27 @@
         "name": "result",
         "schema": {
           "$defs": {
+            "AttachedRepoRecord": {
+              "properties": {
+                "common_dir": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^repo_[0-9a-f]{16}$",
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "common_dir",
+                "label"
+              ],
+              "type": "object"
+            },
             "ExecutorSpec": {
               "oneOf": [
                 {
@@ -3332,6 +3595,13 @@
                     "null"
                   ]
                 },
+                "repos": {
+                  "items": {
+                    "$ref": "#/$defs/AttachedRepoRecord"
+                  },
+                  "maxItems": 16,
+                  "type": "array"
+                },
                 "tabs": {
                   "items": {
                     "$ref": "#/$defs/TabRecord"
@@ -3438,6 +3708,16 @@
                 "title": {
                   "default": "",
                   "type": "string"
+                },
+                "worktree_scope": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/WorktreeScope"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "required": [
@@ -3502,6 +3782,22 @@
                   "type": "object"
                 }
               ]
+            },
+            "WorktreeScope": {
+              "properties": {
+                "repo_id": {
+                  "type": "string"
+                },
+                "worktree_path": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "repo_id",
+                "worktree_path"
+              ],
+              "type": "object"
             }
           },
           "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -3519,6 +3815,1465 @@
         }
       },
       "summary": "Replace or reset a visible room's persisted pane layout as the operator."
+    },
+    {
+      "name": "host.room_attach_repo",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "label": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "path": {
+                "type": "string"
+              },
+              "room_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "room_id",
+              "path"
+            ],
+            "title": "RoomAttachRepoParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "AttachedRepoRecord": {
+              "properties": {
+                "common_dir": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^repo_[0-9a-f]{16}$",
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "common_dir",
+                "label"
+              ],
+              "type": "object"
+            },
+            "ExecutorSpec": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "default_shell",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "argv": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "env": {
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "type": "object"
+                    },
+                    "kind": {
+                      "const": "command",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "argv"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PaneNode": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "leaf",
+                      "type": "string"
+                    },
+                    "tab_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "tab_id"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "axis": {
+                      "$ref": "#/$defs/SplitAxis"
+                    },
+                    "first": {
+                      "$ref": "#/$defs/PaneNode"
+                    },
+                    "kind": {
+                      "const": "split",
+                      "type": "string"
+                    },
+                    "ratio_bp": {
+                      "description": "Share of the first pane, in basis points.",
+                      "format": "uint16",
+                      "maximum": 8500,
+                      "minimum": 1500,
+                      "type": "integer"
+                    },
+                    "second": {
+                      "$ref": "#/$defs/PaneNode"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "axis",
+                    "ratio_bp",
+                    "first",
+                    "second"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "RoomKind": {
+              "enum": [
+                "standard",
+                "background"
+              ],
+              "type": "string"
+            },
+            "RoomLayout": {
+              "additionalProperties": false,
+              "properties": {
+                "groups": {
+                  "items": {
+                    "$ref": "#/$defs/PaneNode"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "groups"
+              ],
+              "type": "object"
+            },
+            "RoomRecord": {
+              "properties": {
+                "auto_name": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "$ref": "#/$defs/RoomKind"
+                },
+                "layout": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RoomLayout"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "repos": {
+                  "items": {
+                    "$ref": "#/$defs/AttachedRepoRecord"
+                  },
+                  "maxItems": 16,
+                  "type": "array"
+                },
+                "tabs": {
+                  "items": {
+                    "$ref": "#/$defs/TabRecord"
+                  },
+                  "type": "array"
+                },
+                "visibility": {
+                  "$ref": "#/$defs/RoomVisibility"
+                }
+              },
+              "required": [
+                "id",
+                "kind",
+                "visibility",
+                "auto_name",
+                "tabs"
+              ],
+              "type": "object"
+            },
+            "RoomVisibility": {
+              "enum": [
+                "visible",
+                "hidden"
+              ],
+              "type": "string"
+            },
+            "SplitAxis": {
+              "oneOf": [
+                {
+                  "const": "horizontal",
+                  "description": "Side by side: first on the left, second on the right.",
+                  "type": "string"
+                },
+                {
+                  "const": "vertical",
+                  "description": "Stacked: first on top, second on the bottom.",
+                  "type": "string"
+                }
+              ]
+            },
+            "TabRecord": {
+              "properties": {
+                "agent_profile": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "executor": {
+                  "$ref": "#/$defs/ExecutorSpec",
+                  "default": {
+                    "kind": "default_shell"
+                  }
+                },
+                "id": {
+                  "type": "string"
+                },
+                "last_cwd": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "parent_host_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "parent_session_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pty_id": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "run_generation": {
+                  "format": "uint64",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "runtime": {
+                  "$ref": "#/$defs/TabRuntimeState"
+                },
+                "space_cwd": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "title": {
+                  "default": "",
+                  "type": "string"
+                },
+                "worktree_scope": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/WorktreeScope"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "run_generation",
+                "runtime"
+              ],
+              "type": "object"
+            },
+            "TabRuntimeState": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "pid": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "pty_id": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "state": {
+                      "const": "running",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "pty_id",
+                    "pid"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "state": {
+                      "const": "exited",
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "status"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "state": {
+                      "const": "stopped_after_reboot",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "WorktreeScope": {
+              "properties": {
+                "repo_id": {
+                  "type": "string"
+                },
+                "worktree_path": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "repo_id",
+                "worktree_path"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "repo": {
+              "$ref": "#/$defs/AttachedRepoRecord"
+            },
+            "room": {
+              "$ref": "#/$defs/RoomRecord"
+            }
+          },
+          "required": [
+            "repo",
+            "room"
+          ],
+          "title": "RoomAttachRepoResult",
+          "type": "object"
+        }
+      },
+      "summary": "Attach a repository without changing Git. Requires git_worktrees_v1."
+    },
+    {
+      "name": "host.room_detach_repo",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "repo_id": {
+                "type": "string"
+              },
+              "room_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "room_id",
+              "repo_id"
+            ],
+            "title": "RoomDetachRepoParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "AttachedRepoRecord": {
+              "properties": {
+                "common_dir": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^repo_[0-9a-f]{16}$",
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "common_dir",
+                "label"
+              ],
+              "type": "object"
+            },
+            "ExecutorSpec": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "default_shell",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "argv": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "env": {
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "type": "object"
+                    },
+                    "kind": {
+                      "const": "command",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "argv"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PaneNode": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "leaf",
+                      "type": "string"
+                    },
+                    "tab_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "tab_id"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "axis": {
+                      "$ref": "#/$defs/SplitAxis"
+                    },
+                    "first": {
+                      "$ref": "#/$defs/PaneNode"
+                    },
+                    "kind": {
+                      "const": "split",
+                      "type": "string"
+                    },
+                    "ratio_bp": {
+                      "description": "Share of the first pane, in basis points.",
+                      "format": "uint16",
+                      "maximum": 8500,
+                      "minimum": 1500,
+                      "type": "integer"
+                    },
+                    "second": {
+                      "$ref": "#/$defs/PaneNode"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "axis",
+                    "ratio_bp",
+                    "first",
+                    "second"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "RoomKind": {
+              "enum": [
+                "standard",
+                "background"
+              ],
+              "type": "string"
+            },
+            "RoomLayout": {
+              "additionalProperties": false,
+              "properties": {
+                "groups": {
+                  "items": {
+                    "$ref": "#/$defs/PaneNode"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "groups"
+              ],
+              "type": "object"
+            },
+            "RoomRecord": {
+              "properties": {
+                "auto_name": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "$ref": "#/$defs/RoomKind"
+                },
+                "layout": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RoomLayout"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "repos": {
+                  "items": {
+                    "$ref": "#/$defs/AttachedRepoRecord"
+                  },
+                  "maxItems": 16,
+                  "type": "array"
+                },
+                "tabs": {
+                  "items": {
+                    "$ref": "#/$defs/TabRecord"
+                  },
+                  "type": "array"
+                },
+                "visibility": {
+                  "$ref": "#/$defs/RoomVisibility"
+                }
+              },
+              "required": [
+                "id",
+                "kind",
+                "visibility",
+                "auto_name",
+                "tabs"
+              ],
+              "type": "object"
+            },
+            "RoomVisibility": {
+              "enum": [
+                "visible",
+                "hidden"
+              ],
+              "type": "string"
+            },
+            "SplitAxis": {
+              "oneOf": [
+                {
+                  "const": "horizontal",
+                  "description": "Side by side: first on the left, second on the right.",
+                  "type": "string"
+                },
+                {
+                  "const": "vertical",
+                  "description": "Stacked: first on top, second on the bottom.",
+                  "type": "string"
+                }
+              ]
+            },
+            "TabRecord": {
+              "properties": {
+                "agent_profile": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "executor": {
+                  "$ref": "#/$defs/ExecutorSpec",
+                  "default": {
+                    "kind": "default_shell"
+                  }
+                },
+                "id": {
+                  "type": "string"
+                },
+                "last_cwd": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "parent_host_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "parent_session_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pty_id": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "run_generation": {
+                  "format": "uint64",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "runtime": {
+                  "$ref": "#/$defs/TabRuntimeState"
+                },
+                "space_cwd": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "title": {
+                  "default": "",
+                  "type": "string"
+                },
+                "worktree_scope": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/WorktreeScope"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "run_generation",
+                "runtime"
+              ],
+              "type": "object"
+            },
+            "TabRuntimeState": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "pid": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "pty_id": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "state": {
+                      "const": "running",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "pty_id",
+                    "pid"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "state": {
+                      "const": "exited",
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "status"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "state": {
+                      "const": "stopped_after_reboot",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "WorktreeScope": {
+              "properties": {
+                "repo_id": {
+                  "type": "string"
+                },
+                "worktree_path": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "repo_id",
+                "worktree_path"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "reclassified_tabs": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "room": {
+              "$ref": "#/$defs/RoomRecord"
+            }
+          },
+          "required": [
+            "room",
+            "reclassified_tabs"
+          ],
+          "title": "RoomDetachRepoResult",
+          "type": "object"
+        }
+      },
+      "summary": "Detach a repository and reclassify its tabs without changing Git or PTYs. Requires git_worktrees_v1."
+    },
+    {
+      "name": "host.worktree_list",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "repo_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "room_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "room_id"
+            ],
+            "title": "WorktreeListParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "RepoWorktreesErrorCode": {
+              "enum": [
+                "git_not_installed",
+                "not_a_git_repo",
+                "path_missing",
+                "permission_denied",
+                "git_command_failed"
+              ],
+              "type": "string"
+            },
+            "RepoWorktreesResult": {
+              "properties": {
+                "repo_id": {
+                  "type": "string"
+                },
+                "status": {
+                  "$ref": "#/$defs/RepoWorktreesStatus"
+                }
+              },
+              "required": [
+                "repo_id",
+                "status"
+              ],
+              "type": "object"
+            },
+            "RepoWorktreesStatus": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "items": {
+                      "items": {
+                        "$ref": "#/$defs/WorktreeInfo"
+                      },
+                      "type": "array"
+                    },
+                    "kind": {
+                      "const": "ok",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "items"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "$ref": "#/$defs/RepoWorktreesErrorCode"
+                    },
+                    "kind": {
+                      "const": "error",
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "code",
+                    "message"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "WorktreeInfo": {
+              "properties": {
+                "bare": {
+                  "type": "boolean"
+                },
+                "branch": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "detached": {
+                  "type": "boolean"
+                },
+                "head_sha": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "is_main": {
+                  "type": "boolean"
+                },
+                "locked": {
+                  "description": "An empty string denotes a lock without a reason.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "path": {
+                  "type": "string"
+                },
+                "prunable": {
+                  "description": "An empty string denotes a prunable worktree without a reason.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "path",
+                "is_main",
+                "detached",
+                "bare"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "repos": {
+              "items": {
+                "$ref": "#/$defs/RepoWorktreesResult"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "repos"
+          ],
+          "title": "WorktreeListResult",
+          "type": "object"
+        }
+      },
+      "summary": "List registered worktrees on this host with independent results per repository. Requires git_worktrees_v1."
+    },
+    {
+      "name": "host.worktree_create",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$defs": {
+              "WorktreeBranchMode": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "branch": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "existing_branch",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "branch"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "branch": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "new_branch",
+                        "type": "string"
+                      },
+                      "start_point": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "branch"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "detached",
+                        "type": "string"
+                      },
+                      "target": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "target"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "branch_mode": {
+                "$ref": "#/$defs/WorktreeBranchMode"
+              },
+              "path": {
+                "type": "string"
+              },
+              "repo_id": {
+                "type": "string"
+              },
+              "room_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "room_id",
+              "repo_id",
+              "path",
+              "branch_mode"
+            ],
+            "title": "WorktreeCreateParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "RepoWorktreesErrorCode": {
+              "enum": [
+                "git_not_installed",
+                "not_a_git_repo",
+                "path_missing",
+                "permission_denied",
+                "git_command_failed"
+              ],
+              "type": "string"
+            },
+            "RepoWorktreesResult": {
+              "properties": {
+                "repo_id": {
+                  "type": "string"
+                },
+                "status": {
+                  "$ref": "#/$defs/RepoWorktreesStatus"
+                }
+              },
+              "required": [
+                "repo_id",
+                "status"
+              ],
+              "type": "object"
+            },
+            "RepoWorktreesStatus": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "items": {
+                      "items": {
+                        "$ref": "#/$defs/WorktreeInfo"
+                      },
+                      "type": "array"
+                    },
+                    "kind": {
+                      "const": "ok",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "items"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "$ref": "#/$defs/RepoWorktreesErrorCode"
+                    },
+                    "kind": {
+                      "const": "error",
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "code",
+                    "message"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "WorktreeInfo": {
+              "properties": {
+                "bare": {
+                  "type": "boolean"
+                },
+                "branch": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "detached": {
+                  "type": "boolean"
+                },
+                "head_sha": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "is_main": {
+                  "type": "boolean"
+                },
+                "locked": {
+                  "description": "An empty string denotes a lock without a reason.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "path": {
+                  "type": "string"
+                },
+                "prunable": {
+                  "description": "An empty string denotes a prunable worktree without a reason.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "path",
+                "is_main",
+                "detached",
+                "bare"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "repo_worktrees": {
+              "$ref": "#/$defs/RepoWorktreesResult"
+            },
+            "worktree": {
+              "$ref": "#/$defs/WorktreeInfo"
+            }
+          },
+          "required": [
+            "worktree",
+            "repo_worktrees"
+          ],
+          "title": "WorktreeCreateResult",
+          "type": "object"
+        }
+      },
+      "summary": "Create a worktree on this host. Requires git_worktrees_v1."
+    },
+    {
+      "name": "host.worktree_remove",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "force_level": {
+                "default": 0,
+                "format": "uint8",
+                "maximum": 2,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "repo_id": {
+                "type": "string"
+              },
+              "room_id": {
+                "type": "string"
+              },
+              "worktree_path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "room_id",
+              "repo_id",
+              "worktree_path"
+            ],
+            "title": "WorktreeRemoveParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "RepoWorktreesErrorCode": {
+              "enum": [
+                "git_not_installed",
+                "not_a_git_repo",
+                "path_missing",
+                "permission_denied",
+                "git_command_failed"
+              ],
+              "type": "string"
+            },
+            "RepoWorktreesResult": {
+              "properties": {
+                "repo_id": {
+                  "type": "string"
+                },
+                "status": {
+                  "$ref": "#/$defs/RepoWorktreesStatus"
+                }
+              },
+              "required": [
+                "repo_id",
+                "status"
+              ],
+              "type": "object"
+            },
+            "RepoWorktreesStatus": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "items": {
+                      "items": {
+                        "$ref": "#/$defs/WorktreeInfo"
+                      },
+                      "type": "array"
+                    },
+                    "kind": {
+                      "const": "ok",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "items"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "$ref": "#/$defs/RepoWorktreesErrorCode"
+                    },
+                    "kind": {
+                      "const": "error",
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "code",
+                    "message"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "WorktreeInfo": {
+              "properties": {
+                "bare": {
+                  "type": "boolean"
+                },
+                "branch": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "detached": {
+                  "type": "boolean"
+                },
+                "head_sha": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "is_main": {
+                  "type": "boolean"
+                },
+                "locked": {
+                  "description": "An empty string denotes a lock without a reason.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "path": {
+                  "type": "string"
+                },
+                "prunable": {
+                  "description": "An empty string denotes a prunable worktree without a reason.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "path",
+                "is_main",
+                "detached",
+                "bare"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "catalog_save_error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "catalog_saved": {
+              "type": "boolean"
+            },
+            "git_removed": {
+              "type": "boolean"
+            },
+            "reclassified_tabs": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "removed_path": {
+              "type": "string"
+            },
+            "repo_worktrees": {
+              "$ref": "#/$defs/RepoWorktreesResult"
+            }
+          },
+          "required": [
+            "removed_path",
+            "git_removed",
+            "catalog_saved",
+            "reclassified_tabs",
+            "repo_worktrees"
+          ],
+          "title": "WorktreeRemoveResult",
+          "type": "object"
+        }
+      },
+      "summary": "Remove a registered worktree; Git and catalog outcomes are reported separately. Requires git_worktrees_v1."
     },
     {
       "name": "host.tab_split",
@@ -3662,6 +5417,27 @@
         "name": "result",
         "schema": {
           "$defs": {
+            "AttachedRepoRecord": {
+              "properties": {
+                "common_dir": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^repo_[0-9a-f]{16}$",
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "common_dir",
+                "label"
+              ],
+              "type": "object"
+            },
             "ExecutorSpec": {
               "oneOf": [
                 {
@@ -3804,6 +5580,13 @@
                     "null"
                   ]
                 },
+                "repos": {
+                  "items": {
+                    "$ref": "#/$defs/AttachedRepoRecord"
+                  },
+                  "maxItems": 16,
+                  "type": "array"
+                },
                 "tabs": {
                   "items": {
                     "$ref": "#/$defs/TabRecord"
@@ -3910,6 +5693,16 @@
                 "title": {
                   "default": "",
                   "type": "string"
+                },
+                "worktree_scope": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/WorktreeScope"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "required": [
@@ -3974,6 +5767,22 @@
                   "type": "object"
                 }
               ]
+            },
+            "WorktreeScope": {
+              "properties": {
+                "repo_id": {
+                  "type": "string"
+                },
+                "worktree_path": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "repo_id",
+                "worktree_path"
+              ],
+              "type": "object"
             }
           },
           "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -3994,7 +5803,7 @@
           "type": "object"
         }
       },
-      "summary": "Create a session alongside an anchor tab in a visible room as the operator."
+      "summary": "Create a session alongside an anchor tab in a visible room as the operator, inheriting the anchor's worktree scope."
     },
     {
       "name": "host.tab_create",
@@ -4045,6 +5854,22 @@
                     "type": "object"
                   }
                 ]
+              },
+              "WorktreeScope": {
+                "properties": {
+                  "repo_id": {
+                    "type": "string"
+                  },
+                  "worktree_path": {
+                    "description": "Canonical absolute path on the host owning the catalog.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "repo_id",
+                  "worktree_path"
+                ],
+                "type": "object"
               }
             },
             "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -4102,6 +5927,17 @@
                   "string",
                   "null"
                 ]
+              },
+              "worktree_scope": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorktreeScope"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Registered worktree in the specified visible room (requires git_worktrees_v1)."
               }
             },
             "required": [
@@ -4224,6 +6060,16 @@
                 "title": {
                   "default": "",
                   "type": "string"
+                },
+                "worktree_scope": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/WorktreeScope"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "required": [
@@ -4288,6 +6134,22 @@
                   "type": "object"
                 }
               ]
+            },
+            "WorktreeScope": {
+              "properties": {
+                "repo_id": {
+                  "type": "string"
+                },
+                "worktree_path": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "repo_id",
+                "worktree_path"
+              ],
+              "type": "object"
             }
           },
           "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -5202,6 +7064,16 @@
                 "title": {
                   "default": "",
                   "type": "string"
+                },
+                "worktree_scope": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/WorktreeScope"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "required": [
@@ -5266,6 +7138,22 @@
                   "type": "object"
                 }
               ]
+            },
+            "WorktreeScope": {
+              "properties": {
+                "repo_id": {
+                  "type": "string"
+                },
+                "worktree_path": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "repo_id",
+                "worktree_path"
+              ],
+              "type": "object"
             }
           },
           "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -5332,6 +7220,22 @@
                     "type": "object"
                   }
                 ]
+              },
+              "WorktreeScope": {
+                "properties": {
+                  "repo_id": {
+                    "type": "string"
+                  },
+                  "worktree_path": {
+                    "description": "Canonical absolute path on the host owning the catalog.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "repo_id",
+                  "worktree_path"
+                ],
+                "type": "object"
               }
             },
             "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -5406,6 +7310,17 @@
                   "string",
                   "null"
                 ]
+              },
+              "worktree_scope": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorktreeScope"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Registered worktree in the specified visible room (same-host bridge only)."
               }
             },
             "title": "SessionCreateParams",
@@ -5555,6 +7470,1485 @@
         }
       },
       "summary": "Create an authenticated session, using the hidden background room when room_id is omitted."
+    },
+    {
+      "name": "host.session_room_attach_repo",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "label": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "path": {
+                "type": "string"
+              },
+              "room_id": {
+                "type": "string"
+              },
+              "session_token": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "session_token",
+              "room_id",
+              "path"
+            ],
+            "title": "SessionRoomAttachRepoParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "AttachedRepoRecord": {
+              "properties": {
+                "common_dir": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^repo_[0-9a-f]{16}$",
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "common_dir",
+                "label"
+              ],
+              "type": "object"
+            },
+            "ExecutorSpec": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "default_shell",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "argv": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "env": {
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "type": "object"
+                    },
+                    "kind": {
+                      "const": "command",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "argv"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PaneNode": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "leaf",
+                      "type": "string"
+                    },
+                    "tab_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "tab_id"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "axis": {
+                      "$ref": "#/$defs/SplitAxis"
+                    },
+                    "first": {
+                      "$ref": "#/$defs/PaneNode"
+                    },
+                    "kind": {
+                      "const": "split",
+                      "type": "string"
+                    },
+                    "ratio_bp": {
+                      "description": "Share of the first pane, in basis points.",
+                      "format": "uint16",
+                      "maximum": 8500,
+                      "minimum": 1500,
+                      "type": "integer"
+                    },
+                    "second": {
+                      "$ref": "#/$defs/PaneNode"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "axis",
+                    "ratio_bp",
+                    "first",
+                    "second"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "RoomKind": {
+              "enum": [
+                "standard",
+                "background"
+              ],
+              "type": "string"
+            },
+            "RoomLayout": {
+              "additionalProperties": false,
+              "properties": {
+                "groups": {
+                  "items": {
+                    "$ref": "#/$defs/PaneNode"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "groups"
+              ],
+              "type": "object"
+            },
+            "RoomRecord": {
+              "properties": {
+                "auto_name": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "$ref": "#/$defs/RoomKind"
+                },
+                "layout": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RoomLayout"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "repos": {
+                  "items": {
+                    "$ref": "#/$defs/AttachedRepoRecord"
+                  },
+                  "maxItems": 16,
+                  "type": "array"
+                },
+                "tabs": {
+                  "items": {
+                    "$ref": "#/$defs/TabRecord"
+                  },
+                  "type": "array"
+                },
+                "visibility": {
+                  "$ref": "#/$defs/RoomVisibility"
+                }
+              },
+              "required": [
+                "id",
+                "kind",
+                "visibility",
+                "auto_name",
+                "tabs"
+              ],
+              "type": "object"
+            },
+            "RoomVisibility": {
+              "enum": [
+                "visible",
+                "hidden"
+              ],
+              "type": "string"
+            },
+            "SplitAxis": {
+              "oneOf": [
+                {
+                  "const": "horizontal",
+                  "description": "Side by side: first on the left, second on the right.",
+                  "type": "string"
+                },
+                {
+                  "const": "vertical",
+                  "description": "Stacked: first on top, second on the bottom.",
+                  "type": "string"
+                }
+              ]
+            },
+            "TabRecord": {
+              "properties": {
+                "agent_profile": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "executor": {
+                  "$ref": "#/$defs/ExecutorSpec",
+                  "default": {
+                    "kind": "default_shell"
+                  }
+                },
+                "id": {
+                  "type": "string"
+                },
+                "last_cwd": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "parent_host_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "parent_session_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pty_id": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "run_generation": {
+                  "format": "uint64",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "runtime": {
+                  "$ref": "#/$defs/TabRuntimeState"
+                },
+                "space_cwd": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "title": {
+                  "default": "",
+                  "type": "string"
+                },
+                "worktree_scope": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/WorktreeScope"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "run_generation",
+                "runtime"
+              ],
+              "type": "object"
+            },
+            "TabRuntimeState": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "pid": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "pty_id": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "state": {
+                      "const": "running",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "pty_id",
+                    "pid"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "state": {
+                      "const": "exited",
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "status"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "state": {
+                      "const": "stopped_after_reboot",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "WorktreeScope": {
+              "properties": {
+                "repo_id": {
+                  "type": "string"
+                },
+                "worktree_path": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "repo_id",
+                "worktree_path"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "repo": {
+              "$ref": "#/$defs/AttachedRepoRecord"
+            },
+            "room": {
+              "$ref": "#/$defs/RoomRecord"
+            }
+          },
+          "required": [
+            "repo",
+            "room"
+          ],
+          "title": "RoomAttachRepoResult",
+          "type": "object"
+        }
+      },
+      "summary": "Attach a repository to a visible room via the authenticated same-host bridge. Requires git_worktrees_v1."
+    },
+    {
+      "name": "host.session_room_detach_repo",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "repo_id": {
+                "type": "string"
+              },
+              "room_id": {
+                "type": "string"
+              },
+              "session_token": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "session_token",
+              "room_id",
+              "repo_id"
+            ],
+            "title": "SessionRoomDetachRepoParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "AttachedRepoRecord": {
+              "properties": {
+                "common_dir": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^repo_[0-9a-f]{16}$",
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "common_dir",
+                "label"
+              ],
+              "type": "object"
+            },
+            "ExecutorSpec": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "default_shell",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "argv": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "env": {
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "type": "object"
+                    },
+                    "kind": {
+                      "const": "command",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "argv"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PaneNode": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "leaf",
+                      "type": "string"
+                    },
+                    "tab_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "tab_id"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "axis": {
+                      "$ref": "#/$defs/SplitAxis"
+                    },
+                    "first": {
+                      "$ref": "#/$defs/PaneNode"
+                    },
+                    "kind": {
+                      "const": "split",
+                      "type": "string"
+                    },
+                    "ratio_bp": {
+                      "description": "Share of the first pane, in basis points.",
+                      "format": "uint16",
+                      "maximum": 8500,
+                      "minimum": 1500,
+                      "type": "integer"
+                    },
+                    "second": {
+                      "$ref": "#/$defs/PaneNode"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "axis",
+                    "ratio_bp",
+                    "first",
+                    "second"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "RoomKind": {
+              "enum": [
+                "standard",
+                "background"
+              ],
+              "type": "string"
+            },
+            "RoomLayout": {
+              "additionalProperties": false,
+              "properties": {
+                "groups": {
+                  "items": {
+                    "$ref": "#/$defs/PaneNode"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "groups"
+              ],
+              "type": "object"
+            },
+            "RoomRecord": {
+              "properties": {
+                "auto_name": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "$ref": "#/$defs/RoomKind"
+                },
+                "layout": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RoomLayout"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "repos": {
+                  "items": {
+                    "$ref": "#/$defs/AttachedRepoRecord"
+                  },
+                  "maxItems": 16,
+                  "type": "array"
+                },
+                "tabs": {
+                  "items": {
+                    "$ref": "#/$defs/TabRecord"
+                  },
+                  "type": "array"
+                },
+                "visibility": {
+                  "$ref": "#/$defs/RoomVisibility"
+                }
+              },
+              "required": [
+                "id",
+                "kind",
+                "visibility",
+                "auto_name",
+                "tabs"
+              ],
+              "type": "object"
+            },
+            "RoomVisibility": {
+              "enum": [
+                "visible",
+                "hidden"
+              ],
+              "type": "string"
+            },
+            "SplitAxis": {
+              "oneOf": [
+                {
+                  "const": "horizontal",
+                  "description": "Side by side: first on the left, second on the right.",
+                  "type": "string"
+                },
+                {
+                  "const": "vertical",
+                  "description": "Stacked: first on top, second on the bottom.",
+                  "type": "string"
+                }
+              ]
+            },
+            "TabRecord": {
+              "properties": {
+                "agent_profile": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "executor": {
+                  "$ref": "#/$defs/ExecutorSpec",
+                  "default": {
+                    "kind": "default_shell"
+                  }
+                },
+                "id": {
+                  "type": "string"
+                },
+                "last_cwd": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "parent_host_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "parent_session_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pty_id": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "run_generation": {
+                  "format": "uint64",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "runtime": {
+                  "$ref": "#/$defs/TabRuntimeState"
+                },
+                "space_cwd": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "title": {
+                  "default": "",
+                  "type": "string"
+                },
+                "worktree_scope": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/WorktreeScope"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "run_generation",
+                "runtime"
+              ],
+              "type": "object"
+            },
+            "TabRuntimeState": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "pid": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "pty_id": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "state": {
+                      "const": "running",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "pty_id",
+                    "pid"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "state": {
+                      "const": "exited",
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "status"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "state": {
+                      "const": "stopped_after_reboot",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "WorktreeScope": {
+              "properties": {
+                "repo_id": {
+                  "type": "string"
+                },
+                "worktree_path": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "repo_id",
+                "worktree_path"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "reclassified_tabs": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "room": {
+              "$ref": "#/$defs/RoomRecord"
+            }
+          },
+          "required": [
+            "room",
+            "reclassified_tabs"
+          ],
+          "title": "RoomDetachRepoResult",
+          "type": "object"
+        }
+      },
+      "summary": "Detach a repository from a visible room via the authenticated same-host bridge. Requires git_worktrees_v1."
+    },
+    {
+      "name": "host.session_worktree_list",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "repo_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "room_id": {
+                "type": "string"
+              },
+              "session_token": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "session_token",
+              "room_id"
+            ],
+            "title": "SessionWorktreeListParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "RepoWorktreesErrorCode": {
+              "enum": [
+                "git_not_installed",
+                "not_a_git_repo",
+                "path_missing",
+                "permission_denied",
+                "git_command_failed"
+              ],
+              "type": "string"
+            },
+            "RepoWorktreesResult": {
+              "properties": {
+                "repo_id": {
+                  "type": "string"
+                },
+                "status": {
+                  "$ref": "#/$defs/RepoWorktreesStatus"
+                }
+              },
+              "required": [
+                "repo_id",
+                "status"
+              ],
+              "type": "object"
+            },
+            "RepoWorktreesStatus": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "items": {
+                      "items": {
+                        "$ref": "#/$defs/WorktreeInfo"
+                      },
+                      "type": "array"
+                    },
+                    "kind": {
+                      "const": "ok",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "items"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "$ref": "#/$defs/RepoWorktreesErrorCode"
+                    },
+                    "kind": {
+                      "const": "error",
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "code",
+                    "message"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "WorktreeInfo": {
+              "properties": {
+                "bare": {
+                  "type": "boolean"
+                },
+                "branch": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "detached": {
+                  "type": "boolean"
+                },
+                "head_sha": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "is_main": {
+                  "type": "boolean"
+                },
+                "locked": {
+                  "description": "An empty string denotes a lock without a reason.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "path": {
+                  "type": "string"
+                },
+                "prunable": {
+                  "description": "An empty string denotes a prunable worktree without a reason.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "path",
+                "is_main",
+                "detached",
+                "bare"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "repos": {
+              "items": {
+                "$ref": "#/$defs/RepoWorktreesResult"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "repos"
+          ],
+          "title": "WorktreeListResult",
+          "type": "object"
+        }
+      },
+      "summary": "List worktrees via the authenticated same-host bridge. Requires git_worktrees_v1."
+    },
+    {
+      "name": "host.session_worktree_create",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$defs": {
+              "WorktreeBranchMode": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "branch": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "existing_branch",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "branch"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "branch": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "new_branch",
+                        "type": "string"
+                      },
+                      "start_point": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "branch"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "detached",
+                        "type": "string"
+                      },
+                      "target": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "target"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "branch_mode": {
+                "$ref": "#/$defs/WorktreeBranchMode"
+              },
+              "path": {
+                "type": "string"
+              },
+              "repo_id": {
+                "type": "string"
+              },
+              "room_id": {
+                "type": "string"
+              },
+              "session_token": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "session_token",
+              "room_id",
+              "repo_id",
+              "path",
+              "branch_mode"
+            ],
+            "title": "SessionWorktreeCreateParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "RepoWorktreesErrorCode": {
+              "enum": [
+                "git_not_installed",
+                "not_a_git_repo",
+                "path_missing",
+                "permission_denied",
+                "git_command_failed"
+              ],
+              "type": "string"
+            },
+            "RepoWorktreesResult": {
+              "properties": {
+                "repo_id": {
+                  "type": "string"
+                },
+                "status": {
+                  "$ref": "#/$defs/RepoWorktreesStatus"
+                }
+              },
+              "required": [
+                "repo_id",
+                "status"
+              ],
+              "type": "object"
+            },
+            "RepoWorktreesStatus": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "items": {
+                      "items": {
+                        "$ref": "#/$defs/WorktreeInfo"
+                      },
+                      "type": "array"
+                    },
+                    "kind": {
+                      "const": "ok",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "items"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "$ref": "#/$defs/RepoWorktreesErrorCode"
+                    },
+                    "kind": {
+                      "const": "error",
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "code",
+                    "message"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "WorktreeInfo": {
+              "properties": {
+                "bare": {
+                  "type": "boolean"
+                },
+                "branch": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "detached": {
+                  "type": "boolean"
+                },
+                "head_sha": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "is_main": {
+                  "type": "boolean"
+                },
+                "locked": {
+                  "description": "An empty string denotes a lock without a reason.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "path": {
+                  "type": "string"
+                },
+                "prunable": {
+                  "description": "An empty string denotes a prunable worktree without a reason.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "path",
+                "is_main",
+                "detached",
+                "bare"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "repo_worktrees": {
+              "$ref": "#/$defs/RepoWorktreesResult"
+            },
+            "worktree": {
+              "$ref": "#/$defs/WorktreeInfo"
+            }
+          },
+          "required": [
+            "worktree",
+            "repo_worktrees"
+          ],
+          "title": "WorktreeCreateResult",
+          "type": "object"
+        }
+      },
+      "summary": "Create a worktree via the authenticated same-host bridge. Requires git_worktrees_v1."
+    },
+    {
+      "name": "host.session_worktree_remove",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "force_level": {
+                "default": 0,
+                "format": "uint8",
+                "maximum": 2,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "repo_id": {
+                "type": "string"
+              },
+              "room_id": {
+                "type": "string"
+              },
+              "session_token": {
+                "type": "string"
+              },
+              "worktree_path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "session_token",
+              "room_id",
+              "repo_id",
+              "worktree_path"
+            ],
+            "title": "SessionWorktreeRemoveParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "RepoWorktreesErrorCode": {
+              "enum": [
+                "git_not_installed",
+                "not_a_git_repo",
+                "path_missing",
+                "permission_denied",
+                "git_command_failed"
+              ],
+              "type": "string"
+            },
+            "RepoWorktreesResult": {
+              "properties": {
+                "repo_id": {
+                  "type": "string"
+                },
+                "status": {
+                  "$ref": "#/$defs/RepoWorktreesStatus"
+                }
+              },
+              "required": [
+                "repo_id",
+                "status"
+              ],
+              "type": "object"
+            },
+            "RepoWorktreesStatus": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "items": {
+                      "items": {
+                        "$ref": "#/$defs/WorktreeInfo"
+                      },
+                      "type": "array"
+                    },
+                    "kind": {
+                      "const": "ok",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "items"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "$ref": "#/$defs/RepoWorktreesErrorCode"
+                    },
+                    "kind": {
+                      "const": "error",
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "code",
+                    "message"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "WorktreeInfo": {
+              "properties": {
+                "bare": {
+                  "type": "boolean"
+                },
+                "branch": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "detached": {
+                  "type": "boolean"
+                },
+                "head_sha": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "is_main": {
+                  "type": "boolean"
+                },
+                "locked": {
+                  "description": "An empty string denotes a lock without a reason.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "path": {
+                  "type": "string"
+                },
+                "prunable": {
+                  "description": "An empty string denotes a prunable worktree without a reason.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "path",
+                "is_main",
+                "detached",
+                "bare"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "catalog_save_error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "catalog_saved": {
+              "type": "boolean"
+            },
+            "git_removed": {
+              "type": "boolean"
+            },
+            "reclassified_tabs": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "removed_path": {
+              "type": "string"
+            },
+            "repo_worktrees": {
+              "$ref": "#/$defs/RepoWorktreesResult"
+            }
+          },
+          "required": [
+            "removed_path",
+            "git_removed",
+            "catalog_saved",
+            "reclassified_tabs",
+            "repo_worktrees"
+          ],
+          "title": "WorktreeRemoveResult",
+          "type": "object"
+        }
+      },
+      "summary": "Remove a worktree via the authenticated same-host bridge, reporting Git and catalog outcomes separately. Requires git_worktrees_v1."
     },
     {
       "name": "host.session_list",

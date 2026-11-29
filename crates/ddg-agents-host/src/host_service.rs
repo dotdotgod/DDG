@@ -33,6 +33,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::{Notify, RwLock, mpsc, watch};
 
+pub(crate) mod worktrees;
+
 struct CatalogSub {
     conn_id: u64,
     channel: u32,
@@ -131,6 +133,7 @@ pub struct HostService {
     next_conn_id: AtomicU64,
     pub stop: Notify,
     pub reload_gate: Arc<RwLock<()>>,
+    worktrees: tokio::sync::Mutex<()>,
 }
 
 enum CreateTarget {
@@ -188,6 +191,7 @@ impl CreateTarget {
             Self::Existing(_) | Self::Split { .. } => Err(room_not_found()),
             Self::Standard { id, name } => Ok(standard_room(id, name, cwd)),
             Self::Background(id) => Ok(RoomRecord {
+                repos: Vec::new(),
                 id,
                 kind: RoomKind::Background,
                 visibility: RoomVisibility::Hidden,
@@ -240,6 +244,7 @@ impl HostService {
             next_conn_id: AtomicU64::new(1),
             stop: Notify::new(),
             reload_gate: Arc::new(RwLock::new(())),
+            worktrees: tokio::sync::Mutex::new(()),
         });
         Self::restore_activities(&mut service.lock(), &ptys);
         if !restoring {
@@ -1160,6 +1165,11 @@ impl HostService {
             let room = if let Some(room) = catalog.rooms.iter_mut().find(|r| r.id == target.id()) {
                 // The anchor or its depth may have changed while spawning.
                 if let Some(layout) = target.split_layout(room, &tab.id)? {
+                    let CreateTarget::Split { anchor, .. } = &target else {
+                        unreachable!("only splits produce a layout");
+                    };
+                    tab.worktree_scope = room.tabs.iter().find(|t| t.id == *anchor)
+                        .expect("validated split anchor").worktree_scope.clone();
                     room.layout = Some(layout);
                     room.tabs.push(tab.clone());
                 } else {
@@ -1258,7 +1268,13 @@ impl HostService {
         if let Some(layout) = &params.layout {
             layout
                 .validate_for_tabs(&room.tabs)
-                .map_err(RpcError::invalid_params)?;
+                .map_err(|err| {
+                    if err == ddg_agents_proto::rpc::error_code::INVALID_LAYOUT_SCOPE {
+                        RpcError::invalid_layout_scope("split group mixes worktree scopes")
+                    } else {
+                        RpcError::invalid_params(err)
+                    }
+                })?;
         }
         room.layout = params.layout;
         normalize_layout(room);
@@ -1287,6 +1303,9 @@ impl HostService {
         params: TabCreateParams,
         visible_only: bool,
     ) -> Result<TabCreateResult, RpcError> {
+        if visible_only && params.worktree_scope.is_some() {
+            return Err(RpcError::permission_denied("plugins cannot create scoped tabs"));
+        }
         if visible_only && (params.background || params.room_id.is_none()) {
             return Err(RpcError::permission_denied(
                 "plugins cannot create background tabs",
@@ -1305,12 +1324,13 @@ impl HostService {
         }
         let explicit_room = params.room_id.is_some();
         let target = self.create_target(params.room_id)?;
-        let tab = new_tab(
+        let mut tab = new_tab(
             params.space_cwd,
             params.executor,
             params.title,
             params.agent_profile,
         )?;
+        let _gate = self.prepare_worktree_tab(&target, &mut tab, params.worktree_scope).await?;
         let mut room = self
             .create(target, tab, (params.cols, params.rows), explicit_room)
             .await?;
@@ -1548,14 +1568,41 @@ impl HostService {
         self.lock().tokens.verify(token)
     }
 
-    pub async fn session_rpc(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+    pub async fn session_rpc(&self, method: &str, mut params: Value) -> Result<Value, RpcError> {
         let local = self.authenticate_local(&params)?;
+        if let Some(operator_method) = worktrees::bridge_method(method) {
+            params.as_object_mut().expect("authenticated params").remove("session_token");
+            return self.worktree_rpc(operator_method, params).await;
+        }
         let caller = Caller {
             session_id: local.session_id,
             host_id: self.host_id.clone(),
             is_remote: false,
         };
+        if method == "host.session_create" && !params["worktree_scope"].is_null() {
+            return self.session_local(method, params, &caller).await;
+        }
         self.relay.route(self, method, params, caller).await
+    }
+
+    async fn prepare_worktree_tab<'a>(
+        &'a self,
+        target: &CreateTarget,
+        tab: &mut TabRecord,
+        scope: Option<WorktreeScope>,
+    ) -> Result<Option<tokio::sync::MutexGuard<'a, ()>>, RpcError> {
+        let Some(mut scope) = scope else { return Ok(None) };
+        if !matches!(target, CreateTarget::Existing(_)) {
+            return Err(RpcError::invalid_params("scoped creation requires a standard room ID"));
+        }
+        let gate = self.worktrees.lock().await;
+        self.validate_scope(target, &mut scope).await?;
+        if tab.space_cwd.is_none() {
+            tab.space_cwd = Some(scope.worktree_path.clone());
+            tab.last_cwd.clone_from(&tab.space_cwd);
+        }
+        tab.worktree_scope = Some(scope);
+        Ok(Some(gate))
     }
 
     pub async fn session_local(
@@ -1571,6 +1618,11 @@ impl HostService {
         match method {
             "host.session_create" => {
                 let params: SessionCreateParams = parse(params)?;
+                if params.worktree_scope.is_some() &&
+                    (caller.is_remote || params.host_id.as_deref().is_some_and(|id| id != "local" && id != self.host_id))
+                {
+                    return Err(RpcError::permission_denied("scoped session creation is same-host only"));
+                }
                 let executor = params.executor.unwrap_or_default();
                 validate_launch(&executor, params.agent_profile.as_deref())?;
                 if caller.is_remote
@@ -1590,6 +1642,7 @@ impl HostService {
                 }
                 let target = self.create_target(params.room_id)?;
                 let mut tab = new_tab(params.cwd, executor, params.title, params.agent_profile)?;
+                let _gate = self.prepare_worktree_tab(&target, &mut tab, params.worktree_scope).await?;
                 tab.parent_session_id = Some(caller.session_id.clone());
                 tab.parent_host_id = caller.is_remote.then(|| caller.host_id.clone());
                 let size = (params.cols.unwrap_or(80), params.rows.unwrap_or(24));
@@ -1909,6 +1962,7 @@ fn new_tab(
     agent_profile: Option<String>,
 ) -> Result<TabRecord, RpcError> {
     Ok(TabRecord {
+        worktree_scope: None,
         id: generate_session_id().map_err(internal)?,
         run_generation: 1,
         agent_profile,
@@ -1926,6 +1980,7 @@ fn new_tab(
 
 fn standard_room(id: String, name: Option<String>, cwd: Option<&str>) -> RoomRecord {
     RoomRecord {
+        repos: Vec::new(),
         id,
         kind: RoomKind::Standard,
         visibility: RoomVisibility::Visible,

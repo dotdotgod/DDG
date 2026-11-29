@@ -31,8 +31,14 @@ Commands:
   room create [--name <name>] [--agent <id>] [--cwd <dir>] [--cols <n>] [--rows <n>] [-- <cmd-or-args...>]
   room rename <room_id> (<name> | --clear)
   room close <room_id> [--yes]                       --yes required for multiple tabs
+  repo attach <room_id> <path> [--label <name>]
+  repo detach <room_id> <repo_id>
+  worktree ls <room_id> [--repo <repo_id>]
+  worktree add <room_id> <repo_id> <path>
+               (--branch <name> | --new-branch <name> [--from <ref>] | --detach <ref>)
+  worktree rm <room_id> <repo_id> <worktree_path> [--force | --force-locked]
   session (s) ls [--room <room_id>] [--include-hidden]
-  session create [--room <room_id> | --background] [--title <title>]
+  session create [--room <room_id> [--repo <repo_id> --worktree <path>] | --background] [--title <title>]
                  [--agent <id>] [--cwd <dir>] [--cols <n>] [--rows <n>] [-- <cmd-or-args...>]
   session split <session_id> [--horizontal | --vertical] [--ratio <15..85>]
                  [--agent <id>] [--cwd <dir>] [--title <title>] [--cols <n>] [--rows <n>] [-- <cmd-or-args...>]
@@ -89,6 +95,11 @@ pub enum Action {
     RoomCreate,
     RoomRename,
     RoomClose,
+    RepoAttach,
+    RepoDetach,
+    WorktreeLs,
+    WorktreeAdd,
+    WorktreeRm,
     SessionLs,
     SessionCreate,
     SessionSplit,
@@ -257,6 +268,23 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
                 },
                 rest,
             ),
+            ["repo", sub, rest @ ..] => (
+                match *sub {
+                    "attach" => RepoAttach,
+                    "detach" => RepoDetach,
+                    _ => return Err(Error::usage("unknown repo command; see ddg --help")),
+                },
+                rest,
+            ),
+            ["worktree", sub, rest @ ..] => (
+                match *sub {
+                    "ls" => WorktreeLs,
+                    "add" => WorktreeAdd,
+                    "rm" => WorktreeRm,
+                    _ => return Err(Error::usage("unknown worktree command; see ddg --help")),
+                },
+                rest,
+            ),
             ["session" | "s", sub, rest @ ..] => (
                 match *sub {
                     "ls" => SessionLs,
@@ -361,9 +389,14 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
         RoomCreate => (&["name", "cwd", "cols", "rows", "agent"], &[], 0, 0),
         RoomRename => (&[], &["clear"], 1, 2),
         RoomClose => (&[], &["yes"], 1, 1),
+        RepoAttach => (&["label"], &[], 2, 2),
+        RepoDetach => (&[], &[], 2, 2),
+        WorktreeLs => (&["repo"], &[], 1, 1),
+        WorktreeAdd => (&["branch", "new-branch", "from", "detach"], &[], 3, 3),
+        WorktreeRm => (&[], &["force", "force-locked"], 3, 3),
         SessionLs => (&["room"], &["include-hidden"], 0, 0),
         SessionCreate => (
-            &["room", "cwd", "title", "cols", "rows", "agent"],
+            &["room", "cwd", "title", "cols", "rows", "agent", "repo", "worktree"],
             &["background"],
             0,
             0,
@@ -552,6 +585,25 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
         RoomRename if has("clear") == (args.pos.len() == 2) => {
             Some("specify a room name or --clear, not both")
         }
+        WorktreeAdd if has("from") && !has("new-branch") => Some("--from requires --new-branch"),
+        WorktreeAdd
+            if ["branch", "new-branch", "detach"]
+                .into_iter()
+                .filter(|flag| has(flag))
+                .count()
+                != 1 =>
+        {
+            Some("specify exactly one of --branch, --new-branch, or --detach")
+        }
+        WorktreeRm if has("force") && has("force-locked") => {
+            Some("--force and --force-locked cannot be combined")
+        }
+        SessionCreate if has("repo") != has("worktree") => {
+            Some("--repo and --worktree must be used together")
+        }
+        SessionCreate if has("repo") && args.value("room").is_none_or(str::is_empty) => {
+            Some("--repo and --worktree require --room")
+        }
         SessionCreate if has("room") && has("background") => {
             Some("--room and --background cannot be combined")
         }
@@ -593,6 +645,49 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worktree_and_session_scope_argument_rules() {
+        for command in [
+            "worktree add room repo /path",
+            "worktree add room repo /path --from main",
+            "worktree add room repo /path --branch main --from base",
+            "worktree add room repo /path --detach HEAD --from base",
+            "worktree add room repo /path --new-branch dev --branch main",
+            "worktree add room repo /path --new-branch dev --detach HEAD",
+            "worktree add room repo /path --detach HEAD --branch main",
+            "worktree rm room repo /path --force --force-locked",
+            "worktree ls room -H all",
+            "repo attach room /path -H all",
+            "session create --room room --repo repo",
+            "session create --room room --worktree /path",
+            "session create --repo repo --worktree /path",
+            "session create --room room --repo repo --worktree /path --background",
+            "session create --room room --repo repo --worktree /path -H all",
+            "session split ses_id --repo repo --worktree /path",
+            "run --room room --repo repo --worktree /path",
+        ] {
+            let raw = command
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert_eq!(parse(&raw).unwrap_err().code, "invalid_params", "{command}");
+        }
+        for command in [
+            "repo attach room /path --label project -H local --json",
+            "repo detach room repo",
+            "worktree ls room --repo repo",
+            "worktree add room repo /path --new-branch dev --from main",
+            "session create -H remote --room room --repo repo --worktree /path --cwd /cwd -- cmd",
+            "session create --room room",
+        ] {
+            let raw = command
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert!(parse(&raw).is_ok(), "{command}");
+        }
+    }
 
     #[test]
     fn update_subcommands_and_flags() {

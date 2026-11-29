@@ -8,7 +8,7 @@ use crate::{
 use ddg_agents_proto::{
     host::{
         SessionMoveTarget, SplitAxis, TabCreateParams, TabCreateResult, TabRuntimeState,
-        TabSplitParams,
+        TabSplitParams, WorktreeScope,
     },
     id::encode_base64,
     process_name::{strip_bare_backup_title, strip_update_backup_suffix},
@@ -183,12 +183,25 @@ pub async fn run(mut args: Args<'_>, config: &HostsConfig, out: Output) -> Resul
             let launch = agent::for_create(&mut args, host)?;
             let (client, _events) = connect(host).await?;
             let room = args.string("room");
+            let worktree_scope =
+                args.string("repo")
+                    .zip(args.string("worktree"))
+                    .map(|(repo_id, worktree_path)| WorktreeScope {
+                        repo_id,
+                        worktree_path,
+                    });
+            let cwd = if worktree_scope.is_some() {
+                args.string("cwd")
+            } else {
+                launch.cwd
+            };
             let params = TabCreateParams {
+                worktree_scope,
                 agent_profile: launch.agent_profile,
                 request_id: None,
                 room_id: room.clone(),
                 background: false,
-                space_cwd: launch.cwd,
+                space_cwd: cwd,
                 title: args.string("title"),
                 executor: launch.executor,
                 cols,

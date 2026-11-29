@@ -11,6 +11,10 @@ use ddg_agents_proto::frame::{
     decode_resize, encode_frame,
 };
 use ddg_agents_proto::host::{
+    AgentPresetDetection, FEATURE_AGENT_PRESETS_V1, HostAgentPresetsDetectParams,
+    HostAgentPresetsDetectResult, PresetDetectStatus,
+};
+use ddg_agents_proto::host::{
     Catalog, CatalogSubscribeResult, ExecutorSpec, HostEvent as WireHostEvent, HostHelloResult,
     ListHostsParams, ListHostsResult, MsgRecvParams, MsgRecvResult, MsgSendParams, MsgSendResult,
     MsgSubscribeParams, MsgSubscribeResult, RelayAttachResult, ResetNotice, RoomCreateParams,
@@ -25,8 +29,11 @@ use ddg_agents_proto::host::{
     TabSplitParams, TabSplitResult, TabWriteParams,
 };
 use ddg_agents_proto::host::{
-    AgentPresetDetection, FEATURE_AGENT_PRESETS_V1, HostAgentPresetsDetectParams,
-    HostAgentPresetsDetectResult, PresetDetectStatus,
+    FEATURE_GIT_WORKTREES_V1, RoomAttachRepoParams, RoomAttachRepoResult, RoomDetachRepoParams,
+    RoomDetachRepoResult, SessionRoomAttachRepoParams, SessionRoomDetachRepoParams,
+    SessionWorktreeCreateParams, SessionWorktreeListParams, SessionWorktreeRemoveParams,
+    WorktreeCreateParams, WorktreeCreateResult, WorktreeListParams, WorktreeListResult,
+    WorktreeRemoveParams, WorktreeRemoveResult,
 };
 use ddg_agents_proto::rpc::{ErrorKind, Notification, Request, Response, RpcError};
 use ddg_agents_proto::terminal::{
@@ -48,6 +55,8 @@ pub use stream::{MessageStreamHandle, RelayStreamHandle, StreamError};
 use stream::{NdjsonStream, StreamIngress, send_close};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+// A list can query up to 16 repositories at 5 seconds each on the host.
+const WORKTREE_RPC_TIMEOUT: Duration = Duration::from_secs(90);
 const PRESET_DETECT_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_PRESET_DETECTION_ITEMS: usize = 32;
 
@@ -510,6 +519,10 @@ impl HostClient {
 
     pub fn supports_agent_presets(&self) -> bool {
         self.supports_feature(FEATURE_AGENT_PRESETS_V1)
+    }
+
+    pub fn supports_git_worktrees(&self) -> bool {
+        self.supports_feature(FEATURE_GIT_WORKTREES_V1)
     }
 
     /// Probe the current host once; never retry on a replacement connection.
@@ -995,6 +1008,49 @@ impl HostClient {
         }
     }
 
+    async fn worktree_call<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<T, RpcError> {
+        self.worktree_call_on(
+            self.require_connection()?,
+            method,
+            params,
+            WORKTREE_RPC_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn worktree_call_on<T: DeserializeOwned>(
+        &self,
+        conn: Arc<ActiveConn>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<T, RpcError> {
+        if !conn.supports_feature(FEATURE_GIT_WORKTREES_V1) {
+            return Err(RpcError::with_code(
+                ErrorKind::Unavailable,
+                "host_update_required",
+                "host does not advertise git_worktrees_v1",
+                None,
+            ));
+        }
+        let reply = Self::call_on(conn.clone(), method, params, PendingAttach::None, timeout).await;
+        if !self
+            .connection()
+            .is_some_and(|active| Arc::ptr_eq(&active, &conn))
+        {
+            return Err(RpcError::new(
+                ErrorKind::Unavailable,
+                "host connection changed during worktree request",
+                None,
+            ));
+        }
+        decode_result(reply?.1)
+    }
+
     async fn call_typed_on<T: DeserializeOwned>(
         conn: Arc<ActiveConn>,
         method: &str,
@@ -1201,6 +1257,7 @@ impl HostClient {
         request_id: Option<String>,
     ) -> Result<TabCreateResult, RpcError> {
         self.tab_create_with_agent(TabCreateParams {
+            worktree_scope: None,
             agent_profile: None,
             request_id,
             room_id,
@@ -1222,7 +1279,34 @@ impl HostClient {
         if !conn.supports_feature(AGENT_ACTIVITY_V1) {
             params.agent_profile = None;
         }
+        if params.worktree_scope.is_some() {
+            return self
+                .worktree_call_on(conn, "host.tab_create", json!(params), RPC_TIMEOUT)
+                .await;
+        }
         Self::call_typed_on(conn, "host.tab_create", json!(params)).await
+    }
+
+    pub async fn session_create(
+        &self,
+        params: SessionCreateParams,
+    ) -> Result<SessionCreateResult, RpcError> {
+        if params.worktree_scope.is_some() {
+            let conn = self.require_connection()?;
+            if params
+                .host_id
+                .as_ref()
+                .is_some_and(|host_id| host_id != "local" && *host_id != conn.hello.host_id)
+            {
+                return Err(RpcError::invalid_params(
+                    "scoped session creation is same-host only",
+                ));
+            }
+            return self
+                .worktree_call_on(conn, "host.session_create", json!(params), RPC_TIMEOUT)
+                .await;
+        }
+        self.call("host.session_create", json!(params)).await
     }
 
     /// Returns `None` without an RPC when activity was not negotiated.
@@ -1390,20 +1474,19 @@ impl HostClient {
 }
 
 macro_rules! host_rpc_methods {
-    ($($name:ident: $params:ty => $result:ty,)*) => {
+    ($call:ident; $($name:ident: $params:ty => $result:ty,)*) => {
         impl HostClient {
             $(
                 pub async fn $name(&self, params: $params) -> Result<$result, RpcError> {
-                    self.call(concat!("host.", stringify!($name)), json!(params)).await
+                    self.$call(concat!("host.", stringify!($name)), json!(params)).await
                 }
             )*
         }
     };
 }
 
-host_rpc_methods! {
+host_rpc_methods! { call;
     list_hosts: ListHostsParams => ListHostsResult,
-    session_create: SessionCreateParams => SessionCreateResult,
     session_list: SessionListParams => SessionListResult,
     session_move: SessionMoveParams => SessionMoveResult,
     session_close: SessionCloseParams => SessionCloseResult,
@@ -1411,6 +1494,19 @@ host_rpc_methods! {
     session_screen: SessionScreenParams => SessionScreenResult,
     session_write: SessionWriteParams => SessionWriteResult,
     msg_send: MsgSendParams => MsgSendResult,
+}
+
+host_rpc_methods! { worktree_call;
+    room_attach_repo: RoomAttachRepoParams => RoomAttachRepoResult,
+    room_detach_repo: RoomDetachRepoParams => RoomDetachRepoResult,
+    worktree_list: WorktreeListParams => WorktreeListResult,
+    worktree_create: WorktreeCreateParams => WorktreeCreateResult,
+    worktree_remove: WorktreeRemoveParams => WorktreeRemoveResult,
+    session_room_attach_repo: SessionRoomAttachRepoParams => RoomAttachRepoResult,
+    session_room_detach_repo: SessionRoomDetachRepoParams => RoomDetachRepoResult,
+    session_worktree_list: SessionWorktreeListParams => WorktreeListResult,
+    session_worktree_create: SessionWorktreeCreateParams => WorktreeCreateResult,
+    session_worktree_remove: SessionWorktreeRemoveParams => WorktreeRemoveResult,
 }
 
 fn decode_result<T: DeserializeOwned>(value: Value) -> Result<T, RpcError> {
@@ -1636,9 +1732,21 @@ mod tests {
         mpsc::UnboundedReceiver<HostEvent>,
         DuplexStream,
     ) {
+        mock_profile_client(HostProfile::local_default(), features, deferred_tab_credit)
+    }
+
+    fn mock_profile_client(
+        profile: HostProfile,
+        features: Vec<String>,
+        deferred_tab_credit: bool,
+    ) -> (
+        Arc<HostClient>,
+        mpsc::UnboundedReceiver<HostEvent>,
+        DuplexStream,
+    ) {
         let (event_tx, mut events) = mpsc::unbounded_channel();
         let client = Arc::new(HostClient {
-            profile: HostProfile::local_default(),
+            profile,
             active: Mutex::new(None),
             state: Mutex::new(ConnectionState::Connecting),
             closed: AtomicBool::new(false),
@@ -1665,7 +1773,11 @@ mod tests {
         let _done = client.install_transport(FramedTransport {
             hello: HostHelloResult {
                 protocol_version: 1,
-                host_id: "peer".into(),
+                host_id: client
+                    .profile
+                    .expected_host_id
+                    .clone()
+                    .unwrap_or_else(|| "peer".into()),
                 boot_generation: 1,
                 conn_id: 1,
                 features,
@@ -1904,6 +2016,223 @@ mod tests {
             0
         );
         assert!(events.try_recv().is_err());
+    }
+
+    const WORKTREE_TEST_ROOM: &str = "rm_00000000000000000000000001";
+    const WORKTREE_TEST_REPO: &str = "repo_0123456789abcdef";
+    const WORKTREE_TEST_PATH: &str = "/src/작업 tree";
+
+    fn scoped_create_test_params() -> (TabCreateParams, SessionCreateParams) {
+        let scope = json!({"repo_id":WORKTREE_TEST_REPO, "worktree_path":WORKTREE_TEST_PATH});
+        (
+            serde_json::from_value(json!({"room_id":WORKTREE_TEST_ROOM, "cols":80, "rows":24, "worktree_scope":scope})).unwrap(),
+            serde_json::from_value(json!({"room_id":WORKTREE_TEST_ROOM, "session_token":"test-token", "worktree_scope":scope})).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn worktree_rpc_and_scoped_creates_are_gated_but_legacy_creates_are_unchanged() {
+        let (old, _events, mut peer) = mock_client();
+        let (mut tab, mut session) = scoped_create_test_params();
+        assert!(!old.supports_git_worktrees());
+        for err in [
+            old.worktree_list(WorktreeListParams {
+                room_id: WORKTREE_TEST_ROOM.into(),
+                repo_id: None,
+            })
+            .await
+            .unwrap_err(),
+            old.tab_create_with_agent(tab.clone()).await.unwrap_err(),
+            old.session_create(session.clone()).await.unwrap_err(),
+        ] {
+            assert_eq!(err.data.kind, ErrorKind::Unavailable);
+            assert_eq!(err.data.code.as_deref(), Some("host_update_required"));
+        }
+        tab.worktree_scope = None;
+        session.worktree_scope = None;
+        let tab_result = json!({"tab":{
+            "id":"ses_00000000000000000000000001", "run_generation":1,
+            "runtime":{"state":"stopped_after_reboot"}
+        }});
+        let session_result = json!({"session":{
+            "session_id":"ses_00000000000000000000000001", "room_id":WORKTREE_TEST_ROOM,
+            "room_kind":"standard", "visibility":"visible", "host_id":"peer", "title":"test",
+            "run_generation":1, "runtime":{"state":"stopped_after_reboot"}
+        }});
+        let (result, _) = tokio::join!(
+            old.tab_create_with_agent(tab),
+            rpc_reply(
+                &mut peer,
+                "host.tab_create",
+                json!({"room_id":WORKTREE_TEST_ROOM, "cols":80, "rows":24, "executor":{"kind":"default_shell"}}),
+                tab_result.clone()
+            )
+        );
+        assert!(result.is_ok());
+        let (result, _) = tokio::join!(
+            old.session_create(session),
+            rpc_reply(
+                &mut peer,
+                "host.session_create",
+                json!({"room_id":WORKTREE_TEST_ROOM, "session_token":"test-token"}),
+                session_result.clone()
+            )
+        );
+        assert!(result.is_ok());
+
+        let (new, _events, mut peer) =
+            mock_client_with_features(vec![FEATURE_GIT_WORKTREES_V1.into()]);
+        let (tab, mut session) = scoped_create_test_params();
+        session.host_id = Some("other-host".into());
+        assert_eq!(
+            new.session_create(session.clone())
+                .await
+                .unwrap_err()
+                .data
+                .kind,
+            ErrorKind::InvalidParams
+        );
+        session.host_id = None;
+        let (result, _) = tokio::join!(
+            new.tab_create_with_agent(tab.clone()),
+            rpc_reply(&mut peer, "host.tab_create", json!(tab), tab_result)
+        );
+        assert!(result.is_ok());
+        let (result, _) = tokio::join!(
+            new.session_create(session.clone()),
+            rpc_reply(
+                &mut peer,
+                "host.session_create",
+                json!(session),
+                session_result
+            )
+        );
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn worktree_calls_reject_late_success_and_error_replies_without_replay() {
+        async fn replace_and_reply<T: std::fmt::Debug>(
+            client: &Arc<HostClient>,
+            peer: &mut DuplexStream,
+            expected_method: &str,
+            request: impl std::future::Future<Output = Result<T, RpcError>>,
+            error: bool,
+        ) -> DuplexStream {
+            let mut pending = std::pin::pin!(request);
+            let sent = tokio::select! {
+                frame = read_frame(peer) => serde_json::from_slice::<Request>(&frame.payload).unwrap(),
+                result = &mut pending => panic!("replied before request: {result:?}"),
+            };
+            assert_eq!(sent.method, expected_method);
+            // Keep the old peer alive to exercise the check after a reply actually arrives.
+            let mut replacement =
+                install_mock_connection(client, vec![FEATURE_GIT_WORKTREES_V1.into()]);
+            let reply = if error {
+                Response::err(sent.id, RpcError::invalid_params("old host result"))
+            } else {
+                Response::ok(sent.id, json!({"repos":[]}))
+            };
+            peer.write_all(
+                &Frame::data(CONTROL_CHANNEL, serde_json::to_vec(&reply).unwrap())
+                    .encode()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            let err = pending.await.unwrap_err();
+            assert_eq!(err.data.kind, ErrorKind::Unavailable);
+            assert!(err.message.contains("connection changed"));
+            let (ping, _) = tokio::join!(
+                client.call_raw("ping", json!({})),
+                rpc_reply(&mut replacement, "ping", json!({}), json!({"ok":true}))
+            );
+            assert!(ping.is_ok());
+            replacement
+        }
+
+        let (client, _events, mut peer) =
+            mock_client_with_features(vec![FEATURE_GIT_WORKTREES_V1.into()]);
+        let mut peer = replace_and_reply(
+            &client,
+            &mut peer,
+            "host.worktree_list",
+            client.worktree_list(WorktreeListParams {
+                room_id: WORKTREE_TEST_ROOM.into(),
+                repo_id: None,
+            }),
+            false,
+        )
+        .await;
+        let (tab, session) = scoped_create_test_params();
+        let mut peer = replace_and_reply(
+            &client,
+            &mut peer,
+            "host.tab_create",
+            client.tab_create_with_agent(tab),
+            true,
+        )
+        .await;
+        let _peer = replace_and_reply(
+            &client,
+            &mut peer,
+            "host.session_create",
+            client.session_create(session),
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn identical_worktree_paths_are_isolated_on_mock_ssh_and_docker_hosts() {
+        let profiles: Vec<HostProfile> = serde_json::from_value(json!([
+            {"id":"ssh", "label":"SSH", "expected_host_id":"ssh-host", "transport":{"kind":"ssh", "target":"example"}},
+            {"id":"docker", "label":"Docker", "expected_host_id":"docker-host", "transport":{"kind":"docker_exec", "container":"example"}}
+        ])).unwrap();
+        let mut hosts = profiles.into_iter().map(|profile| {
+            mock_profile_client(profile, vec![FEATURE_GIT_WORKTREES_V1.into()], false)
+        });
+        let (ssh, _ssh_events, mut ssh_peer) = hosts.next().unwrap();
+        let (docker, _docker_events, mut docker_peer) = hosts.next().unwrap();
+        assert_ne!(
+            ssh.hello().unwrap().host_id,
+            docker.hello().unwrap().host_id
+        );
+        let params = WorktreeRemoveParams {
+            room_id: WORKTREE_TEST_ROOM.into(),
+            repo_id: WORKTREE_TEST_REPO.into(),
+            worktree_path: WORKTREE_TEST_PATH.into(),
+            force_level: 0,
+        };
+        let ssh_result = json!({
+            "removed_path":WORKTREE_TEST_PATH,"git_removed":true,"catalog_saved":false,
+            "catalog_save_error":"test partial success","reclassified_tabs":[],
+            "repo_worktrees":{"repo_id":WORKTREE_TEST_REPO,"status":{"kind":"ok","items":[]}}
+        });
+        let mut docker_result = ssh_result.clone();
+        docker_result["catalog_saved"] = json!(true);
+        docker_result
+            .as_object_mut()
+            .unwrap()
+            .remove("catalog_save_error");
+        let (a, b, _, _) = tokio::join!(
+            ssh.worktree_remove(params.clone()),
+            docker.worktree_remove(params.clone()),
+            rpc_reply(
+                &mut ssh_peer,
+                "host.worktree_remove",
+                json!(params),
+                ssh_result.clone()
+            ),
+            rpc_reply(
+                &mut docker_peer,
+                "host.worktree_remove",
+                json!(params),
+                docker_result.clone()
+            ),
+        );
+        assert_eq!(json!(a.unwrap()), ssh_result);
+        assert_eq!(json!(b.unwrap()), docker_result);
     }
 
     // UT-PRESET-03

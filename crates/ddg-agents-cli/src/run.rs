@@ -41,7 +41,7 @@ fn caller_session_token(
     }
 }
 
-/// Returns None only when there is no same-host credential or the host rejected it before creation.
+/// Use the same-host parent credential if present. Only legacy, unscoped creates may fall back after rejection.
 pub(crate) async fn create_with_parent(
     client: &HostClient,
     params: &TabCreateParams,
@@ -54,6 +54,7 @@ pub(crate) async fn create_with_parent(
     };
     match client
         .session_create(SessionCreateParams {
+            worktree_scope: params.worktree_scope.clone(),
             agent_profile: params.agent_profile.clone(),
             room_id: params.room_id.clone(),
             host_id: None,
@@ -68,7 +69,12 @@ pub(crate) async fn create_with_parent(
         .await
     {
         Ok(result) => Ok(Some(result.session)),
-        Err(error) if error.data.code.as_deref() == Some(TOKEN_INVALID) => Ok(None),
+        Err(error)
+            if params.worktree_scope.is_none()
+                && error.data.code.as_deref() == Some(TOKEN_INVALID) =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(error.into()),
     }
 }
@@ -113,6 +119,7 @@ pub async fn run(args: &Args<'_>, out: Output) -> Result {
     let title = args.string("title");
     let in_new_room = !background && room_id.is_none();
     let params = TabCreateParams {
+        worktree_scope: None,
         agent_profile: launch.agent_profile,
         request_id: None,
         room_id,

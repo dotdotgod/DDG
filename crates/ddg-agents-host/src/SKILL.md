@@ -1,6 +1,6 @@
 ---
 name: ddg-agents-host
-description: Use the authenticated in-session bridge to manage DDG terminal sessions, write PTY input, and exchange inbox messages.
+description: Use the authenticated in-session bridge to manage DDG terminal sessions and Git worktrees, write PTY input, and exchange inbox messages.
 ---
 
 # DDG in-session bridge
@@ -19,6 +19,17 @@ The following are arguments to `ddg-agents-host`. Responses are JSON by default;
 - `session move <session_id> [--host <id>] (--room <room_id> | --new-room [name])`: promote a hidden session without restarting it.
 - `session restart <session_id> [--host <id>]`: start a new run, terminating the current run if it is active. `session close <session_id> [--host <id>]`: terminate the session, not just detach. Never close or restart another user's sessions without authorization.
 - `session screen <session_id> [--host <id>] [--lines <n>] [--max-bytes <n>]`: read terminal text. `session write <session_id> [--host <id>] [text | --stdin] [--enter] [--expect-gen <n>]`: send PTY input without taking the interactive control lease. Read the generation and pass `--expect-gen` when a restart could race the write. `--enter` appends a carriage return.
+
+## Git worktrees (same host only)
+
+Use the bridge's injected credentials. These commands require a visible standard room on the current host; do not use `--host` to relay them or retry failures through the operator CLI. Use absolute paths on this host and the repository ID returned by attach/list, not a branch or folder name.
+
+- `repo attach --room <room_id> [--label <label>] <path>`: link a Git repository by its common directory. A linked worktree can also identify its repository. Repeating the attach keeps the existing reference.
+- `repo detach --room <room_id> --repo <repo_id>`: unlink from this room. Disk files and running sessions stay intact; affected tabs become general room tabs.
+- `worktree ls --room <room_id> [--repo <repo_id>]`: list live Git registrations, including worktrees created outside DDG. Each repository has a `status.kind` of `ok` or `error`; an error is not an empty inventory.
+- `worktree add --room <room_id> --repo <repo_id> <path> (--branch <existing> | --new-branch <name> [--start-point <ref>] | --detach <ref>)`: create a worktree.
+- `session create --room <room_id> --repo <repo_id> --worktree <registered_path> [--cwd <dir>] [-- <cmd...>]`: start a scoped session. The worktree path is the default working directory.
+- `worktree rm --room <room_id> --repo <repo_id> <registered_path> [--force-level <0|1|2>]`: remove the worktree with Git, without deleting the branch or stopping sessions. Inspect the target and obtain authorization before removal. Use an explicit force level only when authorized; level 1 passes one `-f`, level 2 passes two. Use `worktree ls` to reconcile if `git_removed` is true but `catalog_saved` is false. Do not repeat the removal.
 
 ## Inbox messages (not terminal input)
 

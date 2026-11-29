@@ -18,7 +18,7 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub(crate) async fn new(catalog: Catalog) -> Self {
-        let root = PathBuf::from(format!("/tmp/ddg-hunit-{}", paths::random_hex()));
+        let root = std::env::temp_dir().join(format!("u{}", &paths::random_hex()[4..16]));
         std::fs::create_dir(&root).unwrap();
         let paths = Paths {
             state_dir: root.clone(),
@@ -88,6 +88,7 @@ impl Fixture {
             next_conn_id: AtomicU64::new(1),
             stop: Notify::new(),
             reload_gate: Arc::new(RwLock::new(())),
+            worktrees: tokio::sync::Mutex::new(()),
         });
         HostService::restore_activities(&mut host.lock(), &[]);
         Self { host, peer, root }
@@ -229,6 +230,7 @@ pub(crate) fn fixture_catalog() -> Catalog {
 
 fn running_tab(id: &str, pty_id: u32, parent: Option<String>) -> TabRecord {
     TabRecord {
+        worktree_scope: None,
         id: id.into(),
         pty_id: Some(pty_id),
         runtime: TabRuntimeState::Running {
@@ -249,6 +251,7 @@ fn running_tab(id: &str, pty_id: u32, parent: Option<String>) -> TabRecord {
 
 fn tab_create(key: &str) -> TabCreateParams {
     TabCreateParams {
+        worktree_scope: None,
         agent_profile: None,
         request_id: Some(key.into()),
         room_id: Some(VISIBLE.into()),

@@ -74,7 +74,12 @@ pub fn agents_host_openrpc() -> Value {
             method::<host::RoomRenameParams, host::RoomRenameResult>("host.room_rename", "Rename a room (null reverts to auto folder name)."),
             method::<host::TabRenameParams, host::TabRenameResult>("host.tab_rename", "Rename a tab (null reverts to the automatic tab name)."),
             method::<host::RoomSetLayoutParams, host::RoomSetLayoutResult>("host.room_set_layout", "Replace or reset a visible room's persisted pane layout as the operator."),
-            method::<host::TabSplitParams, host::TabSplitResult>("host.tab_split", "Create a session alongside an anchor tab in a visible room as the operator."),
+            method::<host::RoomAttachRepoParams, host::RoomAttachRepoResult>("host.room_attach_repo", "Attach a repository without changing Git. Requires git_worktrees_v1."),
+            method::<host::RoomDetachRepoParams, host::RoomDetachRepoResult>("host.room_detach_repo", "Detach a repository and reclassify its tabs without changing Git or PTYs. Requires git_worktrees_v1."),
+            method::<host::WorktreeListParams, host::WorktreeListResult>("host.worktree_list", "List registered worktrees on this host with independent results per repository. Requires git_worktrees_v1."),
+            method::<host::WorktreeCreateParams, host::WorktreeCreateResult>("host.worktree_create", "Create a worktree on this host. Requires git_worktrees_v1."),
+            method::<host::WorktreeRemoveParams, host::WorktreeRemoveResult>("host.worktree_remove", "Remove a registered worktree; Git and catalog outcomes are reported separately. Requires git_worktrees_v1."),
+            method::<host::TabSplitParams, host::TabSplitResult>("host.tab_split", "Create a session alongside an anchor tab in a visible room as the operator, inheriting the anchor's worktree scope."),
             method::<host::TabCreateParams, host::TabCreateResult>("host.tab_create", "Create a tab in the chosen room, or in the hidden background room when room_id is omitted."),
             method::<host::TabScreenParams, host::SessionScreenResult>("host.tab_screen", "Read bounded UTF-8 screen text from a local tab as the operator."),
             method::<host::TabMarkSeenParams, host::TabMarkSeenResult>("host.tab_mark_seen", "Mark tab activity as seen for the given run generation as the operator."),
@@ -87,6 +92,11 @@ pub fn agents_host_openrpc() -> Value {
             method::<host::TabCloseParams, host::TabCloseResult>("host.tab_close", "Explicitly terminate a tab's PTY and remove the tab (and empty room) after reaping."),
             method::<host::TabRestartParams, host::TabRestartResult>("host.tab_restart", "Explicitly start a new PTY on an exited or post-reboot stopped tab."),
             method::<host::SessionCreateParams, host::SessionCreateResult>("host.session_create", "Create an authenticated session, using the hidden background room when room_id is omitted."),
+            method::<host::SessionRoomAttachRepoParams, host::RoomAttachRepoResult>("host.session_room_attach_repo", "Attach a repository to a visible room via the authenticated same-host bridge. Requires git_worktrees_v1."),
+            method::<host::SessionRoomDetachRepoParams, host::RoomDetachRepoResult>("host.session_room_detach_repo", "Detach a repository from a visible room via the authenticated same-host bridge. Requires git_worktrees_v1."),
+            method::<host::SessionWorktreeListParams, host::WorktreeListResult>("host.session_worktree_list", "List worktrees via the authenticated same-host bridge. Requires git_worktrees_v1."),
+            method::<host::SessionWorktreeCreateParams, host::WorktreeCreateResult>("host.session_worktree_create", "Create a worktree via the authenticated same-host bridge. Requires git_worktrees_v1."),
+            method::<host::SessionWorktreeRemoveParams, host::WorktreeRemoveResult>("host.session_worktree_remove", "Remove a worktree via the authenticated same-host bridge, reporting Git and catalog outcomes separately. Requires git_worktrees_v1."),
             method::<host::SessionListParams, host::SessionListResult>("host.session_list", "List sessions, optionally including hidden sessions; multi-host queries may return sessions and per-host errors together."),
             method::<host::SessionMoveParams, host::SessionMoveResult>("host.session_move", "Move a session into an existing or newly created room."),
             method::<host::SessionCloseParams, host::SessionCloseResult>("host.session_close", "Close a session by its stable ID."),
@@ -273,6 +283,37 @@ mod tests {
     }
 
     #[test]
+    fn worktree_routes_separate_operator_and_same_host_params() {
+        let doc = agents_host_openrpc();
+        let methods = doc["methods"].as_array().unwrap();
+        let schema = |name: &str| {
+            let mut matching = methods.iter().filter(|method| method["name"] == name);
+            let method = matching.next().expect(name);
+            assert!(matching.next().is_none(), "duplicate method {name}");
+            &method["params"][0]["schema"]
+        };
+        for suffix in ["room_attach_repo", "room_detach_repo", "worktree_list", "worktree_create", "worktree_remove"] {
+            let operator = schema(&format!("host.{suffix}"));
+            let bridge = schema(&format!("host.session_{suffix}"));
+            assert_eq!(operator["additionalProperties"], false);
+            assert_eq!(bridge["additionalProperties"], false);
+            assert!(operator["properties"].get("session_token").is_none());
+            assert!(bridge["properties"].get("host_id").is_none());
+            assert!(bridge["required"].as_array().unwrap().contains(&json!("session_token")));
+        }
+        for name in ["host.worktree_remove", "host.session_worktree_remove"] {
+            let force = &schema(name)["properties"]["force_level"];
+            assert_eq!(force["default"], 0);
+            assert_eq!(force["maximum"], 2);
+        }
+        for name in ["host.tab_create", "host.session_create"] {
+            let create = schema(name);
+            assert!(create["properties"].get("worktree_scope").is_some());
+            assert!(!create["required"].as_array().is_some_and(|fields| fields.contains(&json!("worktree_scope"))));
+        }
+    }
+
+    #[test]
     fn advertises_session_and_relay_methods() {
         for (doc, names) in [
             (
@@ -411,7 +452,9 @@ mod tests {
             let formatted = to_pretty_json(doc);
             let path = dir.join(file);
             if update {
-                std::fs::write(&path, &formatted).unwrap();
+                if std::fs::read(&path).as_deref().ok() != Some(formatted.as_bytes()) {
+                    std::fs::write(&path, &formatted).unwrap();
+                }
             } else {
                 let existing = std::fs::read_to_string(&path).unwrap_or_else(|e| {
                     panic!(
