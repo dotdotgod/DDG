@@ -72,6 +72,8 @@ pub fn agents_host_openrpc() -> Value {
             method::<host::HostAgentPresetsDetectParams, host::HostAgentPresetsDetectResult>("host.agent_presets_detect", "Check availability of the fixed built-in agent presets as the operator."),
             method::<host::RoomCreateParams, host::RoomCreateResult>("host.room_create", "Create a new room with its first tab."),
             method::<host::RoomRenameParams, host::RoomRenameResult>("host.room_rename", "Rename a room (null reverts to auto folder name)."),
+            method::<host::RoomUpdateParams, host::RoomUpdateResult>("host.room_update", "Atomically patch the name and project icon of a visible room as a framed operator."),
+            method::<host::RoomIconGetParams, host::RoomIconGetResult>("host.room_icon_get", "Fetch a visible room's canonical PNG by its current SHA-256 as a framed operator."),
             method::<host::TabRenameParams, host::TabRenameResult>("host.tab_rename", "Rename a tab (null reverts to the automatic tab name)."),
             method::<host::RoomSetLayoutParams, host::RoomSetLayoutResult>("host.room_set_layout", "Replace or reset a visible room's persisted pane layout as the operator."),
             method::<host::TabSplitParams, host::TabSplitResult>("host.tab_split", "Create a session alongside an anchor tab in a visible room as the operator."),
@@ -98,6 +100,13 @@ pub fn agents_host_openrpc() -> Value {
             method::<host::MsgSubscribeParams, host::MsgSubscribeResult>("host.msg_subscribe", "Subscribe to the authenticated caller's inbox over a 9-byte framed Credit stream."),
             method::<host::ListHostsParams, host::ListHostsResult>("host.list_hosts", "List hosts with only identity, label, and status."),
             method::<host::RelayAttachParams, host::RelayAttachResult>("host.relay_attach", "Attach one bidirectional relay channel; requests and responses use the same Credit stream."),
+            method::<host::PluginListParams, host::PluginListResult>("host.plugin_list", "List plugin installations and runtime status."),
+            method::<host::PluginInspectParams, host::PluginInspectResult>("host.plugin_inspect", "Inspect one plugin installation."),
+            method::<host::PluginBadgesGetParams, host::PluginBadgesGetResult>("host.plugin_badges_get", "Fetch current visible plugin badges."),
+            method::<host::PluginSubscribeParams, host::PluginSubscribeResult>("host.plugin_subscribe", "As a local operator, fetch approved plugin state and subscribe on a separate framed channel. Each DATA frame carries a complete PluginStreamEvent snapshot; acknowledge its byte length with CREDIT to receive the next snapshot."),
+            method::<host::PluginActionRunParams, host::PluginActionRunResult>("host.plugin_action_run", "Run a declared action after checking scope and expected revisions."),
+            method::<host::PluginOverlayCloseParams, host::PluginOverlayCloseResult>("host.plugin_overlay_close", "End an overlay PTY if its generation and overlay ownership match."),
+            method::<host::PluginOverlayPromoteParams, host::PluginOverlayPromoteResult>("host.plugin_overlay_promote", "Promote an overlay PTY to a visible tab if its generation and overlay ownership match."),
         ],
         "components": {
             "schemas": {
@@ -106,6 +115,7 @@ pub fn agents_host_openrpc() -> Value {
                 "HostEvent": schema_for!(host::HostEvent),
                 "PluginManifest": schema_for!(plugin::PluginManifest),
                 "PluginHelloResult": schema_for!(plugin::PluginHelloResult),
+                "PluginStreamEvent": schema_for!(host::PluginStreamEvent),
                 "RelayEnvelope": schema_for!(host::RelayEnvelope),
                 "RelayFrame": schema_for!(host::RelayFrame),
                 "RpcError": schema_for!(rpc::RpcError),
@@ -113,6 +123,33 @@ pub fn agents_host_openrpc() -> Value {
             }
         }
     })
+}
+
+/// Full checked-in wire contract, including physically separate private channels.
+/// Use `agents_host_openrpc` for live discovery.
+pub fn agents_host_wire_openrpc() -> Value {
+    use plugin::admin;
+    let mut doc = agents_host_openrpc();
+    doc["components"]["schemas"]["PluginEvent"] = json!(schema_for!(plugin::PluginEvent));
+    doc["x-plugin-stdio-methods"] = json!([
+        method::<plugin::PluginHelloParams, plugin::PluginHelloResult>("plugin.hello", "Negotiate the plugin stdio contract."),
+        method::<plugin::PluginVisibleStateGetParams, plugin::PluginVisibleStateGetResult>("host.visible_state_get", "Fetch a plugin's projected visible state and event watermark."),
+        method::<plugin::PluginBadgeSetParams, admin::AckResult>("host.plugin_badge_set", "Set a badge owned by the calling plugin."),
+        method::<plugin::PluginBadgeClearParams, admin::AckResult>("host.plugin_badge_clear", "Remove a badge owned by the calling plugin."),
+    ]);
+    doc["x-host-admin-methods"] = json!([
+        method::<admin::ReleaseInstallParams, admin::AckResult>("admin.plugin_release_install", "Validate the following length-delimited binary package against the approved digests, release metadata and prior revision."),
+        method::<admin::TrustPrepareParams, admin::TrustPrepareResult>("admin.plugin_trust_prepare", "Freeze a manual package for review."),
+        method::<admin::TrustCommitParams, admin::AckResult>("admin.plugin_trust_commit", "Commit the exact frozen package after approval and CAS."),
+        method::<admin::LinkPrepareParams, admin::LinkPrepareResult>("admin.plugin_link_prepare", "Read a local development manifest for approval."),
+        method::<admin::LinkCommitParams, admin::AckResult>("admin.plugin_link_commit", "Commit a local development link after digest and CAS checks."),
+        method::<admin::StageAbortParams, admin::AckResult>("admin.plugin_stage_abort", "Discard an uncommitted stage."),
+        method::<admin::UnlinkParams, admin::AckResult>("admin.plugin_unlink", "Remove a local link without deleting its source."),
+        method::<admin::ReloadParams, admin::AckResult>("admin.plugin_reload", "Reload one approved installation."),
+        method::<admin::RevokeParams, admin::AckResult>("admin.plugin_revoke", "Revoke approval for one installation."),
+        method::<admin::UninstallParams, admin::AckResult>("admin.plugin_uninstall", "Uninstall one plugin."),
+    ]);
+    doc
 }
 
 fn canonicalize(value: Value) -> Value {
@@ -273,6 +310,92 @@ mod tests {
     }
 
     #[test]
+    fn room_icon_openrpc_matches_wire_contract() {
+        let doc = agents_host_openrpc();
+        let methods = doc["methods"].as_array().unwrap();
+        for (name, params, result) in [
+            (
+                "host.room_update",
+                json!(["room_id"]),
+                json!(["room", "catalog_seq"]),
+            ),
+            (
+                "host.room_icon_get",
+                json!(["room_id", "sha256"]),
+                json!(["icon", "data_b64"]),
+            ),
+        ] {
+            let mut matches = methods.iter().filter(|m| m["name"] == name);
+            let method = matches.next().unwrap();
+            assert!(matches.next().is_none());
+            let input = &method["params"][0]["schema"];
+            let output = &method["result"]["schema"];
+            assert_eq!(input["required"], params);
+            assert_eq!(output["required"], result);
+            assert_eq!(input["additionalProperties"], false);
+            assert_eq!(output["additionalProperties"], false);
+            assert!(input["properties"].get("session_token").is_none());
+            if name == "host.room_update" {
+                let icon = &input["$defs"]["RoomIconPatch"]["oneOf"];
+                let name = &input["$defs"]["RoomNamePatch"]["oneOf"];
+                assert_eq!(icon[0]["properties"]["op"]["const"], "keep");
+                assert_eq!(icon[1]["properties"]["op"]["const"], "clear");
+                assert_eq!(icon[2]["properties"]["op"]["const"], "set");
+                assert_eq!(icon[2]["required"], json!(["op", "mime", "data_b64"]));
+                assert_eq!(name[0]["properties"]["op"]["const"], "keep");
+                assert_eq!(name[1]["properties"]["op"]["const"], "set");
+                assert_eq!(name[1]["required"], json!(["op"]));
+                assert_eq!(
+                    name[1]["properties"]["name"]["type"],
+                    json!(["string", "null"])
+                );
+            }
+        }
+        let defs = &doc["components"]["schemas"]["Catalog"]["$defs"];
+        let room = &defs["RoomRecord"];
+        assert!(
+            !room["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("icon"))
+        );
+        assert!(room.get("additionalProperties").is_none());
+        assert_eq!(
+            room["properties"]["icon"]["anyOf"][0]["$ref"],
+            "#/$defs/RoomIconMeta"
+        );
+        let meta = &defs["RoomIconMeta"];
+        assert_eq!(
+            meta["required"],
+            json!(["sha256", "mime", "width", "height", "bytes"])
+        );
+        assert_eq!(meta["additionalProperties"], false);
+        for (field, max) in [("width", 256), ("height", 256), ("bytes", 131072)] {
+            assert_eq!(meta["properties"][field]["minimum"], 1);
+            assert_eq!(meta["properties"][field]["maximum"], max);
+        }
+    }
+
+    #[test]
+    fn create_name_schemas_are_optional_and_keep_unknown_field_policy() {
+        let doc = agents_host_openrpc();
+        let methods = doc["methods"].as_array().unwrap();
+        for (method, required, additional_properties) in [
+            ("host.tab_create", json!(["cols", "rows"]), json!(false)),
+            ("host.session_create", Value::Null, Value::Null),
+        ] {
+            let method = methods.iter().find(|m| m["name"] == method).unwrap();
+            let schema = &method["params"][0]["schema"];
+            assert_eq!(
+                schema["properties"]["name"]["type"],
+                json!(["string", "null"])
+            );
+            assert_eq!(schema["required"], required);
+            assert_eq!(schema["additionalProperties"], additional_properties);
+        }
+    }
+
+    #[test]
     fn advertises_session_and_relay_methods() {
         for (doc, names) in [
             (
@@ -369,13 +492,61 @@ mod tests {
     }
 
     #[test]
+    fn plugin_contract_exposes_public_methods_but_keeps_private_channels_out_of_live_discovery() {
+        let wire = agents_host_wire_openrpc();
+        let live = agents_host_openrpc();
+        let methods = wire["methods"].as_array().unwrap();
+        let live_methods = live["methods"].as_array().unwrap();
+        for name in [
+            "host.plugin_list",
+            "host.plugin_inspect",
+            "host.plugin_subscribe",
+            "host.plugin_badges_get",
+            "host.plugin_action_run",
+            "host.plugin_overlay_close",
+            "host.plugin_overlay_promote",
+        ] {
+            assert_eq!(methods.iter().filter(|m| m["name"] == name).count(), 1);
+            assert_eq!(live_methods.iter().filter(|m| m["name"] == name).count(), 1);
+        }
+        for channel in ["x-host-admin-methods", "x-plugin-stdio-methods"] {
+            for private in wire[channel].as_array().unwrap() {
+                assert!(methods.iter().all(|m| m["name"] != private["name"]));
+            }
+            assert!(live.get(channel).is_none());
+        }
+        let schemas = &wire["components"]["schemas"];
+        assert!(schemas["HostEvent"]["oneOf"].as_array().unwrap().iter().all(
+            |variant| variant["properties"]["type"]["const"] != "snapshot"
+        ));
+        assert_eq!(schemas["PluginStreamEvent"]["oneOf"][0]["properties"]["type"]["const"], "snapshot");
+
+        let action = methods.iter().find(|m| m["name"] == "host.plugin_action_run").unwrap();
+        assert_eq!(
+            action["params"][0]["schema"]["required"],
+            json!(["plugin", "action_id", "expected_action_rev"])
+        );
+        let manifest = &schemas["PluginManifest"]["properties"]["protocol_version"];
+        assert_eq!(manifest["default"], 1);
+        assert_eq!(manifest["minimum"], 1);
+        assert_eq!(manifest["maximum"], 2);
+
+        let terminal = terminal_server_openrpc();
+        let spawn = terminal["methods"].as_array().unwrap().iter().find(|m| m["name"] == "pty.spawn").unwrap();
+        let params = &spawn["params"][0]["schema"];
+        assert!(!params["required"].as_array().unwrap().contains(&json!("auth_policy")));
+        assert_eq!(params["properties"]["auth_policy"]["default"], "session_bridge");
+        assert_eq!(params["$defs"]["SpawnAuthPolicy"]["enum"], json!(["session_bridge", "no_session_bridge"]));
+    }
+
+    #[test]
     fn openrpc_schemas_are_valid_and_up_to_date() {
         let docs = [
             (
                 "ddg-terminal-server.openrpc.json",
                 terminal_server_openrpc(),
             ),
-            ("ddg-agents-host.openrpc.json", agents_host_openrpc()),
+            ("ddg-agents-host.openrpc.json", agents_host_wire_openrpc()),
         ];
         let update = std::env::var_os("DDG_UPDATE_SCHEMA").is_some();
         let dir = schema_dir();

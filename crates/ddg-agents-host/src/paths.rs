@@ -69,6 +69,7 @@ impl Paths {
             state_dir.join("plugins")
         };
 
+        check_plugin_roots(&state_dir.join("plugins"), &plugins_dir)?;
         Ok(Self {
             host_sock: run_dir.join("host.sock"),
             terminal_sock: run_dir.join("terminal.sock"),
@@ -80,6 +81,10 @@ impl Paths {
         })
     }
 
+    pub fn plugin_store_dir(&self) -> PathBuf {
+        self.state_dir.join("plugins")
+    }
+
     pub fn pid_file(&self) -> PathBuf {
         self.run_dir.join("host.pid")
     }
@@ -88,6 +93,68 @@ impl Paths {
         create_private_dir(&self.state_dir)?;
         create_private_dir(&self.run_dir)?;
         Ok(())
+    }
+}
+
+/// Compare resolved roots without creating them. A missing suffix can only be
+/// appended to a verified existing directory, never an unresolved link.
+pub(crate) fn check_plugin_roots(store: &Path, manual: &Path) -> io::Result<()> {
+    let conflict = || io::Error::other("store_path_conflict");
+    let store = std::path::absolute(store).map_err(|_| conflict())?;
+    let manual = std::path::absolute(manual).map_err(|_| conflict())?;
+    if !definitely_disjoint(&store, &manual) {
+        return Err(conflict());
+    }
+    let store = resolve_directory(&store).map_err(|_| conflict())?;
+    let manual = resolve_directory(&manual).map_err(|_| conflict())?;
+    if definitely_disjoint(&store, &manual) {
+        Ok(())
+    } else {
+        Err(conflict())
+    }
+}
+
+fn definitely_disjoint(store: &Path, manual: &Path) -> bool {
+    // Case-insensitive and normalization-insensitive filesystems may alias
+    // names that do not yet exist. Require a definitely different component.
+    store.components().zip(manual.components()).any(|(a, b)| {
+        if a == b {
+            return false;
+        }
+        let (Some(a), Some(b)) = (a.as_os_str().to_str(), b.as_os_str().to_str()) else {
+            return false;
+        };
+        a.is_ascii() && b.is_ascii() && !a.eq_ignore_ascii_case(b)
+    })
+}
+
+fn resolve_directory(path: &Path) -> io::Result<PathBuf> {
+    let mut current = path;
+    let mut missing = Vec::new();
+    loop {
+        match fs::symlink_metadata(current) {
+            Ok(_) => {
+                let mut resolved = current.canonicalize()?;
+                if !fs::metadata(&resolved)?.is_dir() {
+                    return Err(io::ErrorKind::NotADirectory.into());
+                }
+                resolved.extend(missing.into_iter().rev());
+                return Ok(resolved);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let component = current.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+                #[cfg(windows)]
+                if component
+                    .to_str()
+                    .is_none_or(|s| s.ends_with(['.', ' ']) || s.contains([':', '~']))
+                {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                missing.push(component);
+                current = current.parent().ok_or(io::ErrorKind::InvalidInput)?;
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 

@@ -6,9 +6,9 @@ use crate::{
     profile,
 };
 use ddg_agents_transport::{
-    DialError, DialErrorKind, HostProfile, HostTransport, HostsConfig, RemoteInstallInfo,
-    dial_and_handshake, discover_docker_containers, discover_ssh_config_hosts,
-    install_remote_host_with_resolver, parse_docker_input, parse_ssh_input,
+    DialError, DialErrorKind, HostProfile, HostTransport, HostsConfig, InstallProgress,
+    InstallProgressDetail, RemoteInstallInfo, dial_and_handshake, discover_docker_containers,
+    discover_ssh_config_hosts, install_remote_host_with_progress, parse_docker_input, parse_ssh_input,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -27,12 +27,59 @@ async fn handshake(
         .host_id)
 }
 
+#[derive(Default)]
+struct CliProgressFilter(Option<InstallProgress>);
+
+impl CliProgressFilter {
+    fn should_print(&mut self, event: &InstallProgress) -> bool {
+        use InstallProgressDetail::Bytes;
+        let print = self.0.as_ref().is_none_or(|last| {
+            if event == last {
+                return false;
+            }
+            match (&last.detail, &event.detail) {
+                (
+                    Bytes {
+                        item: a,
+                        item_index: ai,
+                        transferred: previous,
+                        finalizing: false,
+                        ..
+                    },
+                    Bytes {
+                        item: b,
+                        item_index: bi,
+                        transferred,
+                        finalizing: false,
+                        ..
+                    },
+                ) if event.step == last.step && (a, ai) == (b, bi) => {
+                    match (last.percent(), event.percent()) {
+                        (Some(a), Some(b)) => a / 10 != b / 10,
+                        (None, None) => transferred.saturating_sub(*previous) >= 1_000_000,
+                        _ => true,
+                    }
+                }
+                _ => true,
+            }
+        });
+        if print {
+            self.0 = Some(event.clone());
+        }
+        print
+    }
+}
+
 async fn install(profile: &HostProfile, out: Output) -> Result<RemoteInstallInfo> {
     let resolve = |platform: ddg_agents_transport::RemotePlatform,
-                   progress: Option<mpsc::UnboundedSender<String>>| async move {
-        let pair = ddg_agents_update::bootstrap::resolve_verified_darwin_daemons(
+                   step_index,
+                   total_steps,
+                   progress: Option<mpsc::UnboundedSender<InstallProgress>>| async move {
+        let pair = ddg_agents_update::bootstrap::resolve_verified_darwin_daemons_with_progress(
             platform.slug(),
             env!("CARGO_PKG_VERSION"),
+            step_index,
+            total_steps,
             progress.as_ref(),
         )
         .await?;
@@ -44,16 +91,19 @@ async fn install(profile: &HostProfile, out: Output) -> Result<RemoteInstallInfo
         })
     };
     if out.0 {
-        return Ok(install_remote_host_with_resolver(profile, None, resolve).await?);
+        return Ok(install_remote_host_with_progress(profile, None, resolve).await?);
     }
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let progress = async {
-        while let Some(stage) = rx.recv().await {
-            eprintln!("[ddg] {}", diagnostic(&stage));
+        let mut filter = CliProgressFilter::default();
+        while let Some(event) = rx.recv().await {
+            if filter.should_print(&event) {
+                eprintln!("[ddg] {}", diagnostic(&event.format_full()));
+            }
         }
     };
     let (result, ()) = tokio::join!(
-        install_remote_host_with_resolver(profile, Some(tx), resolve),
+        install_remote_host_with_progress(profile, Some(tx), resolve),
         progress
     );
     Ok(result?)
@@ -407,6 +457,58 @@ pub async fn run(args: &Args<'_>, mut config: HostsConfig, path: &Path, out: Out
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_progress_coalesces_transfer_buckets_and_prints_transitions() {
+        use ddg_agents_transport::{BuildPhase, InstallStep, TransferItem};
+        let mut filter = CliProgressFilter::default();
+        let bytes = |transferred, total, finalizing| InstallProgress {
+            step: InstallStep::Uploading,
+            step_index: 4,
+            total_steps: Some(5),
+            platform: Some("linux-aarch64"),
+            detail: InstallProgressDetail::Bytes {
+                item: TransferItem::HostDaemon,
+                item_index: Some((2, 2)),
+                transferred,
+                total,
+                finalizing,
+            },
+        };
+        let stage = InstallProgress {
+            step: InstallStep::ResolvingBinaries,
+            step_index: 3,
+            total_steps: Some(5),
+            platform: Some("\u{1b}[2Jsecret"),
+            detail: InstallProgressDetail::BuildKit {
+                phase: BuildPhase::Starting,
+                stage: None,
+                step: None,
+            },
+        };
+        assert!(filter.should_print(&stage));
+        assert!(!filter.should_print(&stage));
+        assert!(!diagnostic(&stage.format_full()).contains("secret"));
+        assert!(!diagnostic(&stage.format_full()).contains('\u{1b}'));
+        assert!(filter.should_print(&InstallProgress {
+            detail: InstallProgressDetail::VerifyingArtifact,
+            ..stage
+        }));
+        let printed: Vec<_> = (0..=100)
+            .filter(|&n| filter.should_print(&bytes(n, Some(100), false)))
+            .collect();
+        assert_eq!(printed, [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100]);
+        assert!(filter.should_print(&bytes(100, Some(100), true)));
+        for (n, emit) in [
+            (0, true),
+            (999_999, false),
+            (1_000_000, true),
+            (1_999_999, false),
+            (2_000_000, true),
+        ] {
+            assert_eq!(filter.should_print(&bytes(n, None, false)), emit);
+        }
+    }
 
     #[test]
     fn installation_cannot_replace_existing_pin() {

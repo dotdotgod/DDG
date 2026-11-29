@@ -21,6 +21,7 @@ use ddg_agents_update::{
     config::{AutoCheckPolicy, RepoSlug, SourceOrigin, UpdateChannel, UpdateConfig},
     github::{self, FetchResult},
     integrity::{RELEASE_PUBKEYS, verify_manifest, verify_sha256},
+    managed::{DAEMON_TARGETS, check_managed_target},
     manager::{CheckOutcome, UpdateManager, UpdatePaths},
     manifest::{ReleaseArtifact, ReleaseManifest},
     release::GitHubRelease,
@@ -357,6 +358,22 @@ async fn change(
             ));
         }
     };
+    let install = if local {
+        let install = install_dir()?;
+        if let Some(managed) = check_managed_target(&install, DAEMON_TARGETS)? {
+            return Err(managed.into_error().into());
+        }
+        Some(install)
+    } else {
+        None
+    };
+    let expected = args.value("expected-manifest-sha256");
+    if expected.is_some_and(|hex| hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err(Error::update(
+            Code::ManifestInvalid,
+            "--expected-manifest-sha256 requires exactly 64 hexadecimal digits",
+        ));
+    }
     let restart = args.has("restart-sessions");
     let state = if local {
         Some(manager.load_state()?)
@@ -372,8 +389,9 @@ async fn change(
     confirm(args)?;
 
     if args.action == Action::UpdateRollback {
-        let outcome = if local {
+        let outcome = if let Some(install) = &install {
             local_rollback(
+                install,
                 manager.paths(),
                 state.as_ref().expect("local update state"),
                 restart,
@@ -445,7 +463,7 @@ async fn change(
         state.should_attempt(tag.as_str(), force)?;
     }
     eprintln!("ddg: verifying release {}", tag.as_str());
-    let verified = fetch_release(&repo, &tag, &platform).await?;
+    let verified = fetch_release(&repo, &tag, &platform, expected, fetch_bytes).await?;
     let manifest = &verified.manifest;
     let holder = info.as_ref().and_then(|h| h.holder_protocol_version);
     let active = info.as_ref().and_then(|h| h.active_pty_count).unwrap_or(0);
@@ -469,21 +487,21 @@ async fn change(
             "Darwin app artifacts require a macOS update client",
         ));
     }
-    let stage = stage_release(manager.paths(), &verified).await?;
+    let staged = stage_release(manager.paths(), &verified, github::download_archive).await?;
     #[cfg(target_os = "macos")]
-    let bundle = app::verified_bundle(stage.path(), verified.artifact())?;
-    let outcome = if local {
+    let bundle = app::verified_bundle(&staged.unpacked, verified.artifact())?;
+    let outcome = if let Some(install) = &install {
         #[cfg(target_os = "macos")]
         if let Some(bundle) = bundle {
-            let install = install_dir()?;
-            if let Some(target_app) = app::enclosing_app(&install) {
+            if let Some(target_app) = app::enclosing_app(install) {
                 return show_outcome(
                     out,
                     &target.id,
                     Some((&repo, origin)),
                     app::handoff(
                         manager.paths(),
-                        stage,
+                        staged.root,
+                        &staged.unpacked,
                         bundle,
                         target_app,
                         &verified,
@@ -494,8 +512,9 @@ async fn change(
             }
         }
         local_apply(
+            install,
             manager.paths(),
-            stage.path(),
+            &staged.unpacked,
             &verified,
             &tag,
             RemoteUpdateOptions {
@@ -509,7 +528,7 @@ async fn change(
         apply_remote_update(
             target,
             tag.as_str(),
-            stage.path(),
+            &staged.unpacked,
             &verified.digest(),
             RemoteUpdateOptions {
                 allow_downgrade,
@@ -678,17 +697,27 @@ async fn fetch_release(
     repo: &RepoSlug,
     tag: &ReleaseTag,
     platform: &str,
+    expected: Option<&str>,
+    fetch: impl AsyncFn(&str) -> Result<Vec<u8>>,
 ) -> Result<VerifiedRelease> {
     let tag_path = tag.as_str().replace('+', "%2B");
     let base = format!(
         "https://github.com/{}/releases/download/{tag_path}",
         repo.as_str()
     );
-    let raw = fetch_bytes(&format!("{base}/manifest.json")).await?;
+    let raw = fetch(&format!("{base}/manifest.json")).await?;
+    if let Some(expected) = expected {
+        verify_sha256(raw.as_slice(), expected).map_err(|error| {
+            Error::update(
+                error.code,
+                "Selected manifest.json does not match --expected-manifest-sha256",
+            )
+        })?;
+    }
     let signature = if RELEASE_PUBKEYS.is_empty() {
         None
     } else {
-        match fetch_bytes(&format!("{base}/manifest.json.sig")).await {
+        match fetch(&format!("{base}/manifest.json.sig")).await {
             Ok(bytes) => Some(bytes),
             Err(error) if error.code == "asset_not_found" => None,
             Err(error) => return Err(error),
@@ -726,18 +755,29 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>> {
     }
 }
 
+struct StagedRelease {
+    root: tempfile::TempDir,
+    unpacked: PathBuf,
+}
+
 async fn stage_release(
     paths: &UpdatePaths,
     verified: &VerifiedRelease,
-) -> Result<tempfile::TempDir> {
+    download: impl AsyncFn(&str, &Path, &str) -> std::result::Result<(), ddg_agents_update::UpdateError>,
+) -> Result<StagedRelease> {
     let staging = paths.staging_dir();
     ensure_private_dir(&paths.state_dir)?;
     ensure_private_dir(&staging)?;
-    let stage = tempfile::Builder::new()
+    let root = tempfile::Builder::new()
         .prefix(STAGING_PREFIX)
         .tempdir_in(staging.canonicalize()?)?;
-    ensure_private_dir(stage.path())?;
-    let archive = stage.path().join("release.archive");
+    let staged = StagedRelease {
+        unpacked: root.path().join("unpacked"),
+        root,
+    };
+    ensure_private_dir(staged.root.path())?;
+    let archive = staged.root.path().join("release.archive");
+    let unpacked = &staged.unpacked;
     let artifact = verified.artifact();
     if artifact_binary(artifact, HOST).is_none() || artifact_binary(artifact, CORE).is_none() {
         return Err(Error::update(
@@ -745,12 +785,12 @@ async fn stage_release(
             "Release does not list both daemons",
         ));
     }
-    github::download_archive(&verified.asset_url, &archive, &artifact.sha256).await?;
+    download(&verified.asset_url, &archive, &artifact.sha256).await?;
     let file = File::open(&archive)?;
     if artifact.name.ends_with(".zip") {
-        extract_zip(file, stage.path())?;
+        extract_zip(file, unpacked)?;
     } else if artifact.name.ends_with(".tar.gz") {
-        extract_tar_gz(file, stage.path())?;
+        extract_tar_gz(file, unpacked)?;
     } else {
         return Err(Error::update(
             Code::ArchiveUnsafe,
@@ -758,7 +798,7 @@ async fn stage_release(
         ));
     }
     for binary in artifact.binaries.values() {
-        let path = stage.path().join(&binary.path);
+        let path = unpacked.join(&binary.path);
         if path.canonicalize()? != path || !path.symlink_metadata()?.is_file() {
             return Err(Error::update(
                 Code::ArchiveUnsafe,
@@ -767,33 +807,23 @@ async fn stage_release(
         }
         verify_sha256(File::open(path)?, &binary.sha256)?;
     }
-    if stage
-        .path()
-        .join("manifest.json")
-        .symlink_metadata()
-        .is_ok()
-    {
-        return Err(Error::update(
-            Code::ArchiveUnsafe,
-            "Archive overlaps the verified manifest",
-        ));
-    }
-    write_atomic(&stage.path().join("manifest.json"), &verified.raw)?;
-    if let Some(signature) = &verified.signature {
-        if stage
-            .path()
-            .join("manifest.json.sig")
-            .symlink_metadata()
-            .is_ok()
-        {
-            return Err(Error::update(
-                Code::ArchiveUnsafe,
-                "Archive overlaps the verified manifest signature",
-            ));
+    for name in ["manifest.json", "manifest.json.sig"] {
+        match unpacked.join(name).symlink_metadata() {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+            Ok(_) => {
+                return Err(Error::update(
+                    Code::ArchiveUnsafe,
+                    format!("Archive overlaps {name}"),
+                ));
+            }
         }
-        write_atomic(&stage.path().join("manifest.json.sig"), signature)?;
     }
-    Ok(stage)
+    write_atomic(&unpacked.join("manifest.json"), &verified.raw)?;
+    if let Some(signature) = &verified.signature {
+        write_atomic(&unpacked.join("manifest.json.sig"), signature)?;
+    }
+    Ok(staged)
 }
 
 fn install_dir() -> Result<PathBuf> {
@@ -808,13 +838,13 @@ fn install_dir() -> Result<PathBuf> {
 }
 
 async fn local_rollback(
+    install: &Path,
     paths: &UpdatePaths,
     state: &UpdateState,
     restart: bool,
 ) -> Result<ApplyOutcome> {
-    let install = install_dir()?;
     #[cfg(target_os = "macos")]
-    if let Some(app) = app::enclosing_app(&install) {
+    if let Some(app) = app::enclosing_app(install) {
         return app::rollback(paths, app, restart).await;
     }
     if state.rollback.is_none() {
@@ -826,7 +856,7 @@ async fn local_rollback(
     let mut command = daemon_command(
         &install.join(format!("{HOST}{}", std::env::consts::EXE_SUFFIX)),
         paths,
-        &install,
+        install,
         "__rollback-daemon-swap",
     );
     if restart {
@@ -836,16 +866,16 @@ async fn local_rollback(
 }
 
 async fn local_apply(
+    install: &Path,
     paths: &UpdatePaths,
     stage: &Path,
     verified: &VerifiedRelease,
     tag: &ReleaseTag,
     options: RemoteUpdateOptions,
 ) -> Result<ApplyOutcome> {
-    let install = install_dir()?;
     let mut command = daemon_apply(
         paths,
-        &install,
+        install,
         stage,
         verified.artifact(),
         tag,
@@ -972,6 +1002,203 @@ fn show_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // USTAR + gzip and stored ZIP fixtures, each with regular files a and b (contents "x").
+    // The overlap variants add one regular file with the indicated metadata name.
+    fn staging_archive(format: &str, overlap: Option<&str>) -> Vec<u8> {
+        let hex = match (format, overlap) {
+            ("tar.gz", None) => concat!(
+                "1f8b08000000000000ffedd34b0e40401005c0398a230c82f370049fc4f10d2bb1941824559beef4e6f5e6f5e17931e9",
+                "9ae698c97526e569dfef6d19ab50c40cbf85659afb3145e6c8faa0f5ed0778d59021e356ff6bfdcf41ff010000000000",
+                "0000fe6d03fc661e8a00280000",
+            ),
+            ("tar.gz", Some("manifest.json")) => concat!(
+                "1f8b08000000000000ffedd3410a83301085e11cc51394499be87952a8d082118c82c76fda5571a790b1e8ff6d6698cd",
+                "9bcd0ba63cc91aefbf335bceccfeec9f7b6de56a2a51f8cd4c690c438ed4c8fa43f3de0f605777858c4dfdbfd17f0df4",
+                "ffdcba109fed238d9757ea63a18cd5fdb7e29cd07f0df41f000000000000000000008ee10dc2422d0c00280000",
+            ),
+            ("tar.gz", Some("manifest.json.sig")) => concat!(
+                "1f8b08000000000000ffedd3410ac2301085e11cc513944c24f53c11aca4600513c1e31bbb2add59c844ecff6d6698cd",
+                "9bcd0ba63e5b9cbc9f67b19e852cf6cfbd17ebccc12afc669e29874789d4c8fa41afd60fa0a9b342c6a6fe1fe9bf06fa",
+                "bf6fb730c5e1927237a6fbd4a578ad90f175ff459c13faaf81fe03000000000000000000c07f7803b84e746d00280000",
+            ),
+            ("zip", None) => concat!(
+                "504b0304140000000000000021008316dc8c0100000001000000010000006178504b0304140000000000000021008316",
+                "dc8c0100000001000000010000006278504b01021403140000000000000021008316dc8c010000000100000001000000",
+                "000000000000000080010000000061504b01021403140000000000000021008316dc8c01000000010000000100000000",
+                "0000000000000080012000000062504b050600000000020002005e000000400000000000",
+            ),
+            ("zip", Some("manifest.json")) => concat!(
+                "504b0304140000000000000021008316dc8c0100000001000000010000006178504b0304140000000000000021008316",
+                "dc8c0100000001000000010000006278504b0304140000000000000021008316dc8c01000000010000000d0000006d61",
+                "6e69666573742e6a736f6e78504b01021403140000000000000021008316dc8c01000000010000000100000000000000",
+                "0000000080010000000061504b01021403140000000000000021008316dc8c0100000001000000010000000000000000",
+                "00000080012000000062504b01021403140000000000000021008316dc8c01000000010000000d000000000000000000",
+                "00008001400000006d616e69666573742e6a736f6e504b05060000000003000300990000006c0000000000",
+            ),
+            ("zip", Some("manifest.json.sig")) => concat!(
+                "504b0304140000000000000021008316dc8c0100000001000000010000006178504b0304140000000000000021008316",
+                "dc8c0100000001000000010000006278504b0304140000000000000021008316dc8c0100000001000000110000006d61",
+                "6e69666573742e6a736f6e2e73696778504b01021403140000000000000021008316dc8c010000000100000001000000",
+                "000000000000000080010000000061504b01021403140000000000000021008316dc8c01000000010000000100000000",
+                "0000000000000080012000000062504b01021403140000000000000021008316dc8c0100000001000000110000000000",
+                "0000000000008001400000006d616e69666573742e6a736f6e2e736967504b050600000000030003009d000000700000",
+                "000000",
+            ),
+            _ => unreachable!(),
+        };
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn stage_release_extracts_and_verifies_zip_and_tar_gz() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = UpdatePaths {
+            config_dir: tmp.path().join("config"),
+            state_dir: tmp.path().join("state"),
+            dist_dir: tmp.path().join("dist"),
+        };
+        let tag = ReleaseTag::parse("v2.0.0").unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"x"));
+        for format in ["tar.gz", "zip"] {
+            for (signature, bad_digest, overlap, error) in [
+                (None, false, None, None),
+                (Some(b"signature bytes".as_slice()), false, None, None),
+                (None, true, None, Some("checksum_mismatch")),
+                (None, false, Some("manifest.json"), Some("archive_unsafe")),
+                (
+                    None,
+                    false,
+                    Some("manifest.json.sig"),
+                    Some("archive_unsafe"),
+                ),
+                (
+                    Some(b"signature bytes".as_slice()),
+                    false,
+                    Some("manifest.json.sig"),
+                    Some("archive_unsafe"),
+                ),
+            ] {
+                let bytes = staging_archive(format, overlap);
+                let archive_digest = format!("{:x}", Sha256::digest(&bytes));
+                let host_digest = if bad_digest {
+                    "0".repeat(64)
+                } else {
+                    digest.clone()
+                };
+                let raw = serde_json::to_vec(&json!({
+                    "schema_version": 1, "version": "2.0.0", "tag": tag.as_str(),
+                    "channel": "stable", "published_at": "2026-11-29T00:00:00Z",
+                    "protocol_version": PROTOCOL_VERSION, "holder_protocol_version": 1,
+                    "holder_restart_required": false, "min_compatible_schema": 1,
+                    "release_notes_summary": "fixture",
+                    "artifacts": [{
+                        "platform": "linux-x86_64",
+                        "name": format!("release.{format}"),
+                        "sha256": archive_digest,
+                        "binaries": {
+                            HOST: {"path": "a", "sha256": host_digest},
+                            CORE: {"path": "b", "sha256": digest}
+                        }
+                    }]
+                }))
+                .unwrap();
+                let verified = VerifiedRelease {
+                    manifest: ReleaseManifest::parse(&raw, &tag).unwrap(),
+                    raw,
+                    signature: signature.map(<[u8]>::to_vec),
+                    artifact_index: 0,
+                    asset_url: "https://example.invalid/release".into(),
+                };
+                let result = stage_release(
+                    &paths,
+                    &verified,
+                    async |url: &str, archive: &Path, sha256: &str| {
+                        assert_eq!(url, verified.asset_url);
+                        assert_eq!(sha256, archive_digest);
+                        assert_eq!(archive.file_name().unwrap(), "release.archive");
+                        assert!(!archive.with_file_name("unpacked").exists());
+                        std::fs::write(archive, &bytes).unwrap();
+                        Ok(())
+                    },
+                )
+                .await;
+                if let Some(code) = error {
+                    let Err(err) = result else {
+                        panic!("accepted bad {format} archive: {overlap:?}");
+                    };
+                    assert_eq!(err.code, code, "{format}: {overlap:?}");
+                    if let Some(name) = overlap {
+                        assert_eq!(err.message, format!("Archive overlaps {name}"));
+                    }
+                } else {
+                    let staged = result.unwrap();
+                    let root = staged.root.path();
+                    assert_eq!(staged.unpacked, root.join("unpacked"));
+                    assert_eq!(std::fs::read(root.join("release.archive")).unwrap(), bytes);
+                    assert!(!root.join("manifest.json").exists());
+                    for name in ["a", "b"] {
+                        assert!(!root.join(name).exists());
+                        assert_eq!(std::fs::read(staged.unpacked.join(name)).unwrap(), b"x");
+                    }
+                    assert_eq!(
+                        std::fs::read(staged.unpacked.join("manifest.json")).unwrap(),
+                        verified.raw,
+                    );
+                    let sig = staged.unpacked.join("manifest.json.sig");
+                    if let Some(expected) = signature {
+                        assert_eq!(std::fs::read(sig).unwrap(), expected);
+                    } else {
+                        assert!(!sig.exists());
+                    }
+                }
+                assert!(paths.staging_dir().read_dir().unwrap().next().is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn expected_digest_pins_raw_bytes_of_selected_manifest() {
+        let tag = ReleaseTag::parse("v2.0.0").unwrap();
+        let repo = RepoSlug::parse("owner/repo").unwrap();
+        let platform = "linux-x86_64";
+        let raw = serde_json::to_vec(&json!({
+            "schema_version": 1, "version": "2.0.0", "tag": tag.as_str(),
+            "channel": "stable", "published_at": "2026-11-29T00:00:00Z",
+            "protocol_version": PROTOCOL_VERSION, "holder_protocol_version": 1,
+            "holder_restart_required": false, "min_compatible_schema": 1,
+            "release_notes_summary": "fixture",
+            "artifacts": [{"platform": platform, "name": "archive.tar.gz", "sha256": "1".repeat(64)}]
+        })).unwrap();
+        let digest = format!("{:X}", Sha256::digest(&raw));
+        let calls = std::cell::Cell::new(0);
+        for substitute in [true, false] {
+            let verified = fetch_release(
+                &repo, &tag, platform, Some(&digest),
+                async |url: &str| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(url, "https://github.com/owner/repo/releases/download/v2.0.0/manifest.json");
+                    let mut bytes = raw.clone();
+                    if substitute {
+                        // Same valid JSON and tag, but not the independently verified bytes.
+                        bytes.push(b'\n');
+                    }
+                    Ok(bytes)
+                },
+            ).await;
+            if substitute {
+                assert!(matches!(verified, Err(err) if err.code == "checksum_mismatch"));
+            } else {
+                let verified = verified.unwrap();
+                assert_eq!(verified.digest(), digest.to_ascii_lowercase());
+                assert_eq!(verified.artifact().platform, platform);
+            }
+        }
+        assert_eq!(calls.get(), 2);
+    }
 
     #[test]
     fn pending_restart_requires_its_own_flag_and_non_tty_never_prompts() {

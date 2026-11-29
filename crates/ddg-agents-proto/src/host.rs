@@ -1,15 +1,27 @@
 //! `ddg-agents-host` catalog, room/tab/space/executor, and standard client RPC types.
 
 use crate::id::{parse_session_id, parse_standard_room_id, validate_background_room_id};
+use crate::plugin::{PluginBadge, PluginInfo, PluginTabOrigin, PluginTuiMode};
+pub use crate::plugin::FEATURE_PLUGINS_V1;
+use crate::room_icon::is_room_icon_sha256;
 use crate::rpc::RpcError;
 use crate::terminal::{self, AgentStatus, ControlMode, ForegroundHint};
 pub use crate::terminal::BinProbeStatus as PresetDetectStatus;
+pub use crate::terminal::FEATURE_DEFAULT_SIZE_FIT_V1;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
 pub const FEATURE_AGENT_PRESETS_V1: &str = "agent_presets_v1";
+pub const FEATURE_TAB_CREATE_NAME_V1: &str = "tab_create_name_v1";
+pub const FEATURE_ROOM_ICONS_V1: &str = "room_icons_v1";
+pub const MAX_ROOM_ICON_BYTES: usize = 128 * 1024;
+pub const MAX_ROOM_ICON_DIM: u16 = 256;
+pub const MAX_ROOM_ICON_B64_BYTES: usize = MAX_ROOM_ICON_BYTES.div_ceil(3) * 4;
+pub const ROOM_ICON_MIME: &str = "image/png";
+pub const ROOM_ICON_QUOTA_EXCEEDED: &str = "room_icon_quota_exceeded";
+pub const ROOM_ICON_BUSY: &str = "room_icon_busy";
 pub const CATALOG_SCHEMA_VERSION: u32 = 2;
 pub const MAX_TABS_PER_ROOM: usize = 16;
 pub const MAX_BACKGROUND_TABS: usize = 64;
@@ -80,6 +92,8 @@ pub struct TabRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pty_id: Option<u32>,
     pub runtime: TabRuntimeState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_origin: Option<PluginTabOrigin>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -327,6 +341,19 @@ impl RoomLayout {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RoomIconMeta {
+    pub sha256: String,
+    pub mime: String,
+    #[schemars(range(min = 1, max = 256))]
+    pub width: u16,
+    #[schemars(range(min = 1, max = 256))]
+    pub height: u16,
+    #[schemars(range(min = 1, max = 131072))]
+    pub bytes: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RoomRecord {
     pub id: RoomId,
     pub kind: RoomKind,
@@ -337,6 +364,8 @@ pub struct RoomRecord {
     pub tabs: Vec<TabRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<RoomLayout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<RoomIconMeta>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -384,6 +413,19 @@ impl Catalog {
         for room in &self.rooms {
             if !room_ids.insert(room.id.as_str()) {
                 return Err(format!("duplicate room id: {}", room.id));
+            }
+            if let Some(icon) = &room.icon {
+                if room.kind == RoomKind::Background {
+                    return Err("background room cannot have an icon".into());
+                }
+                if !is_room_icon_sha256(&icon.sha256)
+                    || icon.mime != ROOM_ICON_MIME
+                    || !(1..=MAX_ROOM_ICON_DIM).contains(&icon.width)
+                    || !(1..=MAX_ROOM_ICON_DIM).contains(&icon.height)
+                    || !(1..=MAX_ROOM_ICON_BYTES as u32).contains(&icon.bytes)
+                {
+                    return Err("invalid room icon metadata".into());
+                }
             }
             let (visibility, tab_bounds) = match room.kind {
                 RoomKind::Standard => {
@@ -546,6 +588,10 @@ pub struct ResetNotice {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RoomCreateParams {
+    /// Use the host home when no other CWD is available.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(!skip_serializing_if)]
+    pub default_home_cwd: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -558,6 +604,9 @@ pub struct RoomCreateParams {
     pub executor: ExecutorSpec,
     pub cols: u16,
     pub rows: u16,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(!skip_serializing_if)]
+    pub default_size: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -575,6 +624,55 @@ pub struct RoomRenameParams {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RoomRenameResult {
     pub room: RoomRecord,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum RoomNamePatch {
+    Keep,
+    Set {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum RoomIconPatch {
+    Keep,
+    Clear,
+    Set { mime: String, data_b64: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RoomUpdateParams {
+    pub room_id: RoomId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<RoomNamePatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<RoomIconPatch>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RoomUpdateResult {
+    pub room: RoomRecord,
+    pub catalog_seq: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RoomIconGetParams {
+    pub room_id: RoomId,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RoomIconGetResult {
+    pub icon: RoomIconMeta,
+    pub data_b64: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -608,6 +706,13 @@ pub struct RoomSetLayoutResult {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TabCreateParams {
+    /// Inherit CWD from this tab in the target visible room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_tab_id: Option<TabId>,
+    /// Use the host home when no other CWD is available.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(!skip_serializing_if)]
+    pub default_home_cwd: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -621,11 +726,16 @@ pub struct TabCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space_cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(default)]
     pub executor: ExecutorSpec,
     pub cols: u16,
     pub rows: u16,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(!skip_serializing_if)]
+    pub default_size: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -650,6 +760,9 @@ pub struct TabSplitParams {
     pub executor: ExecutorSpec,
     pub cols: u16,
     pub rows: u16,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(!skip_serializing_if)]
+    pub default_size: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -728,6 +841,29 @@ pub struct TabAttachParams {
     pub rows: u16,
     #[serde(default = "default_history_lines")]
     pub history_lines: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(!skip_serializing_if)]
+    pub fit_initial_readonly: bool,
+}
+
+#[test]
+fn attach_fit_wire_compatibility() {
+    let mut wire = serde_json::json!({"tab_id": "ses_test", "cols": 80, "rows": 24});
+    let legacy: TabAttachParams = serde_json::from_value(wire.clone()).unwrap();
+    assert!(!legacy.fit_initial_readonly);
+    assert!(
+        serde_json::to_value(legacy)
+            .unwrap()
+            .get("fit_initial_readonly")
+            .is_none()
+    );
+    wire["fit_initial_readonly"] = true.into();
+    let opted_in: TabAttachParams = serde_json::from_value(wire).unwrap();
+    assert!(opted_in.fit_initial_readonly);
+    assert_eq!(
+        serde_json::to_value(opted_in).unwrap()["fit_initial_readonly"],
+        true
+    );
 }
 
 fn default_true() -> bool {
@@ -767,6 +903,9 @@ pub struct TabRestartParams {
     pub tab_id: TabId,
     pub cols: u16,
     pub rows: u16,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(!skip_serializing_if)]
+    pub default_size: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -798,6 +937,8 @@ pub struct SessionCreateParams {
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<ExecutorSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1024,6 +1165,115 @@ pub enum RelayFrame {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PluginListParams {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginListResult {
+    pub plugins: Vec<PluginInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PluginInspectParams {
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginInspectResult {
+    pub plugin: PluginInfo,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PluginBadgesGetParams {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginBadgesGetResult {
+    pub plugins_rev: u64,
+    pub badges: Vec<PluginBadge>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PluginSubscribeParams {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginSubscribeResult {
+    pub plugins_rev: u64,
+    pub plugins: Vec<PluginInfo>,
+    pub badges: Vec<PluginBadge>,
+    /// Nonzero framed channel reserved for plugin snapshots.
+    #[schemars(range(min = 1))]
+    pub channel: u32,
+}
+
+/// Sent only on the explicitly subscribed plugin stream, never on the catalog stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PluginStreamEvent {
+    Snapshot {
+        plugins_rev: u64,
+        plugins: Vec<PluginInfo>,
+        badges: Vec<PluginBadge>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PluginActionRunParams {
+    pub plugin: String,
+    pub action_id: String,
+    pub expected_action_rev: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_room_id: Option<RoomId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_tab_id: Option<TabId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_tab_gen: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PluginActionRunResult {
+    Rpc {
+        result: Value,
+    },
+    Tui {
+        room_id: RoomId,
+        tab: TabRecord,
+        mode: PluginTuiMode,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PluginOverlayCloseParams {
+    pub tab_id: TabId,
+    pub expected_run_generation: u64,
+}
+
+pub type PluginOverlayCloseResult = TabCloseResult;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PluginOverlayPromoteParams {
+    pub tab_id: TabId,
+    pub target_room_id: RoomId,
+    pub expected_run_generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginOverlayPromoteResult {
+    pub room_id: RoomId,
+    pub tab: TabRecord,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostEvent {
     TabActivityChanged {
@@ -1062,6 +1312,29 @@ pub enum HostEvent {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn default_size_is_optional_for_create_split_and_restart() {
+        fn check<T: serde::de::DeserializeOwned + Serialize>(mut params: Value) {
+            for flag in [None, Some(false), Some(true)] {
+                if let Some(flag) = flag {
+                    params["default_size"] = json!(flag);
+                }
+                let decoded: T = serde_json::from_value(params.clone()).unwrap();
+                let expected = (flag == Some(true)).then(|| json!(true));
+                assert_eq!(json!(decoded).get("default_size"), expected.as_ref());
+            }
+        }
+        check::<RoomCreateParams>(json!({"cols": 80, "rows": 24}));
+        check::<TabCreateParams>(json!({"cols": 80, "rows": 24}));
+        check::<TabSplitParams>(json!({
+            "anchor_tab_id": "ses_00000000000000000000000001", "axis": "horizontal",
+            "cols": 80, "rows": 24,
+        }));
+        check::<TabRestartParams>(json!({
+            "tab_id": "ses_00000000000000000000000001", "cols": 80, "rows": 24,
+        }));
+    }
 
     // UT-PROTO-01
     #[test]
@@ -1104,9 +1377,9 @@ mod tests {
         });
         let legacy: HostHelloResult = serde_json::from_value(hello.clone()).unwrap();
         assert!(legacy.features.is_empty());
-        hello["features"] = json!([FEATURE_AGENT_PRESETS_V1]);
+        hello["features"] = json!([FEATURE_AGENT_PRESETS_V1, FEATURE_ROOM_ICONS_V1]);
         let modern: HostHelloResult = serde_json::from_value(hello.clone()).unwrap();
-        assert_eq!(modern.features, ["agent_presets_v1"]);
+        assert_eq!(modern.features, ["agent_presets_v1", "room_icons_v1"]);
         assert_eq!(json!(modern), hello);
     }
 
@@ -1121,6 +1394,30 @@ mod tests {
         wire["expect_run_generation"] = json!(2);
         let write: SessionWriteParams = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(json!(write), wire);
+    }
+
+    #[test]
+    fn create_cwd_defaults_round_trip_as_optional_fields() {
+        let legacy = json!({"cols": 80, "rows": 24, "executor": {"kind": "default_shell"}});
+        let room: RoomCreateParams = serde_json::from_value(legacy.clone()).unwrap();
+        let tab: TabCreateParams = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(!room.default_home_cwd && !tab.default_home_cwd && tab.source_tab_id.is_none());
+        assert_eq!(json!(room), legacy);
+        assert_eq!(json!(tab), legacy);
+
+        let mut wire = legacy;
+        wire["default_home_cwd"] = json!(true);
+        let room: RoomCreateParams = serde_json::from_value(wire.clone()).unwrap();
+        assert!(room.default_home_cwd);
+        assert_eq!(json!(room), wire);
+
+        wire["source_tab_id"] = json!("ses_00000000000000000000000001");
+        let tab: TabCreateParams = serde_json::from_value(wire.clone()).unwrap();
+        assert!(tab.default_home_cwd);
+        assert_eq!(tab.source_tab_id.as_deref(), wire["source_tab_id"].as_str());
+        assert_eq!(json!(tab), wire);
+        wire["unknown"] = json!(true);
+        assert!(serde_json::from_value::<TabCreateParams>(wire).is_err());
     }
 
     #[test]
@@ -1377,7 +1674,59 @@ mod tests {
             executor: ExecutorSpec::DefaultShell,
             pty_id: None,
             runtime: TabRuntimeState::StoppedAfterReboot,
+            plugin_origin: None,
         }
+    }
+
+    #[test]
+    fn optional_plugin_origin_keeps_legacy_tab_wire_and_round_trips_both_origins() {
+        let mut tab = sample_tab(1);
+        let legacy = r#"{"id":"ses_00000000000000000000000001","run_generation":1,"title":"","executor":{"kind":"default_shell"},"runtime":{"state":"stopped_after_reboot"}}"#;
+        assert_eq!(serde_json::to_string(&tab).unwrap(), legacy);
+        assert_eq!(serde_json::from_str::<TabRecord>(legacy).unwrap(), tab);
+        for origin in [
+            json!({"kind": "reverse_rpc", "plugin_name": "demo", "source_digest": "digest"}),
+            json!({"kind": "action_tui", "plugin_name": "demo", "source_digest": "digest",
+                "action_id": "review", "mode": "overlay", "scope_tab_id": tab.id}),
+        ] {
+            tab.plugin_origin = Some(serde_json::from_value(origin.clone()).unwrap());
+            let mut wire = json!(tab);
+            assert_eq!(
+                serde_json::from_value::<TabRecord>(wire.clone()).unwrap(),
+                tab
+            );
+            assert_eq!(
+                wire.as_object_mut().unwrap().remove("plugin_origin"),
+                Some(origin)
+            );
+            assert_eq!(wire, serde_json::from_str::<Value>(legacy).unwrap());
+        }
+    }
+
+    #[test]
+    fn create_name_wire_compatibility() {
+        fn check<T: serde::de::DeserializeOwned + Serialize>(mut wire: Value, strict: bool) {
+            for (input, expected) in [
+                (None, None),
+                (Some(Value::Null), None),
+                (Some(json!("한글 alias")), Some(json!("한글 alias"))),
+                (Some(json!("")), Some(json!(""))),
+            ] {
+                if let Some(name) = input {
+                    wire["name"] = name;
+                }
+                let params: T = serde_json::from_value(wire.clone()).unwrap();
+                assert_eq!(json!(params).get("name"), expected.as_ref());
+            }
+            wire["unknown"] = json!(true);
+            assert_eq!(serde_json::from_value::<T>(wire.clone()).is_err(), strict);
+            wire.as_object_mut().unwrap().remove("unknown");
+            wire["name"] = json!(123);
+            assert!(serde_json::from_value::<T>(wire).is_err());
+        }
+
+        check::<TabCreateParams>(json!({"cols": 80, "rows": 24}), true);
+        check::<SessionCreateParams>(json!({"session_token": "test-token"}), false);
     }
 
     #[test]
@@ -1510,6 +1859,143 @@ mod tests {
     }
 
     #[test]
+    fn room_icon_catalog_is_v2_compatible_and_validates_metadata() {
+        #[derive(Deserialize)]
+        struct LegacyRoom {
+            id: RoomId,
+            kind: RoomKind,
+            visibility: RoomVisibility,
+            name: Option<String>,
+            auto_name: String,
+            tabs: Vec<TabRecord>,
+            layout: Option<RoomLayout>,
+        }
+
+        let mut wire = json!({
+            "schema_version": 2, "host_id": "test", "rooms": [{
+                "id": "rm_00000000000000000000000001", "kind": "standard",
+                "visibility": "visible", "auto_name": "room", "tabs": [sample_tab(1)]
+            }]
+        });
+        let from_wire =
+            |value: &Value| Catalog::from_json_bytes(&serde_json::to_vec(value).unwrap());
+        let legacy = from_wire(&wire).unwrap();
+        assert_eq!(legacy.rooms[0].icon, None);
+        assert_eq!(json!(legacy), wire);
+
+        let meta = json!({
+            "sha256": "a0".repeat(32), "mime": "image/png", "width": 1, "height": 256, "bytes": 131072
+        });
+        wire["rooms"][0]["icon"] = meta.clone();
+        let updated = from_wire(&wire).unwrap();
+        assert_eq!(json!(updated), wire);
+        let old: LegacyRoom = serde_json::from_value(wire["rooms"][0].clone()).unwrap();
+        let room = &legacy.rooms[0];
+        assert_eq!(old.id, room.id);
+        assert_eq!(old.kind, room.kind);
+        assert_eq!(old.visibility, room.visibility);
+        assert_eq!(old.name, room.name);
+        assert_eq!(old.auto_name, room.auto_name);
+        assert_eq!(old.tabs, room.tabs);
+        assert_eq!(old.layout, room.layout);
+
+        for (field, value) in [
+            ("sha256", json!("A".repeat(64))),
+            ("sha256", json!("a".repeat(63))),
+            ("sha256", json!(format!("{}g", "a".repeat(63)))),
+            ("mime", json!("image/jpeg")),
+            ("width", json!(0)),
+            ("height", json!(0)),
+            ("width", json!(257)),
+            ("height", json!(257)),
+            ("bytes", json!(0)),
+            ("bytes", json!(131073)),
+            ("data_b64", json!("AA==")),
+        ] {
+            wire["rooms"][0]["icon"][field] = value;
+            assert!(from_wire(&wire).is_err(), "{field}");
+            wire["rooms"][0]["icon"] = meta.clone();
+        }
+        let background = &mut wire["rooms"][0];
+        background["id"] = json!("rm_bg_test");
+        background["kind"] = json!("background");
+        background["visibility"] = json!("hidden");
+        assert!(from_wire(&wire).is_err());
+        wire["rooms"][0].as_object_mut().unwrap().remove("icon");
+        from_wire(&wire).unwrap();
+    }
+
+    #[test]
+    fn room_icon_rpc_wire_keeps_omission_set_and_clear_distinct() {
+        const ROOM: &str = "rm_00000000000000000000000001";
+        fn round_trip<T: serde::de::DeserializeOwned + Serialize>(value: Value) -> T {
+            let result = serde_json::from_value::<T>(value.clone()).unwrap();
+            assert_eq!(json!(result), value);
+            result
+        }
+
+        let omitted = round_trip::<RoomUpdateParams>(json!({"room_id": ROOM}));
+        assert_eq!((omitted.name, omitted.icon), (None, None));
+        let kept = round_trip::<RoomUpdateParams>(json!({
+            "room_id": ROOM, "name": {"op": "keep"}, "icon": {"op": "keep"}
+        }));
+        assert_eq!(kept.name, Some(RoomNamePatch::Keep));
+        assert_eq!(kept.icon, Some(RoomIconPatch::Keep));
+
+        let name_only = round_trip::<RoomUpdateParams>(json!({
+            "room_id": ROOM, "name": {"op": "set", "name": "new"}
+        }));
+        assert_eq!(name_only.icon, None);
+        let clear = round_trip::<RoomUpdateParams>(json!({
+            "room_id": ROOM, "name": {"op": "set"}, "icon": {"op": "clear"}
+        }));
+        assert_eq!(clear.name, Some(RoomNamePatch::Set { name: None }));
+        assert_eq!(clear.icon, Some(RoomIconPatch::Clear));
+        let icon_only = round_trip::<RoomUpdateParams>(json!({
+            "room_id": ROOM, "icon": {"op": "set", "mime": "image/png", "data_b64": "AA=="}
+        }));
+        assert_eq!(icon_only.name, None);
+        assert!(matches!(icon_only.icon, Some(RoomIconPatch::Set { .. })));
+
+        let legacy = round_trip::<RoomRenameParams>(json!({"room_id": ROOM, "name": "new"}));
+        assert_eq!(legacy.name.as_deref(), Some("new"));
+        round_trip::<RoomRenameParams>(json!({"room_id": ROOM}));
+        for invalid in [
+            json!({"icon": {"op": "clear"}}),
+            json!({"room_id": ROOM, "session_token": "not accepted"}),
+            json!({"room_id": ROOM, "icon": {"op": "unknown"}}),
+            json!({"room_id": ROOM, "icon": {"op": "set", "mime": "image/png"}}),
+            json!({"room_id": ROOM, "name": {"op": "clear"}}),
+        ] {
+            assert!(serde_json::from_value::<RoomUpdateParams>(invalid).is_err());
+        }
+
+        let hash = "a".repeat(64);
+        let meta =
+            json!({"sha256": hash, "mime": "image/png", "width": 1, "height": 1, "bytes": 70});
+        let get = json!({"room_id": ROOM, "sha256": hash});
+        round_trip::<RoomIconGetParams>(get.clone());
+        let reply = json!({"icon": meta, "data_b64": "AA=="});
+        round_trip::<RoomIconGetResult>(reply.clone());
+        let ack = json!({"room": {
+            "id": ROOM, "kind": "standard", "visibility": "visible", "auto_name": "room",
+            "icon": meta, "tabs": []
+        }, "catalog_seq": 1});
+        round_trip::<RoomUpdateResult>(ack.clone());
+
+        let mut unknown_get = get;
+        unknown_get["path"] = json!("logo.png");
+        let mut unknown_reply = reply;
+        unknown_reply["path"] = json!("logo.png");
+        let mut unknown_ack = ack;
+        unknown_ack["icon"] = meta;
+        assert!(serde_json::from_value::<RoomIconGetParams>(unknown_get).is_err());
+        assert!(serde_json::from_value::<RoomIconGetResult>(unknown_reply).is_err());
+        assert!(serde_json::from_value::<RoomUpdateResult>(unknown_ack).is_err());
+        assert!(serde_json::from_value::<RoomIconGetParams>(json!({"room_id": ROOM})).is_err());
+    }
+
+    #[test]
     fn validates_catalog_constraints_and_rejects_corruption() {
         let mut cat = Catalog::empty("host-1");
         cat.rooms.push(RoomRecord {
@@ -1517,6 +2003,7 @@ mod tests {
             kind: RoomKind::Standard,
             visibility: RoomVisibility::Visible,
             name: Some("작업".into()),
+            icon: None,
             auto_name: "룸 1".into(),
             tabs: vec![sample_tab(1)],
             layout: None,

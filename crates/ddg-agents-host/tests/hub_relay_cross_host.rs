@@ -139,6 +139,29 @@ fn one_pinned_link_routes_both_directions_and_stops_after_replacement() {
             .then_some(())
     });
 
+    for (caller, token, target) in [
+        (&mut primary, &token_a, "leaf"),
+        (&mut leaf, &token_b, hub_id.as_str()),
+    ] {
+        let denied = caller.call::<Value>(
+            "host.session_create",
+            json!({"session_token":token,"host_id":target,"name":"   ","executor":executor("exec cat")}),
+        ).unwrap_err();
+        assert_eq!(code(denied), "permission_denied");
+    }
+
+    let local_child: Value = primary.call(
+        "host.session_create",
+        json!({"session_token":token_a,"host_id":hub_id,"name":"Self alias","executor":executor("exec cat")}),
+    ).unwrap();
+    assert_eq!(local_child["session"]["name"], "Self alias");
+    assert_eq!(local_child["session"]["host_id"], hub_id);
+    assert_eq!(local_child["session"]["parent_session_id"], *a);
+    let _: Value = primary.call(
+        "host.session_close",
+        json!({"session_token":token_a,"session_id":local_child["session"]["session_id"]}),
+    ).unwrap();
+
     let child: Value = primary
         .call(
             "host.session_create",

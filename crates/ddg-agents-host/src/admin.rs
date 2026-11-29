@@ -18,6 +18,7 @@ use serde_json::json;
 use std::{
     io::{self, Read, Write},
     path::Path,
+    sync::Arc,
     time::Duration,
 };
 #[cfg(unix)]
@@ -40,9 +41,10 @@ const WATCHDOG: Duration = Duration::from_secs(30);
 const TOKENS_LOADED: &str = "tokens_loaded\n";
 const BIND_NOW: &str = "bind_now\n";
 const READY: &str = "ready\n";
+const SOCKET_NAME: &str = "host-admin.sock";
 
 pub fn path(paths: &Paths) -> std::path::PathBuf {
-    paths.run_dir.join("host-admin.sock")
+    paths.run_dir.join(SOCKET_NAME)
 }
 
 pub fn start_lock(paths: &Paths) -> std::path::PathBuf {
@@ -99,6 +101,8 @@ impl Binding {
     }
 }
 
+pub type ReloadState = Arc<tokio::sync::Mutex<Option<Prepared>>>;
+
 pub struct Prepared {
     _drain: OwnedRwLockWriteGuard<()>,
     pub deadline: Instant,
@@ -138,109 +142,392 @@ async fn authorize(host: &HostService, peer: ddg_agents_os::ipc::PeerCred) -> Re
     Ok(())
 }
 
-pub async fn handle(
-    host: &HostService,
+const HEADER_LIMIT: u64 = 16 * 1024;
+const ASSET_LIMIT: u64 = 64 * 1024 * 1024;
+const ASSET_IDLE: Duration = Duration::from_secs(10);
+const ASSET_TOTAL: Duration = Duration::from_secs(120);
+const BIND_HELPER: &str = "plugin_admin_bind";
+
+pub struct UpdateRequest {
     stream: AsyncStream,
-    prepared: &mut Option<Prepared>,
-    binding: &mut Option<Binding>,
-) -> io::Result<bool> {
-    let peer = peer_credentials(&stream);
-    let mut stream = Some(stream);
+    request: Request,
+}
+
+pub async fn authorize_peer(
+    host: &HostService,
+    peer: Option<ddg_agents_os::ipc::PeerCred>,
+) -> Result<(), RpcError> {
+    let peer = peer.ok_or_else(denied)?;
+    timeout(TIMEOUT, authorize(host, peer)).await.unwrap_or_else(|_| Err(denied()))
+}
+
+async fn header(reader: &mut BufReader<AsyncStream>) -> Option<Request> {
     let mut line = String::new();
-    let mut reader = BufReader::new(stream.as_mut().unwrap()).take(8192);
-    if !matches!(timeout(TIMEOUT, reader.read_line(&mut line)).await, Ok(Ok(n)) if n > 0)
-        || !line.ends_with('\n')
-    {
-        return Ok(false);
+    let n = timeout(TIMEOUT, (&mut *reader).take(HEADER_LIMIT).read_line(&mut line))
+        .await.ok()?.ok()?;
+    if n == 0 || !line.ends_with('\n') {
+        return None;
     }
-    let request: Request = match serde_json::from_str(&line) {
-        Ok(req) => req,
-        Err(_) => return Ok(false),
+    let req: Request = serde_json::from_str(&line).ok()?;
+    (req.jsonrpc == ddg_agents_proto::rpc::JSONRPC_VERSION).then_some(req)
+}
+
+async fn reply(stream: &mut AsyncStream, id: serde_json::Value, result: Result<serde_json::Value, RpcError>) {
+    let response = match result {
+        Ok(value) => Response::ok(id, value),
+        Err(err) => Response::err(id, err),
     };
-    let authorized = match peer {
-        Ok(peer) => timeout(TIMEOUT, authorize(host, peer))
-            .await
-            .unwrap_or_else(|_| Err(denied())),
-        Err(_) => Err(denied()),
+    let mut bytes = serde_json::to_vec(&response).expect("serializable");
+    bytes.push(b'\n');
+    let _ = timeout(TIMEOUT, stream.write_all(&bytes)).await;
+}
+
+pub async fn handle(host: Arc<HostService>, stream: AsyncStream, prepared: ReloadState) -> Option<UpdateRequest> {
+    let peer = peer_credentials(&stream).ok();
+    let mut reader = BufReader::new(stream);
+    let mut request = header(&mut reader).await?;
+    if let Err(err) = authorize_peer(&host, peer).await {
+        reply(reader.get_mut(), request.id, Err(err)).await;
+        return None;
+    }
+    if request.method == BIND_HELPER {
+        if request.params["expected_host_id"].as_str() != Some(&host.host_id) {
+            reply(reader.get_mut(), request.id, Err(host_mismatch())).await;
+            return None;
+        }
+        reply(reader.get_mut(), request.id, Ok(json!({"host_id": host.host_id}))).await;
+        request = header(&mut reader).await?;
+        if !helper_method_allowed(&request.method) {
+            reply(reader.get_mut(), request.id, Err(denied())).await;
+            return None;
+        }
+    }
+    let result = match request.method.as_str() {
+        "prepare_reload" => prepare_reload(&host, &prepared).await,
+        "abort_reload" => {
+            prepared.lock().await.take();
+            Ok(json!({"ok": true}))
+        }
+        "execute_reload" => return Some(UpdateRequest { stream: reader.into_inner(), request }),
+        _ => handle_plugin(&host, &mut reader, &request).await,
     };
-    let mut done = false;
-    let result = if let Err(err) = authorized {
-        Err(err)
+    reply(reader.get_mut(), request.id, result).await;
+    None
+}
+
+fn host_mismatch() -> RpcError {
+    RpcError::with_code(ErrorKind::HostKeyMismatch, "host_id_mismatch",
+        "admin daemon does not match the expected host ID", None)
+}
+
+pub fn plugin_error(message: String) -> RpcError {
+    let code = message.split(':').next().unwrap_or_default();
+    let kind = match code {
+        "revision_conflict" | "manifest_changed" | "approval_required" => ErrorKind::Conflict,
+        "plugin_not_found" | "stage_not_found" => ErrorKind::NotFound,
+        "plugin_revoked" => ErrorKind::PermissionDenied,
+        "host_id_mismatch" => return host_mismatch(),
+        _ => ErrorKind::PluginUnavailable,
+    };
+    if code.contains(|c: char| !(c.is_ascii_lowercase() || c == '_')) {
+        return RpcError::new(kind, message, None);
+    }
+    RpcError::with_code(kind, code.to_owned(), message, None)
+}
+
+async fn handle_plugin(
+    host: &std::sync::Arc<HostService>,
+    reader: &mut BufReader<AsyncStream>,
+    request: &Request,
+) -> Result<serde_json::Value, RpcError> {
+    use ddg_agents_proto::plugin::admin::*;
+    use serde_json::Value;
+    fn parse<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, RpcError> {
+        serde_json::from_value(value.clone()).map_err(|e| RpcError::invalid_params(e.to_string()))
+    }
+    let params = &request.params;
+    let plugins = &host.plugins;
+    let weak = std::sync::Arc::downgrade(host);
+    // A slow upload does not hold the daemon reload gate.
+    let upload = if request.method == "admin.plugin_release_install" {
+        let params: ReleaseInstallParams = parse(params)?;
+        if params.expected_host_id != host.host_id {
+            return Err(host_mismatch());
+        }
+        if !(1..=ASSET_LIMIT).contains(&params.asset_size) {
+            return Err(RpcError::invalid_params("invalid plugin asset size"));
+        }
+        if !(params.asset_name.ends_with(".zip") || params.asset_name.ends_with(".tar.gz")) {
+            return Err(RpcError::invalid_params("unsupported plugin asset format"));
+        }
+        let file = timeout(ASSET_TOTAL, receive_asset(reader, plugins, params.asset_size))
+            .await.map_err(|_| RpcError::invalid_params("plugin upload timed out"))??;
+        Some((params, file))
     } else {
-        if prepared
-            .as_ref()
-            .is_some_and(|p| p.deadline <= Instant::now())
-        {
+        None
+    };
+    let _op = host.reload_gate.try_read().map_err(|_| draining())?;
+    let result = match request.method.as_str() {
+        "admin.plugin_release_install" => {
+            let (params, file) = upload.expect("validated upload");
+            plugins.release_install(params, file, weak).await
+        }
+        "admin.plugin_trust_prepare" => {
+            let p: TrustPrepareParams = parse(params)?;
+            let plugins = plugins.clone();
+            let dir = host.paths.plugins_dir.clone();
+            let prepared = tokio::task::spawn_blocking(move || plugins.trust_prepare(&dir, &p.name))
+                .await.map_err(internal)?.map_err(plugin_error)?;
+            return Ok(json!(prepared));
+        }
+        "admin.plugin_trust_commit" => plugins.trust_commit(parse(params)?, weak).await,
+        "admin.plugin_link_prepare" => {
+            let p: LinkPrepareParams = parse(params)?;
+            return plugins.link_prepare(Path::new(&p.dir)).map(|x| json!(x)).map_err(plugin_error);
+        }
+        "admin.plugin_link_commit" => plugins.link_commit(parse(params)?, weak).await,
+        "admin.plugin_stage_abort" => {
+            let p: StageAbortParams = parse(params)?;
+            plugins.stage_abort(&p.stage_id);
+            Ok(())
+        }
+        "admin.plugin_inspect_readonly" => {
+            let p: NameParams = parse(params)?;
+            return plugins.inspect_readonly(&host.paths.plugins_dir, &host.host_id, &p.name)
+                .map(|x| json!(x)).map_err(plugin_error);
+        }
+        "admin.plugin_unlink" | "admin.plugin_reload" | "admin.plugin_revoke" | "admin.plugin_uninstall" => {
+            let p: NameParams = parse(params)?;
+            match request.method.as_str() {
+                "admin.plugin_unlink" => plugins.unlink(&p.name).await,
+                "admin.plugin_reload" => plugins.reload(&p.name, weak).await,
+                "admin.plugin_revoke" => plugins.revoke(&p.name).await,
+                _ => plugins.uninstall(&p.name).await,
+            }
+        }
+        _ => return Err(RpcError::not_found("unknown admin method")),
+    };
+    result.map(|()| json!({"ok": true})).map_err(plugin_error)
+}
+
+// Fields drop in order: close the Windows handle before removing the owned stage.
+struct Asset {
+    file: std::fs::File,
+    stage: crate::plugin_store::Stage,
+}
+
+impl Read for Asset {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.file.read(buf) }
+}
+
+impl std::io::Seek for Asset {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> io::Result<u64> { self.file.seek(pos) }
+}
+
+async fn receive_asset(
+    reader: &mut BufReader<AsyncStream>,
+    plugins: &Arc<crate::plugin_host::PluginHost>,
+    mut remaining: u64,
+) -> Result<Asset, RpcError> {
+    let plugins = plugins.clone();
+    let (mut asset, path) = tokio::task::spawn_blocking(move || {
+        let stage = plugins.store().and_then(|store| store.stage()).map_err(plugin_error)?;
+        let dir = stage.package();
+        ddg_agents_os::fs::ensure_private_dir(&dir).map_err(internal)?;
+        let path = dir.join("upload");
+        let file = ddg_agents_os::fs::create_private_file(&path).map_err(internal)?;
+        Ok::<_, RpcError>((Asset { file, stage }, path))
+    }).await.map_err(internal)??;
+    let mut buf = vec![0; 64 * 1024];
+    while remaining > 0 {
+        let cap = remaining.min(buf.len() as u64) as usize;
+        let n = timeout(ASSET_IDLE, reader.read(&mut buf[..cap])).await
+            .map_err(|_| RpcError::invalid_params("plugin upload idle timeout"))?
+            .map_err(internal)?;
+        if n == 0 {
+            return Err(RpcError::invalid_params("truncated plugin upload"));
+        }
+        remaining -= n as u64;
+        (asset, buf) = tokio::task::spawn_blocking(move || {
+            asset.file.write_all(&buf[..n])?;
+            Ok::<_, io::Error>((asset, buf))
+        }).await.map_err(internal)?.map_err(internal)?;
+    }
+    drop(asset.file);
+    let file = std::fs::File::open(path).map_err(internal)?;
+    Ok(Asset { file, stage: asset.stage })
+}
+
+async fn prepare_reload(
+    host: &HostService,
+    prepared: &ReloadState,
+) -> Result<serde_json::Value, RpcError> {
+    let mut state = prepared.lock().await;
+    if state.as_ref().is_some_and(|p| p.deadline > Instant::now()) {
+        return Err(draining());
+    }
+    state.take();
+    let drain = timeout(TIMEOUT, host.reload_gate.clone().write_owned())
+        .await.map_err(|_| RpcError::new(ErrorKind::Unavailable, "host operations did not drain", None))?;
+    host.flush_catalog().map_err(internal)?;
+    let deadline = Instant::now() + WATCHDOG;
+    *state = Some(Prepared { _drain: drain, deadline });
+    let weak = Arc::downgrade(prepared);
+    tokio::spawn(async move {
+        tokio::time::sleep_until(deadline).await;
+        if let Some(prepared) = weak.upgrade() {
+            let mut state = prepared.lock().await;
+            if state.as_ref().is_some_and(|p| p.deadline <= Instant::now()) {
+                state.take();
+            }
+        }
+    });
+    Ok(json!({"ok": true}))
+}
+
+pub async fn handle_update(
+    host: &HostService,
+    update: UpdateRequest,
+    prepared: &ReloadState,
+    binding: &mut Option<Binding>,
+    #[cfg(windows)] admin_clients: &mut tokio::task::JoinSet<Option<UpdateRequest>>,
+) -> io::Result<bool> {
+    let UpdateRequest { stream, request } = update;
+    let stream = Some(stream);
+    #[cfg(windows)]
+    let mut stream = stream;
+    let mut prepared = prepared.lock().await;
+    if prepared.as_ref().is_some_and(|p| p.deadline <= Instant::now()) {
+        prepared.take();
+    }
+    let result = if prepared.is_none() {
+        Err(RpcError::invalid_params("reload is not prepared"))
+    } else {
+        let start = FileLock::try_lock_exclusive(&start_lock(&host.paths));
+        let result = match &start {
+            Ok(_) => execute(
+                host,
+                request.params["bin_path"].as_str(),
+                binding,
+                #[cfg(windows)]
+                (&mut stream, &request.id, admin_clients),
+            ).await,
+            Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
+        };
+        if binding.is_none() && result.is_err() {
+            // Even after releasing the socket, keep the old state and restore its listeners.
+            *binding = Some(Binding::bind(&host.paths)?);
+        }
+        if result.is_ok() {
+            host.clear_tokens();
+        } else {
             prepared.take();
         }
-        match request.method.as_str() {
-            "prepare_reload" if prepared.is_none() => {
-                match timeout(TIMEOUT, host.reload_gate.clone().write_owned()).await {
-                    Ok(drain) => host
-                        .flush_catalog()
-                        .map(|()| {
-                            *prepared = Some(Prepared {
-                                _drain: drain,
-                                deadline: Instant::now() + WATCHDOG,
-                            });
-                            json!({"ok": true})
-                        })
-                        .map_err(internal),
-                    Err(_) => Err(RpcError::new(
-                        ErrorKind::Unavailable,
-                        "host operations did not drain",
-                        None,
-                    )),
-                }
-            }
-            "prepare_reload" => Err(draining()),
-            "abort_reload" => {
-                prepared.take();
-                Ok(json!({"ok": true}))
-            }
-            "execute_reload" if prepared.is_some() => {
-                let start = FileLock::try_lock_exclusive(&start_lock(&host.paths));
-                let result = match &start {
-                    Ok(_) => {
-                        execute(
-                            host,
-                            request.params["bin_path"].as_str(),
-                            binding,
-                            #[cfg(windows)]
-                            (&mut stream, &request.id),
-                        )
-                        .await
-                    }
-                    Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
-                };
-                if binding.is_none() && result.is_err() {
-                    // Even after releasing the socket, keep the old state and restore its listeners.
-                    *binding = Some(Binding::bind(&host.paths)?);
-                }
-                if result.is_ok() {
-                    host.clear_tokens();
-                    done = true;
-                } else {
-                    prepared.take();
-                }
-                result.map(|()| json!({"ok": true})).map_err(internal)
-            }
-            "execute_reload" => Err(RpcError::invalid_params("reload is not prepared")),
-            _ => Err(RpcError::not_found("unknown admin method")),
-        }
+        result.map(|()| json!({"ok": true})).map_err(internal)
     };
-    let response = match result {
-        Ok(value) => Response::ok(request.id, value),
-        Err(err) => Response::err(request.id, err),
-    };
+    let done = result.is_ok();
     // Loss of the coordinator socket cannot undo a committed handoff.
-    if let Some(mut stream) = stream
-        && let Ok(mut bytes) = serde_json::to_vec(&response)
-    {
-        bytes.push(b'\n');
-        let _ = timeout(TIMEOUT, stream.write_all(&bytes)).await;
+    if let Some(mut stream) = stream {
+        reply(&mut stream, request.id, result).await;
     }
     Ok(done)
+}
+
+const HELPER_METHODS: &[(&str, &str)] = &[
+    ("inspect-readonly", "admin.plugin_inspect_readonly"),
+    ("release-install", "admin.plugin_release_install"),
+    ("trust-prepare", "admin.plugin_trust_prepare"),
+    ("trust-commit", "admin.plugin_trust_commit"),
+    ("stage-abort", "admin.plugin_stage_abort"),
+    ("reload", "admin.plugin_reload"),
+    ("revoke", "admin.plugin_revoke"),
+    ("uninstall", "admin.plugin_uninstall"),
+];
+
+fn helper_method_allowed(method: &str) -> bool {
+    HELPER_METHODS.iter().any(|(_, rpc)| *rpc == method)
+}
+
+// Fixed command line; stdin is one NDJSON params object plus the optional exact-length body.
+pub fn run_helper(args: &[String]) -> io::Result<()> {
+    use std::io::{BufRead, BufReader as SyncReader};
+    let error = crate::cli::error;
+    let [operation, flag, expected_host_id] = args else {
+        return Err(error(RpcError::invalid_params("usage: plugin-admin <operation> --expected-host-id <id>")));
+    };
+    let method = HELPER_METHODS.iter().find(|(op, _)| op == operation)
+        .filter(|_| flag == "--expected-host-id" && !expected_host_id.is_empty())
+        .map(|(_, method)| *method)
+        .ok_or_else(|| error(RpcError::invalid_params("invalid plugin-admin operation or expected host ID")))?;
+    let socket_path = ddg_agents_os::paths::run_dir()?.join(SOCKET_NAME);
+    let mut socket = ddg_agents_os::ipc::connect(&socket_path).map_err(|e| {
+        if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) {
+            error(RpcError::with_code(ErrorKind::Unavailable, "host_not_running", "no running admin daemon", None))
+        } else {
+            e
+        }
+    })?;
+    socket.set_read_timeout(Some(ASSET_TOTAL + ASSET_IDLE))?;
+    socket.set_write_timeout(Some(ASSET_IDLE))?;
+    fn send_request(socket: &mut impl Write, req: &Request) -> io::Result<()> {
+        let mut bytes = serde_json::to_vec(req)?;
+        bytes.push(b'\n');
+        if bytes.len() as u64 > HEADER_LIMIT {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "plugin-admin header too large"));
+        }
+        socket.write_all(&bytes)
+    }
+    fn read_response(socket: &mut impl Read, id: u64, limit: u64) -> io::Result<Response> {
+        let mut line = String::new();
+        SyncReader::new(socket).take(limit).read_line(&mut line)?;
+        let response: Response = serde_json::from_str(&line)?;
+        if !line.ends_with('\n') || response.id != id
+            || response.jsonrpc != ddg_agents_proto::rpc::JSONRPC_VERSION {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid plugin-admin response"));
+        }
+        Ok(response)
+    }
+
+    let mut input = io::stdin().lock();
+    let mut line = String::new();
+    (&mut input).take(HEADER_LIMIT).read_line(&mut line)?;
+    if !line.ends_with('\n') {
+        return Err(error(RpcError::invalid_params("missing or oversized plugin-admin params")));
+    }
+    let params: serde_json::Value = serde_json::from_str(&line)?;
+    let body_size = if method == "admin.plugin_release_install" {
+        let p: ddg_agents_proto::plugin::admin::ReleaseInstallParams = serde_json::from_value(params.clone())?;
+        if &p.expected_host_id != expected_host_id {
+            return Err(error(host_mismatch()));
+        }
+        if !(1..=ASSET_LIMIT).contains(&p.asset_size)
+            || !(p.asset_name.ends_with(".zip") || p.asset_name.ends_with(".tar.gz")) {
+            return Err(error(RpcError::invalid_params("invalid plugin asset length or format")));
+        }
+        p.asset_size
+    } else {
+        0
+    };
+    send_request(&mut socket, &Request::new(1, BIND_HELPER, json!({"expected_host_id": expected_host_id})))?;
+    let bound = read_response(&mut socket, 1, HEADER_LIMIT)?;
+    if let Some(err) = bound.error {
+        return Err(error(err));
+    }
+    if bound.result.as_ref().and_then(|v| v["host_id"].as_str()) != Some(expected_host_id) {
+        return Err(error(host_mismatch()));
+    }
+
+    send_request(&mut socket, &Request::new(2, method, params))?;
+    if body_size != 0 && io::copy(&mut input.take(body_size), &mut socket)? != body_size {
+        return Err(error(RpcError::invalid_params("truncated plugin upload")));
+    }
+    let response = read_response(&mut socket, 2, 4 * 1024 * 1024)?;
+    if let Some(err) = response.error {
+        return Err(error(err));
+    }
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, &response.result)?;
+    writeln!(out)
 }
 
 fn executable(path: Option<&str>) -> io::Result<&Path> {
@@ -272,7 +559,11 @@ async fn execute(
     host: &HostService,
     path: Option<&str>,
     binding: &mut Option<Binding>,
-    #[cfg(windows)] response: (&mut Option<AsyncStream>, &serde_json::Value),
+    #[cfg(windows)] response: (
+        &mut Option<AsyncStream>,
+        &serde_json::Value,
+        &mut tokio::task::JoinSet<Option<UpdateRequest>>,
+    ),
 ) -> io::Result<()> {
     let path = executable(path)?;
     let snapshot = host.token_snapshot()?;
@@ -325,6 +616,8 @@ async fn execute(
                 ));
             }
             drop(pipe);
+            response.2.abort_all();
+            while response.2.join_next().await.is_some() {}
             if let Some(sockets) = binding.as_mut() {
                 sockets.closing.send_replace(true);
                 while sockets.clients.join_next().await.is_some() {}
@@ -427,13 +720,6 @@ pub fn await_bind(input: &mut impl Read, output: &mut impl Write) -> io::Result<
 pub fn ready(output: &mut impl Write) -> io::Result<()> {
     output.write_all(READY.as_bytes())?;
     output.flush()
-}
-
-pub async fn expire(prepared: Option<&Prepared>) {
-    match prepared {
-        Some(p) => tokio::time::sleep_until(p.deadline).await,
-        None => std::future::pending().await,
-    }
 }
 
 #[cfg(test)]

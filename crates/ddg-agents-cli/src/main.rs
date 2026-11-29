@@ -4,6 +4,7 @@ mod attach;
 mod machine;
 mod msg;
 mod output;
+mod plugin;
 mod room;
 mod run;
 mod session;
@@ -124,6 +125,11 @@ async fn run(raw: &[String]) -> Result {
         | Action::AgentDefault
         | Action::AgentRm => return agent::run(args, out),
         Action::Run => return run::run(&args, out).await,
+        Action::PluginLs | Action::PluginInspect | Action::PluginCall | Action::PluginReload
+        | Action::PluginLink | Action::PluginUnlink | Action::PluginTrust | Action::PluginRevoke
+        | Action::PluginInstall | Action::PluginUninstall => {
+            return plugin::run(&args, out).await;
+        }
         Action::UpdateStatus
         | Action::UpdateCheck
         | Action::UpdateApply
@@ -146,7 +152,8 @@ async fn run(raw: &[String]) -> Result {
         Help | Version | Skill | SkillInstall | MsgSend | MsgRecv | MsgSubscribe | Run
         | AgentLs | AgentShow | AgentPresets | AgentAdd | AgentSet | AgentDefault | AgentRm
         | UpdateStatus | UpdateCheck | UpdateApply | UpdateRollback | UpdateConfig
-        | UpdateApplyHelper => {
+        | UpdateApplyHelper | PluginLs | PluginInspect | PluginCall | PluginReload
+        | PluginLink | PluginUnlink | PluginTrust | PluginRevoke | PluginInstall | PluginUninstall => {
             unreachable!()
         }
     }
@@ -391,14 +398,51 @@ async fn overview(args: &Args<'_>, config: &HostsConfig, out: Output) -> Result 
     })
 }
 
-fn dimensions(args: &Args<'_>) -> Result<(u16, u16)> {
-    let (cols, rows) = attach::terminal_size();
-    let cols = args.number::<u16>("cols")?.unwrap_or(cols);
-    let rows = args.number::<u16>("rows")?.unwrap_or(rows);
+struct ResolvedSize {
+    cols: u16,
+    rows: u16,
+    default_size: bool,
+}
+
+fn dimensions(args: &Args<'_>) -> Result<ResolvedSize> {
+    resolve_size(
+        args.number("cols")?,
+        args.number("rows")?,
+        attach::measured_terminal_size(),
+    )
+}
+
+fn resolve_size(
+    cols: Option<u16>,
+    rows: Option<u16>,
+    measured: Option<(u16, u16)>,
+) -> Result<ResolvedSize> {
+    let default_size = cols.is_none() && rows.is_none() && measured.is_none();
+    let base = measured.unwrap_or((80, 24));
+    let (cols, rows) = (cols.unwrap_or(base.0), rows.unwrap_or(base.1));
     if cols == 0 || rows == 0 {
         return Err(Error::usage("cols and rows must be positive"));
     }
-    Ok((cols, rows))
+    Ok(ResolvedSize {
+        cols,
+        rows,
+        default_size,
+    })
+}
+
+#[test]
+fn default_size_requires_both_fallback_axes() {
+    for (cols, rows, measured, expected) in [
+        (None, None, None, (80, 24, true)),
+        (Some(80), Some(24), None, (80, 24, false)),
+        (None, Some(24), None, (80, 24, false)),
+        (Some(80), None, Some((100, 40)), (80, 40, false)),
+        (None, None, Some((80, 24)), (80, 24, false)),
+    ] {
+        let size = resolve_size(cols, rows, measured).unwrap();
+        assert_eq!((size.cols, size.rows, size.default_size), expected);
+    }
+    assert!(resolve_size(Some(0), None, None).is_err());
 }
 
 fn visible(room: &RoomRecord, include_hidden: bool) -> bool {

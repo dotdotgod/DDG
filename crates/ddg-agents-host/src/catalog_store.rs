@@ -104,6 +104,7 @@ pub fn load_catalog(path: &Path, host_id: &str) -> io::Result<(Catalog, Option<R
                 room.name = display_name(room.name.take());
                 room.auto_name = sanitize_display_text(&room.auto_name, 80);
                 for tab in &mut room.tabs {
+                    tab.name = display_name(tab.name.take());
                     tab.title = sanitize_display_text(&tab.title, 160);
                     strip_session_env(&mut tab.executor);
                 }
@@ -287,6 +288,7 @@ mod tests {
             kind: RoomKind::Standard,
             visibility: ddg_agents_proto::host::RoomVisibility::Visible,
             name: None,
+            icon: None,
             auto_name: "룸 1".into(),
             layout: None,
             tabs: vec![
@@ -306,10 +308,12 @@ mod tests {
                     },
                     agent_profile: None,
                     parent_host_id: None,
+                    plugin_origin: None,
                 },
                 TabRecord {
                     agent_profile: None,
                     parent_host_id: None,
+                    plugin_origin: None,
                     id: ddg_agents_proto::id::generate_session_id().unwrap(),
                     run_generation: 1,
                     parent_session_id: None,
@@ -334,6 +338,7 @@ mod tests {
         background.tabs[0].id = ddg_agents_proto::id::generate_session_id().unwrap();
         cat.rooms.push(background);
         let live = vec![PtyInfo {
+            awaiting_initial_fit: false,
             session_id: cat.rooms[0].tabs[0].id.clone(),
             run_generation: 1,
             pty_id: 10,
