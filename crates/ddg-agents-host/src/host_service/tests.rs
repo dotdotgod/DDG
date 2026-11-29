@@ -1185,7 +1185,11 @@ async fn authenticated_create_passes_dimensions_and_rejects_invalid_token() {
             json!({"session_token": token, "name": " \n\u{2066} "}),
         ).await.unwrap()
     });
+    let list = f.expect("pty.list").await;
+    f.reply(list, json!({"ptys": []})).await;
     let spawn = f.expect("pty.spawn").await;
+    assert_eq!(spawn.params["cols"], 80);
+    assert_eq!(spawn.params["rows"], 24);
     f.reply(spawn, json!({"pty_id": 23, "pid": 123})).await;
     let blank = create.await.unwrap();
     assert_eq!(blank["session"]["visibility"], "hidden");
