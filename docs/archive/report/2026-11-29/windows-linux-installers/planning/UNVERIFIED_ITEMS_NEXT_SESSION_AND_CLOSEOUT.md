@@ -1,0 +1,8 @@
+# Unverified Items, Next Session, and Closeout
+
+[Windows and Linux installers planning report](../PLANNING.md)
+
+- No product decisions remain open. Production credentials, independent key distribution, promotion authority, and access to accounts for real-system tests are **unconfirmed/unapproved**. Windows standard-user and live-holder scenarios, dpkg diversions and root, Ubuntu user manager and bridge tokens, N/N+1 authenticated delegation, and archive regressions remain **NOT RUN** pending verification on real systems. Run interruption tests only in approved, isolated sessions.
+- **Start with T0 next**: After separate execution approval, read the active README, DESIGN (including §6), then TASKS. Verify the actual baseline, other work’s diffs and path owners, isolation of tools/runners/accounts, credential-free fixtures, and verification commands. Block only tasks with unclear ownership or prerequisite contracts. Do not infer K1–K3 approval from T0 approval.
+- Report: `docs/archive/report/2026-11-29/windows-linux-installers/PLANNING.md`. The plan remains in `docs/plan/windows-linux-installers/`. The implementation batch report and FINAL **did not yet exist**. A later execution session will handle that date’s report index, the move to archive/plan, and cross-links.
+- **Merge to main and commit: not performed.** When approved, include the decisions, rejected alternatives, scope changes, plan/report paths, per-gate approvals, actual verification, and remaining risks in the merge/squash message. Do not force-add an ignored archive. Completion of the documentation does not authorize production operations or execution.

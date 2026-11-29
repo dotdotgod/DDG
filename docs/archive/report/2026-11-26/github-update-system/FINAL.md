@@ -1,47 +1,47 @@
-# 완료 보고: GitHub Releases 기반 크로스플랫폼 업데이트 시스템
+# Completion report: Cross-platform update system based on GitHub Releases
 
-- **작성 일시**: `2026-11-26` | **공식 레포**: [`dotdotgod/DDG`](https://github.com/dotdotgod/DDG) (`main`, 커밋 `846c450`)
-- **활성 계획**: [docs/plan/github-update-system/README.md](../../../../plan/github-update-system/README.md) · **배치 보고**: [BATCH_T0_T6A.md](BATCH_T0_T6A.md)
-- **최종 상태**: **`Phase 0–6A` (`T0-A`–`T6-A`) + `GATE-01` + 3플랫폼 실 CI(`darwin-arm64` · `windows-x86_64` · `linux-x86_64`) 전체 통과 완료** — Apple Developer ID 자격증명 준비 전까지 `GATE-02`–`GATE-05`(Ed25519·서명·공증·첫 태그 릴리스) 및 실기 `US-01`–`US-03`은 명시적 보류·`미검증` 상태로 인계.
+- **Date**: `2026-11-26` | **Official repository**: [`dotdotgod/DDG`](https://github.com/dotdotgod/DDG) (`main`, commit `846c450`)
+- **Active plan**: [docs/plan/github-update-system/README.md](../../../../plan/github-update-system/README.md) · **Batch report**: [BATCH_T0_T6A.md](BATCH_T0_T6A.md)
+- **Final status**: **`Phase 0–6A` (`T0-A`–`T6-A`), `GATE-01`, and live CI on all three platforms (`darwin-arm64`, `windows-x86_64`, `linux-x86_64`) passed.** The handoff explicitly leaves `GATE-02`–`GATE-05` (Ed25519, signing, notarization, and the first tagged release) and hands-on scenarios `US-01`–`US-03` on hold and `Unverified` until Apple Developer ID credentials are ready.
 
-## 1. 구현·검증 결과 요약
+## 1. Implementation and verification results
 
-### A. 완료 범위 (`T0-A`–`T6-A`, `GATE-01`, 3플랫폼 실 CI)
-- **공식 배포 소스 확정 (`GATE-01`)**: `DEFAULT_UPDATE_REPO = "dotdotgod/DDG"`, 1차 무결성 모드 = HTTPS + SHA-256 (`RELEASE_PUBKEYS = &[]`, `manifest.json.sig` Ed25519 슬롯 선반영), `git init -b main` → Public GitHub 원격 연결 및 푸시 완료.
-- **전 크레이트 구현 (`T0-A`–`T5-B`)**:
-  - `ddg-agents-proto` / `ddg-agents-os`: 프로토콜 확장(`HelloResult`/`HostHelloResult`, `PROTOCOL_INCOMPATIBLE`, OpenRPC 동기화) 및 POSIX + Windows OS 추상화(`BCryptGenRandom`, Named Pipe SID DACL/`GetNamedPipeClientProcessId`/`READ_CONTROL`+`SE_KERNEL_OBJECT`, `LockFileEx`, `.old.<nonce>` 2회차 교체·GC).
-  - `ddg-agents-update`: 31종 `UpdateErrorCode`, 4배리언트 `ApplyOutcome`, HTTPS:443 5호스트·SHA-256·`manifest.json.sig`·Rust `zip`/`tar`, `update.lock` RMW·Dist GC·macOS 5요소 `codesign -R`·`renamex_np`·N-1 롤백.
-  - `ddg-terminal-server` / `ddg-agents-host` / `ddg-agents-transport`: `DN-02` Core Detach, `SEC-D-01` 2단계 익명 파이프 직접 인계(`--restore-tokens-pipe`), Windows ConPTY(`STARTF_USESTDHANDLES`) + JobObject, `HostTransport::Ssh` 원격 업데이트·수동 롤백, 컨테이너 인플레이스 차단(`A16`) 및 `ContainerSsh` 부트스트랩 무회귀.
-  - `ddg-agents-cli` / `native/` / CI·패키징: `ddg update` 5서브커맨드(`-H local` 고정, 5종 레닥션), GPUI 단일 `UpdateModal`·A17 즉시 재시작·A18 세션 닫기, `.github/workflows/{ci,release}.yml`, `scripts/release/*`, `assets/macos/*`, `docker/Dockerfile`(`release-binaries`).
-- **실환경 시나리오 검증 (`T6-A`, [T6_A_REPORT.md](../../../../plan/github-update-system/verification/T6_A_REPORT.md))**: `US-04`(실 Docker `ddg-agents-host:test` 차단·무회귀) **PASS**, `US-05`(실 `codesign -R` ad-hoc 거부, PTY `host-admin.sock` `permission_denied`, 토큰 0건 유출, symlink TOCTOU 차단) **PASS**, `US-06`(`-H` 미지정 로컬 고정·0 TCP·단일 JSON·`--skill`) **PASS**.
+### A. Completed scope (`T0-A`–`T6-A`, `GATE-01`, and live CI on three platforms)
+- **Official distribution source confirmed (`GATE-01`)**: `DEFAULT_UPDATE_REPO = "dotdotgod/DDG"`; phase-one integrity mode is HTTPS + SHA-256 (`RELEASE_PUBKEYS = &[]`, with the `manifest.json.sig` Ed25519 slot already in place). Ran `git init -b main`, connected the public GitHub remote, and pushed.
+- **Implementation across all crates (`T0-A`–`T5-B`)**:
+  - `ddg-agents-proto` / `ddg-agents-os`: Protocol extensions (`HelloResult`/`HostHelloResult`, `PROTOCOL_INCOMPATIBLE`, OpenRPC synchronization) and POSIX + Windows OS abstraction (`BCryptGenRandom`, Named Pipe SID DACL/`GetNamedPipeClientProcessId`/`READ_CONTROL`+`SE_KERNEL_OBJECT`, `LockFileEx`, the second replacement with `.old.<nonce>` and garbage collection).
+  - `ddg-agents-update`: 31 `UpdateErrorCode` values, four `ApplyOutcome` variants, five HTTPS:443 hosts, SHA-256, `manifest.json.sig`, Rust `zip`/`tar`, `update.lock` read-modify-write, dist garbage collection, five-part macOS `codesign -R`, `renamex_np`, and N-1 rollback.
+  - `ddg-terminal-server` / `ddg-agents-host` / `ddg-agents-transport`: `DN-02` Core Detach, `SEC-D-01` two-phase direct handoff over an anonymous pipe (`--restore-tokens-pipe`), Windows ConPTY (`STARTF_USESTDHANDLES`) + JobObject, remote updates and manual rollback over `HostTransport::Ssh`, blocked in-place container updates (`A16`), and no regressions in `ContainerSsh` bootstrap.
+  - `ddg-agents-cli` / `native/` / CI and packaging: Five `ddg update` subcommands (fixed `-H local`, five redaction categories), one GPUI `UpdateModal`, A17 immediate restart, A18 session-scoped dismissal, `.github/workflows/{ci,release}.yml`, `scripts/release/*`, `assets/macos/*`, and `docker/Dockerfile` (`release-binaries`).
+- **Real-environment scenario verification (`T6-A`, [T6_A_REPORT.md](../../../../plan/github-update-system/verification/T6_A_REPORT.md))**: `US-04` (blocked updates against real Docker `ddg-agents-host:test`, with no regressions) **PASS**; `US-05` (real `codesign -R` rejected ad-hoc signing, PTY access to `host-admin.sock` returned `permission_denied`, zero token leaks, symlink TOCTOU blocked) **PASS**; `US-06` (fixed local target without `-H`, zero TCP, one JSON object, and `--skill`) **PASS**.
 
-### B. 3플랫폼 실 GitHub Actions CI 통과 증거 (Run [`45793163847`](https://github.com/dotdotgod/DDG/actions/runs/45793163847), 커밋 `846c450`)
+### B. Evidence from live GitHub Actions CI on three platforms (run [`45793163847`](https://github.com/dotdotgod/DDG/actions/runs/45793163847), commit `846c450`)
 
-| 플랫폼 (Runner) | Job ID | 소요 | 테스트 결과 (워크스페이스 + OpenRPC) | Clippy (`-D warnings`) | 바이너리 스모크 |
+| Platform (runner) | Job ID | Duration | Test results (workspace + OpenRPC) | Clippy (`-D warnings`) | Binary smoke test |
 |---|---|---|---|---|---|
 | `darwin-arm64` (`macos-15`) | `139817028010` | `12m41s` | **305 passed, 0 failed, 1 ignored** | **PASS (0 warnings)** | `ddg-agents-native 0.1.0` (`--release`) |
-| `windows-x86_64` (`windows-latest` MSVC) | `139817028038` | `22m13s` | **215 passed, 0 failed, 1 ignored** | **PASS (0 warnings)** | `ddg-agents-native 0.1.0` (`--release` + FXC 셰이더) |
-| `linux-x86_64` (`Bookworm` 컨테이너) | `139817027700` | `6m45s` | **241 passed, 0 failed, 1 ignored** | **PASS (0 warnings)** | `ddg 0.1.0`, `ddg-agents-host 0.1.0`, `ddg-terminal-server 0.1.0` |
+| `windows-x86_64` (`windows-latest` MSVC) | `139817028038` | `22m13s` | **215 passed, 0 failed, 1 ignored** | **PASS (0 warnings)** | `ddg-agents-native 0.1.0` (`--release` + FXC shaders) |
+| `linux-x86_64` (`Bookworm` container) | `139817027700` | `6m45s` | **241 passed, 0 failed, 1 ignored** | **PASS (0 warnings)** | `ddg 0.1.0`, `ddg-agents-host 0.1.0`, `ddg-terminal-server 0.1.0` |
 
-> **실 CI 검증으로 신규 확정된 항목**: `windows-latest` 실 MSVC 환경에서 Zig 0.17.1 `ghostty-vt-static.lib` + `gpui = "=0.2.2"` `--release` 실링크, `#[cfg(windows)]` 런타임 유닛 테스트 전량(`BCryptGenRandom`, Named Pipe SID DACL+`GetNamedPipeClientProcessId`+`READ_CONTROL`/`SE_KERNEL_OBJECT`, `LockFileEx`, 실행 중 `.exe` 2회차 `.old.<nonce>` 교체·GC, ConPTY+JobObject 자손 프로세스 정리, Native GPUI 59건)이 모두 실기 러너에서 통과했다.
+> **Newly confirmed by live CI**: The actual `windows-latest` MSVC runner linked Zig 0.17.1 `ghostty-vt-static.lib` with `gpui = "=0.2.2"` in a `--release` build. All `#[cfg(windows)]` runtime unit tests passed: `BCryptGenRandom`, Named Pipe SID DACL+`GetNamedPipeClientProcessId`+`READ_CONTROL`/`SE_KERNEL_OBJECT`, `LockFileEx`, second replacement of a running `.exe` with `.old.<nonce>` and garbage collection, ConPTY+JobObject descendant process cleanup, and 59 native GPUI tests.
 
-### C. 실 CI 과정에서 발견·수정한 실제 버그 (커밋 `71e77ad` · `aea6d98` · `1cdd861` · `846c450`)
-1. **Windows ConPTY 리디렉션 stdio 상속 버그**: `pty_windows.rs`에 `STARTF_USESTDHANDLES`(null 핸들, `bInheritHandles = false`) 적용 — 데몬/CI처럼 부모 stdio가 파이프·로그로 리디렉션된 환경에서 ConPTY 출력이 누락되던 운영 결함 수정.
-2. **Windows 관리자 권한 러너 `TokenOwner` 및 Named Pipe 보안 조회**: `windows.rs`/`fs.rs`/`ipc_windows.rs`에서 `TokenOwner` 병행 허용, 클라이언트 파이프 `READ_CONTROL` + `SE_KERNEL_OBJECT` 조회, `SetSecurityInfo` ACE 분할 검증 및 `rebind` 커널 해제 대기 반영.
-3. **macOS `Holder` 초기 기동 유예 레이스 & `flock` fork 윈도우**: `holder.rs`에서 최초 `Core` 연결 전(`generation == 0`) 최소 5초 유예 보장, `connect.rs` 기동 대기 15초 상향, `replace.rs` fork 윈도우 재시도 반영.
-4. **Windows CRLF 체크아웃·Linux Bookworm 범위·크로스 Clippy**: `.gitattributes` LF 고정, `SKILL.md`/OpenRPC CRLF 정규화, Linux CI를 1차 범위(headless+CLI 3종)로 정렬, `pty.rs` `openpty` 및 Windows 전용 Clippy 경고 전량 제거.
+### C. Bugs found and fixed during live CI (commits `71e77ad`, `aea6d98`, `1cdd861`, and `846c450`)
+1. **Windows ConPTY redirected stdio inheritance bug**: Applied `STARTF_USESTDHANDLES` (null handles, `bInheritHandles = false`) in `pty_windows.rs`. This fixed missing ConPTY output when the parent's stdio was redirected to a pipe or log, as in daemon and CI environments.
+2. **Windows elevated-runner `TokenOwner` and Named Pipe security lookup**: In `windows.rs`/`fs.rs`/`ipc_windows.rs`, also allowed `TokenOwner`, used `READ_CONTROL` + `SE_KERNEL_OBJECT` to inspect the client pipe, checked for split ACEs from `SetSecurityInfo`, and made `rebind` wait for the kernel to release the pipe.
+3. **macOS `Holder` startup grace period race and `flock` fork window**: Guaranteed a grace period of at least 5 seconds before the first `Core` connection (`generation == 0`) in `holder.rs`, raised the startup wait to 15 seconds in `connect.rs`, and added a retry for the fork window in `replace.rs`.
+4. **Windows CRLF checkout, Linux Bookworm scope, and cross-platform Clippy**: Enforced LF in `.gitattributes`, normalized CRLF in `SKILL.md` and OpenRPC, aligned Linux CI with phase-one scope (three headless/CLI binaries), and eliminated the `openpty` warning in `pty.rs` and all Windows-specific Clippy warnings.
 
-## 2. 정직한 `미검증` 항목 및 남은 범위
+## 2. Unverified items and remaining scope
 
-1. **`US-01` Apple Developer ID 실서명·공증·`spctl` (`미검증 — Apple 자격증명 및 GATE-03/04 대기`)**: 현재 `EXPECTED_APPLE_TEAM_ID = "PLACEHOLDER_TEAM_ID"`이며, 실제 Developer ID Application 서명 체인·`notarytool` 공증·CI `stapler validate`·실서명 `.app` 인플레이스 교체는 미실행.
-2. **`US-02` Windows 실기 데스크톱 GUI 및 타 로컬 계정 차단 (`미검증 — 대화형 Windows 실기 대기`)**: Windows MSVC 빌드와 `#[cfg(windows)]` 런타임 UT 215건은 실 CI에서 통과했으나, 대화형 GPUI 창·트레이·실제 2계정 Named Pipe/ACL 차단 시나리오는 미실행.
-3. **`US-03` 실 원격 Linux `sshd` 호스트 및 `v0.1.0` 레거시 바이너리 업그레이드 (`미검증 — 실 원격 호스트 미확보`)**: `ddg-agents-transport` SSH 스텁·프로토콜 검증과 Bookworm `glibc ≤ 2.36` 검사는 통과했으나, 실제 원격 Linux 서버의 `sshd` 대상 무중단 교체·롤백은 미실행.
-4. **2차 Ed25519 운영 서명 (`GATE-02`, 선택 전환)**: 현재 1차 SHA-256 모드(`RELEASE_PUBKEYS = &[]`)로 동작.
+1. **`US-01`: Apple Developer ID signing, notarization, and `spctl` (unverified: awaiting Apple credentials and GATE-03/04)**: `EXPECTED_APPLE_TEAM_ID = "PLACEHOLDER_TEAM_ID"` remains in place. The actual Developer ID Application signing chain, `notarytool` notarization, CI `stapler validate`, and in-place replacement of an actually signed `.app` were not exercised.
+2. **`US-02`: Windows desktop GUI and denial of access to another local account (unverified: awaiting hands-on Windows testing)**: The Windows MSVC build and 215 `#[cfg(windows)]` runtime unit tests passed in live CI. The interactive GPUI window, tray, and real two-account Named Pipe/ACL denial scenario were not tested.
+3. **`US-03`: Real remote Linux `sshd` host and legacy `v0.1.0` binary upgrade (unverified: no real remote host available)**: The `ddg-agents-transport` SSH stub and protocol checks and the Bookworm `glibc ≤ 2.36` check passed. Zero-downtime replacement and rollback against `sshd` on a real remote Linux server were not tested.
+4. **Phase-two production Ed25519 signing (`GATE-02`, optional transition)**: The system currently runs in phase-one SHA-256 mode (`RELEASE_PUBKEYS = &[]`).
 
-## 3. 다음 단계 체크리스트 (Apple Developer ID 준비 시)
+## 3. Next steps once Apple Developer ID is ready
 
-1. **`GATE-03` GitHub Secrets 등록** (`dotdotgod/DDG` Settings → Secrets and variables → Actions):
+1. **`GATE-03`: Register GitHub Secrets** (`dotdotgod/DDG` Settings → Secrets and variables → Actions):
    - `APPLE_CERTIFICATE_P12_BASE64`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_TEAM_ID`, `APPLE_NOTARY_KEY_P8_BASE64`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID`
-   - *(2차 Ed25519 전환 시 `GATE-02`)*: Secret `RELEASE_ED25519_PRIVATE_KEY`, Variable `RELEASE_ED25519_KEY_ID`, 코드 `RELEASE_PUBKEYS` 갱신
-2. **`GATE-04` Team ID 치환**: `crates/ddg-agents-update/src/macos.rs`의 `EXPECTED_APPLE_TEAM_ID`를 실제 Apple Team ID로 교체 후 커밋·푸시.
-3. **`GATE-05` 첫 Draft 릴리스 발행**: `git tag v0.1.0 && git push origin v0.1.0` → `Release` 워크플로우가 `darwin-arm64` 서명·공증·`stapler validate`, `linux-x86_64/aarch64` Bookworm, `windows-x86_64` 빌드 및 `manifest.json`/`SHA256SUMS` 포함 Draft 생성 → `US-01`·`US-02` 검수 후 Public 게시.
+   - *(For phase-two Ed25519, `GATE-02`)*: Set secret `RELEASE_ED25519_PRIVATE_KEY` and variable `RELEASE_ED25519_KEY_ID`, and update `RELEASE_PUBKEYS` in code.
+2. **`GATE-04`: Replace the Team ID**: Replace `EXPECTED_APPLE_TEAM_ID` in `crates/ddg-agents-update/src/macos.rs` with the real Apple Team ID, then commit and push.
+3. **`GATE-05`: Create the first draft release**: `git tag v0.1.0 && git push origin v0.1.0` → the `Release` workflow signs and notarizes `darwin-arm64` and runs `stapler validate`, builds `linux-x86_64/aarch64` on Bookworm and builds `windows-x86_64`, and creates a draft containing `manifest.json` and `SHA256SUMS` → publish publicly after reviewing `US-01` and `US-02`.

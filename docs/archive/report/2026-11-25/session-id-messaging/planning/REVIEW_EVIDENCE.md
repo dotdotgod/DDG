@@ -1,0 +1,7 @@
+## Results by Role, Reviews, and Verification Evidence
+- **Work by 14 independent Antigravity (Gemini 4 Neon) subagents**:
+  - Phase B: `user-requirements`, `data-requirements`, `validation-requirements` (complete; the user confirmed Q1–Q6).
+  - Phase C: `ux-designer`, `ux-reviewer` (F-1..F-7), `security-reviewer` (S-1..S-8) — all findings incorporated into the design.
+  - Phase D: `presentation-layer-designer`, `data-network-layer-designer`, `presentation-layer-reviewer` (P-1..P-7), `data-network-layer-reviewer` (DN-1..DN-12), `security-reviewer` (D-1..D-8) — all findings incorporated into the design.
+  - Phase E: `test-designer`, `review-conductor` (verdict: **`진행 가능`** (“can proceed”), with strengthened isolation for hidden PTYs in `plugin_host.rs` `pty.list`/`pty.kill`), and `test-reviewer` (F-01..F-11 and a factual clarification of the pure test pattern at `native/src/main.rs:2423`) — all findings incorporated into the tests and tasks.
+- **Changes after design approval**: The Phase E review led to `plugin_host` PTY filtering for `Hidden`/`Background`, negative contract tests, an injected clock, rejection of `all` as a host ID, and scratch isolation rules. These updates were applied consistently across [DESIGN_DATA.md](../../../../../plan/session-id-messaging/DESIGN_DATA.md), [TESTS.md](../../../../../plan/session-id-messaging/TESTS.md), [SCENARIOS.md](../../../../../plan/session-id-messaging/SCENARIOS.md), and the tasks.
