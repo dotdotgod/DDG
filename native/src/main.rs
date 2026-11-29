@@ -8239,7 +8239,7 @@ impl Desktop {
                     row.enabled && menu.selected.as_ref() == Some(&row.id),
                     |el| el.bg(rgb(0x373737)),
                 )
-                .child(div().flex_none().child(leading))
+                .child(div().flex_none().mr(px(scale.px(6.))).child(leading))
                 .child(div().min_w_0().truncate().child(label))
                 .when(is_default, |el| {
                     el.child(

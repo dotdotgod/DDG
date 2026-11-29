@@ -58,9 +58,10 @@ sed -e "s/@BUNDLE_ID@/$bundle_id/g" -e "s/@VERSION@/$bundle_version/g" "$plist" 
 plutil -insert DDGReleaseVersion -string "$version" "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 
+sips -s format png "$root/assets/macos/AppIcon.svg" --out "$staging/AppIcon.png" >/dev/null
 for size in 16 32 128 256 512; do
-    sips -z "$size" "$size" "$root/assets/ddg-icon.png" --out "$staging/AppIcon.iconset/icon_${size}x${size}.png" >/dev/null
-    sips -z "$((size * 2))" "$((size * 2))" "$root/assets/ddg-icon.png" --out "$staging/AppIcon.iconset/icon_${size}x${size}@2x.png" >/dev/null
+    sips -z "$size" "$size" "$staging/AppIcon.png" --out "$staging/AppIcon.iconset/icon_${size}x${size}.png" >/dev/null
+    sips -z "$((size * 2))" "$((size * 2))" "$staging/AppIcon.png" --out "$staging/AppIcon.iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil -c icns "$staging/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
 
