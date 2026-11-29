@@ -126,7 +126,7 @@ async fn authorize(host: &HostService, peer: ddg_agents_os::ipc::PeerCred) -> Re
         return Err(denied());
     }
     // The ordinary watcher is paused during swap; query the currently bound Core.
-    let term = TermConn::connect_existing(&host.paths, "ddg-agents-host-admin")
+    let term = TermConn::connect_existing(&host.paths, "ddg-host-admin")
         .await
         .map_err(|_| denied())?;
     let live = term.call::<PtyListResult>("pty.list", json!({})).await;
@@ -540,7 +540,7 @@ fn executable(path: Option<&str>) -> io::Result<&Path> {
         metadata.uid() == unsafe { libc::geteuid() } && metadata.permissions().mode() & 0o111 != 0;
     #[cfg(windows)]
     let permitted = ddg_agents_os::fs::is_current_user_file(path)?;
-    let name = format!("ddg-agents-host{}", std::env::consts::EXE_SUFFIX);
+    let name = format!("ddg-host{}", std::env::consts::EXE_SUFFIX);
     if path.canonicalize()? != path
         || path
             .file_name()
@@ -549,7 +549,7 @@ fn executable(path: Option<&str>) -> io::Result<&Path> {
         || !permitted
     {
         return Err(io::Error::other(
-            "bin_path must be a canonical, user-owned ddg-agents-host executable",
+            "bin_path must be a canonical, user-owned ddg-host executable",
         ));
     }
     Ok(path)

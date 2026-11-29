@@ -424,7 +424,7 @@ impl Store {
                     path.with_extension(format!("json.corrupt.{}.{}", unix_secs(), random_hex()));
                 fs::rename(&path, backup).map_err(io_error)?;
                 eprintln!(
-                    "ddg-agents-host: corrupt plugin trust quarantined; all plugin approvals disabled"
+                    "ddg-host: corrupt plugin trust quarantined; all plugin approvals disabled"
                 );
                 Ok(Trust::empty(&self.host_id))
             }

@@ -118,15 +118,15 @@ printf '%s\n' "$last" >> "$DDG_UT07_FIXTURE_ROOT/trace"
 IFS= read -r params || exit 2
 mode=$(/bin/cat "$DDG_UT07_FIXTURE_ROOT/mode")
 case "$last" in
-  'sh -c '"'"'PATH="$HOME/.local/bin:$PATH"; p=$(command -v ddg-agents-host 2>/dev/null) || p="$HOME/.local/bin/ddg-agents-host"; [ -x "$p" ] || { echo "DDG_HOST_NOT_INSTALLED" >&2; exit 127; }; exec "$p" plugin-admin inspect-readonly --expected-host-id host-123'"'"'')
+  'sh -c '"'"'PATH="$HOME/.local/bin:$PATH"; p=$(command -v ddg-host 2>/dev/null) || p="$HOME/.local/bin/ddg-host"; [ -x "$p" ] || { echo "DDG_HOST_NOT_INSTALLED" >&2; exit 127; }; exec "$p" plugin-admin inspect-readonly --expected-host-id host-123'"'"'')
     [ "$params" = '{"name":"demo"}' ] || exit 2
     case "$mode" in
-      stopped) printf '%s\n' 'ddg-agents-host: {"code":-32004,"message":"no daemon","data":{"kind":"unavailable","code":"host_not_running"}}' >&2; exit 1;;
+      stopped) printf '%s\n' 'ddg-host: {"code":-32004,"message":"no daemon","data":{"kind":"unavailable","code":"host_not_running"}}' >&2; exit 1;;
       mismatch) id=host-unrelated;;
       *) id=host-123;;
     esac
     printf '{"host_id":"%s","old_state":{"kind":"absent","last_tombstone_revision":7}}\n' "$id";;
-  'sh -c '"'"'PATH="$HOME/.local/bin:$PATH"; p=$(command -v ddg-agents-host 2>/dev/null) || p="$HOME/.local/bin/ddg-agents-host"; [ -x "$p" ] || { echo "DDG_HOST_NOT_INSTALLED" >&2; exit 127; }; exec "$p" plugin-admin release-install --expected-host-id host-123'"'"'')
+  'sh -c '"'"'PATH="$HOME/.local/bin:$PATH"; p=$(command -v ddg-host 2>/dev/null) || p="$HOME/.local/bin/ddg-host"; [ -x "$p" ] || { echo "DDG_HOST_NOT_INSTALLED" >&2; exit 127; }; exec "$p" plugin-admin release-install --expected-host-id host-123'"'"'')
     printf '%s\n' "$params" > "$DDG_UT07_FIXTURE_ROOT/commit"
     /bin/cat > "$DDG_UT07_FIXTURE_ROOT/upload"
     [ "$mode" != uncertain ] || exit 255
@@ -336,7 +336,7 @@ async fn remote_release_fixture(root: &Path) {
         let history = std::fs::read_to_string(&trace).unwrap();
         assert_eq!(
             history.lines().next().unwrap(),
-            r#"sh -c 'PATH="$HOME/.local/bin:$PATH"; p=$(command -v ddg-agents-host 2>/dev/null) || p="$HOME/.local/bin/ddg-agents-host"; [ -x "$p" ] || { echo "DDG_HOST_NOT_INSTALLED" >&2; exit 127; }; exec "$p" plugin-admin inspect-readonly --expected-host-id host-123'"#
+            r#"sh -c 'PATH="$HOME/.local/bin:$PATH"; p=$(command -v ddg-host 2>/dev/null) || p="$HOME/.local/bin/ddg-host"; [ -x "$p" ] || { echo "DDG_HOST_NOT_INSTALLED" >&2; exit 127; }; exec "$p" plugin-admin inspect-readonly --expected-host-id host-123'"#
         );
         if answer == "y\n" {
             assert_eq!(history.lines().count(), 2, "no automatic retry");

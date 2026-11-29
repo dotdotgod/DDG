@@ -84,7 +84,7 @@ jobs:
       - run: rustup target add "${{ matrix.target }}" --toolchain stable
       - run: cargo +stable build --locked --release --bins --target "${{ matrix.target }}"
       - if: matrix.native_smoke
-        run: target/${{ matrix.target }}/release/ddg-agents-native --version
+        run: target/${{ matrix.target }}/release/ddg-native --version
       - name: Sign, notarize and staple the app
         env:
           APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
@@ -163,12 +163,12 @@ jobs:
           bins="$RUNNER_TEMP/release-binaries"
           docker buildx build --target release-binaries --platform "linux/$ARCH" \
             --output "type=local,dest=$bins" -f docker/Dockerfile .
-          scripts/release/check-glibc.sh "$bins/ddg" "$bins/ddg-agents-host" "$bins/ddg-terminal-server"
+          scripts/release/check-glibc.sh "$bins/ddg" "$bins/ddg-host" "$bins/ddg-terminal-server"
           mkdir -p dist
-          chmod 0755 "$bins/ddg" "$bins/ddg-agents-host" "$bins/ddg-terminal-server"
+          chmod 0755 "$bins/ddg" "$bins/ddg-host" "$bins/ddg-terminal-server"
           chmod 0644 "$bins/THIRD_PARTY_NOTICES.txt"
           LC_ALL=C tar --format=ustar --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$bins" \
-            -cf - THIRD_PARTY_NOTICES.txt ddg ddg-agents-host ddg-terminal-server \
+            -cf - THIRD_PARTY_NOTICES.txt ddg ddg-host ddg-terminal-server \
             | gzip -n -9 > "dist/ddg-agents-$VERSION-$PLATFORM.tar.gz"
           if [[ "$CHANNEL" == stable ]]; then
             scripts/release/package-linux-deb.sh --bin-dir "$bins" --arch "$ARCH" --version "$VERSION" --out-dir dist
@@ -205,7 +205,7 @@ jobs:
           $bins = Join-Path $env:RUNNER_TEMP 'unsigned'
           New-Item -ItemType Directory -Path $bins | Out-Null
           $hashes = [ordered]@{}
-          foreach ($name in @('ddg', 'ddg-agents-host', 'ddg-terminal-server', 'ddg-agents-native')) {
+          foreach ($name in @('ddg', 'ddg-host', 'ddg-terminal-server', 'ddg-native')) {
             $file = "$name.exe"
             Copy-Item -LiteralPath "target/release/$file" -Destination $bins
             $staged = Join-Path $bins $file
@@ -268,7 +268,7 @@ jobs:
           EXPECTED_SHA256: ${{ needs.windows-build.outputs.sha256 }}
         run: |
           $bins = Join-Path $env:RUNNER_TEMP 'unsigned'
-          $files = @('ddg.exe', 'ddg-agents-host.exe', 'ddg-terminal-server.exe', 'ddg-agents-native.exe', 'THIRD_PARTY_NOTICES.txt')
+          $files = @('ddg.exe', 'ddg-host.exe', 'ddg-terminal-server.exe', 'ddg-native.exe', 'THIRD_PARTY_NOTICES.txt')
           $expected = ConvertFrom-Json -InputObject $env:EXPECTED_SHA256 -AsHashtable
           $actual = @(Get-ChildItem -LiteralPath $bins -Force)
           if ($expected.Count -ne $files.Count -or $actual.Count -ne $files.Count) { throw 'Unexpected handoff file set.' }
@@ -442,7 +442,7 @@ jobs:
           PY
           dist="$RUNNER_TEMP/candidate/dist"
           scripts/release/generate-manifest.py --artifacts-dir "$dist" --tag "$TAG" --require-all --require-installers \
-            --sums-ed25519-key-env --release-notes-summary "DDG Agents $TAG"
+            --sums-ed25519-key-env --release-notes-summary "DDG $TAG"
           : "${INSTALLER_GPG_PRIVATE_KEY:?}" "${INSTALLER_GPG_PASSPHRASE:?}" "${INSTALLER_GPG_SIGNING_FINGERPRINT:?}"
           umask 077
           export GNUPGHOME

@@ -29,7 +29,7 @@ from urllib.parse import unquote
 
 REPO = 'dotdotgod/DDG'
 NOTICE = 'THIRD_PARTY_NOTICES.txt'
-BINS = ('ddg', 'ddg-agents-host', 'ddg-terminal-server')
+BINS = ('ddg', 'ddg-host', 'ddg-terminal-server')
 FILES = (*BINS, NOTICE)
 RELEASE, FIXTURES = map(Path, sys.argv[1:])
 ARCH = os.uname().machine
@@ -448,7 +448,7 @@ with tempfile.TemporaryDirectory(prefix='t5-', dir='/tmp') as temp, ExitStack() 
     env, prefix = case_upgrade('live')
     notice = prefix / 'share/doc/ddg-agents' / NOTICE
     prev_notice = notice.read_bytes()
-    mismatched = unprivileged([override_prefix / 'bin/ddg-agents-host', 'serve'], env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    mismatched = unprivileged([override_prefix / 'bin/ddg-host', 'serve'], env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     def ready(proc, env):
         end = time.monotonic() + 10
         while time.monotonic() < end and proc.poll() is None:
@@ -460,7 +460,7 @@ with tempfile.TemporaryDirectory(prefix='t5-', dir='/tmp') as temp, ExitStack() 
                     time.sleep(0.05)
                 else:
                     return
-        raise AssertionError('genuine ddg-agents-host did not bind host.sock')
+        raise AssertionError('genuine ddg-host did not bind host.sock')
 
     try:
         ready(mismatched, env)
@@ -538,7 +538,7 @@ with tempfile.TemporaryDirectory(prefix='t5-', dir='/tmp') as temp, ExitStack() 
 
     host_log = work / 'runtime.log'
     with host_log.open('w') as log:
-        host = unprivileged([prefix / 'bin/ddg-agents-host', 'serve'], env, stdout=log, stderr=log)
+        host = unprivileged([prefix / 'bin/ddg-host', 'serve'], env, stdout=log, stderr=log)
         ready(host, env)
         config_before = snapshot(config)
         try:

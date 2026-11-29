@@ -181,7 +181,7 @@ fn notify<T: 'static>(cx: &mut Context<T>, reason: &'static str) {
 }
 const DISPLAY_TEXT_LIMIT: usize = 128;
 const REMOTE_INSTALL_ACTION: &str = "Install Remotely and Connect";
-const REMOTE_INSTALL_MISSING: &str = "ddg-agents-host is not installed on the remote machine";
+const REMOTE_INSTALL_MISSING: &str = "ddg-host is not installed on the remote machine";
 
 struct TabView {
     id: TabId,
@@ -6283,7 +6283,7 @@ impl Desktop {
                     DialErrorKind::HostNotInstalled => REMOTE_INSTALL_MISSING,
                     DialErrorKind::ProtocolIncompatible => "Incompatible protocol version",
                     DialErrorKind::Unavailable => {
-                        "Connection failed (check that ddg-agents-host is installed on the remote machine)"
+                        "Connection failed (check that ddg-host is installed on the remote machine)"
                     }
                 };
                 let hint_opt = copy_hint.clone();
@@ -8742,7 +8742,7 @@ impl Desktop {
             .bg(rgb(0x3a3020))
             .text_color(rgb(0xf0d5a4))
             .child(div().flex_1().min_w_0().truncate().child(if matches!(machine.profile.transport, HostTransport::Local { .. }) {
-                "Older local daemon: Process names & agent status unavailable · Restart ddg-agents-host and ddg-terminal-server"
+                "Older local daemon: Process names & agent status unavailable · Restart ddg-host and ddg-terminal-server"
             } else if machine.update_confirm {
                 "Update the remote host and keep the same Host ID?"
             } else if machine.installing_progress.is_some() {
@@ -11670,7 +11670,7 @@ fn main() {
         .nth(1)
         .is_some_and(|arg| arg == "--version")
     {
-        println!("ddg-agents-native {}", env!("CARGO_PKG_VERSION"));
+        println!("ddg-native {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     if std::env::args().any(|arg| arg == "--check-vt") {
@@ -11730,7 +11730,7 @@ fn main() {
                 });
                 cx.new(|cx| DesktopWindow::new(desktop, cx))
             })
-            .expect("open DDG Agents window");
+            .expect("open DDG window");
         #[cfg(target_os = "macos")]
         {
             let desktop = _main_window

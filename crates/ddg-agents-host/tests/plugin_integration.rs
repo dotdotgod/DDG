@@ -756,7 +756,7 @@ fn admin_upload_is_bounded_and_helper_never_boots_or_forwards_to_a_mismatched_ho
     let mut sb = HostSandbox::new("plugin-admin");
     let missing = sb.root.join("missing");
     let helper = |sb: &HostSandbox, op: &str, pin: &str, params: Value, absent: bool| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ddg-agents-host"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ddg-host"));
         sb.configure(cmd.args(["plugin-admin", op, "--expected-host-id", pin]));
         if absent {
             cmd.env("DDG_STATE_DIR", &missing).env("DDG_RUN_DIR", &missing);

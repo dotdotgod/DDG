@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Lifecycle')][string]$WixPath,
     [Parameter(Mandatory, ParameterSetName = 'Lifecycle')][string]$WixUiExtension,
     [Parameter(ParameterSetName = 'Lifecycle')][switch]$SkipIce,
+    [Parameter(ParameterSetName = 'Lifecycle')][string]$LegacyProducer,
     [Parameter(Mandatory, ParameterSetName = 'SignaturePolicy')][switch]$SignaturePolicyOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -50,9 +51,9 @@ $compiler = (Get-Command cl.exe -CommandType Application).Source
 $WixPath = (Get-Item -LiteralPath $WixPath).FullName
 $WixUiExtension = (Get-Item -LiteralPath $WixUiExtension).FullName
 $assets = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '../../assets/windows')).FullName
-$install = Join-Path $env:LOCALAPPDATA 'Programs/DDG Agents'
-$shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'DDG Agents.lnk'
-$ownership = 'Software\DotDotGod\DDG Agents'
+$install = Join-Path $env:LOCALAPPDATA 'Programs/DDG'
+$shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'DDG.lnk'
+$ownership = 'Software\DotDotGod\DDG'
 $user = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser', 'Registry64')
 if ((Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $shortcut) -or $user.OpenSubKey($ownership)) {
     throw 'Refusing to modify a profile with existing DDG files or ownership.'
@@ -60,7 +61,7 @@ if ((Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $shortcut) -or
 $state = Join-Path $env:LOCALAPPDATA 'ddg'
 if (Test-Path -LiteralPath $state) { throw 'Refusing to modify a profile with existing DDG state.' }
 $msiOptions = @{ WixPath = $WixPath; WixUiExtension = $WixUiExtension; UnsignedDryRun = $true }
-$files = @('ddg.exe', 'ddg-agents-host.exe', 'ddg-terminal-server.exe', 'ddg-agents-native.exe', 'THIRD_PARTY_NOTICES.txt')
+$files = @('ddg.exe', 'ddg-host.exe', 'ddg-terminal-server.exe', 'ddg-native.exe', 'THIRD_PARTY_NOTICES.txt')
 $installer = New-Object -ComObject WindowsInstaller.Installer
 $envKey = $user.CreateSubKey('Environment')
 $previousPath = $envKey.GetValue('Path', $null, 'DoNotExpandEnvironmentNames')
@@ -150,7 +151,7 @@ function Assert-Installed([string]$Version, [string]$Stage, [string]$ExpectedPat
     $marker = Get-Item -Force -LiteralPath (Join-Path $install '.ddg-msi-managed')
     Assert (($marker.Attributes -band [IO.FileAttributes]::ReadOnly) -ne 0) 'Marker is not read-only.'
     $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
-    Assert ($link.TargetPath -eq (Join-Path $install 'ddg-agents-native.exe')) 'Shortcut points to the wrong executable.'
+    Assert ($link.TargetPath -eq (Join-Path $install 'ddg-native.exe')) 'Shortcut points to the wrong executable.'
 }
 
 Push-Location -LiteralPath $work
@@ -221,7 +222,7 @@ int main(int argc, char** argv) {
     $first = Join-Path $work 'first'
     $last = Join-Path $work 'last'
     $basePath = "$first;$last"
-    foreach ($existing in @($install, '%LOCALAPPDATA%\Programs\DDG Agents\')) {
+    foreach ($existing in @($install, '%LOCALAPPDATA%\Programs\DDG\')) {
         $externalPath = "$first;$existing;$last"
         $envKey.SetValue('Path', $externalPath, 'ExpandString')
         Run-Msi /i $n
@@ -240,16 +241,16 @@ int main(int argc, char** argv) {
     $nPath += ";$userEdit"
     $envKey.SetValue('Path', $nPath, 'ExpandString')
     $before = Snapshot
-    Run-Msi /i $conflict 'This DDG Agents version or a newer one is already installed.'
+    Run-Msi /i $conflict 'This DDG version or a newer one is already installed.'
     Assert ((Snapshot) -ceq $before -and -not (IsInstalled $packages[2])) 'Conflicting MSI changed the installation.'
 
     # Separate native x64 processes, including holder-only, pin the actual installed image paths.
-    foreach ($lock in @(@('ddg.exe','cli'), @('ddg-agents-host.exe','host'), @('ddg-terminal-server.exe','core'),
-                       @('ddg-terminal-server.exe','holder'), @('ddg-agents-native.exe','gui'))) {
+    foreach ($lock in @(@('ddg.exe','cli'), @('ddg-host.exe','host'), @('ddg-terminal-server.exe','core'),
+                       @('ddg-terminal-server.exe','holder'), @('ddg-native.exe','gui'))) {
         $held = Start-Process -FilePath (Join-Path $install $lock[0]) -ArgumentList "--$($lock[1])" -PassThru
         try {
             foreach ($attempt in @(@('/i',$next), @('/fa',$n), @('/x',$n))) {
-                Run-Msi $attempt[0] $attempt[1] 'DDG Agents setup cannot replace or remove files in use'
+                Run-Msi $attempt[0] $attempt[1] 'DDG setup cannot replace or remove files in use'
                 Assert (-not $held.HasExited) "Setup terminated $($lock[1])."
                 Assert ((Snapshot) -ceq $before -and (IsInstalled $packages[0]) -and -not (IsInstalled $packages[1])) "Locked $($lock[1]) changed files, PATH, registration or reboot queue."
             }
@@ -283,12 +284,34 @@ int main(int argc, char** argv) {
     Assert-Installed $versions[1] $stages[1] "$editedPath;$install"
     Assert (-not (IsInstalled $packages[0]) -and (IsInstalled $packages[1])) 'Major upgrade did not replace the product registration.'
     $before = Snapshot
-    Run-Msi /i $n 'This DDG Agents version or a newer one is already installed.'
+    Run-Msi /i $n 'This DDG version or a newer one is already installed.'
     Assert ((Snapshot) -ceq $before) 'Downgrade changed the installation.'
     Run-Msi /x $next
     Assert ((Read-Path) -ceq $editedPath -and -not (Read-Owner) -and -not (Test-Path -LiteralPath $shortcut) -and
         -not (Test-Path -LiteralPath $install) -and -not (IsInstalled $packages[1]) -and (Read-Queue) -ceq $queue) 'Uninstall left owned state or removed unrelated PATH entries.'
     Assert ((Get-Content -LiteralPath (Join-Path $state 'msi-test-sentinel.txt')) -ceq 'user state must survive') 'User data was changed.'
+    if ($LegacyProducer) {
+        $oldDir = Join-Path $env:LOCALAPPDATA 'Programs/DDG Agents'
+        $oldLink = Join-Path ([Environment]::GetFolderPath('Programs')) 'DDG Agents.lnk'
+        $oldKey = 'Software\DotDotGod\DDG Agents'
+        Assert (-not (Test-Path $oldDir) -and -not (Test-Path $oldLink) -and -not $user.OpenSubKey($oldKey)) 'Legacy installation already exists.'
+        $inputDir = Join-Path $work 'legacy-input'
+        Copy-Item "$work/input-$($versions[0])" $inputDir -Recurse
+        Rename-Item "$inputDir/ddg-host.exe" 'ddg-agents-host.exe'
+        Rename-Item "$inputDir/ddg-native.exe" 'ddg-agents-native.exe'
+        & $LegacyProducer -Stage Payload -Version $versions[0] -InputDirectory $inputDir -OutputDirectory "$work/legacy-stage" -UnsignedDryRun
+        $old = Package-Msi $versions[0] "$work/legacy-stage" "$work/legacy-msi" $LegacyProducer
+        $envKey.SetValue('Path', $basePath, 'ExpandString')
+        Run-Msi /i $old
+        Assert ((Test-Path "$oldDir/ddg-agents-native.exe") -and (Test-Path $oldLink) -and (Read-Path) -ceq "$basePath;$oldDir") 'Legacy install did not match the historical layout.'
+        Run-Msi /i $next
+        Assert-Installed $versions[1] $stages[1] "$basePath;$install"
+        Assert (-not (IsInstalled (ProductCode $old)) -and -not (Test-Path $oldDir) -and -not (Test-Path $oldLink) -and -not $user.OpenSubKey($oldKey)) 'Upgrade left legacy registration or files.'
+        Assert ((Get-Content -Raw "$state/msi-test-sentinel.txt").Trim() -eq 'user state must survive') 'Legacy upgrade changed user state.'
+        Run-Msi /x $next
+        Assert ((Read-Path) -ceq $basePath) 'Legacy upgrade/uninstall left stale PATH entries.'
+        Write-Host 'Legacy DDG Agents MSI to DDG MSI upgrade passed.'
+    }
     $passed = $true
     Write-Host 'Windows MSI CI assertions passed.'
 } finally {

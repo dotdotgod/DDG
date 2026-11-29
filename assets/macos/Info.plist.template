@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleExecutable</key>
-    <string>ddg-agents-native</string>
+    <string>ddg-native</string>
     <key>CFBundleIdentifier</key>
     <string>@BUNDLE_ID@</string>
     <key>CFBundleName</key>
-    <string>DDG Agents</string>
+    <string>DDG</string>
     <key>CFBundleDisplayName</key>
-    <string>DDG Agents</string>
+    <string>DDG</string>
     <key>CFBundleShortVersionString</key>
     <string>@VERSION@</string>
     <key>CFBundleVersion</key>

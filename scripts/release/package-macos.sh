@@ -7,7 +7,7 @@ usage() {
     exit 2
 }
 
-bin_dir= version= out_dir= mode= platform=darwin-arm64 bundle_id=com.dotdotgod.agents
+bin_dir= version= out_dir= mode= platform=darwin-arm64 bundle_id=com.dotdotgod.ddg
 while (($#)); do
     case "$1" in
         --platform) [[ $# -ge 2 ]] || usage; platform=$2; shift ;;
@@ -34,9 +34,9 @@ mkdir -p "$out_dir"
 out_dir=$(cd "$out_dir" && pwd)
 staging=$(mktemp -d "$out_dir/.macos.XXXXXX")
 trap 'rm -rf "$staging"' EXIT
-app="$staging/DDG Agents.app"
+app="$staging/DDG.app"
 plist="$root/assets/macos/Info.plist.template"
-binaries=(ddg ddg-agents-host ddg-terminal-server ddg-agents-native)
+binaries=(ddg ddg-host ddg-terminal-server ddg-native)
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$staging/AppIcon.iconset"
 for bin in "${binaries[@]}"; do
     install -m 755 "$bin_dir/$bin" "$app/Contents/MacOS/$bin"
@@ -75,7 +75,7 @@ if [[ $mode == --sign ]]; then
 fi
 
 # Seal final nested executable bytes, not just their signing identities, for offline bootstrap.
-host_hash=$(shasum -a 256 < "$app/Contents/MacOS/ddg-agents-host")
+host_hash=$(shasum -a 256 < "$app/Contents/MacOS/ddg-host")
 terminal_hash=$(shasum -a 256 < "$app/Contents/MacOS/ddg-terminal-server")
 plutil -insert DDGBootstrapSHA256 -string "${host_hash%% *}:${terminal_hash%% *}" "$app/Contents/Info.plist"
 

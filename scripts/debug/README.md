@@ -34,7 +34,7 @@ scripts/ddg-debug linux-down --arch all --json
 ```
 
 Use `amd64` / `linux-amd64` for x86-64. The debug image leaves production Docker
-files alone. It builds `ddg-terminal-server`, `ddg-agents-host`, and the
+files alone. It builds `ddg-terminal-server`, `ddg-host`, and the
 `ddg-agents-cli` executable `ddg` in `/opt/ddg-target/debug`; the host workspace
 is read-only and Cargo download caches are named volumes. `linux-down` preserves
 the caches. LLDB platform ports are published only on `127.0.0.1` (arm64 `1234`,

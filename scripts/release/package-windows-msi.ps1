@@ -39,9 +39,9 @@ $assets = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../assets/windows'
 $inputs = (Get-Item -LiteralPath $InputDirectory).FullName
 $files = [ordered]@{
     'ddg.exe' = 'CliExe'
-    'ddg-agents-host.exe' = 'HostExe'
+    'ddg-host.exe' = 'HostExe'
     'ddg-terminal-server.exe' = 'TerminalExe'
-    'ddg-agents-native.exe' = 'NativeExe'
+    'ddg-native.exe' = 'NativeExe'
     'THIRD_PARTY_NOTICES.txt' = 'NoticesFile'
 }
 $mode = if ($Sign) { 'sign' } else { 'unsigned-dry-run' }
@@ -207,7 +207,7 @@ try {
             '-out', $unbound, $MsiPath)
         [xml]$database = Get-Content -Raw -LiteralPath $unbound
         $package = $database.DocumentElement.Package
-        if (-not $package -or $package.GetAttribute('Version') -cne $Version -or $package.GetAttribute('Name') -cne 'DDG Agents' -or
+        if (-not $package -or $package.GetAttribute('Version') -cne $Version -or $package.GetAttribute('Name') -cne 'DDG' -or
             $package.GetAttribute('UpgradeCode') -ne '{37511782-5493-4CF8-865B-1E5947A37E78}') { throw 'Unexpected MSI product or version.' }
         $cabFiles = Join-Path $extract 'File'
         if (@(Get-ChildItem -LiteralPath $cabFiles -Force).Count -ne ($files.Count + 1)) { throw 'Unexpected MSI cabinet file set.' }

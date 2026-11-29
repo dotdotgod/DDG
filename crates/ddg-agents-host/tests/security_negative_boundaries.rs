@@ -397,7 +397,7 @@ fn worktree_bridge_rejects_invalid_revoked_background_plugin_and_operator_reques
 fn cli_errors_never_echo_token_arguments_and_require_environment() {
     let sb = HostSandbox::new("cli-sec");
     let run = |args: &[&str], token: Option<&str>| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ddg-agents-host"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ddg-host"));
         cmd.args(args)
             .env_remove("DDG_SESSION_TOKEN")
             .env_remove("DDG_HOST_SOCK")
@@ -545,7 +545,7 @@ time.sleep(30)
 #[test]
 fn version_does_not_touch_runtime() {
     let sandbox = HostSandbox::new("version");
-    let host = std::path::Path::new(env!("CARGO_BIN_EXE_ddg-agents-host"));
+    let host = std::path::Path::new(env!("CARGO_BIN_EXE_ddg-host"));
     for bin in [host.to_owned(), host.with_file_name("ddg-terminal-server")] {
         let runtime = sandbox.root.join("must-not-be-created");
         let output = Command::new(&bin)

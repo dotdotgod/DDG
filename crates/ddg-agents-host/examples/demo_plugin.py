@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal example backend plugin for ddg-agents-host (ext.demo.* over stdio JSON-RPC 2.0)."""
+"""Minimal example backend plugin for ddg-host (ext.demo.* over stdio JSON-RPC 2.0)."""
 
 import json
 import sys

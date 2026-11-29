@@ -61,7 +61,7 @@ impl HostSandbox {
     }
 
     fn host_bin() -> &'static str {
-        env!("CARGO_BIN_EXE_ddg-agents-host")
+        env!("CARGO_BIN_EXE_ddg-host")
     }
 
     fn term_bin() -> PathBuf {

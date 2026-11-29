@@ -1,4 +1,4 @@
-//! Runtime paths, permissions, atomic writes, and binary discovery for `ddg-agents-host`.
+//! Runtime paths, permissions, atomic writes, and binary discovery for `ddg-host`.
 
 use std::fs;
 #[cfg(unix)]

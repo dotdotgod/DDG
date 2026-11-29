@@ -76,7 +76,7 @@ uint8_t ddg_notify_init(void (*click)(const uint8_t *, size_t), void (*permissio
     @try {
         NSBundle *bundle = NSBundle.mainBundle;
         if (![bundle.bundlePath hasSuffix:@".app"] || !bundle.bundleIdentifier.length ||
-            ![bundle.executablePath.lastPathComponent isEqualToString:@"ddg-agents-native"]) return 0;
+            ![bundle.executablePath.lastPathComponent isEqualToString:@"ddg-native"]) return 0;
         center = UNUserNotificationCenter.currentNotificationCenter;
         if (!center) return 2;
         onClick = click;
