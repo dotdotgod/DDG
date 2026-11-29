@@ -1,30 +1,30 @@
-# 플러그인 시스템 `V2/S2` macOS GPUI 실창 검증 보고서
+# Plugin system `V2/S2` live macOS GPUI window verification report
 
-[보고 목차](README.md) · [구현 배치 보고서](BATCH_I1_I10.md) · [V3/S3 원격 SSH 검증 보고서](VERIFY_V3.md) · [활성 계획](../../../../plan/plugin-system/README.md)
+[Report index](README.md) · [Implementation batch report](BATCH_I1_I10.md) · [V3/S3 remote SSH verification report](VERIFY_V3.md) · [Active plan](../../../../plan/plugin-system/README.md)
 
-- **작성일:** 2026-11-29
-- **환경:** macOS arm64 실제 GPUI 창 (`./target/debug/ddg-agents-native`, 격리 스택 `/tmp/ddg-v2-s2`, 기존 `~/.config/ddg/` 무영향)
-- **검증 방법:** `CGEvent` 실제 키 입력 + `screencapture -l <wid>` Retina 창 캡처 시각 판독 + 격리 호스트 `ddg session ls/read`·`plugin ls/call`·PID 교차 검증
-- **검증 판정:** **`V2/S2` PASS (5/5 전 항목 + `⌘Q` 재접속 생존 확인)** · 사후 정리 완료(격리 잔여 PID `0`, `/tmp/ddg-v2-s2` 삭제)
+- **Date:** 2026-11-29
+- **Environment:** Live macOS arm64 GPUI window (`./target/debug/ddg-agents-native`, isolated stack `/tmp/ddg-v2-s2`, existing `~/.config/ddg/` unaffected)
+- **Verification method:** Real key input via `CGEvent`, visual inspection of Retina window captures from `screencapture -l <wid>`, and cross-checks of `ddg session ls/read`, `plugin ls/call`, and PIDs on the isolated host
+- **Verdict:** **`V2/S2` PASS (all 5 checks plus survival across `⌘Q` and reconnection)** · Cleanup complete (isolated PIDs remaining: `0`; `/tmp/ddg-v2-s2` removed)
 
 ---
 
-## 1. 항목별 실제 검증 결과
+## 1. Live verification results by check
 
-| 항목 | 수행 동작 | 시각 및 호스트 교차 검증 결과 | 판정 |
+| Check | Action | Visual and host-side findings | Verdict |
 |---|---|---|---|
-| **1. 선언형 배지 & 비색상 식별** | `S2-Main` 첫 탭(`Blocked` 상태)에 `s2_demo` `check` + `S2-OK` 배지 표시 | 상단 탭바(`1 >_ sh ! check S2-OK x`)와 좌측 `Agents > Needs Attention`(`>_ S2-Main 1h ! check S2-OK`) 모두 기본 `!` 배지를 가리지 않고 아이콘·라벨 텍스트가 나란히 표시됨. `Reload`로 세대(`gen 1 → 2`) 교체 시 구 세대 배지 자동 소멸 확인. | **PASS** |
-| **2. 단축키 보호 & 팔레트 (`⌘⇧K`)** | `⌘⇧P`, `⌘T`/`⌘W`, `⌘⇧K` 입력 | `⌘⇧P` → 기존 `Launch Agent` 모달 정상 열림(`Plugin Commands...` 항목 포함). `⌘T` → 기본 새 탭 생성(`sessions 2 → 3`), `⌘W` → 닫힘(`3 → 2`). `⌘⇧K`(`postToPid`) → **Plugin Commands** 팔레트 열림, `S2 Conflict Cmd+T`·`S2 Conflict Cmd+Shift+P`에 **`[충돌·팔레트]`** 표시 및 `↑↓`/`Enter` 실행 정상 확인. *(참고: 전역 HID tap 레벨에서는 macOS/타 앱 전역 단축키가 `⌘⇧K`를 선점할 수 있으나, 앱으로 전달된 `⌘⇧K`는 정상 동작함)* | **PASS** |
-| **3. Overlay TUI · Env 격리 · `Esc` vs `Shift+Esc` · 승격 · `⌘⇧W`** | `⌘⇧G` 실행 → `Take Control` → `Esc` → `Shift+Esc` → `⌘⇧G` 재부착 → `Open as Tab` → 신규 Overlay `⌘⇧W` → `Enter` | ① `⌘⇧G`로 `ses_01m8ked6ca1v7ccdv5t7x6ywb1`(PID `18708`) Overlay 열림, 화면 출력 `Leaked bridge/session env count: 0 ([])` 확인. ② `Take Control` 후 `Esc` 입력 시 Overlay 유지 + TUI 내부 `[ESC RECEIVED BY TUI]` 출력(`session read` 교차 확인). ③ `Shift+Esc`로 detach(포커스 복귀, `PID 18708` 생존) → `⌘⇧G` 재실행 시 중복 생성 없이 동일 `PID 18708` 재부착. ④ `Open as Tab` 클릭 시 `Background` → 가시 룸 `S2-Main` 탭 `2`로 승격. ⑤ 2번째 Overlay(`ses_01m8kefazw0z01neden41myxqa`, PID `19930`)에서 `⌘⇧W` → 인라인 확인바 `Terminate this TUI process? Cancel (Esc) Terminate (Enter)` 표시 → `Enter` 확인 시 `PID 19930` 즉시 종료·reap(`alive=NO`). | **PASS** |
-| **4. 전용 Tab TUI & `⌘Q` 생존** | 팔레트에서 `S2 Dedicated Tab TUI` 실행 → `⌘Q` 종료 → 격리 `ddg-agents-native` 재기동 | `ses_01m8keh2v30fm2300p4z0773yf`(PID `20994`, `Leaked bridge/session env count: 0 ([])`)가 `S2-Main` 탭 `3`으로 생성. `⌘Q`로 앱 정상 종료(`exit 0`) 후에도 승격 탭(`PID 18708`)과 전용 탭(`PID 20994`) 모두 호스트에서 `running` 유지. 재기동(`PID 21318`) 후 탭 `1·2·3`과 배지가 그대로 복원됨. | **PASS** |
-| **5. `Settings > Plugins` · `Reload` / `Revoke`** | `⌘,` → `Plugins` 탭 → `Reload` → `Revoke` → `Revoke trust?` 확인 | `s2_demo v0.1.0 · Running`(`link:/private/tmp/ddg-v2-s2/dev-s2`, `Capabilities: HostRead, UiBadge · Methods: 2 · Actions: 5`) 표시. `Reload` 클릭 시 `ext.s2_demo.ping` 세대 `gen: 1 → 2` 증가 및 `Plugin settings updated` 표시. `Revoke` 클릭 시 2단계 확인(`Revoke trust? Cancel Revoke`) 노출 → 확인 클릭 시 `s2_demo v0.1.0 · Revoked` (`Methods: 0`, `Copy CLI command` 안내) 전환 및 `plugin ls` `status: "revoked"` 교차 확인. | **PASS** |
+| **1. Declarative badge and identification without relying on color** | Displayed the `s2_demo` `check` + `S2-OK` badge on the first tab in `S2-Main` (state: `Blocked`) | Both the top tab bar (`1 >_ sh ! check S2-OK x`) and the sidebar's `Agents > Needs Attention` (`>_ S2-Main 1h ! check S2-OK`) showed the icon and label side by side without obscuring the default `!` badge. Confirmed that `Reload` replaced the generation (`gen 1 → 2`) and automatically removed the old generation's badge. | **PASS** |
+| **2. Shortcut protection and palette (`⌘⇧K`)** | Pressed `⌘⇧P`, `⌘T`/`⌘W`, and `⌘⇧K` | `⌘⇧P` opened the existing `Launch Agent` modal, including `Plugin Commands...`. `⌘T` created a default new tab (`sessions 2 → 3`), and `⌘W` closed it (`3 → 2`). `⌘⇧K` (`postToPid`) opened the **Plugin Commands** palette. `S2 Conflict Cmd+T` and `S2 Conflict Cmd+Shift+P` displayed **`[충돌·팔레트]`** (“conflict · palette”), and `↑↓`/`Enter` selected and ran commands as expected. *(At the global HID tap level, macOS or another app may intercept `⌘⇧K`, but `⌘⇧K` works when delivered to the app.)* | **PASS** |
+| **3. Overlay TUI, environment isolation, `Esc` vs `Shift+Esc`, promotion, and `⌘⇧W`** | Pressed `⌘⇧G` → `Take Control` → `Esc` → `Shift+Esc` → reattached with `⌘⇧G` → `Open as Tab` → `⌘⇧W` in a new overlay → `Enter` | ① `⌘⇧G` opened the overlay for `ses_01m8ked6ca1v7ccdv5t7x6ywb1` (PID `18708`); the screen showed `Leaked bridge/session env count: 0 ([])`. ② After `Take Control`, `Esc` left the overlay open and the TUI printed `[ESC RECEIVED BY TUI]` (confirmed with `session read`). ③ `Shift+Esc` detached and restored focus without terminating `PID 18708`. Pressing `⌘⇧G` again reattached to the same `PID 18708` without creating a duplicate. ④ `Open as Tab` promoted the session from `Background` to tab `2` in the visible room `S2-Main`. ⑤ In the second overlay (`ses_01m8kefazw0z01neden41myxqa`, PID `19930`), `⌘⇧W` showed the inline confirmation bar `Terminate this TUI process? Cancel (Esc) Terminate (Enter)`. Pressing `Enter` immediately terminated and reaped `PID 19930` (`alive=NO`). | **PASS** |
+| **4. Dedicated tab TUI and survival after `⌘Q`** | Ran `S2 Dedicated Tab TUI` from the palette → quit with `⌘Q` → relaunched the isolated `ddg-agents-native` | `ses_01m8keh2v30fm2300p4z0773yf` (PID `20994`, `Leaked bridge/session env count: 0 ([])`) was created as tab `3` in `S2-Main`. After the app quit normally with `⌘Q` (`exit 0`), both the promoted tab (`PID 18708`) and dedicated tab (`PID 20994`) remained `running` on the host. Relaunch (`PID 21318`) restored tabs `1·2·3` and their badges unchanged. | **PASS** |
+| **5. `Settings > Plugins` · `Reload` / `Revoke`** | `⌘,` → `Plugins` tab → `Reload` → `Revoke` → confirmed `Revoke trust?` | The app displayed `s2_demo v0.1.0 · Running` (`link:/private/tmp/ddg-v2-s2/dev-s2`, `Capabilities: HostRead, UiBadge · Methods: 2 · Actions: 5`). Clicking `Reload` advanced the `ext.s2_demo.ping` generation (`gen: 1 → 2`) and displayed `Plugin settings updated`. Clicking `Revoke` showed a second confirmation (`Revoke trust? Cancel Revoke`). Confirming switched the display to `s2_demo v0.1.0 · Revoked` (`Methods: 0`, with a `Copy CLI command` prompt); `plugin ls` confirmed `status: "revoked"`. | **PASS** |
 
 ---
 
-## 2. 사후 정리 및 미수행 경계
+## 2. Cleanup and checks not run
 
-- **정리 완료:** 재기동 창(`PID 21318`) `⌘Q` 종료, 격리 `host`/`core`/`holder` 및 테스트 PTY 전체 종료, `/tmp/ddg-v2-s2` 삭제(`stray_v2_s2_procs=0`, `v2_s2_dir_exists=NO`).
-- **여전히 미수행 (`NOT RUN`)인 외부 경계:**
-  - 실네트워크 공개 GitHub Release `ddg plugin install <owner>/<repo>@<tag>` (로컬 HTTP fixture `UT-07`로만 검증)
-  - Windows 실기 (`ConPTY` / DACL) 및 모바일 실기 ([docs/plan/mobile-client/TESTS.md](../../../../plan/mobile-client/TESTS.md))
-  - 원격 `git push` 및 릴리스 발행
+- **Cleanup complete:** Quit the relaunched window (`PID 21318`) with `⌘Q`, stopped the isolated `host`/`core`/`holder` and all test PTYs, and deleted `/tmp/ddg-v2-s2` (`stray_v2_s2_procs=0`, `v2_s2_dir_exists=NO`).
+- **External checks still `NOT RUN`:**
+  - Public GitHub Release over the live network: `ddg plugin install <owner>/<repo>@<tag>` (verified only against the local HTTP fixture `UT-07`)
+  - Live Windows (`ConPTY` / DACL) and mobile tests ([docs/plan/mobile-client/TESTS.md](../../../../plan/mobile-client/TESTS.md))
+  - Remote `git push` and release publication

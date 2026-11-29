@@ -1,0 +1,5 @@
+# Plugin system phases 1–3 — Implementation batch results
+
+**Scope: implementation batch · 2026-11-29 18:03 KST · Batch complete; overall product status is partial completion.** R0 and I1–I10 received Neon implementation review approval. Batch 7 verified the seven-crate regression suite including UT-01..08, local real-binary V1/S1, legacy wire V4/S4, and V5 dependencies and Windows cross-compilation. **V2/S2 and V3/S3 are NOT RUN.** This is neither release approval nor `FINAL.md`.
+
+[Active plan](../../../../../plan/plugin-system/README.md) · [Requirements/Q1–Q6](../../../../../plan/plugin-system/REQUIREMENTS.md) · [Data design](../../../../../plan/plugin-system/DESIGN_DATA.md) · [UX design](../../../../../plan/plugin-system/DESIGN_UI.md) · [Verification contract](../../../../../plan/plugin-system/TESTS.md) · [Tasks and dependencies](../../../../../plan/plugin-system/TASKS.md) · [Independent security review](../../../../../plan/plugin-system/SEC_REVIEW_ASTRA.md) · [Planning verdict](../PLANNING.md)

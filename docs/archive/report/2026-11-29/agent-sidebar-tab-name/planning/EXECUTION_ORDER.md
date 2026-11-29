@@ -1,0 +1,5 @@
+## Follow-up execution order and independent completion criteria
+
+`P0/G0 T0` read-only recheck → `P1/G1 T1 wire·transport ∥ T2 migration manuals` → after T1 acceptance, `P2/G2 T3 host/bridge ∥ T4 Native/notifications` → after T3 acceptance, `P3/G3 T5 CLI` → acceptance and convergence of T1–T5 → `P4/G4 V1 integration → V2 live window and OS` → `P5/G5 C1 reporting/archiving → C2 integration into main only if approved`. The unspecified release version in the docs does not block other implementation work. At most two Sol sessions are open concurrently by default; one worker owns each feature and its unit tests. Parallel work requires separate write paths, caches, and fixtures.
+
+Only T1 writes the host OpenRPC snapshot; preserve terminal OpenRPC and the WIP lockfile. Use separate build targets per package. Integration tests requiring the fixed `target/debug` binaries run serially under a single V1 runner after building the latest daemons. The next session starts at T0 by checking ownership and the baseline diff, DDG and model preflight, parent session, and dedicated resources. Do not assume external deadlines, release numbers, or user authorization for live checks.

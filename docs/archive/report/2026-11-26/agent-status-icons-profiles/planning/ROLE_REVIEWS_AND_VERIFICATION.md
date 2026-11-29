@@ -1,0 +1,11 @@
+## Role results, reviews, and verification evidence
+| Phase | Role | Model | Status | Key deliverables and reconciled findings |
+|---|---|---|---|---|
+| **A** | Environment checks (`dotdotgod config`, tools, models) | Gemini 4 Neon (High) | Complete | Confirmed `invoke_subagent` parallel support and selected `docs/plan/` as the planning root |
+| **B** | `user-requirements` ∥ `data-requirements` ∥ `validation-requirements` | Gemini 4 Neon (High) | Complete | Compared the reference and DDG designs, identified C1–C5, and got user confirmation on round-one questions `A1`–`A6` |
+| **C** | `ux-designer` → `ux-reviewer` ∥ `security-reviewer` | Gemini 4 Neon (High) | Complete | Five key UX flows; addressed eight UX and eight security findings; user confirmed `UX-1`–`UX-3` |
+| **D** | `presentation-layer-designer` ∥ `data-network-layer-designer` → `pl-reviewer` ∥ `dnl-reviewer` ∥ `security-reviewer` ∥ `validation-requirements` (second pass) | Gemini 4 Neon (High) | Complete | Five ASCII diagrams, GPUI 0.2.2 verification, and direct observations of `pi`/`codex`; incorporated 11 PL, 15 DNL, and nine security findings (`D-SEC-01`–`09`) and the 13-boundary table; user confirmed `D-1`–`D-4` |
+| **E** | `test-designer` → `test-reviewer` ∥ `security-reviewer` (tests) ∥ `review-conductor` | Gemini 4 Neon (High) | Complete | 22 TDD groups across seven crates and five scenarios; synchronized `RC-01`–`06`, `F-01`–`13`, and `E-SEC-01`–`09`; overall verdict: **ready to proceed** |
+| **F–G** | `task-planner` · `completion-reporter` | Gemini 4 Neon (High) | Complete | Seven documents under `docs/plan/agent-status-icons-profiles/`, `PLANNING.md`, and the updated index |
+
+- **Changes after design sign-off and resulting updates**: The second `validation-requirements` table described the `HostState.activities` filter as `Standard`-only. Per the agreement in `review-conductor` `RC-01` and `test-reviewer` `F-02`, standardized the wording to say that the operator channel includes `Standard` and running `rm_bg_*`, with isolation at the `plugin_host.rs` and `hub.rs` boundaries. Synchronized `MAX_ICON_BYTES=128 KiB`, `.corrupt.<ts>`, and the `AgentState`/`BlockedKind` names across all documents and tests.

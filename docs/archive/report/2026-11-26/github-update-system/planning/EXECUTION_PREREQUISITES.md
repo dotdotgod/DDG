@@ -1,0 +1,3 @@
+## Prerequisites for the next execution session
+1. **Start immediately**: `T0-A` ∥ `T0-B` (research) ∥ `T1-A` (POSIX implementation). The POSIX path (`T1-A`–`T4-B` → `T6-A`) can proceed in parallel without waiting for `T0-A/B` or `T7-A`.
+2. **Implementation and review rules**: Implementation tasks must follow `/Users/dotdot/.agents/skills/ddg-planning/roles/implementer.md`. First confirm that local `pi auth check --model openai/gpt-6.2-sol` reports `ready`, then run `hc run --bg --name <slug> --cwd /Users/dotdot/Workspace/dotdotgod-agents -- pi --provider openai --model gpt-6.2-sol --thinking medium` (no subagents). After each task, the Antigravity lead (`Gemini 4 Neon`) independently reviews `git status`, `git diff`, and actual test output.
