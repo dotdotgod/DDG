@@ -218,7 +218,7 @@ pub async fn run(mut args: Args<'_>, config: &HostsConfig, out: Output) -> Resul
                     room.as_deref().map_or_else(|| "background".into(), cell)
                 )
             };
-            if let Some(session) = crate::run::create_with_parent(&client, &params).await? {
+            if let Some(session) = crate::run::create_with_parent(&client, &params, &args).await? {
                 if !args.json {
                     return out.show(&(), || plain(&session.session_id));
                 }

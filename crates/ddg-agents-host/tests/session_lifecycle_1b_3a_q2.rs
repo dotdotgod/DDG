@@ -38,6 +38,14 @@ fn readonly(reply: &TabAttachResult, size: (u16, u16), generation: u64) {
     assert_eq!(reply.run_generation, generation);
 }
 
+fn unmeasured_parent(host: &mut common::HostClient) -> RoomCreateResult {
+    host.call(
+        "host.room_create",
+        json!({"cols": 80, "rows": 24, "default_size": true, "executor": executor("exec cat")}),
+    )
+    .unwrap()
+}
+
 #[test]
 fn readonly_fit_resizes_default_child_once_and_restart_preserves_fitted_size() {
     let mut sb = HostSandbox::new("readonly-fit");
@@ -49,7 +57,7 @@ fn readonly_fit_resizes_default_child_once_and_restart_preserves_fitted_size() {
             .unwrap()
             .contains(&json!(FEATURE_DEFAULT_SIZE_FIT_V1))
     );
-    let visible = host.visible();
+    let visible = unmeasured_parent(&mut host);
     let parent = &visible.room.tabs[0].id;
     let (token, _) = sb.get_token(parent);
     let child: SessionCreateResult = host.call("host.session_create", json!({
@@ -116,16 +124,23 @@ fn readonly_fit_resizes_default_child_once_and_restart_preserves_fitted_size() {
 }
 
 #[test]
-fn readonly_fit_protects_explicit_child_sizes() {
+fn readonly_fit_protects_explicit_and_inherited_child_sizes() {
     let mut sb = HostSandbox::new("readonly-explicit");
     sb.start_host();
     let mut host = sb.connect();
     let visible = host.visible();
-    let (token, _) = sb.get_token(&visible.room.tabs[0].id);
+    let (root_token, _) = sb.get_token(&visible.room.tabs[0].id);
+    let parent = host.hidden(&root_token, "exec cat");
+    let parent_id = &parent.session.session_id;
+    let control = attach(&mut host, parent_id, true, false, 116, 36);
+    assert_eq!(control.mode, ControlMode::Control);
+    assert_eq!((control.cols, control.rows), (116, 36));
+    let (token, _) = sb.get_token(parent_id);
     for (axes, size) in [
+        (json!({}), (116, 36)),
         (json!({"cols": 80, "rows": 24}), (80, 24)),
-        (json!({"cols": 132}), (132, 24)),
-        (json!({"rows": 40}), (80, 40)),
+        (json!({"cols": 132}), (132, 36)),
+        (json!({"rows": 40}), (116, 40)),
     ] {
         let mut params = axes;
         params["session_token"] = json!(token);
@@ -206,7 +221,7 @@ fn readonly_fit_session_restart_preserves_unviewed_or_rearms_exited() {
     let mut sb = HostSandbox::new("readonly-restart");
     sb.start_host();
     let mut host = sb.connect();
-    let visible = host.visible();
+    let visible = unmeasured_parent(&mut host);
     let (token, _) = sb.get_token(&visible.room.tabs[0].id);
     let unviewed = host.hidden(&token, "exec cat");
     let id = &unviewed.session.session_id;
