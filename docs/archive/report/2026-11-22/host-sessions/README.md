@@ -1,3 +1,3 @@
-# 호스트 세션 보고
+# Host Sessions Report
 
-[플래닝 보고](PLANNING.md) · [계획](../../../../plan/host-sessions/README.md)
+[Planning report](PLANNING.md) · [Plan](../../../../plan/host-sessions/README.md)

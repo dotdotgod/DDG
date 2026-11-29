@@ -1,0 +1,11 @@
+## Decisions on irreversible actions
+> The planning report is not approval. **None of the six gates were executed.**
+
+| Gate (task) | Action, impact, and why it is irreversible | Rationale and source | Rejected alternative | Recovery options | Approval conditions / execution status |
+|---|---|---|---|---|---|
+| `GATE-01` (`T7-A`) | `git init`, confirm `DEFAULT_UPDATE_REPO`, connect public remote, and initial `push` (history permanently exposed) | `A1`/`A11` public source | Private (no unauthenticated access) | Can delete, but cannot recall external caches | Written user approval + GitHub permissions / **Not run** |
+| `GATE-02` (`T7-A`) | Generate phase-two Ed25519 key pair and commit `const RELEASE_PUBKEYS` (risk of leakage or loss) | `A6` phase-two signing transition | Runtime env key (can be overridden) | Rotate to a new key (cannot recall old clients) | Separate phase-two approval + offline key storage / **Not run** |
+| `GATE-03` (`T7-A`) | Set GitHub Secrets (Developer ID `.p12`, Notary Key, and phase-two key; values not recorded) | `A8` automated CI signing and notarization | Manual local signing (less reproducible) | Rotate or revoke secrets (cannot recall already signed artifacts) | User approval + direct entry by a repo admin / **Not run** |
+| `GATE-04` (`T7-A`) | Actual Apple Developer ID signing and `notarytool` notarization (permanent external record with Apple) | `A8` Gatekeeper/`spctl` | Unsigned/ad-hoc (blocked) | Can only sign and notarize again; history cannot be erased | User approval + Apple Developer credentials / **Not run** |
+| `GATE-05` (`T7-A`) | Push tag (`vX.Y.Z`) and publish the first public release (immediately available worldwide) | `A1` official distribution | Keep as draft (not accessible) | Can withdraw or patch, but cannot recall downloaded caches; verify the draft first | `T5-B` and `T6-A` complete + user approval / **Not run** |
+| `GATE-06` (`T8-A`) | Merge into `main` after completion and `push` remotely (changes and publishes base-branch history) | Global policy §2-6 and `T8-A` | Leave it unmerged long-term (divergence) | Can `git revert`; no forced history rewrite after pushing | `T6-A`, `T6-B`, and `T7-A` complete + user approval / **Not run** |

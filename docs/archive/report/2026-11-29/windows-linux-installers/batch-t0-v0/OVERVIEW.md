@@ -1,0 +1,3 @@
+# Windows and Linux installers — T0–T6 / V0 partial batch report (2026-11-29)
+
+**T1–T6 and the updater staging fix passed Neon review. All local V0 checks that required no credentials exited with code 0.** This is not release approval. Live Windows testing, hosted CI, production signing, and public verification remain pending. The V0 results are submitted for Neon's final technical confirmation. [Active plan](../../../../../plan/windows-linux-installers/README.md) · [Design](../../../../../plan/windows-linux-installers/DESIGN.md) · [Tasks](../../../../../plan/windows-linux-installers/TASKS.md) · [Prior planning report](../PLANNING.md)

@@ -1,0 +1,2 @@
+## Task order, dependencies, and parallel groups
+- `T0` → `T1` (`proto` + OpenRPC) → **Parallel group A** (`T2-A` `vt` ∥ `T2-B` `transport`) → `T3` (`terminal-server`) → **Parallel group B** (`T4-A` `host` ∥ `T4-B` `cli`) → `T5` (`native` GPUI) → **Parallel verification** (`T6-A` agent scenarios ∥ `T6-B` manual GUI verification) → `T6-C` (final report, archiving, and merge into `main` if approved).

@@ -1,4 +1,4 @@
-# 숫자 탭과 키맵 보고
+# Numbered Tabs and Keymap Report
 
-- [플래닝 보고](PLANNING.md)
-- [보관된 계획](../../../plan/numbered-tabs/README.md)
+- [Planning report](PLANNING.md)
+- [Archived plan](../../../plan/numbered-tabs/README.md)

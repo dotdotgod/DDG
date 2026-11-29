@@ -1,0 +1,12 @@
+## Requirements, Assumptions, and Design Options
+- **Selected options, rationale, evidence, and impact**:
+  - **Opt-in Hub (`DDG_HUB_ENABLED=1`) and one bidirectional `host.relay_attach`**: Prevents exposure of keys and configuration on remote hosts and simplifies bidirectional communication (`hop == 1`) to a single channel.
+  - **One reset notification path (`CatalogSubscribeResult.reset_notice`)**: Removing the duplicate `HostHelloResult` path prevents GUI state divergence.
+  - **One reattach path (`sync_machine_rooms`)**: Removing the duplicate `tab_attach` in `HostBridge::restart_tab` prevents duplicate streams and flicker.
+  - **RAM-only tokens, fail-closed CSPRNG, and `ct_eq`/zeroize**: Prevents leaks through the catalog or logs and protects against timing attacks.
+- **Alternatives and reasons for excluding them**:
+  - `1A` (assign a new ID on restart): Would interrupt ongoing agent communication.
+  - Full mesh or remote key distribution (`Option 2`): A remote compromise could allow lateral movement.
+  - Dual v1/v2 schema compatibility: Would sharply increase RPC and client complexity.
+  - Separate `host.relay_exec` RPC, `session.purge_mailbox` RPC, and `pending_recovery_exits`: Removed after review to reduce the attack surface and duplicated state.
+- **Work considered outside the required scope**: A GUI for managing hidden rooms, a persistent message database, and automated GPUI click E2E tests were excluded. The in-scope alternatives are bridge CLI `session list/move` and manual GUI scenario 2.

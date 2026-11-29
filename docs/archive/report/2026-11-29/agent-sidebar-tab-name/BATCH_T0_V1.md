@@ -1,31 +1,31 @@
-# Agents 사이드바 탭 별칭 — T0–T5 구현 및 V1 통합 검증 (2026-11-29)
+# Agents sidebar tab aliases — T0–T5 implementation and V1 integration verification (2026-11-29)
 
-**G1·G2·G3 Neon 기술/설계 리뷰 PASS(각각 결함 0건). V1 통합 빌드 exit 0, 테스트 442 passed / 0 failed / 1 ignored, exit 0.** V1은 Astra가 실행한 자동 검증이다. 실창·OS 알림 확인이 남아 있어 [계획](../../../../plan/agent-sidebar-tab-name/README.md)은 활성 상태로 유지한다. 최종 완료·배포 보고가 아니다.
+**G1, G2, and G3 Neon technical/design review PASS (zero defects each). V1 integration build exit 0; tests: 442 passed / 0 failed / 1 ignored, exit 0.** Astra ran the automated V1 verification. Live-window and OS notification checks are still pending, so the [plan](../../../../plan/agent-sidebar-tab-name/README.md) remains active. This is not a final completion or deployment report.
 
-## 동작 및 이행
+## Behavior and migration
 
-Agents 행은 별칭이 있으면 `rules-sol · Workspace`, 없으면 `Workspace`를 표시한다. 별칭과 프로세스가 갱신하는 라이브 제목(`--title`)은 독립적이다. 별칭은 표시 전용이며 탭 선택, Peek, 계보, 권한을 결정하지 않는다.
+An Agents row shows `rules-sol · Workspace` when there is an alias and `Workspace` otherwise. The alias and the process-updated live title (`--title`) are independent. The alias is display-only; it does not determine tab selection, Peek, lineage, or permissions.
 
-`tab_create_name_v1`을 도입하는 릴리스부터 `ddg run pi --new-room --name lab`은 **탭**을 `lab`으로 명명한다. 기존처럼 **룸만** 명명하려면 `ddg run pi --new-room --room-name lab`, 둘 다 명명하려면 여기에 `--name first-tab`을 추가한다. `ddg room create --name` 및 `ddg session move --new-room [name]`은 그대로다. 출시 태그는 지정하지 않았다. 구 Native가 새 호스트 별칭을 잠금 화면에 노출할 수 있으므로 Native를 호스트보다 먼저 또는 함께 갱신해야 한다.
+Starting with the release that introduces `tab_create_name_v1`, `ddg run pi --new-room --name lab` names the **tab** `lab`. To name **only the room** as before, use `ddg run pi --new-room --room-name lab`. To name both, add `--name first-tab`. `ddg room create --name` and `ddg session move --new-room [name]` are unchanged. No release tag was specified. Older Native builds can expose aliases from newer hosts on the lock screen, so update Native before or alongside the host.
 
-## 배치별 근거
+## Evidence by batch
 
-기준 HEAD `2a3e854ff1e88c9c5940ed0de84897f37649d4d3`. 아래 파일 목록과 diff는 HEAD 대비 전체 WIP가 아니라 각 배치 **착수 직전 작업 트리** 대비다.
+Baseline HEAD: `2a3e854ff1e88c9c5940ed0de84897f37649d4d3`. The file lists and diffs below are relative to the **working tree immediately before each batch**, not the entire WIP relative to HEAD.
 
-| 단계 | 구현·검증 결과 | 판정 / 로컬 근거 |
+| Stage | Implementation and verification results | Verdict / local evidence |
 |---|---|---|
-| T0 | 수정 52개·미추적 37개·staged 없음. create 구조체·리터럴 위치, 기존 fit/notification WIP, 두 스키마와 lockfile 해시 확인. 구현 소스 쓰기 없음. | 기준 확보 · `/private/tmp/ddg-name-g1.rcWY1l/{status,manifest,calls}` |
-| G1: T1 ∥ T2 | 두 create RPC의 선택적 `name`, 같은 연결에서 기능 협상. 구 호스트에 명시 이름(빈 문자열 포함)을 보내지 않고, 무명 요청에는 필드를 생략. 두 내장 매뉴얼에 CLI 이행 및 혼합 버전 주의 사항 반영. Proto 48, transport lib 53 통과. | Neon PASS · `/private/tmp/ddg-name-g1.rcWY1l/g1.diff` |
-| G2: T3 ∥ T4 | 호스트는 raw non-null 이름의 권한을 캐시/정제 전에 검사한다. 플러그인·원격 릴레이 제한, 같은 호스트 직접 브리지, 카탈로그 정제 검증. Native는 정규화한 별칭 하나를 행·툴팁·상단 탭·Peek에 사용하고 OS 알림의 자유 입력 별칭 fallback만 제외한다. Host 77 통과; Native 필터 agent_list 15, tab_rename 6, notifications 8, peek 6 통과. | Neon PASS · `/private/tmp/ddg-name-g2.3J7XJ7/g2.diff` |
-| G3: T5 | 단일 준비 태스크라 Sol 1명이 파서·실행 경로·e2e를 함께 소유했다. 실제 격리 PTY로 새 룸의 네 조합(룸만/탭만/둘 다/title+룸), 배치와 부모 계보, 이름 필드 양쪽을 확인했다. Named invalid는 생성 없이 실패, unnamed invalid는 기존 fallback, revoked는 기존 오류 전파. 도움말·매뉴얼 일치, CLI 53 통과. | Neon PASS · `/private/tmp/ddg-name-g3.BpwwVB/g3.diff` |
+| T0 | 52 modified files, 37 untracked, none staged. Checked create structs and literal locations, existing fit/notification WIP, both schemas, and the lockfile hash. No implementation source was written. | Baseline captured · `/private/tmp/ddg-name-g1.rcWY1l/{status,manifest,calls}` |
+| G1: T1 ∥ T2 | Optional `name` on both create RPCs, with capability negotiation on the same connection. Explicit names, including empty strings, are not sent to older hosts; unnamed requests omit the field. Both embedded manuals document CLI migration and mixed-version caveats. Proto: 48 passed; transport library: 53 passed. | Neon PASS · `/private/tmp/ddg-name-g1.rcWY1l/g1.diff` |
+| G2: T3 ∥ T4 | The host authorizes the raw non-null name before consulting the cache or sanitizing it. Verified plugin and remote relay restrictions, the direct same-host bridge, and catalog sanitization. Native uses one normalized alias for the row, tooltip, top tab bar, and Peek. The only OS notification change is removal of the free-form alias fallback. Host: 77 passed. Native filters passed: agent_list 15, tab_rename 6, notifications 8, peek 6. | Neon PASS · `/private/tmp/ddg-name-g2.3J7XJ7/g2.diff` |
+| G3: T5 | Only one task was ready, so one Sol owned the parser, execution path, and end-to-end tests. A real isolated PTY verified the four new-room combinations (room only, tab only, both, title + room), placement and parent lineage, and both name fields. Named requests with invalid tokens fail without creating anything; unnamed requests with invalid tokens keep the existing fallback; revoked tokens propagate the existing error. Help and manuals agree; CLI: 53 passed. | Neon PASS · `/private/tmp/ddg-name-g3.BpwwVB/g3.diff` |
 
-G1–G3의 Astra 독립 로그는 각각 위 diff와 같은 증거 루트의 `astra/`(G1·G3) 또는 `astra-*.log`(G2)에 있다. G3 중 기존 짧은 BG preset 테스트가 한 번 실패했으나 재실행, 최종 독립 실행과 V1에서 통과했다. T5 생성기록과 현재 ID/세대(1)를 대조한 뒤 종료했다. V1 전에 이 계획에서 생성한 Sol 5개가 모두 닫힌 것을 확인했다.
+Astra's independent G1–G3 logs are in `astra/` (G1 and G3) or `astra-*.log` (G2) under the same evidence root as each diff above. An existing short-lived BG preset test failed once during G3 but passed on rerun, on the final independent run, and in V1. The T5 session was closed after matching its creation record against the current ID and generation (1). Before V1, all five Sol sessions created for this plan were confirmed closed.
 
-## 구현 변경 파일 — 25개 (6 + 15 + 4)
+## Implementation files changed — 25 (6 + 15 + 4)
 
-C1에서 작성하는 이 보고서와 목차 두 곳은 구현 파일 수에 포함하지 않는다.
+This C1 report and the two indexes are not included in the implementation file count.
 
-| 배치 | 파일 (저장소 루트 기준) |
+| Batch | File (relative to the repository root) |
 |---|---|
 | G1/T1 | `crates/ddg-agents-proto/src/host.rs` |
 | G1/T1 | `crates/ddg-agents-proto/src/openrpc.rs` |
@@ -53,14 +53,14 @@ C1에서 작성하는 이 보고서와 목차 두 곳은 구현 파일 수에 �
 | G3/T5 | `crates/ddg-agents-cli/src/session.rs` |
 | G3/T5 | `crates/ddg-agents-cli/tests/cli_e2e.rs` |
 
-## V1 — 통합 게이트
+## V1 — Integration gate
 
-macOS 로컬, Cargo/rustc 1.100.0. 저장소 루트에서 `PATH="$HOME/.cargo/bin:$PATH"`, `CARGO_TARGET_DIR="$PWD/target"`, `GHOSTTY_VT_LIB_DIR=/tmp/ddg-vt.t10r26/ghostty-vt.xcframework/macos-arm64_x86_64` 사용. `DDG_UPDATE_SCHEMA`와 라이브 DDG 세션/소켓 환경을 해제했다. 빌드 완료 후 같은 target에서 테스트를 시작했다. 코드·설정·스키마 수정 또는 테스트 재시도 없음.
+Local macOS, Cargo/rustc 1.100.0. From the repository root, used `PATH="$HOME/.cargo/bin:$PATH"`, `CARGO_TARGET_DIR="$PWD/target"`, and `GHOSTTY_VT_LIB_DIR=/tmp/ddg-vt.t10r26/ghostty-vt.xcframework/macos-arm64_x86_64`. Unset `DDG_UPDATE_SCHEMA` and the live DDG session/socket environment variables. Once the build completed, tests started in the same target directory. No code, configuration, or schema changes and no test retries.
 
-| 단계 (UTC) | 명령 | exit | 전체 stdout/stderr |
+| Stage (UTC) | Command | exit | Full stdout/stderr |
 |---|---|---:|---|
-| 빌드 03:59:09–03:59:30 | `cargo build --locked -p ddg-terminal-server -p ddg-agents-host -p ddg-agents-cli -p ddg-agents-native` | 0 | `/private/tmp/ddg-name-v1/build.log` |
-| 테스트 03:59:39–04:00:56 | `cargo test --locked -p ddg-agents-proto -p ddg-agents-transport -p ddg-agents-host -p ddg-agents-cli -p ddg-agents-native` | 0 | `/private/tmp/ddg-name-v1/test.log` |
+| Build 03:59:09–03:59:30 | `cargo build --locked -p ddg-terminal-server -p ddg-agents-host -p ddg-agents-cli -p ddg-agents-native` | 0 | `/private/tmp/ddg-name-v1/build.log` |
+| Tests 03:59:39–04:00:56 | `cargo test --locked -p ddg-agents-proto -p ddg-agents-transport -p ddg-agents-host -p ddg-agents-cli -p ddg-agents-native` | 0 | `/private/tmp/ddg-name-v1/test.log` |
 
 | crate | passed | failed | ignored |
 |---|---:|---:|---:|
@@ -69,19 +69,19 @@ macOS 로컬, Cargo/rustc 1.100.0. 저장소 루트에서 `PATH="$HOME/.cargo/bi
 | `ddg-agents-host` | 77 | 0 | 0 |
 | `ddg-agents-cli` | 53 | 0 | 0 |
 | `ddg-agents-native` | 208 | 0 | 0 |
-| **합계** | **442** | **0** | **1** |
+| **Total** | **442** | **0** | **1** |
 
-Transport의 `live_docker_exec_sshd_control_takeover_and_restart_restore`는 `ddg-agents-host:test` Docker 이미지를 요구하는 기존 opt-in 테스트라 기본 명령에서 ignored다. 성공 건수에 포함하지 않았다. `ddg-terminal-server`는 빌드 및 통합 테스트의 실제 형제 바이너리이며 별도 패키지 테스트 대상으로 세지 않았다. 원본 종료 코드·집계: `/private/tmp/ddg-name-v1/{build.exit,test.exit,counts.txt}`.
+The transport test `live_docker_exec_sshd_control_takeover_and_restart_restore` is an existing opt-in test that needs the `ddg-agents-host:test` Docker image. The default command leaves it ignored, and it is not included in the pass count. `ddg-terminal-server` is a real sibling binary used in the build and integration tests; it was not counted as a separate package test target. Original exit codes and totals: `/private/tmp/ddg-name-v1/{build.exit,test.exit,counts.txt}`.
 
-V1 입력 25개 파일의 바이트가 각 Neon 수락 배치의 최종 해시와 일치했다. 빌드/테스트 전후 전체 tracked 및 nonignored untracked 파일 목록·SHA-256과 staged diff도 같았다. C1 문서 쓰기 전 T0 기준과 대조한 보호 파일:
+The bytes of all 25 V1 input files matched the final hashes of their Neon-accepted batches. The list and SHA-256 hashes of all tracked and nonignored untracked files, as well as the staged diff, were unchanged before and after the build and tests. Protected files checked against T0 before writing the C1 documents:
 
-| 파일 | V1 SHA-256 (T0와 동일) |
+| File | V1 SHA-256 (same as T0) |
 |---|---|
 | `Cargo.lock` | `cf0e11317db2aecbe26ccbf8cc5aa94486bb87427fc7e12b820689fae972c7c8` |
 | `schema/ddg-terminal-server.openrpc.json` | `4032bfcfc8fcdb4c69b97b4572d4c4543baeb4f871e048116a1ef98b42231650` |
 
-## 잔여 게이트
+## Remaining gates
 
-- **V2 = NOT RUN (manual macOS GUI & OS notification check pending).** 헤드리스 검증은 좁은 폭에서 실제 픽셀 말줄임/형제 구별이나 macOS 알림 센터·잠금 화면의 실제 표시를 증명하지 않는다. 권한 있는 담당자가 [실기 시나리오](../../../../plan/agent-sidebar-tab-name/TASKS.md)를 격리 환경에서 관찰하고 기록해야 한다.
-- **C1은 부분 보고만.** 물리 관찰 전 `FINAL.md` 작성이나 활성 계획의 archive 이동은 하지 않았다. 새 룸 승격은 탭 생성과 별도 RPC다. 실패 시 기존 ID로 확인하며, 자동 재생성/닫기를 하지 않는 경로는 코드로 확인했으나 승격 실패 자체를 강제 주입하지는 않았다.
-- **C2 = NOT RUN (commit/merge/push unapproved).** 설치·배포도 하지 않았다. 이 보고는 V2 또는 통합/릴리스 승인을 대신하지 않는다.
+- **V2 = NOT RUN (manual macOS GUI & OS notification check pending).** Headless verification does not establish how text actually truncates or whether sibling tabs are distinguishable at narrow widths, nor how notifications appear in macOS Notification Center or on the lock screen. An authorized tester must observe and record the [live test scenarios](../../../../plan/agent-sidebar-tab-name/TASKS.md) in an isolated environment.
+- **C1 is a partial report only.** No `FINAL.md` was written and the active plan was not archived before live observation. Promotion to a new room is a separate RPC from tab creation. On failure, check the existing ID. Code inspection confirmed that the path does not recreate or close the tab automatically, but no promotion failure was deliberately injected.
+- **C2 = NOT RUN (commit/merge/push unapproved).** Installation and deployment also did not take place. This report does not substitute for V2 or integration/release approval.

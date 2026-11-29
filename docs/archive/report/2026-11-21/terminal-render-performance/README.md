@@ -1,3 +1,3 @@
-# 렌더링 최적화 보고
+# Terminal Rendering Optimization Report
 
-[플래닝 보고](PLANNING.md)
+[Planning report](PLANNING.md)

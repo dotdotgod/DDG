@@ -1,0 +1,3 @@
+## 3. Phase F execution order and dependencies
+
+First integrate the sequence in the [task specification](../../../../../plan/plugin-system/TASKS.md): R0 (investigation) → I1 shared contracts ∥ I2 archive → I3 terminal-server ∥ I4 storage/loader → I5 admin/PTY boundary. Close S1 with I6 hooks ∥ I7 local CLI; S2/S4 with I8 opt-in wire → I9 GPUI; and S3 with I2+I5+I7 → I10 Release and SSH. Shared modules, schemas, and Cargo.lock have a single editor or are updated serially. V5 collects UT-01..08, the seven-crate regression suite, evidence of no host→reqwest dependency path, and V1–V4 live evidence. Each I row specifies Sol medium and the exact implementer role path.

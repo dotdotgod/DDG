@@ -1,0 +1,7 @@
+## 6. Archiving and merge handoff
+
+The report is `docs/archive/report/2026-11-29/plugin-system/PLANNING.md`; the [index](../README.md) is in the same directory. Keep the plan in **docs/plan/plugin-system/**. It is linked from the [active plan list](../../../../../plan/README.md) and the [report index](../../../../README.md). Move the completed plan to docs/archive/plan/plugin-system/ and update links only after all implementation and verification are complete. Merge into main: **not approved or performed; no commit**.
+
+**Summary for the body of a future approved merge/squash commit** (update with actual results at that time):
+
+> Plan: docs/plan/plugin-system/README.md and TASKS.md (use the completed path if moved). Report: docs/archive/report/2026-11-29/plugin-system/PLANNING.md plus the applicable batch and overall report paths. Q1–Q6 all A: existing mobile wire compatibility, post-event notification and state convergence, operator trust, a fixed Release, one pinned SSH target, and interactive approval. Unattended/container installation, an untrusted-code sandbox, and mobile UI are excluded. The v4 design closed with zero remaining P0/P1 items, down from P0 3/P1 13/P2 3 initially. No change to current scope. Add the actual implementation approver and scope, UT/dependency/S1–S4 results, per-platform unverified items, and same-UID and PATH limitations. Do not turn failures or NOT RUN into PASS.
