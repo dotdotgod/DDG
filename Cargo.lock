@@ -1332,6 +1332,7 @@ dependencies = [
  "ddg-agents-proto",
  "ddg-agents-transport",
  "ddg-agents-update",
+ "ddg-room-image",
  "libc",
  "serde",
  "serde_json",
@@ -1370,16 +1371,14 @@ dependencies = [
  "ddg-agents-transport",
  "ddg-agents-update",
  "ddg-agents-vt",
+ "ddg-room-image",
  "gpui",
  "image",
  "libc",
  "notify",
- "png 0.18.1",
- "resvg",
  "roxmltree",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "tokio",
  "unicode-segmentation",
@@ -1456,6 +1455,21 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "ddg-agents-proto",
+]
+
+[[package]]
+name = "ddg-room-image"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ddg-agents-proto",
+ "image",
+ "libc",
+ "png 0.18.1",
+ "resvg",
+ "roxmltree",
+ "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]
