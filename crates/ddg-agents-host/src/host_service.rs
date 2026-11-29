@@ -2133,6 +2133,22 @@ impl HostService {
         Ok(Some(gate))
     }
 
+    async fn live_parent_pty(&self, session_id: &str) -> Result<Option<PtyInfo>, RpcError> {
+        let parent = {
+            let st = self.lock();
+            find_tab(&st.catalog, session_id)
+                .ok()
+                .and_then(|(_, tab)| tab.pty_id.map(|id| (id, tab.run_generation)))
+        };
+        let Some((pty_id, generation)) = parent else {
+            return Ok(None);
+        };
+        let live: PtyListResult = self.term()?.call("pty.list", json!({})).await?;
+        Ok(live.ptys.into_iter().find(|pty| {
+            pty.pty_id == pty_id && pty.session_id == session_id && pty.run_generation == generation
+        }))
+    }
+
     pub async fn session_local(
         &self,
         method: &str,
@@ -2184,8 +2200,20 @@ impl HostService {
                 let _gate = self.prepare_worktree_tab(&target, &mut tab, params.worktree_scope).await?;
                 tab.parent_session_id = Some(caller.session_id.clone());
                 tab.parent_host_id = caller.is_remote.then(|| caller.host_id.clone());
-                let default_size = params.cols.is_none() && params.rows.is_none();
-                let size = (params.cols.unwrap_or(80), params.rows.unwrap_or(24));
+                let parent = if !caller.is_remote && (params.cols.is_none() || params.rows.is_none()) {
+                    self.live_parent_pty(&caller.session_id).await?
+                } else {
+                    None
+                };
+                let (parent_cols, parent_rows) =
+                    parent.as_ref().map_or((80, 24), |pty| (pty.cols, pty.rows));
+                let size = (
+                    params.cols.unwrap_or(parent_cols),
+                    params.rows.unwrap_or(parent_rows),
+                );
+                let default_size = params.cols.is_none()
+                    && params.rows.is_none()
+                    && parent.is_none_or(|pty| pty.awaiting_initial_fit);
                 let room = self.create(target, tab, size, default_size, false).await?;
                 let result = json!(SessionCreateResult {
                     session: self.summary(&room, room.tabs.last().expect("created session"))

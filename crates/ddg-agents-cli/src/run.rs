@@ -45,6 +45,7 @@ fn caller_session_token(
 pub(crate) async fn create_with_parent(
     client: &HostClient,
     params: &TabCreateParams,
+    args: &Args<'_>,
 ) -> Result<Option<SessionSummary>> {
     let Some(token) = client
         .hello()
@@ -64,8 +65,9 @@ pub(crate) async fn create_with_parent(
             title: params.title.clone(),
             idempotency_key: None,
             session_token: Some(token),
-            cols: (!params.default_size).then_some(params.cols),
-            rows: (!params.default_size).then_some(params.rows),
+            // Let the host inherit any axis the caller did not explicitly set.
+            cols: args.has("cols").then_some(params.cols),
+            rows: args.has("rows").then_some(params.rows),
         })
         .await
     {
@@ -135,7 +137,7 @@ pub async fn run(args: &Args<'_>, out: Output) -> Result {
         rows: size.rows,
         default_size: size.default_size,
     };
-    let session = create_with_parent(&client, &params).await?;
+    let session = create_with_parent(&client, &params, args).await?;
     let (id, promote) = if let Some(session) = session {
         (session.session_id, in_new_room)
     } else if in_new_room && params.title.is_none() && params.name.is_none() {
