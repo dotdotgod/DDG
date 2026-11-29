@@ -1,0 +1,855 @@
+//! Room-specific editing and icon fetching; tab rename stays in the shared modal.
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet, VecDeque},
+    sync::Arc,
+};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use ddg_agents_proto::host::{RoomIconMeta, RoomIconPatch, RoomNamePatch, RoomUpdateParams};
+use gpui::{ImageSource, ObjectFit, PathPromptOptions};
+
+use crate::{
+    host_bridge::{RoomConnection, RoomRpcReply, RoomRpcTarget},
+    room_icon::{self, PreparedRoomIcon},
+    *,
+};
+
+const CACHE_ENTRIES: usize = 128;
+const CACHE_BYTES: usize = 16 * 1024 * 1024;
+const HOST_IN_FLIGHT: usize = 4;
+const HOST_WAITING: usize = 32;
+const FAILURES: usize = 256;
+const ALREADY_SENT: &str =
+    "Room update was already sent to the host; waiting for host confirmation.";
+
+#[derive(Default)]
+pub(crate) enum RoomIconDraft {
+    #[default]
+    Keep,
+    Clear,
+    Replace(PreparedRoomIcon),
+}
+
+pub(crate) struct RoomEdit {
+    pub instance_id: u64,
+    pub initial_name: Option<String>,
+    pub connection: Option<RoomConnection>,
+    pub draft: RoomIconDraft,
+    pub picking: bool,
+    pub pick_seq: u64,
+}
+
+impl RoomEdit {
+    pub fn new(
+        instance_id: u64,
+        initial_name: Option<String>,
+        connection: Option<RoomConnection>,
+    ) -> Self {
+        Self {
+            instance_id,
+            initial_name,
+            connection,
+            draft: RoomIconDraft::Keep,
+            picking: false,
+            pick_seq: 0,
+        }
+    }
+
+    fn supported(&self) -> bool {
+        self.connection.as_ref().is_some_and(|c| c.supported)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Fetch {
+    target: RoomRpcTarget,
+    room_id: RoomId,
+    icon: RoomIconMeta,
+}
+
+#[derive(Default)]
+pub(crate) struct RoomIcons {
+    // The display cache never owns source/encoded bytes or registers with AppAssets.
+    cache: HashMap<(String, String), CacheEntry>,
+    used: usize,
+    clock: Cell<u64>,
+    flights: HashMap<u64, Fetch>,
+    failures: VecDeque<Fetch>,
+    wanted: HashSet<(String, String)>,
+    sent_notice: Option<(String, u64)>,
+    #[cfg(test)]
+    picker: Option<tokio::sync::oneshot::Sender<Option<PathBuf>>>,
+}
+
+struct CacheEntry {
+    image: Arc<RenderImage>,
+    meta: RoomIconMeta,
+    touched: Cell<u64>,
+}
+
+fn decoded_bytes(meta: &RoomIconMeta) -> usize {
+    usize::from(meta.width) * usize::from(meta.height) * 4
+}
+
+fn release(image: Arc<RenderImage>, cx: &mut App) {
+    // A bridge drain or click may be inside a window update; defer until it's back in App.
+    cx.defer(move |cx| {
+        #[cfg(test)]
+        tests::record_texture_release(&image);
+        cx.drop_image(image, None);
+    });
+}
+
+impl RoomIcons {
+    fn tick(&self) -> u64 {
+        let next = self.clock.get() + 1;
+        self.clock.set(next);
+        next
+    }
+
+    fn get(&self, host: &str, meta: &RoomIconMeta) -> Option<Arc<RenderImage>> {
+        let entry = self.cache.get(&(host.to_owned(), meta.sha256.clone()))?;
+        if entry.meta != *meta {
+            return None;
+        }
+        entry.touched.set(self.tick());
+        Some(entry.image.clone())
+    }
+
+    fn insert(
+        &mut self,
+        host: &str,
+        meta: &RoomIconMeta,
+        image: Arc<RenderImage>,
+        cx: &mut App,
+    ) -> bool {
+        let key = (host.to_owned(), meta.sha256.clone());
+        let bytes = decoded_bytes(meta);
+        if let Some(entry) = self.cache.get(&key) {
+            entry.touched.set(self.tick());
+            return false;
+        }
+        while self.cache.len() >= CACHE_ENTRIES || self.used + bytes > CACHE_BYTES {
+            let key = self
+                .cache
+                .iter()
+                .min_by_key(|(key, entry)| (self.wanted.contains(*key), entry.touched.get()))
+                .unwrap()
+                .0
+                .clone();
+            let entry = self.cache.remove(&key).unwrap();
+            self.used -= decoded_bytes(&entry.meta);
+            release(entry.image, cx);
+        }
+        self.cache.insert(
+            key,
+            CacheEntry {
+                image,
+                meta: meta.clone(),
+                touched: Cell::new(self.tick()),
+            },
+        );
+        self.used += bytes;
+        true
+    }
+
+    fn fail(&mut self, fetch: Fetch) {
+        if self.failures.len() == FAILURES {
+            self.failures.pop_front();
+        }
+        self.failures.push_back(fetch);
+    }
+
+    pub fn forget_profile(&mut self, profile: &str) {
+        self.flights
+            .retain(|_, fetch| fetch.target.profile != profile);
+        self.failures
+            .retain(|fetch| fetch.target.profile != profile);
+    }
+}
+
+pub(crate) fn release_preview(draft: RoomIconDraft, cx: &mut App) {
+    if let RoomIconDraft::Replace(prepared) = draft {
+        release(prepared.preview, cx);
+    }
+}
+
+impl Desktop {
+    pub(crate) fn note_room_update_sent(&mut self, host: String, req_id: u64) {
+        self.room_icons.sent_notice = Some((host, req_id));
+        self.notice = Some(ALREADY_SENT.into());
+    }
+
+    pub(crate) fn forget_room_icon_connection(&mut self, profile: &str) {
+        self.room_icons.forget_profile(profile);
+        if self
+            .room_icons
+            .sent_notice
+            .as_ref()
+            .is_some_and(|(host, _)| host == profile)
+        {
+            self.room_icons.sent_notice = None;
+            if self.notice.as_deref() == Some(ALREADY_SENT) {
+                self.notice =
+                    Some("Connection lost while saving. Check the room after reconnecting.".into());
+            }
+        }
+    }
+
+    fn room_icon_room(&self, key: &RoomKey) -> Option<&RoomView> {
+        self.machine(&key.host_id)?
+            .rooms
+            .iter()
+            .find(|room| room.id == key.room_id && room.has_selectable_tabs())
+    }
+
+    pub(crate) fn room_connection(&self, profile: &str) -> Option<RoomConnection> {
+        let machine = self.machine(profile)?;
+        let connection = self.bridge.room_connection(profile)?;
+        (machine.is_connected()
+            && machine.catalog_seq.is_some()
+            && machine.connected_host_id.as_deref() == Some(connection.host_id()))
+        .then_some(connection)
+    }
+
+    pub(crate) fn room_badge_image(
+        &self,
+        profile: &str,
+        room: &RoomView,
+    ) -> Option<Arc<RenderImage>> {
+        let connection = self.room_connection(profile)?;
+        if !connection.supported {
+            return None;
+        }
+        self.room_icons
+            .get(connection.host_id(), room.icon.as_ref()?)
+    }
+
+    pub(crate) fn schedule_room_icons(&mut self) {
+        self.room_icons.flights.retain(|_, fetch| {
+            self.bridge.room_connection(&fetch.target.profile).as_ref()
+                == Some(&fetch.target.connection)
+        });
+        if self.section_collapsed("section:rooms") {
+            self.room_icons.wanted.clear();
+            return;
+        }
+        let mut wanted = HashSet::new();
+        let mut wanted_bytes = 0;
+        let mut candidates = Vec::new();
+        for machine in self
+            .machines
+            .iter()
+            .filter(|m| m.profile.id == self.active_host_id)
+            .chain(
+                self.machines
+                    .iter()
+                    .filter(|m| m.profile.id != self.active_host_id),
+            )
+        {
+            if machine.collapsed && self.show_machine_sections() {
+                continue;
+            }
+            let Some(connection) = self
+                .room_connection(&machine.profile.id)
+                .filter(|c| c.supported)
+            else {
+                continue;
+            };
+            let active = self
+                .room_icons
+                .flights
+                .values()
+                .filter(|f| f.target.profile == machine.profile.id)
+                .count();
+            let mut queued = Vec::new();
+            let mut queued_hashes = HashSet::new();
+            for room in machine
+                .rooms
+                .iter()
+                .filter(|room| room.has_selectable_tabs())
+            {
+                let Some(icon) = room.icon.as_ref() else {
+                    continue;
+                };
+                let key = (
+                    machine.connected_host_id.as_deref().unwrap(),
+                    icon.sha256.as_str(),
+                );
+                if !wanted.contains(&key) {
+                    let bytes = decoded_bytes(icon);
+                    if wanted.len() >= CACHE_ENTRIES || wanted_bytes + bytes > CACHE_BYTES {
+                        continue;
+                    }
+                    wanted.insert(key);
+                    wanted_bytes += bytes;
+                }
+                if self
+                    .room_icons
+                    .cache
+                    .contains_key(&(key.0.to_owned(), key.1.to_owned()))
+                    || self
+                        .room_icons
+                        .flights
+                        .values()
+                        .any(|f| f.target.connection.host_id() == key.0 && f.icon.sha256 == key.1)
+                    || queued_hashes.contains(&key.1)
+                {
+                    continue;
+                }
+                let fetch = Fetch {
+                    target: RoomRpcTarget {
+                        profile: machine.profile.id.clone(),
+                        connection: connection.clone(),
+                    },
+                    room_id: room.id.clone(),
+                    icon: icon.clone(),
+                };
+                let failed = self.room_icons.failures.iter().any(|failure| {
+                    failure.target == fetch.target
+                        && failure.icon == fetch.icon
+                        && machine.rooms.iter().any(|room| {
+                            room.id == failure.room_id
+                                && room.icon.as_ref() == Some(icon)
+                                && room.has_selectable_tabs()
+                        })
+                });
+                if queued.len() < HOST_IN_FLIGHT + HOST_WAITING && !failed {
+                    queued_hashes.insert(key.1);
+                    queued.push(fetch);
+                }
+            }
+            // Recompute the bounded wait list from the current catalog instead of retaining stale entries.
+            candidates.extend(
+                queued
+                    .into_iter()
+                    .take(HOST_IN_FLIGHT.saturating_sub(active)),
+            );
+        }
+        self.room_icons.wanted = wanted
+            .into_iter()
+            .map(|(host, hash)| (host.to_owned(), hash.to_owned()))
+            .collect();
+        for fetch in candidates {
+            let same_host = self
+                .room_icons
+                .flights
+                .values()
+                .filter(|f| f.target.connection.host_id() == fetch.target.connection.host_id());
+            if same_host.clone().count() >= HOST_IN_FLIGHT
+                || same_host
+                    .clone()
+                    .any(|f| f.icon.sha256 == fetch.icon.sha256)
+            {
+                continue;
+            }
+            if let Some(req_id) = self.bridge.get_room_icon(
+                fetch.target.clone(),
+                fetch.room_id.clone(),
+                fetch.icon.clone(),
+            ) {
+                self.room_icons.flights.insert(req_id, fetch);
+            }
+        }
+    }
+
+    pub(crate) fn apply_room_rpc(
+        &mut self,
+        target: RoomRpcTarget,
+        reply: RoomRpcReply,
+        cx: &mut Context<Self>,
+    ) {
+        match reply {
+            RoomRpcReply::Icon { req_id, pixels } => {
+                if !self
+                    .room_icons
+                    .flights
+                    .get(&req_id)
+                    .is_some_and(|fetch| fetch.target == target)
+                {
+                    return;
+                }
+                let fetch = self.room_icons.flights.remove(&req_id).unwrap();
+                let current = self.room_icons.wanted.contains(&(
+                    target.connection.host_id().to_owned(),
+                    fetch.icon.sha256.clone(),
+                )) && self.room_connection(&target.profile).as_ref()
+                    == Some(&target.connection)
+                    && self
+                        .room_icon_room(&RoomKey {
+                            host_id: target.profile.clone(),
+                            room_id: fetch.room_id.clone(),
+                        })
+                        .and_then(|room| room.icon.as_ref())
+                        == Some(&fetch.icon);
+                if current {
+                    match pixels {
+                        Ok(pixels) => {
+                            self.room_icons.insert(
+                                target.connection.host_id(),
+                                &fetch.icon,
+                                room_icon::downloaded(pixels),
+                                cx,
+                            );
+                        }
+                        Err(()) => self.room_icons.fail(fetch),
+                    }
+                }
+            }
+            RoomRpcReply::Update {
+                room_id,
+                instance_id,
+                req_id,
+                result,
+                uploaded,
+                base_seq,
+            } => {
+                if self.room_connection(&target.profile).as_ref() != Some(&target.connection) {
+                    return;
+                }
+                let result = result.map(|reply| *reply);
+                if self
+                    .room_icons
+                    .sent_notice
+                    .as_ref()
+                    .is_some_and(|(host, req)| host == &target.profile && *req == req_id)
+                {
+                    self.room_icons.sent_notice = None;
+                    if self.notice.as_deref() == Some(ALREADY_SENT) {
+                        self.notice = match &result {
+                            Ok((record, _)) if record.id == room_id => None,
+                            Ok(_) => Some("Unexpected room update response.".into()),
+                            Err(message) => Some((*message).into()),
+                        };
+                    }
+                }
+                let matches = matches!(&self.active_overlay, Some(ActiveOverlay::RenameModal(state))
+                    if state.pending_req_id == Some(req_id)
+                    && matches!(&state.target, RenameTarget::Room(key) if key.host_id == target.profile && key.room_id == room_id)
+                    && state.room_edit.as_ref().is_some_and(|edit| edit.instance_id == instance_id && edit.connection.as_ref() == Some(&target.connection)));
+                match result {
+                    Ok((record, seq)) if record.id == room_id => {
+                        if let Some(machine) = self.machine_mut(&target.profile)
+                            && seq.map_or(machine.catalog_seq == base_seq, |seq| {
+                                seq >= machine.catalog_seq.unwrap_or(0)
+                            })
+                            && let Some(room) =
+                                machine.rooms.iter_mut().find(|room| room.id == record.id)
+                            && seq.unwrap_or(0) >= room.icon_ack_seq
+                        {
+                            room.name = record.name;
+                            room.auto_name = record.auto_name;
+                            if let Some(seq) = seq {
+                                room.icon = record.icon.filter(room_icon::valid_meta);
+                                room.icon_ack_seq = seq;
+                            }
+                            let seed =
+                                uploaded.filter(|(meta, _)| Some(meta) == room.icon.as_ref());
+                            if let Some((meta, image)) = seed
+                                && self.room_icons.insert(
+                                    target.connection.host_id(),
+                                    &meta,
+                                    image.clone(),
+                                    cx,
+                                )
+                                && matches
+                                && let Some(ActiveOverlay::RenameModal(state)) =
+                                    &mut self.active_overlay
+                                && let Some(edit) = &mut state.room_edit
+                                && matches!(&edit.draft, RoomIconDraft::Replace(icon) if Arc::ptr_eq(&icon.preview, &image))
+                            {
+                                // Cache now owns the preview; dismissal must not drop its texture.
+                                edit.draft = RoomIconDraft::Keep;
+                            }
+                            // On a cache hit, dismissal releases the duplicate preview. If the
+                            // modal already closed, that release was already scheduled.
+                        }
+                        if matches {
+                            self.dismiss_rename(false, cx);
+                        }
+                    }
+                    other if matches => {
+                        if let Some(ActiveOverlay::RenameModal(state)) = &mut self.active_overlay {
+                            state.saving = false;
+                            state.pending_req_id = None;
+                            state.error = Some(
+                                other
+                                    .err()
+                                    .unwrap_or("Unexpected room update response.")
+                                    .into(),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.schedule_room_icons();
+    }
+
+    pub(crate) fn dismiss_unavailable_room_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(ActiveOverlay::RenameModal(state)) = &self.active_overlay else {
+            return;
+        };
+        let (RenameTarget::Room(key), Some(edit)) = (&state.target, &state.room_edit) else {
+            return;
+        };
+        if self.room_connection(&key.host_id) != edit.connection
+            || self.room_icon_room(key).is_none()
+        {
+            self.dismiss_rename(true, cx);
+        }
+    }
+
+    pub(crate) fn save_room_edit(
+        &mut self,
+        key: RoomKey,
+        name: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let connection = self.room_connection(&key.host_id);
+        let base_seq = self.machine(&key.host_id).and_then(|m| m.catalog_seq);
+        let Some(ActiveOverlay::RenameModal(state)) = &mut self.active_overlay else {
+            return false;
+        };
+        let Some(edit) = &state.room_edit else {
+            return false;
+        };
+        if edit.picking {
+            return true;
+        }
+        let name = if name == edit.initial_name {
+            RoomNamePatch::Keep
+        } else {
+            RoomNamePatch::Set { name }
+        };
+        if matches!(name, RoomNamePatch::Keep) && matches!(edit.draft, RoomIconDraft::Keep) {
+            return false;
+        }
+        let Some(connection) = connection.filter(|c| edit.connection.as_ref() == Some(c)) else {
+            state.error = Some("Cannot save while the host is disconnected.".into());
+            cx.notify();
+            return true;
+        };
+        let (icon, uploaded) = match &edit.draft {
+            RoomIconDraft::Keep => (RoomIconPatch::Keep, None),
+            RoomIconDraft::Clear => (RoomIconPatch::Clear, None),
+            RoomIconDraft::Replace(icon) => (
+                RoomIconPatch::Set {
+                    mime: icon.meta.mime.clone(),
+                    data_b64: STANDARD.encode(&icon.png),
+                },
+                Some((icon.meta.clone(), icon.preview.clone())),
+            ),
+        };
+        if !connection.supported && !matches!(icon, RoomIconPatch::Keep) {
+            return true;
+        }
+        let target = RoomRpcTarget {
+            profile: key.host_id,
+            connection,
+        };
+        let req_id = self.bridge.update_room(
+            target,
+            edit.instance_id,
+            RoomUpdateParams {
+                room_id: key.room_id,
+                name: Some(name),
+                icon: Some(icon),
+            },
+            uploaded,
+            base_seq,
+        );
+        state.pending_req_id = req_id;
+        state.saving = req_id.is_some();
+        state.error = req_id
+            .is_none()
+            .then(|| "Cannot save while the host is disconnected.".into());
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn room_icon_controls(
+        &self,
+        state: &RenameModalState,
+        key: &RoomKey,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let edit = state.room_edit.as_ref()?;
+        let room = self.room_icon_room(key)?;
+        let image = match &edit.draft {
+            RoomIconDraft::Keep => self.room_badge_image(&key.host_id, room),
+            RoomIconDraft::Clear => None,
+            RoomIconDraft::Replace(icon) => Some(icon.preview.clone()),
+        };
+        let has_custom = match edit.draft {
+            RoomIconDraft::Keep => room.icon.is_some(),
+            RoomIconDraft::Clear => false,
+            RoomIconDraft::Replace(_) => true,
+        };
+        let connected =
+            self.room_connection(&key.host_id) == edit.connection && edit.connection.is_some();
+        let enabled = connected && edit.supported() && !state.saving && !edit.picking;
+        let text = if text.trim().is_empty() {
+            &room.auto_name
+        } else {
+            text
+        };
+        let hint = if !connected {
+            "Host is disconnected."
+        } else if !edit.supported() {
+            "This host daemon does not support room icons yet. You can still rename the room."
+        } else {
+            "PNG, JPEG, WebP, SVG, or ICO · Synced on host"
+        };
+        Some(
+            div()
+                .flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    room_badge(self.ui_scale, room.id.as_str(), text, image, true)
+                        .debug_selector(|| "room-icon-preview".into()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(
+                                    Self::primary_action(
+                                        div()
+                                            .id("room-icon-choose")
+                                            .debug_selector(|| "room-icon-choose".into())
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm(),
+                                        enabled,
+                                    )
+                                    .when(enabled, |button| {
+                                        button.on_click(cx.listener(|this, _, window, cx| {
+                                            this.choose_room_icon(window, cx)
+                                        }))
+                                    })
+                                    .child(if edit.picking {
+                                        "Choosing image…"
+                                    } else {
+                                        "Choose Image…"
+                                    }),
+                                )
+                                .child(
+                                    Self::primary_action(
+                                        div()
+                                            .id("room-icon-reset")
+                                            .debug_selector(|| "room-icon-reset".into())
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm(),
+                                        enabled && has_custom,
+                                    )
+                                    .when(enabled && has_custom, |button| {
+                                        button.on_click(
+                                            cx.listener(|this, _, _, cx| this.reset_room_icon(cx)),
+                                        )
+                                    })
+                                    .child("Reset to Initial"),
+                                ),
+                        )
+                        .child(div().text_xs().text_color(rgb(0xbcbcbc)).child(hint)),
+                ),
+        )
+    }
+
+    fn reset_room_icon(&mut self, cx: &mut Context<Self>) {
+        let Some(ActiveOverlay::RenameModal(state)) = &mut self.active_overlay else {
+            return;
+        };
+        let Some(edit) = state
+            .room_edit
+            .as_mut()
+            .filter(|edit| edit.supported() && !edit.picking && !state.saving)
+        else {
+            return;
+        };
+        release_preview(std::mem::replace(&mut edit.draft, RoomIconDraft::Clear), cx);
+        state.error = None;
+        cx.notify();
+    }
+
+    fn live_room_pick(&self, instance: u64, seq: u64) -> bool {
+        matches!(&self.active_overlay, Some(ActiveOverlay::RenameModal(state))
+            if matches!(&state.target, RenameTarget::Room(key) if self.room_icon_room(key).is_some()
+                && state.room_edit.as_ref().is_some_and(|edit| edit.instance_id == instance && edit.picking && edit.pick_seq == seq
+                    && self.room_connection(&key.host_id) == edit.connection)))
+    }
+
+    fn finish_room_pick(
+        &mut self,
+        instance: u64,
+        seq: u64,
+        result: Result<Option<PreparedRoomIcon>, &'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.live_room_pick(instance, seq) {
+            return;
+        }
+        if let Some(ActiveOverlay::RenameModal(state)) = &mut self.active_overlay
+            && let Some(edit) = &mut state.room_edit
+        {
+            edit.picking = false;
+            match result {
+                Ok(Some(icon)) => {
+                    release_preview(
+                        std::mem::replace(&mut edit.draft, RoomIconDraft::Replace(icon)),
+                        cx,
+                    );
+                    state.error = None;
+                }
+                Ok(None) => {}
+                Err(error) => state.error = Some(error.into()),
+            }
+            cx.notify();
+        }
+    }
+
+    fn choose_room_icon(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(ActiveOverlay::RenameModal(state)) = &self.active_overlay else {
+            return;
+        };
+        let (RenameTarget::Room(key), Some(edit)) = (&state.target, &state.room_edit) else {
+            return;
+        };
+        if edit.picking
+            || state.saving
+            || !edit.supported()
+            || self.room_connection(&key.host_id) != edit.connection
+        {
+            return;
+        }
+        let Some(ActiveOverlay::RenameModal(state)) = &mut self.active_overlay else {
+            return;
+        };
+        let edit = state.room_edit.as_mut().unwrap();
+        edit.picking = true;
+        edit.pick_seq += 1;
+        let token = (edit.instance_id, edit.pick_seq);
+        cx.notify();
+        #[cfg(test)]
+        if self.bridge.test_room_icons.is_some() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.room_icons.picker = Some(tx);
+            Self::run_room_picker(
+                token,
+                async move { rx.await.map_err(|_| "Could not open the file picker.") },
+                window,
+                cx,
+            );
+            return;
+        }
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose a room image".into()),
+        });
+        Self::run_room_picker(
+            token,
+            async move {
+                picked
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .ok_or("Could not open the file picker.")
+                    .map(|paths| paths.and_then(|paths| paths.into_iter().next()))
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn run_room_picker(
+        (instance, seq): (u64, u64),
+        picked: impl std::future::Future<Output = Result<Option<PathBuf>, &'static str>> + 'static,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |desktop, cx| {
+            let selected = picked.await;
+            let live = cx
+                .update(|window, app| {
+                    desktop.update(app, |this, _| {
+                        let live = this.live_room_pick(instance, seq);
+                        if live {
+                            this.focus.focus(window);
+                        }
+                        live
+                    })
+                })
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(false);
+            if !live {
+                return;
+            }
+            let result = match selected {
+                Ok(Some(path)) => {
+                    cx.background_executor()
+                        .spawn(async move { room_icon::read(&path).map(Some) })
+                        .await
+                }
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            };
+            let _ = cx.update(|_, app| {
+                desktop.update(app, |this, cx| {
+                    this.finish_room_pick(instance, seq, result, cx)
+                })
+            });
+        })
+        .detach();
+    }
+}
+
+pub(crate) fn room_badge(
+    scale: UiScale,
+    id: &str,
+    label: &str,
+    image: Option<Arc<RenderImage>>,
+    preview: bool,
+) -> Div {
+    let size = px(scale.px(if preview { 44. } else { 18. }));
+    let badge = div()
+        .flex_none()
+        .size(size)
+        .rounded(px(scale.px(if preview { 10. } else { 4.5 })))
+        .overflow_hidden();
+    if let Some(image) = image {
+        badge.bg(rgba(0xffffff12)).child(
+            img(ImageSource::Render(image))
+                .size_full()
+                .object_fit(ObjectFit::Contain),
+        )
+    } else {
+        badge
+            .bg(rgb(room_icon::color(id)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(rgb(0xffffff))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(px(scale.px(if preview { 22. } else { 10.5 })))
+            .line_height(size)
+            .child(room_icon::initial(label))
+    }
+}
+
+#[cfg(test)]
+mod tests;

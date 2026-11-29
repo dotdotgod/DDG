@@ -19,5 +19,12 @@ serde_json = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true }
 
+unicode-segmentation = "1.13"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["ico", "jpeg", "png", "webp"] }
+png = "0.18"
+resvg = { version = "0.45", default-features = false }
+sha2 = "0.10"
+
 [dev-dependencies]
 gpui = { version = "=0.2.2", features = ["test-support"] }

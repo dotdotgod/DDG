@@ -777,6 +777,8 @@ mod tests {
         let mut catalog = fixture_catalog();
         let visible = catalog.rooms[0].id.clone();
         let hidden = catalog.rooms[1].tabs[0].id.clone();
+        let icon = json!({"sha256":"a".repeat(64),"mime":"image/png","width":1,"height":1,"bytes":70});
+        catalog.rooms[0].icon = Some(serde_json::from_value(icon.clone()).unwrap());
         let command = json!({"kind":"command","argv":["cat"],"env":{"PRIVATE":"secret"}});
         catalog.rooms[0].tabs[0].executor = serde_json::from_value(command.clone()).unwrap();
         catalog.rooms[1].tabs[0].executor = serde_json::from_value(command.clone()).unwrap();
@@ -842,6 +844,16 @@ mod tests {
         .result
         .unwrap();
         assert_redacted(&rename);
+        assert_eq!(rename["room"]["icon"], icon);
+        for method in ["host.room_update", "host.room_icon_get"] {
+            assert!(!crate::hub::allowed(method));
+            let error = call(method, json!({"room_id": visible}))
+                .await
+                .unwrap()
+                .error
+                .unwrap();
+            assert_eq!(error.data.kind, ErrorKind::PermissionDenied);
+        }
 
         let room_params = json!({"cols":80,"rows":24,"executor":command,"request_id":"room"});
         let create_room = call("host.room_create", room_params.clone());
