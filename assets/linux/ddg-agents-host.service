@@ -1,9 +1,9 @@
 [Unit]
-Description=DDG Agents Host
+Description=DDG Host
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/ddg-agents-host serve
+ExecStart=/usr/bin/ddg-host serve
 KillMode=process
 Restart=on-failure
 RestartSec=2

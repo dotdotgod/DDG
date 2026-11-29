@@ -347,9 +347,9 @@ impl HostService {
         mpsc::UnboundedReceiver<Frame>,
     )> {
         let term = if start {
-            TermConn::connect(paths, "ddg-agents-host-control").await?
+            TermConn::connect(paths, "ddg-host-control").await?
         } else {
-            TermConn::connect_existing(paths, "ddg-agents-host-control").await?
+            TermConn::connect_existing(paths, "ddg-host-control").await?
         };
         // Subscribe before using the snapshot so exits between snapshot and restore are not lost.
         let (tx, rx) = mpsc::unbounded_channel();

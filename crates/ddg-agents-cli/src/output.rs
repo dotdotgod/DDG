@@ -90,7 +90,7 @@ pub fn tab_error(error: RpcError, host: &str) -> Error {
     let mut result = Error::from(error);
     if missing_method {
         result.message.push_str(&format!(
-            "; remote host may need upgrade (run ddg machine install {} or restart local ddg-agents-host)",
+            "; remote host may need upgrade (run ddg machine install {} or restart local ddg-host)",
             diagnostic(host)
         ));
     }

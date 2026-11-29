@@ -1,4 +1,4 @@
-//! Client-side multi-host transport library for connecting to `ddg-agents-host`
+//! Client-side multi-host transport library for connecting to `ddg-host`
 //! over local Unix sockets, OpenSSH, `docker exec -i`, or container SSHD.
 
 pub mod agent;

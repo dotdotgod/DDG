@@ -467,7 +467,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             meta,
-            "name: ddg\ndescription: Manage local and remote DDG machines, rooms, persistent terminal sessions, and inter-session messaging via the ddg operator CLI and in-session ddg-agents-host bridge CLI."
+            "name: ddg\ndescription: Manage local and remote DDG machines, rooms, persistent terminal sessions, and inter-session messaging via the ddg operator CLI and in-session ddg-host bridge CLI."
         );
         for command in [
             "ls",

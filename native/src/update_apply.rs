@@ -135,7 +135,7 @@ fn reject_managed_windows_install(exe: &std::path::Path) -> Result<(), UpdateErr
         .parent()
         .ok_or_else(|| storage("Executable has no install directory"))?;
     let mut targets = DAEMON_TARGETS.to_vec();
-    targets.push("ddg-agents-native.exe");
+    targets.push("ddg-native.exe");
     if let Some(managed) = check_managed_target(dir, &targets)? {
         return Err(managed.into_error());
     }
@@ -147,10 +147,10 @@ fn reject_managed_windows_install(exe: &std::path::Path) -> Result<(), UpdateErr
 fn update_apply_windows_msi_reports_package_manager_error() {
     let install = tempfile::tempdir().unwrap();
     std::fs::write(install.path().join(".ddg-msi-managed"), []).unwrap();
-    let error = reject_managed_windows_install(&install.path().join("ddg-agents-native.exe"))
+    let error = reject_managed_windows_install(&install.path().join("ddg-native.exe"))
         .unwrap_err();
     assert_eq!(error.code, Code::ManagedByPackageManager);
-    assert!(error.message().contains("DDG Agents MSI"));
+    assert!(error.message().contains("DDG MSI"));
 }
 
 #[cfg(target_os = "macos")]
@@ -323,9 +323,9 @@ mod macos {
             .filter(|a| {
                 [
                     "ddg",
-                    "ddg-agents-host",
+                    "ddg-host",
                     "ddg-terminal-server",
-                    "ddg-agents-native",
+                    "ddg-native",
                 ]
                 .iter()
                 .all(|name| a.binaries.contains_key(*name))

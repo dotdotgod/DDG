@@ -15,7 +15,7 @@ struct Command {
     enter: bool,
 }
 
-const USAGE: &str = "usage: ddg-agents-host <serve|connect|health|host list|session <create|list|move|close|restart|screen|write>|repo <attach|detach>|worktree <ls|add|rm>|msg <send|recv|subscribe>>; Agent? Run: ddg-agents-host --skill";
+const USAGE: &str = "usage: ddg-host <serve|connect|health|host list|session <create|list|move|close|restart|screen|write>|repo <attach|detach>|worktree <ls|add|rm>|msg <send|recv|subscribe>>; Agent? Run: ddg-host --skill";
 const SKILL: &str = include_str!("SKILL.md");
 const MAX_INPUT: usize = 65536;
 

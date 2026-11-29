@@ -1,16 +1,16 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
-  <Package Name="DDG Agents" Manufacturer="DotDotGod" Scope="perUser"
+  <Package Name="DDG" Manufacturer="DotDotGod" Scope="perUser"
            Version="$(var.Version)" ProductCode="*" UpgradeCode="{37511782-5493-4CF8-865B-1E5947A37E78}"
            InstallerVersion="500">
     <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="no" MigrateFeatures="no"
-                  DowngradeErrorMessage="This DDG Agents version or a newer one is already installed. Use the original MSI to repair it." />
+                  DowngradeErrorMessage="This DDG version or a newer one is already installed. Use the original MSI to repair it." />
     <!-- MajorUpgrade detects strictly newer products, not an equal version with a different ProductCode. -->
     <Upgrade Id="{37511782-5493-4CF8-865B-1E5947A37E78}">
       <UpgradeVersion Minimum="$(var.Version)" IncludeMinimum="yes" Maximum="$(var.Version)" IncludeMaximum="yes"
                       OnlyDetect="yes" Property="DDG_SAME_VERSION" />
     </Upgrade>
     <Launch Condition="Installed OR NOT DDG_SAME_VERSION"
-            Message="This DDG Agents version or a newer one is already installed. Use the original MSI to repair it." />
+            Message="This DDG version or a newer one is already installed. Use the original MSI to repair it." />
     <MediaTemplate EmbedCab="yes" />
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="DisableShutdown" />
     <Property Id="REBOOT" Value="ReallySuppress" />
@@ -29,38 +29,38 @@
 
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="ProgramsFolder" Name="Programs">
-        <Directory Id="INSTALLFOLDER" Name="DDG Agents">
+        <Directory Id="INSTALLFOLDER" Name="DDG">
           <!-- Per-user components use registry key paths (ICE38); file versions do not govern repair. -->
-          <Component Id="Cli" Guid="{0F883490-1DAC-4D54-957E-C2692111AC64}" Bitness="always64">
+          <Component Id="Cli" Guid="{D912428C-A804-4F66-8E99-660781E1D5B4}" Bitness="always64">
             <File Id="CliExe" Source="$(var.Payload)\ddg.exe" />
-            <RegistryValue Root="HKCU" Key="Software\DotDotGod\DDG Agents" Name="InstallMethod" Type="string" Value="msi" KeyPath="yes" />
-            <RegistryValue Root="HKCU" Key="Software\DotDotGod\DDG Agents" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
+            <RegistryValue Root="HKCU" Key="Software\DotDotGod\DDG" Name="InstallMethod" Type="string" Value="msi" KeyPath="yes" />
+            <RegistryValue Root="HKCU" Key="Software\DotDotGod\DDG" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
             <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
           </Component>
-          <Component Id="Host" Guid="{62B91CA9-D7C3-4D9B-9E91-68A01B89E6E9}" Bitness="always64">
-            <File Id="HostExe" Source="$(var.Payload)\ddg-agents-host.exe" />
-            <RegistryValue Root="HKCU" Key="Software\DotDotGod\DDG Agents\Components" Name="Host" Type="integer" Value="1" KeyPath="yes" />
+          <Component Id="Host" Guid="{C27A410F-2073-47C2-9079-80B686F39F8F}" Bitness="always64">
+            <File Id="HostExe" Source="$(var.Payload)\ddg-host.exe" />
+            <RegistryValue Root="HKCU" Key="Software\DotDotGod\DDG\Components" Name="Host" Type="integer" Value="1" KeyPath="yes" />
           </Component>
-          <Component Id="Terminal" Guid="{CB340C9E-4631-4178-ACFD-822BAB83EF1C}" Bitness="always64">
+          <Component Id="Terminal" Guid="{EC45042D-CC08-4D96-894D-E185569D319C}" Bitness="always64">
             <File Id="TerminalExe" Source="$(var.Payload)\ddg-terminal-server.exe" />
-            <RegistryValue Root="HKCU" Key="Software\DotDotGod\DDG Agents\Components" Name="Terminal" Type="integer" Value="1" KeyPath="yes" />
+            <RegistryValue Root="HKCU" Key="Software\DotDotGod\DDG\Components" Name="Terminal" Type="integer" Value="1" KeyPath="yes" />
           </Component>
-          <Component Id="Native" Guid="{9BB12F4D-BECE-4F40-94DB-FE48F833FB3D}" Bitness="always64">
-            <File Id="NativeExe" Source="$(var.Payload)\ddg-agents-native.exe" />
-            <RegistryValue Root="HKCU" Key="Software\DotDotGod\DDG Agents\Components" Name="Native" Type="integer" Value="1" KeyPath="yes" />
-            <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="DDG Agents" Target="[INSTALLFOLDER]ddg-agents-native.exe" WorkingDirectory="INSTALLFOLDER" Icon="DdgIcon" />
+          <Component Id="Native" Guid="{7B5A9653-F32F-4E62-B5C8-3ED20525969D}" Bitness="always64">
+            <File Id="NativeExe" Source="$(var.Payload)\ddg-native.exe" />
+            <RegistryValue Root="HKCU" Key="Software\DotDotGod\DDG\Components" Name="Native" Type="integer" Value="1" KeyPath="yes" />
+            <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="DDG" Target="[INSTALLFOLDER]ddg-native.exe" WorkingDirectory="INSTALLFOLDER" Icon="DdgIcon" />
           </Component>
-          <Component Id="Notices" Guid="{0368FE4B-7D75-4667-9832-726CB61C1609}" Bitness="always64">
+          <Component Id="Notices" Guid="{CD4F0C7B-D891-499F-9586-AE9165F91171}" Bitness="always64">
             <File Id="NoticesFile" Source="$(var.Payload)\THIRD_PARTY_NOTICES.txt" />
-            <RegistryValue Root="HKCU" Key="Software\DotDotGod\DDG Agents\Components" Name="Notices" Type="integer" Value="1" KeyPath="yes" />
+            <RegistryValue Root="HKCU" Key="Software\DotDotGod\DDG\Components" Name="Notices" Type="integer" Value="1" KeyPath="yes" />
           </Component>
-          <Component Id="Marker" Guid="{875AF0B4-92E3-4E5F-917D-CF9BF8E865D1}" Bitness="always64">
+          <Component Id="Marker" Guid="{1B7E256D-4769-42C9-8FDA-08AA22A7EAE5}" Bitness="always64">
             <File Id="MarkerFile" Name=".ddg-msi-managed" Source="$(sys.SOURCEFILEDIR)msi-managed.txt" ReadOnly="yes" />
-            <RegistryValue Root="HKCU" Key="Software\DotDotGod\DDG Agents\Components" Name="Marker" Type="integer" Value="1" KeyPath="yes" />
+            <RegistryValue Root="HKCU" Key="Software\DotDotGod\DDG\Components" Name="Marker" Type="integer" Value="1" KeyPath="yes" />
           </Component>
-          <Component Id="UserPath" Guid="{4DA28F06-4EAF-4285-AAF3-986F2397072B}" Bitness="always64">
+          <Component Id="UserPath" Guid="{88DAD458-E2AD-4B67-A77A-B801C45FA052}" Bitness="always64">
             <Environment Id="AppendUserPath" Name="Path" Part="last" Action="set" Permanent="no" Value="[INSTALLFOLDER_WITHOUT_SLASH]" />
-            <RegistryValue Root="HKCU" Key="Software\DotDotGod\DDG Agents\Components" Name="UserPath" Type="integer" Value="1" KeyPath="yes" />
+            <RegistryValue Root="HKCU" Key="Software\DotDotGod\DDG\Components" Name="UserPath" Type="integer" Value="1" KeyPath="yes" />
           </Component>
         </Directory>
       </Directory>

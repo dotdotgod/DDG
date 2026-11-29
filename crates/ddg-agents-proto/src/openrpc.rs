@@ -1,4 +1,4 @@
-//! OpenRPC 1.3 document generation for `ddg-terminal-server` and `ddg-agents-host`.
+//! OpenRPC 1.3 document generation for `ddg-terminal-server` and `ddg-host`.
 
 use crate::{host, plugin, rpc, terminal};
 use schemars::{JsonSchema, schema_for};
@@ -61,7 +61,7 @@ pub fn agents_host_openrpc() -> Value {
     json!({
         "openrpc": "1.3.2",
         "info": {
-            "title": "ddg-agents-host",
+            "title": "ddg-host",
             "version": env!("CARGO_PKG_VERSION"),
             "description": "DDG Agents entry point: room/tab catalog v2, terminal streams, authenticated session messaging and I/O, optional cross-host relay, and ext.<plugin>.* plugins."
         },

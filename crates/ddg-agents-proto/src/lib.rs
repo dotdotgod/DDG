@@ -1,5 +1,5 @@
 //! Shared wire framing, JSON-RPC 2.0 messages, minimal `ddg-terminal-server`
-//! and `ddg-agents-host` contracts, plugin extension types, and OpenRPC schema
+//! and `ddg-host` contracts, plugin extension types, and OpenRPC schema
 //! generation for DDG Agents.
 
 pub mod frame;

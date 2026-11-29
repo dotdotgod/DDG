@@ -18,7 +18,7 @@ use std::fs::File;
 use {crate::swap::nonce, std::io};
 
 pub const EXPECTED_APPLE_TEAM_ID: &str = "PLACEHOLDER_TEAM_ID";
-pub const EXPECTED_BUNDLE_ID: &str = "com.dotdotgod.agents";
+pub const EXPECTED_BUNDLE_ID: &str = "com.dotdotgod.ddg";
 
 pub(crate) fn macho_cpu(platform: &str) -> Result<u32, UpdateError> {
     match platform {

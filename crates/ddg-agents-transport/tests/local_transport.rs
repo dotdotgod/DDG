@@ -73,7 +73,7 @@ impl Sandbox {
             "ddg-terminal-server core failed to listen"
         );
 
-        let child = Command::new(bin_dir.join("ddg-agents-host"))
+        let child = Command::new(bin_dir.join("ddg-host"))
             .arg("serve")
             .env("DDG_STATE_DIR", &self.dir)
             .env("DDG_RUN_DIR", &self.dir)
@@ -85,7 +85,7 @@ impl Sandbox {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .expect("spawn ddg-agents-host");
+            .expect("spawn ddg-host");
         self.host_child = Some(child);
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
@@ -94,7 +94,7 @@ impl Sandbox {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        panic!("ddg-agents-host failed to listen");
+        panic!("ddg-host failed to listen");
     }
 
     fn profile(&self, expected_host_id: Option<String>) -> HostProfile {

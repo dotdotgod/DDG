@@ -130,7 +130,7 @@ def gpui_trace(args):
     target = Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target'))
     if not target.is_absolute():
         target = ROOT / target
-    bins = [target / flavor / 'ddg-agents-native' for flavor in ('release', 'debug')]
+    bins = [target / flavor / 'ddg-native' for flavor in ('release', 'debug')]
     binary = next((path for path in bins if path.is_file() and os.access(path, os.X_OK)), None)
     if binary is None:
         run(['cargo', 'build', '--locked', '-p', 'ddg-agents-native'], timeout=900)

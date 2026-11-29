@@ -38,7 +38,7 @@ use std::{
 };
 use tokio::{process::Command, time::timeout};
 
-const HOST: &str = "ddg-agents-host";
+const HOST: &str = "ddg-host";
 const CORE: &str = "ddg-terminal-server";
 #[cfg(target_os = "macos")]
 const CLI: &str = "ddg";

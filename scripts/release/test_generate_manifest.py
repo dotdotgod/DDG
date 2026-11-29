@@ -14,9 +14,9 @@ from unittest.mock import patch
 import zipfile
 
 
-HEADLESS = ['ddg', 'ddg-agents-host', 'ddg-terminal-server']
-DESKTOP = [*HEADLESS, 'ddg-agents-native']
-MACOS = 'DDG Agents.app/Contents/'
+HEADLESS = ['ddg', 'ddg-host', 'ddg-terminal-server']
+DESKTOP = [*HEADLESS, 'ddg-native']
+MACOS = 'DDG.app/Contents/'
 FORMATS = {'darwin-arm64': 'app.zip', 'darwin-x86_64': 'app.zip',
            'linux-x86_64': 'tar.gz', 'linux-aarch64': 'tar.gz', 'windows-x86_64': 'zip'}
 SIGNATURES = ('manifest.json.sig', 'SHA256SUMS.sig', 'SHA256SUMS.asc')

@@ -145,7 +145,7 @@ async fn operator_can_message_attach_restart_and_close_hidden_tabs() {
 }
 
 fn start_cwd_host(sb: &HostSandbox, home: Option<&std::path::Path>) -> std::process::Child {
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ddg-agents-host"));
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ddg-host"));
     sb.configure(command.arg("serve"));
     command
         .current_dir(&sb.root)
