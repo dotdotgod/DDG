@@ -3,6 +3,7 @@ mod catalog_store;
 mod cli;
 mod connect;
 mod daemon_swap;
+mod git_worktrees;
 mod host_service;
 mod hub;
 mod paths;

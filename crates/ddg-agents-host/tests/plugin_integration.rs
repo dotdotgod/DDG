@@ -66,7 +66,7 @@ mode = "tab"
 argv = ["sh", "./tui.sh"]
 "#).unwrap();
     std::fs::write(dir.join("backend.py"), r#"
-import json, sys
+import json, socket, sys
 def send(**message):
     print(json.dumps(dict(jsonrpc="2.0", **message)), flush=True)
 for line in sys.stdin:
@@ -76,7 +76,21 @@ for line in sys.stdin:
         send(id=ident, result=dict(name="actions", version="1", protocol_version=2,
              methods=[dict(name="ext.actions." + name) for name in ("echo", "reverse", "crash")]))
     elif method == "ext.actions.echo":
-        send(id=ident, result=r["params"])
+        params = r["params"]
+        if "worktree_boundary_probe" in params:
+            probe = params["worktree_boundary_probe"]
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.settimeout(5)
+                sock.connect(probe["socket"])
+                with sock.makefile("rb") as replies:
+                    errors = []
+                    for ix, (route, args) in enumerate(probe["requests"]):
+                        req = dict(jsonrpc="2.0", id=ix, method=route, params=args)
+                        sock.sendall((json.dumps(req) + "\n").encode())
+                        errors.append(json.loads(replies.readline())["error"]["data"]["kind"])
+            send(id=ident, result=errors)
+        else:
+            send(id=ident, result=params)
     elif method == "ext.actions.reverse":
         send(id=ident+10000, **r["params"])
     elif method == "ext.actions.crash":
@@ -118,6 +132,32 @@ fn run_tui(ui: &mut common::HostClient, p: Value) -> (String, ddg_agents_proto::
     let reply = ui.call("host.plugin_action_run", p).unwrap();
     let PluginActionRunResult::Tui { room_id, tab, .. } = reply else { panic!("expected TUI") };
     (room_id, tab)
+}
+
+#[test]
+fn plugin_backend_direct_peer_cannot_use_worktree_routes() {
+    let mut sb = HostSandbox::new("worktree-peer");
+    start_action_fixture(&mut sb);
+    let mut ui = sb.connect();
+    let room = ui.visible().room;
+    let repo = sb.space.join("repo");
+    common::git_repo(&repo);
+    let attached: Value = ui.call("host.room_attach_repo", json!({"room_id":room.id,"path":repo})).unwrap();
+    let query = json!({"room_id":room.id});
+    let scoped = json!({"room_id":room.id,"cols":80,"rows":24,
+        "worktree_scope":{"repo_id":attached["repo"]["id"],"worktree_path":repo}});
+    let methods = json!([
+        ["host.worktree_list", query],
+        ["host.tab_create", scoped],
+        ["host.session_worktree_list", query],
+        ["host.session_create", scoped],
+    ]);
+    let errors: Vec<ErrorKind> = ui.call("ext.actions.echo", json!({"worktree_boundary_probe": {
+        "socket": sb.run.join("host.sock"), "requests": methods,
+    }})).unwrap();
+    assert_eq!(errors, vec![ErrorKind::PermissionDenied; 4]);
+    let rooms = ui.catalog().catalog.rooms;
+    assert_eq!(rooms.iter().find(|r| r.id == room.id).unwrap().tabs.len(), 1);
 }
 
 #[test]

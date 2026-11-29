@@ -4,6 +4,7 @@ use std::ops::Range;
 pub(super) struct ModalTextInput {
     desktop: WeakEntity<Desktop>,
     text: String,
+    worktree: bool,
     pub(super) marked: String,
 }
 
@@ -12,8 +13,18 @@ impl ModalTextInput {
         Self {
             desktop,
             text: sanitize_display_text(draft, 80),
+            worktree: false,
             marked: String::new(),
         }
+    }
+
+    pub(super) fn worktree_field(desktop: WeakEntity<Desktop>) -> Self {
+        Self { desktop, text: String::new(), worktree: true, marked: String::new() }
+    }
+
+    pub(super) fn set_worktree_value(&mut self, value: &str) {
+        self.text = value.into();
+        self.marked.clear();
     }
 
     pub(super) fn value(&self) -> &str {
@@ -33,15 +44,20 @@ impl ModalTextInput {
     }
 
     fn filtered(&self, text: &str) -> String {
-        sanitize_display_text(text, 80usize.saturating_sub(self.text.chars().count()))
+        if self.worktree {
+            text.to_owned()
+        } else {
+            sanitize_display_text(text, 80usize.saturating_sub(self.text.chars().count()))
+        }
     }
 
     fn update_draft(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Self)) {
         let id = cx.entity_id();
         let desktop = self.desktop.clone();
         let _ = desktop.update(cx, |desktop, cx| {
-            if desktop.rename_input.as_ref().is_some_and(|input| input.entity_id() == id)
-                && matches!(&desktop.active_overlay, Some(ActiveOverlay::RenameModal(state)) if !state.saving)
+            if desktop.worktree_input_is_current(id)
+                || (desktop.rename_input.as_ref().is_some_and(|input| input.entity_id() == id)
+                    && matches!(&desktop.active_overlay, Some(ActiveOverlay::RenameModal(state)) if !state.saving))
             {
                 edit(self);
                 cx.notify();

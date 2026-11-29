@@ -70,6 +70,66 @@ fn write_parses_enter_stdin_and_expected_generation() {
 }
 
 #[test]
+fn scoped_arguments_require_same_host_and_explicit_placement() {
+    for args_ in [
+        &[
+            "session",
+            "create",
+            "--repo",
+            "repo_id",
+            "--worktree",
+            "/path",
+        ][..],
+        &["session", "create", "--room", "room", "--repo", "repo_id"],
+        &[
+            "session",
+            "create",
+            "--room",
+            "room",
+            "--repo",
+            "repo_id",
+            "--worktree",
+            "/path",
+            "--host",
+            "remote",
+        ],
+        &[
+            "worktree",
+            "rm",
+            "--room",
+            "room",
+            "--repo",
+            "repo_id",
+            "--force-level",
+            "3",
+            "/path",
+        ],
+        &[
+            "worktree", "add", "--room", "room", "--repo", "repo_id", "--branch", "b", "--detach",
+            "HEAD", "/path",
+        ],
+    ] {
+        assert!(parse(&args(args_)).is_err());
+    }
+    let remove = |flags: &[&str]| {
+        let mut argv = args(&[
+            "worktree",
+            "rm",
+            "--room",
+            "room",
+            "--repo",
+            "repo_id",
+            "/path with spaces",
+        ]);
+        argv.extend(args(flags));
+        parse(&argv).unwrap()
+    };
+    assert_eq!(remove(&[]).params["force_level"], 0);
+    assert_eq!(remove(&["--force-level", "2"]).params["force_level"], 2);
+    assert_eq!(remove(&[]).method, "host.session_worktree_remove");
+}
+
+#[test]
 fn print_recv_array_and_preserve_list_partial_success() {
     let command = parse(&args(&["session", "list", "--host", " ALL "])).unwrap();
     assert_eq!(command.params["host_id"], "all");

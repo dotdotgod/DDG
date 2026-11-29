@@ -484,6 +484,7 @@ mod tests {
             },
             name: None,
             icon: None,
+            repos: Vec::new(),
             auto_name: String::new(),
             layout: None,
             tabs: vec![TabRecord {
@@ -498,6 +499,7 @@ mod tests {
                 title: String::new(),
                 executor: Default::default(),
                 plugin_origin: None,
+                worktree_scope: None,
                 pty_id: Some(1),
                 runtime: TabRuntimeState::Running { pty_id: 1, pid: 2 },
             }],

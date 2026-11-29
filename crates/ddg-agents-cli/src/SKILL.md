@@ -50,6 +50,15 @@ An operator connection or an authenticated session on the same host can name a n
 - `ddg room create`, `ddg session create`, and `ddg session split` accept `--agent <id>`. With `--agent`, arguments after `--` append to the profile's command. Without it, those commands keep their existing default-shell and literal-command behavior. Profile runs use the explicit CWD first, then the machine override, then the profile CWD. Only local launches can fall back to your current directory.
 - Agent profiles live in `agents.json` next to the selected `hosts.json` (pass `--config <hosts_path>` to change the location). They do not inherit the caller's environment.
 
+## Repositories and worktrees
+
+- `ddg repo attach <room_id> <path> [--label <name>]` registers a Git repository in a visible room; the result gives its `repo_id` (`repo.id` in JSON). `ddg repo detach <room_id> <repo_id>` unregisters it without deleting Git worktrees; affected tabs move to the room's general scope.
+- `ddg worktree ls <room_id> [--repo <repo_id>]` lists worktrees from Git, including ones created outside DDG. With `--json`, check each repository's `status.kind`: an inventory error is not an empty inventory.
+- `ddg worktree add <room_id> <repo_id> <path> (--branch <name> | --new-branch <name> [--from <ref>] | --detach <ref>)` creates a worktree on the selected host.
+- `ddg worktree rm <room_id> <repo_id> <worktree_path> [--force | --force-locked]` deletes a worktree using Git. The default refuses dirty or locked trees; `--force` permits dirty removal, and `--force-locked` passes Git's double force to also override locks. Never retry automatically. If `git_removed: true` but `catalog_saved: false`, Git deletion succeeded; use `worktree ls` to reconcile the catalog, not another removal.
+- `ddg session create --room <room_id> --repo <repo_id> --worktree <path> [--cwd <dir>] [-- <cmd...>]` places the tab in a registered worktree. Provide both scope flags and a visible room (not `--background`). Without explicit `--cwd`, the worktree is the starting directory, even for an agent profile. `ddg run` does not take scope flags.
+- These commands accept `--json` and `-H <host>`, not `-H all`. Paths are on the selected host; use absolute paths. The host must advertise `git_worktrees_v1` (otherwise `host_update_required`).
+
 ## Rooms and sessions
 
 - `ddg ls` or `ddg status` shows all machines by default. Select a machine profile with `-H <id>`. `ddg room ls` and `ddg session ls` default to the configured machine; both take `--include-hidden` and `-H all`. On all-host queries, a successful exit can still contain failures in the JSON `errors` array alongside reachable hosts' data. With one selected host, a connection failure is a command error. Do not use `-H all` for writes.

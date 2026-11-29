@@ -12,14 +12,16 @@ use ddg_agents_proto::frame::{
     CONTROL_CHANNEL, Frame, FrameKind, HEADER_LEN, MAX_PAYLOAD, decode_credit, decode_header, encode_frame,
 };
 use ddg_agents_proto::host::{
-    FEATURE_AGENT_PRESETS_V1, FEATURE_DEFAULT_SIZE_FIT_V1, FEATURE_PLUGINS_V1, FEATURE_ROOM_ICONS_V1, FEATURE_TAB_CREATE_NAME_V1,
-    PluginActionRunParams, PluginBadgesGetParams, PluginOverlayCloseParams,
-    PluginOverlayPromoteParams, PluginSubscribeParams,
-    HostAgentPresetsDetectParams, PluginInspectParams, PluginInspectResult, PluginListParams, PluginListResult,
-    HostHelloResult, MsgRecvParams, RelayAttachResult, RoomCreateParams, RoomRenameParams, RoomSetLayoutParams, TabAttachParams,
-    TabAttachResult, TabClaimControlParams, TabCloseParams, TabCreateParams, TabMarkSeenParams,
-    TabMoveParams, TabMsgSendParams, TabReleaseControlParams, TabRestartParams, TabScreenParams,
-    TabRenameParams, TabSplitParams, TabWriteParams,
+    FEATURE_AGENT_PRESETS_V1, FEATURE_DEFAULT_SIZE_FIT_V1, FEATURE_GIT_WORKTREES_V1,
+    FEATURE_PLUGINS_V1, FEATURE_ROOM_ICONS_V1, FEATURE_TAB_CREATE_NAME_V1,
+    HostAgentPresetsDetectParams, HostHelloResult,
+    MsgRecvParams, PluginActionRunParams, PluginBadgesGetParams, PluginInspectParams,
+    PluginInspectResult, PluginListParams, PluginListResult, PluginOverlayCloseParams,
+    PluginOverlayPromoteParams, PluginSubscribeParams, RelayAttachResult, RoomCreateParams,
+    RoomRenameParams, RoomSetLayoutParams, TabAttachParams, TabAttachResult, TabClaimControlParams,
+    TabCloseParams, TabCreateParams, TabMarkSeenParams, TabMoveParams, TabMsgSendParams,
+    TabReleaseControlParams, TabRenameParams, TabRestartParams, TabScreenParams, TabSplitParams,
+    TabWriteParams,
 };
 use ddg_agents_proto::openrpc::agents_host_openrpc;
 use ddg_agents_proto::rpc::{ErrorKind, Request, Response, RpcError};
@@ -506,6 +508,7 @@ async fn dispatch_rpc(
                     "passthrough_v1".into(),
                     "agent_activity_v1".into(),
                     FEATURE_AGENT_PRESETS_V1.into(),
+                    FEATURE_GIT_WORKTREES_V1.into(),
                     FEATURE_TAB_CREATE_NAME_V1.into(),
                     FEATURE_PLUGINS_V1.into(),
                     FEATURE_ROOM_ICONS_V1.into(),
@@ -625,10 +628,24 @@ async fn dispatch_rpc(
         "host.room_set_layout" => parse_params::<RoomSetLayoutParams>(req.params)
             .and_then(|p| host.room_set_layout(p).map(|r| json!(r))),
         "host.tab_split" => match parse_params::<TabSplitParams>(req.params) {
-            Ok(p) => host.tab_split(p).await.map(|r| json!(r)),
+            Ok(p) => {
+                let scoped = host.lookup_tab_any(&p.anchor_tab_id)
+                    .is_ok_and(|tab| tab.worktree_scope.is_some());
+                if scoped && let Err(error) = authorize_worktree_operator(host, session).await {
+                    Err(error)
+                } else {
+                    host.tab_split(p).await.map(|r| json!(r))
+                }
+            }
             Err(e) => Err(e),
         },
         "host.tab_create" => match parse_params::<TabCreateParams>(req.params) {
+            Ok(p) if p.worktree_scope.is_some() => {
+                match authorize_worktree_operator(host, session).await {
+                    Ok(()) => host.tab_create(p).await.map(|r| json!(r)),
+                    Err(error) => Err(error),
+                }
+            }
             Ok(p) if p.name.is_some()
                 && (session.token_seen.load(Ordering::Acquire)
                     || session.closed.load(Ordering::Acquire)) =>
@@ -718,7 +735,22 @@ async fn dispatch_rpc(
                 Err(error) => Err(error),
             }
         }
-        method if hub::allowed(method) => host.session_rpc(method, req.params).await,
+        method if crate::host_service::worktrees::operator_method(method) => {
+            match authorize_worktree_operator(host, session).await {
+                Ok(()) => host.worktree_rpc(method, req.params).await,
+                Err(error) => Err(error),
+            }
+        }
+        method if hub::allowed(method) || crate::host_service::worktrees::bridge_method(method).is_some() => {
+            if (crate::host_service::worktrees::bridge_method(method).is_some()
+                || (method == "host.session_create" && !req.params["worktree_scope"].is_null()))
+                && is_plugin_peer(host, session)
+            {
+                Err(RpcError::permission_denied("plugins cannot use session worktree methods"))
+            } else {
+                host.session_rpc(method, req.params).await
+            }
+        },
         method if method.starts_with("ext.") || matches!(method,
             "host.plugin_list" | "host.plugin_inspect" | "host.plugin_badges_get"
             | "host.plugin_action_run" | "host.plugin_overlay_close" | "host.plugin_overlay_promote") =>
@@ -770,6 +802,17 @@ async fn dispatch_plugin(
         _ => host.plugins.call_ext(method, params).await,
     };
     if plugin_operator(session) { result } else { Err(plugin_operator_denied()) }
+}
+
+fn is_plugin_peer(host: &HostService, session: &ClientSession) -> bool {
+    session.peer.and_then(|peer| peer.pid).is_some_and(|pid| host.is_plugin_pid(pid))
+}
+
+async fn authorize_worktree_operator(host: &HostService, session: &ClientSession) -> Result<(), RpcError> {
+    // Check Core's live PTYs as well, including spawns not yet published in the catalog.
+    authorize_plugin_operator(host, session).await.map_err(|_| {
+        RpcError::permission_denied("worktree operator method requires an operator connection")
+    })
 }
 
 fn plugin_operator(session: &ClientSession) -> bool {

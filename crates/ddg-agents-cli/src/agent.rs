@@ -617,7 +617,7 @@ mod agent_and_run_logic {
         };
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("h.sock");
         let host = HostProfile {
             transport: HostTransport::Local {

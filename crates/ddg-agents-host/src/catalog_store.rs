@@ -229,7 +229,7 @@ mod tests {
     #[test]
     fn v1_reset_preserves_both_backups_and_only_reports_basename() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = PathBuf::from(format!("/tmp/ddg-cat-v1-{}", paths::random_hex()));
+        let dir = std::env::temp_dir().join(format!("ddg-cat-v1-{}", paths::random_hex()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("catalog.json");
         let mut backups = Vec::new();
@@ -265,7 +265,7 @@ mod tests {
 
     #[test]
     fn corrupt_catalog_is_preserved_and_never_overwritten() {
-        let dir = PathBuf::from(format!("/tmp/ddg-cat-corrupt-{}", paths::random_hex()));
+        let dir = std::env::temp_dir().join(format!("ddg-cat-corrupt-{}", paths::random_hex()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("catalog.json");
         std::fs::write(&path, b"{ broken json").unwrap();
@@ -288,6 +288,7 @@ mod tests {
     fn reconcile_marks_missing_ptys_stopped_after_reboot() {
         let mut cat = Catalog::empty("host-a");
         cat.rooms.push(RoomRecord {
+            repos: Vec::new(),
             id: ddg_agents_proto::id::generate_room_id().unwrap(),
             kind: RoomKind::Standard,
             visibility: ddg_agents_proto::host::RoomVisibility::Visible,
@@ -297,6 +298,7 @@ mod tests {
             icon: None,
             tabs: vec![
                 TabRecord {
+                    worktree_scope: None,
                     id: ddg_agents_proto::id::generate_session_id().unwrap(),
                     run_generation: 1,
                     parent_session_id: None,
@@ -315,6 +317,7 @@ mod tests {
                     plugin_origin: None,
                 },
                 TabRecord {
+                    worktree_scope: None,
                     agent_profile: None,
                     parent_host_id: None,
                     plugin_origin: None,

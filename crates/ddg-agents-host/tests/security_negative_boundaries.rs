@@ -190,8 +190,21 @@ fn default_remote_rejects_bad_relay_frames_and_revokes_token_bearing_links() {
         (2, "host.session_list", "invalid_params"),
         (1, "host.relay_exec", "permission_denied"),
         (1, "host.msg_recv", "permission_denied"),
+        (1, "host.room_attach_repo", "permission_denied"),
+        (1, "host.session_room_attach_repo", "permission_denied"),
+        (1, "host.session_room_detach_repo", "permission_denied"),
+        (1, "host.session_worktree_list", "permission_denied"),
+        (1, "host.session_worktree_create", "permission_denied"),
+        (1, "host.session_worktree_remove", "permission_denied"),
+        (1, "host.session_create", "permission_denied"),
     ] {
-        let wire = json!({"type":"request", "hop":hop, "request_id":"a", "method":method, "from_host_id":"hub", "params":{}});
+        let params = if method == "host.session_create" {
+            json!({"from_session_id":"ses_00000000000000000000000001","room_id":"rm_remote",
+                "worktree_scope":{"repo_id":"repo_0000000000000000","worktree_path":"/tmp"}})
+        } else {
+            json!({})
+        };
+        let wire = json!({"type":"request", "hop":hop, "request_id":"a", "method":method, "from_host_id":"hub", "params":params});
         client.send(Frame::data(ch, format!("{wire}\n").into_bytes()));
         let data = client.read_where(|f| f.channel == ch && f.kind == FrameKind::Data);
         client.send(Frame::credit(ch, data.payload.len() as u32));
@@ -201,7 +214,7 @@ fn default_remote_rejects_bad_relay_frames_and_revokes_token_bearing_links() {
             panic!("expected a relay error")
         };
         assert_eq!(request_id, "a");
-        assert_eq!(code(error), expected);
+        assert_eq!(code(error), expected, "{method}");
     }
     let err = client
         .call::<Value>("host.relay_exec", json!({}))
@@ -235,6 +248,148 @@ fn default_remote_rejects_bad_relay_frames_and_revokes_token_bearing_links() {
                 .unwrap_err()
         ),
         "permission_denied"
+    );
+}
+
+#[test]
+fn worktree_bridge_rejects_invalid_revoked_background_plugin_and_operator_requests() {
+    let mut sb = HostSandbox::new("worktree-sec");
+    sb.start_core();
+    install_plugin(&sb);
+    sb.start_hub();
+    let mut operator = sb.connect();
+    wait_for_boundary(&mut operator);
+    let visible = operator.visible().room;
+    let token = sb.get_token(&visible.tabs[0].id).0;
+    let mut bridge = sb.connect();
+    let hidden = bridge.hidden(&token, "exec cat");
+    for (session_method, operator_method, args) in [
+        (
+            "host.session_room_attach_repo",
+            "host.room_attach_repo",
+            json!({"path":sb.space}),
+        ),
+        (
+            "host.session_room_detach_repo",
+            "host.room_detach_repo",
+            json!({"repo_id":"repo_0000000000000000"}),
+        ),
+        (
+            "host.session_worktree_list",
+            "host.worktree_list",
+            json!({}),
+        ),
+        (
+            "host.session_worktree_create",
+            "host.worktree_create",
+            json!({
+            "path":sb.space,"repo_id":"repo_0000000000000000","branch_mode":{"kind":"detached","target":"HEAD"}}),
+        ),
+        (
+            "host.session_worktree_remove",
+            "host.worktree_remove",
+            json!({
+            "worktree_path":sb.space,"repo_id":"repo_0000000000000000"}),
+        ),
+    ] {
+        let mut params = args;
+        params["room_id"] = json!(visible.id);
+        assert_eq!(
+            code(
+                bridge
+                    .call::<Value>(session_method, params.clone())
+                    .unwrap_err()
+            ),
+            "token_invalid"
+        );
+        assert_eq!(
+            code(
+                bridge
+                    .call::<Value>(operator_method, params.clone())
+                    .unwrap_err()
+            ),
+            "permission_denied"
+        );
+        for method in [session_method, operator_method] {
+            let err = operator
+                .call::<Value>(
+                    "ext.boundary.reverse",
+                    json!({"method":method,"params":params}),
+                )
+                .unwrap_err();
+            assert_eq!(code(err), "permission_denied");
+        }
+        params["session_token"] = json!(token);
+        params["host_id"] = json!("another-machine");
+        assert_eq!(
+            code(
+                bridge
+                    .call::<Value>(session_method, params.clone())
+                    .unwrap_err()
+            ),
+            "invalid_params"
+        );
+        params.as_object_mut().unwrap().remove("host_id");
+        params["room_id"] = json!(hidden.session.room_id);
+        assert_eq!(
+            code(bridge.call::<Value>(session_method, params).unwrap_err()),
+            "permission_denied"
+        );
+    }
+    let scoped_tab = json!({"room_id":visible.id,"cols":80,"rows":24,
+        "worktree_scope":{"repo_id":"repo_0000000000000000","worktree_path":sb.space}});
+    let denied = operator
+        .call::<Value>(
+            "ext.boundary.reverse",
+            json!({"method":"host.tab_create","params":scoped_tab}),
+        )
+        .unwrap_err();
+    assert_eq!(code(denied), "permission_denied");
+    let denied = bridge
+        .call::<Value>("host.tab_create", scoped_tab)
+        .unwrap_err();
+    assert_eq!(code(denied), "permission_denied");
+    let mut scope = json!({"session_token":token,"room_id":visible.id,"host_id":"another-machine",
+        "worktree_scope":{"repo_id":"repo_0000000000000000","worktree_path":sb.space}});
+    assert_eq!(
+        code(
+            bridge
+                .call::<Value>("host.session_create", scope.clone())
+                .unwrap_err()
+        ),
+        "permission_denied"
+    );
+    scope.as_object_mut().unwrap().remove("host_id");
+    scope["room_id"] = json!(hidden.session.room_id);
+    assert_eq!(
+        code(
+            bridge
+                .call::<Value>("host.session_create", scope)
+                .unwrap_err()
+        ),
+        "permission_denied"
+    );
+    let _: Value = operator
+        .call(
+            "host.tab_restart",
+            json!({"tab_id":visible.tabs[0].id,"cols":80,"rows":24}),
+        )
+        .unwrap();
+    let stale = bridge
+        .call::<Value>(
+            "host.session_worktree_list",
+            json!({"room_id":visible.id,"session_token":token}),
+        )
+        .unwrap_err();
+    assert_eq!(stale.data.code.as_deref(), Some("token_revoked"));
+    assert!(!json!(stale).to_string().contains(&token));
+    assert!(
+        operator
+            .catalog()
+            .catalog
+            .rooms
+            .iter()
+            .all(|room| room.repos.is_empty())
     );
 }
 
@@ -438,7 +593,7 @@ fn install_plugin(sb: &HostSandbox) {
 name = "boundary"
 version = "0.1.0"
 command = ["python3", "./boundary.py"]
-capabilities = ["pty_observe", "pty_control"]
+capabilities = ["host_write", "pty_observe", "pty_control"]
 "#,
     )
     .unwrap();

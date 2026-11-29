@@ -10,6 +10,7 @@ mod run;
 mod session;
 mod update;
 mod wait;
+mod worktree;
 
 use args::{Action, Args};
 use ddg_agents_proto::host::{
@@ -146,6 +147,9 @@ async fn run(raw: &[String]) -> Result {
         MachineLs | MachineAdd | MachineRm | MachineDefault | MachineTest | MachineInstall
         | MachineDiscover => machine::run(&args, config, &path, out).await,
         RoomLs | RoomCreate | RoomRename | RoomClose => room::run(args, &config, out).await,
+        RepoAttach | RepoDetach | WorktreeLs | WorktreeAdd | WorktreeRm => {
+            worktree::run(&args, &config, out).await
+        }
         SessionLs | SessionCreate | SessionSplit | SessionRead | SessionSend | SessionMove
         | SessionRestart | SessionClose | SessionAttach => session::run(args, &config, out).await,
         SessionWait => wait::run(&args, &config, out).await,

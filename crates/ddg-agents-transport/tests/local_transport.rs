@@ -19,13 +19,13 @@ struct Sandbox {
 }
 
 impl Sandbox {
-    fn new(tag: &str) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = PathBuf::from(format!("/tmp/ddg-tr-{tag}-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn new() -> Self {
+        // Honor TMPDIR while leaving room for the socket basename on macOS.
+        let root = std::env::temp_dir();
+        let mut nonce = [0; 4];
+        ddg_agents_proto::id::fill_csprng(&mut nonce).unwrap();
+        let dir = root.join(format!("tr-{:08x}", u32::from_ne_bytes(nonce)));
+        std::fs::create_dir(&dir).unwrap();
         let mut s = Self {
             dir,
             core_child: None,
@@ -194,7 +194,7 @@ async fn no_tab_data(events: &mut tokio::sync::mpsc::UnboundedReceiver<HostEvent
 
 #[tokio::test]
 async fn deferred_tab_credit_stalls_and_resumes_real_core_through_host() {
-    let sb = Sandbox::new("credit");
+    let sb = Sandbox::new();
     let (client, mut events) =
         HostClient::connect_once_with_deferred_tab_credit(sb.profile(None), "slow-viewer")
             .await
@@ -280,7 +280,7 @@ async fn deferred_tab_credit_stalls_and_resumes_real_core_through_host() {
 
 #[tokio::test]
 async fn transport_client_shares_catalog_and_notifies_control_takeover() {
-    let sb = Sandbox::new("ctrl");
+    let sb = Sandbox::new();
 
     let (c1, mut ev1) = HostClient::connect_once(sb.profile(None), "c1")
         .await
