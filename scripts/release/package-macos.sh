@@ -81,7 +81,7 @@ plutil -insert DDGBootstrapSHA256 -string "${host_hash%% *}:${terminal_hash%% *}
 if [[ $mode == --sign ]]; then
     codesign "${signing[@]}" "$app"
     codesign --verify --deep --strict --verbose=2 \
-        -R "anchor apple generic and identifier \"$bundle_id\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"$APPLE_TEAM_ID\"" "$app"
+        -R "=anchor apple generic and identifier \"$bundle_id\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"$APPLE_TEAM_ID\"" "$app"
     ditto -c -k --keepParent --norsrc "$app" "$staging/notarize.zip"
     xcrun notarytool submit "$staging/notarize.zip" --key "$APPLE_NOTARY_KEY_FILE" \
         --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER_ID" --wait
