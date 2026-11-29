@@ -1,4 +1,6 @@
 use super::*;
+
+mod room_icons_tests;
 use ddg_agents_proto::frame::{HEADER_LEN, decode_header};
 use ddg_agents_proto::rpc::{Request, Response};
 use std::path::PathBuf;
@@ -74,6 +76,7 @@ impl Fixture {
             plugins: PluginHost::empty(),
             relay: Relay::default(),
             state: Mutex::new(HostState {
+                persisted_icon_refs: room_icons::refs(&catalog),
                 catalog,
                 catalog_save_pending: false,
                 activities: HashMap::new(),
@@ -88,6 +91,9 @@ impl Fixture {
             next_conn_id: AtomicU64::new(1),
             stop: Notify::new(),
             reload_gate: Arc::new(RwLock::new(())),
+            icon_ops: Arc::new(Semaphore::new(8)),
+            icon_writes: Arc::new(Semaphore::new(2)),
+            icon_blob_stage: Arc::new(tokio::sync::Mutex::new(())),
         });
         HostService::restore_activities(&mut host.lock(), &[]);
         Self { host, peer, root }
@@ -129,42 +135,43 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
-async fn ut_host_02_relay_rejects_preset_detection() {
+async fn relay_rejects_operator_only_methods() {
     let f = Fixture::new(fixture_catalog()).await;
     let (tx, mut outgoing) = mpsc::unbounded_channel();
     let wire = f.host.relay.attach(1, 2, tx, true, || false).unwrap();
     let (ready, go) = tokio::sync::oneshot::channel();
     let relay = tokio::spawn(wire.run(f.host.clone(), 1, go));
     ready.send(()).unwrap();
-    let method = "host.agent_presets_detect";
-    assert!(!crate::hub::allowed(method));
-    let req = RelayFrame::Request {
-        envelope: RelayEnvelope {
-            hop: 1,
-            request_id: "probe".into(),
-            method: method.into(),
-            params: json!({"from_session_id": CHILD}),
-            from_host_id: "hub".into(),
-        },
-    };
-    let mut payload = serde_json::to_vec(&req).unwrap();
-    payload.push(b'\n');
-    assert!(f.host.relay.feed(1, Frame::data(2, payload)).is_none());
-    loop {
-        let frame = tokio::time::timeout(Duration::from_secs(1), outgoing.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let (channel, kind, _) = decode_header(frame[..HEADER_LEN].try_into().unwrap()).unwrap();
-        assert_eq!(channel, 2);
-        if kind == FrameKind::Credit {
-            continue;
+    for method in ["host.agent_presets_detect", "host.room_update", "host.room_icon_get"] {
+        assert!(!crate::hub::allowed(method));
+        let req = RelayFrame::Request {
+            envelope: RelayEnvelope {
+                hop: 1,
+                request_id: method.into(),
+                method: method.into(),
+                params: json!({"from_session_id": CHILD}),
+                from_host_id: "hub".into(),
+            },
+        };
+        let mut payload = serde_json::to_vec(&req).unwrap();
+        payload.push(b'\n');
+        assert!(f.host.relay.feed(1, Frame::data(2, payload)).is_none());
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(1), outgoing.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let (channel, kind, _) = decode_header(frame[..HEADER_LEN].try_into().unwrap()).unwrap();
+            assert_eq!(channel, 2);
+            if kind == FrameKind::Credit {
+                continue;
+            }
+            assert_eq!(kind, FrameKind::Data);
+            let reply: RelayFrame = serde_json::from_slice(&frame[HEADER_LEN..]).unwrap();
+            assert!(matches!(reply, RelayFrame::Error { request_id, error }
+                if request_id == method && error.data.kind == ErrorKind::PermissionDenied));
+            break;
         }
-        assert_eq!(kind, FrameKind::Data);
-        let reply: RelayFrame = serde_json::from_slice(&frame[HEADER_LEN..]).unwrap();
-        assert!(matches!(reply, RelayFrame::Error { request_id, error }
-            if request_id == "probe" && error.data.kind == ErrorKind::PermissionDenied));
-        break;
     }
     f.host.relay.detach(1, None);
     relay.await.unwrap();

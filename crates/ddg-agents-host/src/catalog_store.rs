@@ -27,6 +27,10 @@ pub fn save_catalog(
     catalog: &Catalog,
     notice: Option<&ResetNotice>,
 ) -> io::Result<()> {
+    write_atomic(path, &catalog_bytes(catalog, notice)?)
+}
+
+pub(crate) fn catalog_bytes(catalog: &Catalog, notice: Option<&ResetNotice>) -> io::Result<Vec<u8>> {
     let bytes = serde_json::to_vec_pretty(&StoredCatalog {
         catalog,
         v1_backup_file: notice
@@ -36,7 +40,7 @@ pub fn save_catalog(
     if bytes.len() > MAX_CATALOG_BYTES {
         return Err(io::Error::other("catalog exceeds storage limit"));
     }
-    write_atomic(path, &bytes)
+    Ok(bytes)
 }
 
 fn preserve(path: &Path, bytes: &[u8], kind: &str) -> io::Result<PathBuf> {
@@ -288,9 +292,9 @@ mod tests {
             kind: RoomKind::Standard,
             visibility: ddg_agents_proto::host::RoomVisibility::Visible,
             name: None,
-            icon: None,
             auto_name: "룸 1".into(),
             layout: None,
+            icon: None,
             tabs: vec![
                 TabRecord {
                     id: ddg_agents_proto::id::generate_session_id().unwrap(),
