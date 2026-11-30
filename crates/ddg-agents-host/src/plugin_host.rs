@@ -55,7 +55,7 @@ impl Drop for Drain<'_> {
 
 enum ApprovalChange {
     Keep,
-    Write(Entry),
+    Write(Box<Entry>),
     Remove,
 }
 
@@ -633,7 +633,7 @@ impl PluginHost {
         self.replace(
             &first.name,
             &params.expected_old_state,
-            ApprovalChange::Write(entry),
+            ApprovalChange::Write(Box::new(entry)),
             Some(candidate),
         )
         .await
@@ -722,7 +722,7 @@ impl PluginHost {
         self.replace(
             &name,
             expected,
-            ApprovalChange::Write(entry),
+            ApprovalChange::Write(Box::new(entry)),
             Some(candidate),
         )
         .await
@@ -754,7 +754,7 @@ impl PluginHost {
         let trust = self.store()?.read()?;
         let mut entry = trust.entries.get(name).cloned().ok_or("plugin_not_found")?;
         entry.revoked = true;
-        self.replace(name, &trust.state(name), ApprovalChange::Write(entry), None)
+        self.replace(name, &trust.state(name), ApprovalChange::Write(Box::new(entry)), None)
             .await
     }
 
@@ -836,7 +836,7 @@ impl PluginHost {
         } else {
             match change {
                 ApprovalChange::Keep => store.read().and_then(|trust| trust.check(name, expected)),
-                ApprovalChange::Write(entry) => store.commit(name, expected, Some(entry)),
+                ApprovalChange::Write(entry) => store.commit(name, expected, Some(*entry)),
                 ApprovalChange::Remove => store.commit(name, expected, None),
             }
         };
@@ -974,7 +974,7 @@ impl PluginHost {
                 Ok(PluginActionRunResult::Rpc { result })
             }
             PluginActionSpec::Tui { scope, label, argv, mode, .. } => {
-                host.plugin_action_tui(p, source_digest(entry), label.clone(), argv.clone(), *mode, *scope, || {
+                host.plugin_action_tui(p, source_digest(entry), label.clone(), argv.clone(), (*mode, *scope), || {
                     eligible() && active.alive.load(Ordering::Acquire) && active.generation.accepting()
                 }).await
             }

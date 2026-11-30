@@ -22,6 +22,9 @@ fn skill_flags_work_without_session_environment_and_reject_tokens() {
         assert!(output.status.success());
         assert!(output.stderr.is_empty());
         assert_eq!(output.stdout, include_bytes!("../src/SKILL.md"));
+        let skill = String::from_utf8(output.stdout).unwrap();
+        assert!(skill.contains("[--name <name>]"));
+        assert!(!skill.contains("--title"));
         for args in [&[flag, "--token", "secret"][..], &["--token=secret", flag]] {
             let output = run(args);
             assert!(!output.status.success());
@@ -108,7 +111,7 @@ done
 kill "$sub"
 wait "$sub" || true
 test -s "$OUT/subscription"
-"$BRIDGE" session create --host local --cwd "$OUT" --title 'worker' --name 'Bridge alias' -- /bin/sh -c 'read input; printf "REPLIED:%s\n" "$input"; exec cat' > "$OUT/create"
+"$BRIDGE" session create --host local --cwd "$OUT" --name 'Bridge alias' -- /bin/sh -c 'read input; printf "REPLIED:%s\n" "$input"; exec cat' > "$OUT/create"
 id=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["session"]["session_id"])' < "$OUT/create")
 "$BRIDGE" session list --include-hidden > "$OUT/list"
 printf 'cli write' | "$BRIDGE" session write "$id" --stdin --enter --expect-gen 1 > "$OUT/write"
@@ -154,7 +157,7 @@ echo ok > "$OUT/done"
     assert_eq!(read("inbox")[0]["data_b64"], "aGVsbG8gZnJvbSBzdGRpbg==");
     assert_eq!(read("subscription")["data_b64"], "c3RyZWFtZWQ=");
     let created = read("create");
-    assert_eq!(created["session"]["title"], "worker");
+    assert_eq!(created["session"]["title"], "Bridge alias");
     assert_eq!(created["session"]["name"], "Bridge alias");
     assert_eq!(read("move")["session"]["name"], "Bridge alias");
     assert_eq!(read("restart")["session"]["name"], "Bridge alias");
@@ -169,7 +172,17 @@ echo ok > "$OUT/done"
     );
     assert_eq!(read("move")["session"]["visibility"], "visible");
     assert_eq!(read("restart")["session"]["run_generation"], 2);
-    assert_eq!(read("close")["removed_room"], true);
+    assert_eq!(read("close")["removed_room"], false);
+    let moved = read("move");
+    let room_id = moved["session"]["room_id"].as_str().unwrap();
+    let catalog = host.catalog().catalog;
+    let retained = catalog
+        .rooms
+        .iter()
+        .find(|room| room.id == room_id)
+        .unwrap();
+    assert_eq!(retained.name.as_deref(), Some("promoted"));
+    assert!(retained.tabs.is_empty());
 }
 
 #[test]
@@ -225,6 +238,7 @@ echo ok > "$OUT/done"
     assert_eq!(child["session"]["parent_session_id"], made.room.tabs[0].id);
     assert_eq!(child["session"]["room_id"], made.room.id);
     assert_eq!(child["session"]["name"], "Scoped alias");
+    assert_eq!(child["session"]["title"], "Scoped alias");
     assert_eq!(
         read("removed")["reclassified_tabs"],
         json!([child["session"]["session_id"]])

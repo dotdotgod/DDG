@@ -26,20 +26,35 @@ fn refuses_tokens_and_host_all_on_every_write() {
 }
 
 #[test]
-fn create_name_is_independent_of_title_and_command_arguments() {
+fn create_name_sets_fixed_name_and_initial_title_without_consuming_child_arguments() {
     let command = parse(&args(&[
-        "session", "create", "--title", "live", "--name", "별칭", "--", "cat", "--name",
+        "session", "create", "--name", "별칭", "--", "cat", "--name", "--title",
     ]))
     .unwrap();
     let params: SessionCreateParams = serde_json::from_value(command.params).unwrap();
     assert_eq!(params.name.as_deref(), Some("별칭"));
-    assert_eq!(params.title.as_deref(), Some("live"));
-    assert_eq!(json!(params.executor)["argv"], json!(["cat", "--name"]));
+    assert_eq!(params.title.as_deref(), Some("별칭"));
+    assert_eq!(
+        json!(params.executor)["argv"],
+        json!(["cat", "--name", "--title"])
+    );
 
     let command = parse(&args(&["session", "create", "--name="])).unwrap();
-    assert_eq!(command.params["name"], "");
-    assert!(!parse(&args(&["session", "create"])).unwrap().params.as_object().unwrap().contains_key("name"));
+    assert_eq!(command.params, json!({"name": "", "title": ""}));
     assert!(parse(&args(&["session", "create", "--name"])).is_err());
+    let err = parse(&args(&["session", "create", "--name=one", "--name=two"])).unwrap_err();
+    assert!(err.message.contains("duplicate --name"));
+    for options in [
+        &["--title", "old"][..],
+        &["--title=old"],
+        &["--name=one", "--title=old"],
+    ] {
+        let mut argv = args(&["session", "create"]);
+        argv.extend(args(options));
+        let err = parse(&argv).unwrap_err();
+        assert!(err.message.contains("unknown option"));
+    }
+    assert_eq!(parse(&args(&["session", "create"])).unwrap().params, json!({}));
 }
 
 #[test]

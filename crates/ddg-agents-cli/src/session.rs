@@ -195,6 +195,7 @@ pub async fn run(mut args: Args<'_>, config: &HostsConfig, out: Output) -> Resul
             } else {
                 launch.cwd
             };
+            let name = args.string("name");
             let params = TabCreateParams {
                 worktree_scope,
                 source_tab_id: None,
@@ -204,8 +205,8 @@ pub async fn run(mut args: Args<'_>, config: &HostsConfig, out: Output) -> Resul
                 room_id: room.clone(),
                 background: false,
                 space_cwd: cwd,
-                name: args.string("name"),
-                title: args.string("title"),
+                title: name.clone(),
+                name,
                 executor: launch.executor,
                 cols: size.cols,
                 rows: size.rows,
@@ -264,7 +265,7 @@ pub async fn run(mut args: Args<'_>, config: &HostsConfig, out: Output) -> Resul
                     axis,
                     ratio_bp: args.number::<u16>("ratio")?.map(|ratio| ratio * 100),
                     space_cwd: launch.cwd,
-                    title: args.string("title"),
+                    title: None,
                     executor: launch.executor,
                     cols: size.cols,
                     rows: size.rows,

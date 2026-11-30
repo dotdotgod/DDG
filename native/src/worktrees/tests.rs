@@ -578,7 +578,7 @@ fn scoped_layout_edits_keep_inactive_trees_and_closing_a_scope_keeps_the_room(
         assert_eq!(d.active_room_id.as_ref(), Some(&record.id));
         assert_eq!(active(d), Some(&scope(1, B)));
         assert_eq!(d.room().unwrap().focused_tab_id(), None);
-        assert!(d.room().unwrap().has_selectable_tabs());
+        assert!(d.room().unwrap().tabs.iter().any(crate::TabView::is_selectable));
         assert!(d.room().unwrap().layout.groups.iter().any(|g| g.contains(&b.id)));
         record.tabs.pop();
         record.layout.as_mut().unwrap().remove_tab(&b.id);

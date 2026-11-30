@@ -1028,7 +1028,7 @@ impl HostService {
         let mut removed_room = false;
         if close || background {
             remove_room_tab(room, t);
-            if room.tabs.is_empty() && !background {
+            if room.tabs.is_empty() && !background && room.name.is_none() && room.icon.is_none() {
                 st.catalog.rooms.remove(r);
                 removed_room = true;
             }
@@ -1234,8 +1234,7 @@ impl HostService {
         tab: &mut TabRecord,
         cwd: Option<String>,
         plugin: Option<PluginLaunch>,
-        size: (u16, u16),
-        default_size: bool,
+        ((cols, rows), default_size): ((u16, u16), bool),
     ) -> Result<(), RpcError> {
         if plugin.is_none()
             && let Some(dir) = &cwd
@@ -1280,8 +1279,8 @@ impl HostService {
                 json!(PtySpawnParams {
                     session_id: tab.id.clone(),
                     run_generation: tab.run_generation,
-                    cols: size.0,
-                    rows: size.1,
+                    cols,
+                    rows,
                     default_size: default_size
                         && term.supports_feature(FEATURE_DEFAULT_SIZE_FIT_V1),
                     cwd,
@@ -1409,7 +1408,7 @@ impl HostService {
                 self.commit(&mut st, catalog)?;
             }
         }
-        self.spawn(&term, target.id(), &mut tab, cwd, root, size, default_size)
+        self.spawn(&term, target.id(), &mut tab, cwd, root, (size, default_size))
             .await?;
         let result = (|| {
             let mut st = self.lock();
@@ -2039,7 +2038,7 @@ impl HostService {
             }
         }
         let _spawning = self.spawning(&tab);
-        self.spawn(&term, &room_id, &mut tab, cwd, root, size, default_size)
+        self.spawn(&term, &room_id, &mut tab, cwd, root, (size, default_size))
             .await?;
         let result = (|| {
             let mut st = self.lock();
@@ -2498,8 +2497,7 @@ impl HostService {
         source_digest: String,
         label: String,
         argv: Vec<String>,
-        mode: PluginTuiMode,
-        scope: PluginActionScope,
+        (mode, scope): (PluginTuiMode, PluginActionScope),
         eligible: impl Fn() -> bool,
     ) -> Result<PluginActionRunResult, RpcError> {
         let require_active = || {

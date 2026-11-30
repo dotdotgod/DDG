@@ -492,24 +492,23 @@ async fn change(
     let bundle = app::verified_bundle(&staged.unpacked, verified.artifact())?;
     let outcome = if let Some(install) = &install {
         #[cfg(target_os = "macos")]
-        if let Some(bundle) = bundle {
-            if let Some(target_app) = app::enclosing_app(install) {
-                return show_outcome(
-                    out,
-                    &target.id,
-                    Some((&repo, origin)),
-                    app::handoff(
-                        manager.paths(),
-                        staged.root,
-                        &staged.unpacked,
-                        bundle,
-                        target_app,
-                        &verified,
-                        &tag,
-                        args,
-                    )?,
-                );
-            }
+        if let Some(bundle) = bundle
+            && let Some(target_app) = app::enclosing_app(install)
+        {
+            return show_outcome(
+                out,
+                &target.id,
+                Some((&repo, origin)),
+                app::handoff(
+                    manager.paths(),
+                    staged,
+                    bundle,
+                    target_app,
+                    &verified,
+                    &tag,
+                    args,
+                )?,
+            );
         }
         local_apply(
             install,

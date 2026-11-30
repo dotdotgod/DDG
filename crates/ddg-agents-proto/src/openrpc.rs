@@ -91,7 +91,7 @@ pub fn agents_host_openrpc() -> Value {
             method::<host::TabAttachParams, host::TabAttachResult>("host.tab_attach", "Attach to a tab's terminal stream (zero-parse passthrough to ddg-terminal-server)."),
             method::<host::TabClaimControlParams, terminal::PtyClaimControlResult>("host.tab_claim_control", "Claim exclusive input/resize control over a tab's running PTY."),
             method::<host::TabReleaseControlParams, terminal::PtyReleaseControlResult>("host.tab_release_control", "Release exclusive input/resize control over a tab's running PTY."),
-            method::<host::TabCloseParams, host::TabCloseResult>("host.tab_close", "Explicitly terminate a tab's PTY and remove the tab (and empty room) after reaping."),
+            method::<host::TabCloseParams, host::TabCloseResult>("host.tab_close", "Explicitly terminate a tab's PTY and remove the tab after reaping. Keep an empty standard room if it has a custom name or icon."),
             method::<host::TabRestartParams, host::TabRestartResult>("host.tab_restart", "Explicitly start a new PTY on an exited or post-reboot stopped tab."),
             method::<host::SessionCreateParams, host::SessionCreateResult>("host.session_create", "Create an authenticated session, using the hidden background room when room_id is omitted."),
             method::<host::SessionRoomAttachRepoParams, host::RoomAttachRepoResult>("host.session_room_attach_repo", "Attach a repository to a visible room via the authenticated same-host bridge. Requires git_worktrees_v1."),

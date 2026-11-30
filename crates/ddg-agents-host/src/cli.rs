@@ -40,7 +40,7 @@ fn parse(args: &[String]) -> Result<Command, RpcError> {
         ("host", "list") => ("host.list_hosts", &[], &[]),
         ("session", "create") => (
             "host.session_create",
-            &["room", "host", "cwd", "title", "name", "repo", "worktree"],
+            &["room", "host", "cwd", "name", "repo", "worktree"],
             &[],
         ),
         ("repo", "attach") => ("host.session_room_attach_repo", &["room", "label"], &[]),
@@ -156,15 +156,14 @@ fn parse(args: &[String]) -> Result<Command, RpcError> {
     }
     match method {
         "host.session_create" => {
-            for (option, key) in [
-                ("room", "room_id"),
-                ("cwd", "cwd"),
-                ("title", "title"),
-                ("name", "name"),
-            ] {
+            for (option, key) in [("room", "room_id"), ("cwd", "cwd")] {
                 if let Some(value) = flag(option) {
                     params[key] = json!(value);
                 }
+            }
+            if let Some(name) = flag("name") {
+                params["name"] = json!(name);
+                params["title"] = json!(name);
             }
             match (flag("repo"), flag("worktree")) {
                 (None, None) => {}
