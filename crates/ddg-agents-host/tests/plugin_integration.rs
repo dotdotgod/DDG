@@ -131,7 +131,7 @@ fn scoped_tab(rev: u64, action_id: &str, room_id: &str, tab_id: &str, generation
 fn run_tui(ui: &mut common::HostClient, p: Value) -> (String, ddg_agents_proto::host::TabRecord) {
     let reply = ui.call("host.plugin_action_run", p).unwrap();
     let PluginActionRunResult::Tui { room_id, tab, .. } = reply else { panic!("expected TUI") };
-    (room_id, tab)
+    (room_id, *tab)
 }
 
 #[test]

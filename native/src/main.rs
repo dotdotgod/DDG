@@ -487,8 +487,9 @@ impl RoomView {
         self.tabs.iter().any(|tab| tab.id == tab_id && tab.closing)
     }
 
-    fn has_selectable_tabs(&self) -> bool {
-        self.tabs.iter().any(TabView::is_selectable)
+    fn is_selectable(&self) -> bool {
+        // Pending closes still have catalog tabs until the host confirms removal.
+        self.tabs.is_empty() || self.tabs.iter().any(TabView::is_selectable)
     }
 
     fn projected_groups(&self) -> Vec<(usize, PaneNode)> {
@@ -1724,9 +1725,9 @@ fn sync_machine_rooms(
     let host_id = &machine.profile.id;
     let current = active_room_id.as_ref()
         .and_then(|id| machine.rooms.iter().find(|room| room.id == *id));
-    let first_selectable = machine.rooms.iter().find(|room| room.has_selectable_tabs());
+    let first_selectable = machine.rooms.iter().find(|room| room.is_selectable());
     if active_host_id == host_id {
-        if !current.is_some_and(RoomView::has_selectable_tabs) {
+        if !current.is_some_and(RoomView::is_selectable) {
             *active_room_id = first_selectable.or(current).or_else(|| machine.rooms.first())
                 .map(|room| room.id.clone());
         }
@@ -2202,11 +2203,11 @@ impl Desktop {
     }
 
     fn has_selectable_active_room(&self) -> bool {
-        self.room().is_some_and(RoomView::has_selectable_tabs)
+        self.room().is_some_and(RoomView::is_selectable)
     }
 
     fn is_closing_last_room(&self) -> bool {
-        self.room().is_some_and(|room| !room.tabs.is_empty() && !room.has_selectable_tabs())
+        self.room().is_some_and(|room| !room.is_selectable())
     }
 
     fn room_mut(&mut self) -> Option<&mut RoomView> {
@@ -2718,7 +2719,7 @@ impl Desktop {
         }
         let hid = self.active_host_id.clone();
         let (cols, rows) = self.viewport_grid;
-        if let Some(room) = self.room().filter(|room| room.has_selectable_tabs()) {
+        if let Some(room) = self.room().filter(|room| room.is_selectable()) {
             if room.tabs.len() >= MAX_TABS_PER_ROOM {
                 return;
             }
@@ -2788,9 +2789,9 @@ impl Desktop {
                 .any(|id| room.select_tab_by_id(id));
         }
         room.ensure_selectable_focus();
-        if !room.has_selectable_tabs() {
+        if !room.is_selectable() {
             let next = self.active_machine().and_then(|machine| {
-                machine.rooms.iter().find(|room| room.has_selectable_tabs())
+                machine.rooms.iter().find(|room| room.is_selectable())
             });
             if let Some(next) = next {
                 self.active_room_id = Some(next.id.clone());
@@ -3220,7 +3221,7 @@ impl Desktop {
             .iter()
             .filter(|machine| machine.is_connected() && machine.catalog_seq.is_some())
             .flat_map(|machine| {
-                machine.rooms.iter().filter(|room| room.has_selectable_tabs()).map(|room| RoomKey {
+                machine.rooms.iter().filter(|room| room.is_selectable()).map(|room| RoomKey {
                     host_id: machine.profile.id.clone(),
                     room_id: room.id.clone(),
                 })
@@ -5384,7 +5385,7 @@ impl Desktop {
         let items = if !grouped {
             let mut items = Vec::new();
             if let Some(m) = self.machines.first() {
-                for room in m.rooms.iter().filter(|room| room.has_selectable_tabs()) {
+                for room in m.rooms.iter().filter(|room| room.is_selectable()) {
                     items.push(self.render_room_tree(m, room, false, compact, cx));
                 }
             }
@@ -5523,7 +5524,7 @@ impl Desktop {
 
                 sections.push(section_header.into_any_element());
                 if !m.collapsed && !m.is_security_blocked() {
-                    for room in m.rooms.iter().filter(|room| room.has_selectable_tabs()) {
+                    for room in m.rooms.iter().filter(|room| room.is_selectable()) {
                         sections.push(self.render_room_tree(m, room, true, compact, cx));
                     }
                 }
@@ -6530,7 +6531,9 @@ impl Desktop {
     fn launch_target(&self, host: &str, location: usize) -> Option<LaunchTarget> {
         match location {
             0 | 1 if host == self.active_host_id => {
-                let room = self.room().filter(|r| r.tabs.len() < MAX_TABS_PER_ROOM && self.active_scope_available())?;
+                let room = self.room().filter(|r| {
+                    r.is_selectable() && r.tabs.len() < MAX_TABS_PER_ROOM && self.active_scope_available()
+                })?;
                 if location == 0 {
                     Some(LaunchTarget::Tab(room.id.clone()))
                 } else if self.peek.is_none() && self.can_split() {
@@ -13175,7 +13178,7 @@ mod tests {
                 stale.name = Some("stale success".into());
                 d.bridge.enqueue_test(BridgeMessage::TabRenamed {
                     host_id: "local".into(), generation: generation + 1,
-                    connection: connection.clone(), req_id, tab: stale,
+                    connection: connection.clone(), req_id, tab: Box::new(stale),
                 });
             });
             flush(cx);
@@ -13208,7 +13211,7 @@ mod tests {
                     tab: room.focused_tab().unwrap().metadata_copy(), claim: None,
                 });
                 d.bridge.enqueue_test(BridgeMessage::TabRenamed {
-                    host_id: "local".into(), generation, connection, req_id, tab: named,
+                    host_id: "local".into(), generation, connection, req_id, tab: Box::new(named),
                 });
                 cx.notify();
             }));
@@ -13233,7 +13236,7 @@ mod tests {
                     tab: room.focused_tab().unwrap().metadata_copy(), claim: None,
                 });
                 d.bridge.enqueue_test(BridgeMessage::TabRenamed {
-                    host_id: "local".into(), generation, connection, req_id, tab: record.clone(),
+                    host_id: "local".into(), generation, connection, req_id, tab: Box::new(record.clone()),
                 });
                 cx.notify();
             }));
@@ -13285,7 +13288,7 @@ mod tests {
                     generation: test.generation,
                     connection: test.connection(),
                     req_id: *cancelled,
-                    tab: reply.clone(),
+                    tab: Box::new(reply.clone()),
                 };
                 assert!(bridge.is_current(&late), "only the request ID is stale");
                 bridge.enqueue_test(late);
@@ -13300,7 +13303,7 @@ mod tests {
                         generation,
                         connection: connection.clone(),
                         req_id: *current,
-                        tab: reply.clone(),
+                        tab: Box::new(reply.clone()),
                     };
                     let failure = BridgeMessage::TabRenameFailed {
                         host_id: "local".into(),
@@ -15317,7 +15320,7 @@ mod tests {
             use crate::{
                 BridgeEvent, BridgeInbox, Catalog, ConnectionState, ControlMode, Desktop,
                 HostBridge, HostProfile, MachineView, NavDir, RoomLayout, RoomRecord, RoomView,
-                SplitAxis, TestTabRequest, Vt, first_leaf,
+                SplitAxis, TestLaunchRequest, TestTabRequest, Vt, first_leaf,
             };
             use gpui::{Context, Entity, KeyDownEvent, Keystroke, Modifiers, MouseButton};
 
@@ -15604,6 +15607,7 @@ mod tests {
                     assert_eq!(d.active_room_id.as_ref(), Some(&record.id));
                     assert!(!d.has_selectable_active_room());
                     assert!(d.is_closing_last_room());
+                    assert!(d.launch_target("local", 0).is_none());
                     assert!(d.pane_geometry().0.is_empty());
                     assert!(d.control_target().is_none());
                     assert_eq!(d.test_tab_requests, [close(id)]);
@@ -15626,6 +15630,73 @@ mod tests {
                 }));
                 frame(cx);
                 assert!(cx.debug_bounds("empty-room-placeholder").is_some());
+            }
+
+            #[gpui::test]
+            fn retained_empty_room_is_selectable_and_starts_tabs_without_a_source(cx: &mut TestAppContext) {
+                let sibling = room_rec(1, vec![tab_rec(1, true)]);
+                let mut retained = room_rec(2, vec![tab_rec(2, true)]);
+                retained.name = Some("Keep this room".into());
+                let (view, cx, mut inbox) = fixture(cx, &[sibling.clone(), retained.clone()], 1, 0);
+                const ROOM_ROW: &str = "room-row:local:rm_00000000000000000000000002";
+
+                press(cx, "w");
+                cx.update(|_, app| {
+                    assert!(view.read(app).navigable_rooms().iter().all(|key| key.room_id != retained.id));
+                });
+                retained.tabs.clear();
+                cx.update(|_, app| view.update(app, |d, cx| {
+                    inject(d, cx, &mut inbox, catalog(2, vec![sibling.clone(), retained.clone()]));
+                    assert_eq!(d.active_room_id.as_ref(), Some(&sibling.id));
+                }));
+                frame(cx);
+                let room_row = cx.debug_bounds(ROOM_ROW).unwrap();
+                cx.simulate_click(room_row.center(), Modifiers::none());
+                frame(cx);
+                assert!(cx.debug_bounds("empty-room-tabs").is_some());
+                assert!(cx.debug_bounds("empty-room-placeholder").is_none());
+                assert!(cx.debug_bounds("add").is_some());
+
+                let navigate = |cx: &mut VisualTestContext, key| {
+                    let mut stroke = chord(key);
+                    stroke.modifiers.shift = true;
+                    assert!(cx.update(|window, app| window.dispatch_keystroke(stroke, app)));
+                    frame(cx);
+                };
+                navigate(cx, "left");
+                cx.update(|_, app| assert_eq!(view.read(app).active_room_id.as_ref(), Some(&sibling.id)));
+                navigate(cx, "right");
+                cx.update(|_, app| assert_eq!(view.read(app).active_room_id.as_ref(), Some(&retained.id)));
+
+                cx.update(|_, app| view.update(app, |d, cx| {
+                    let offline = ConnectionState::Disconnected("offline".into());
+                    let reconnected = ConnectionState::Connected {
+                        host_id: "local".into(),
+                        conn_id: 2,
+                        features: vec![],
+                    };
+                    inject(d, cx, &mut inbox, BridgeEvent::StateChanged(offline));
+                    inject(d, cx, &mut inbox, BridgeEvent::StateChanged(reconnected));
+                    inject(d, cx, &mut inbox, catalog(1, vec![sibling, retained.clone()]));
+                    assert_eq!(d.active_room_id.as_ref(), Some(&retained.id));
+                    assert!(d.room().unwrap().focused_tab_id().is_none());
+                    assert!(!d.can_split());
+                    d.test_tab_requests.clear();
+                }));
+                frame(cx);
+                press(cx, "w");
+                let button = cx.debug_bounds("scope-empty-terminal").unwrap();
+                cx.simulate_click(button.center(), Modifiers::none());
+                press(cx, "t");
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    assert!(d.test_tab_requests.is_empty());
+                    let expected = TestLaunchRequest::ShellTab(
+                        "local".into(), retained.id.clone(), None, d.viewport_grid,
+                    );
+                    assert_eq!(d.test_launch_requests.len(), 2);
+                    assert!(d.test_launch_requests.iter().all(|request| request == &expected));
+                });
             }
 
             #[gpui::test]
@@ -16507,13 +16578,18 @@ mod tests {
                         assert!(d.peek.is_none() && d.machines.iter().all(|m| m.collapsed));
                     });
                     assert!(!file.exists());
+                    assert!(packets.borrow().is_empty());
                 }
-                cx.simulate_keystrokes("secondary-shift-l right");
+                cx.simulate_keystrokes("secondary-shift-l");
                 cx.update(|_, app| {
                     let d = view.read(app);
+                    active(d, "local", 2);
                     assert!(d.section_collapsed("status:idle"));
                     assert!(!d.visible_agent_rows(&d.agent_rows()).any(|_| true));
                 });
+                // The retired chord can send PTY input on Ctrl-based platforms.
+                packets.borrow_mut().clear();
+                cx.simulate_keystrokes("right");
                 let input = std::mem::take(&mut *packets.borrow_mut());
                 assert!(matches!(&input[..], [(host, 17, bytes)] if host == "local" && !bytes.is_empty()));
                 assert!(!file.exists());

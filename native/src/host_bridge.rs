@@ -205,7 +205,7 @@ pub enum BridgeMessage {
         generation: u64,
         connection: PresetConnection,
         req_id: u64,
-        tab: TabRecord,
+        tab: Box<TabRecord>,
     },
     TabRenameFailed {
         host_id: String,
@@ -680,12 +680,15 @@ impl TestRename {
 }
 
 #[cfg(test)]
+type TestLayoutRequest = (String, RoomId, Option<u64>, RoomLayout);
+
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct TestWorktrees {
     pub generation: u64,
     pub supported: bool,
     pub requests: std::cell::RefCell<Vec<(WorktreeTicket, WorktreeCommand)>>,
-    pub layouts: std::cell::RefCell<Vec<(String, RoomId, Option<u64>, RoomLayout)>>,
+    pub layouts: std::cell::RefCell<Vec<TestLayoutRequest>>,
 }
 
 impl HostBridge {
@@ -1190,7 +1193,10 @@ impl HostBridge {
                     client.plugin_action_run(params).await.map(PluginReply::Action)
                 }
                 PluginCall::Terminate(params) => client.plugin_overlay_close(params).await.map(|_| PluginReply::Terminated),
-                PluginCall::Promote(params) => client.plugin_overlay_promote(params).await.map(PluginReply::Promoted),
+                PluginCall::Promote(params) => client
+                    .plugin_overlay_promote(params)
+                    .await
+                    .map(|result| PluginReply::Promoted(Box::new(result))),
                 PluginCall::Attach { tab, grid: (cols, rows) } =>
                     client.tab_attach_with_fit(tab, false, cols, rows, 2000, false).await.map(PluginReply::Attached),
                 PluginCall::Claim { tab, claim } => {
@@ -1798,7 +1804,7 @@ impl HostBridge {
             // The identity check and first RPC poll share the managed client's current-thread runtime.
             let pixels = if target.connection.is_live(&client, &epoch, generation) {
                 match client.room_icon_get(params).await {
-                    Ok(result) => tokio::task::spawn_blocking(move || crate::room_icon::verify_download(&meta, result)).await.unwrap_or(Err(())),
+                    Ok(result) => tokio::task::spawn_blocking(move || crate::room_icon::verify_download(&meta, result).map_err(|_| ())).await.unwrap_or(Err(())),
                     Err(_) => Err(()),
                 }
             } else {
@@ -1891,7 +1897,7 @@ impl HostBridge {
                     generation,
                     connection,
                     req_id,
-                    tab: result.tab,
+                    tab: Box::new(result.tab),
                 },
                 Err(e) => BridgeMessage::TabRenameFailed {
                     host_id,

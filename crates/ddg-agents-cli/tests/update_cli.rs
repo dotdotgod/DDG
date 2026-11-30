@@ -16,6 +16,23 @@ fn command(root: &Path) -> Command {
     cmd
 }
 
+#[cfg(windows)]
+fn portable_exe(dir: &Path) -> std::path::PathBuf {
+    use ddg_agents_os::fs::{create_private_file, ensure_private_dir};
+
+    let path = dir.join("ddg.exe");
+    if !path.exists() {
+        // Windows may default to a group owner; set the actual user on both paths.
+        ensure_private_dir(dir).unwrap();
+        std::io::copy(
+            &mut fs::File::open(DDG).unwrap(),
+            &mut create_private_file(&path).unwrap(),
+        )
+        .unwrap();
+    }
+    path
+}
+
 fn configure_command(cmd: &mut Command, root: &Path) {
     cmd.env("HOME", root)
         .env("DDG_CONFIG_DIR", root.join("config"))
@@ -38,18 +55,19 @@ fn result(output: Output, code: Option<&str>) -> Value {
     let value: Value = serde_json::from_str(&stdout).unwrap();
     assert!(value.is_object());
     if let Some(code) = code {
-        assert_eq!(value["error"]["code"], code);
+        assert_eq!(value["error"]["code"], code, "{value}");
     }
     value
 }
 
 fn update(root: &Path, args: &[&str], code: Option<&str>) -> Value {
+    #[cfg(windows)]
+    let mut cmd = Command::new(portable_exe(&root.join("portable")));
+    #[cfg(not(windows))]
+    let mut cmd = Command::new(DDG);
+    configure_command(&mut cmd, root);
     result(
-        command(root)
-            .args(["--json", "update"])
-            .args(args)
-            .output()
-            .unwrap(),
+        cmd.args(["--json", "update"]).args(args).output().unwrap(),
         code,
     )
 }
@@ -175,14 +193,17 @@ fn managed_local_mutations_fail_offline_without_state_or_prompt() {
     let managed = path.join("managed");
     let portable = path.join("portable");
     fs::create_dir(&managed).unwrap();
-    fs::create_dir(&portable).unwrap();
     let bin = Path::new(DDG).file_name().unwrap();
     fs::copy(DDG, managed.join(bin)).unwrap();
-    fs::copy(DDG, portable.join(bin)).unwrap();
     #[cfg(windows)]
-    fs::write(managed.join(".ddg-msi-managed"), []).unwrap();
+    {
+        portable_exe(&portable);
+        fs::write(managed.join(".ddg-msi-managed"), []).unwrap();
+    }
     #[cfg(target_os = "linux")]
     {
+        fs::create_dir(&portable).unwrap();
+        fs::copy(DDG, portable.join(bin)).unwrap();
         // A real dpkg claim without mutating any system package or its database.
         if !Path::new("/usr/bin/dpkg-query").is_file() {
             return;

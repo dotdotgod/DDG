@@ -37,7 +37,7 @@ pub(super) enum PluginCall {
 pub(super) enum PluginReply {
     Action(PluginActionRunResult),
     Terminated,
-    Promoted(PluginOverlayPromoteResult),
+    Promoted(Box<PluginOverlayPromoteResult>),
     Attached(TabStreamHandle),
     Claimed,
     Detached,
@@ -2147,7 +2147,13 @@ mod tests {
             d.restore_pending_plugin_focus(window);
             requests(d);
             press(d, "secondary-w", window, cx);
-            assert!(d.plugin_tui_overlay.is_some() && requests(d).is_empty());
+            assert!(!d.plugin_tui_overlay.as_ref().unwrap().confirm_terminate);
+            let plain_close = requests(d);
+            if cfg!(target_os = "macos") {
+                assert!(plain_close.is_empty());
+            } else {
+                assert!(matches!(&plain_close[..], [(_, PluginCall::Input(100, bytes))] if bytes == b"\x17"));
+            }
             press(d, "secondary-shift-w", window, cx);
             assert!(d.plugin_tui_overlay.as_ref().unwrap().confirm_terminate);
             assert!(requests(d).is_empty());
@@ -2175,7 +2181,7 @@ mod tests {
             room.layout.append_tab(rec.id.clone());
             room.tabs.push(TabView::from_record(&rec, (80, 24)));
             d.plugin_event("local", connection.clone(), promoted_request[0].0,
-                Ok(PluginReply::Promoted(PluginOverlayPromoteResult { room_id: target, tab: rec.clone() })),
+                Ok(PluginReply::Promoted(Box::new(PluginOverlayPromoteResult { room_id: target, tab: rec.clone() }))),
                 None, &mut inbox);
             assert_ne!(d.room().unwrap().focused_tab_id(), Some(rec.id.as_str()));
             let detached_request = requests(d);

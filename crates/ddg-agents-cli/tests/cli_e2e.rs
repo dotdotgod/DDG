@@ -862,15 +862,13 @@ fn operator_workflow_uses_the_local_host_end_to_end() -> io::Result<()> {
         "--room",
         room_id,
         "--name=operator-tab",
-        "--title",
-        "worker",
         "--",
         "/bin/sh",
         "-c",
         "stty -echo; printf 'READY\\n'; exec cat",
     ]);
     let id = tab["tab"]["id"].as_str().unwrap();
-    assert_eq!(tab["tab"]["title"], "worker");
+    assert_eq!(tab["tab"]["title"], "operator-tab");
     assert_eq!(tab["tab"]["name"], "operator-tab");
     eventually(|| {
         let screen = sb.json(&["session", "read", id]);
@@ -907,15 +905,14 @@ fn operator_workflow_uses_the_local_host_end_to_end() -> io::Result<()> {
         "--vertical",
         "--ratio",
         "35",
-        "--title",
-        "pane",
         "-H",
         "local",
         "--",
         "/bin/cat",
     ]);
     let pane = split["tab"]["id"].as_str().unwrap();
-    assert_eq!(split["tab"]["title"], "pane");
+    assert_eq!(split["tab"]["title"], "");
+    assert!(split["tab"]["name"].is_null());
     assert_eq!(split["room"]["id"], room_id);
     assert_eq!(
         split["room"]["layout"]["groups"][1],
@@ -938,9 +935,8 @@ fn operator_workflow_uses_the_local_host_end_to_end() -> io::Result<()> {
         "session",
         "create",
         "--background",
-        "--name=move-me",
-        "--title",
-        "bgjob",
+        "--name",
+        "move-me",
         "--",
         "/bin/sh",
         "-c",
@@ -961,7 +957,8 @@ fn operator_workflow_uses_the_local_host_end_to_end() -> io::Result<()> {
         .iter()
         .find(|s| s["session_id"] == bg_id)
         .unwrap();
-    assert_eq!(hidden["title"], "bgjob");
+    assert_eq!(hidden["name"], "move-me");
+    assert_eq!(hidden["title"], "move-me");
     let hidden_room_id = hidden["room_id"].as_str().unwrap();
     assert!(hidden_room_id.starts_with("rm_bg_"));
     sb.error(
@@ -982,10 +979,10 @@ fn operator_workflow_uses_the_local_host_end_to_end() -> io::Result<()> {
     sb.error(&["room", "close", room_id], "invalid_params");
     let closed = sb.json(&["room", "close", room_id, "--yes"]);
     assert_eq!(closed["closed"].as_array().unwrap().len(), 2);
-    assert_eq!(sb.json(&["session", "close", bg_id])["removed_room"], true);
+    assert_eq!(sb.json(&["session", "close", bg_id])["removed_room"], false);
     let status = sb.json(&["status"]);
     assert_eq!(status["hosts"][0]["host_id"], host_id);
-    assert_eq!(status["hosts"][0]["room_count"], 0);
+    assert_eq!(status["hosts"][0]["room_count"], 2);
     assert_eq!(status["errors"], json!([]));
 
     // One failing local Unix socket must not hide the reachable host or trigger SSH.
@@ -1158,7 +1155,7 @@ fn in_session_creates_use_same_host_lineage_and_invalid_token_fallback() {
     let caller = sb.background(
         r#"set -e
            "$1" run worker --bg --name=run-child --cols=97 --rows=31 --json > "$2/run.json"
-           "$1" session create --name=direct-child --title=live-child --json -- /bin/sleep 30 > "$2/child.json"
+           "$1" session create --name=direct-child --json -- /bin/sleep 30 > "$2/child.json"
            DDG_HOST_ID=unrelated-host "$1" session create --json -- /bin/sleep 30 > "$2/foreign.json"
            DDG_SESSION_TOKEN=invalid-test-token "$1" session create --json -- /bin/sleep 30 > "$2/fallback.json" 2> "$2/fallback.err"
            DDG_SESSION_TOKEN=invalid-test-token "$1" run worker --bg --json > "$2/run-fallback.json" 2> "$2/run-fallback.err"
@@ -1194,6 +1191,7 @@ fn in_session_creates_use_same_host_lineage_and_invalid_token_fallback() {
         .unwrap();
     assert_eq!(tab["parent_session_id"], caller);
     assert_eq!(tab["name"], "run-child");
+    assert_eq!(tab["title"], "run-child");
     let pty = sb
         .ptys()
         .into_iter()
@@ -1203,7 +1201,7 @@ fn in_session_creates_use_same_host_lineage_and_invalid_token_fallback() {
     let child = result("child");
     assert_eq!(child["tab"]["parent_session_id"], caller);
     assert_eq!(child["tab"]["name"], "direct-child");
-    assert_eq!(child["tab"]["title"], "live-child");
+    assert_eq!(child["tab"]["title"], "direct-child");
     for name in ["foreign", "fallback"] {
         let created = result(name);
         assert!(created["tab"]["id"].is_string());
@@ -1234,30 +1232,18 @@ fn run_names_room_and_tab_independently_in_an_isolated_tty() {
         "exec /bin/sleep 60",
         "fixture",
     ]);
-    for (flags, room_name, tab_name, title) in [
-        (&["--room-name=lab"][..], json!("lab"), Value::Null, None),
-        (
-            &["--name=legacy-lab"][..],
-            Value::Null,
-            json!("legacy-lab"),
-            None,
-        ),
+    for (flags, room_name, tab_name) in [
+        (&["--room-name=lab"][..], json!("lab"), Value::Null),
+        (&["--name=legacy-lab"][..], Value::Null, json!("legacy-lab")),
         (
             &["--room-name=both-room", "--name=both-tab"][..],
             json!("both-room"),
             json!("both-tab"),
-            None,
-        ),
-        (
-            &["--room-name=title-room", "--title=live-title"][..],
-            json!("title-room"),
-            Value::Null,
-            Some("live-title"),
         ),
     ] {
         let mut argv = vec!["run", "--new-room", "--cols=97", "--rows=31"];
         argv.extend_from_slice(flags);
-        argv.extend(["--", "--name=literal-argv"]);
+        argv.extend(["--", "--name=literal-argv", "--title=literal-argv"]);
         run_and_detach(sb.command(DDG), &argv);
         let after = sb.catalog();
         let new: Vec<_> = catalog_tabs(&after).collect();
@@ -1269,8 +1255,8 @@ fn run_names_room_and_tab_independently_in_an_isolated_tty() {
         if room_name.is_null() {
             assert!(!room["auto_name"].as_str().unwrap().is_empty());
         }
-        if let Some(title) = title {
-            assert_eq!(tab["title"], title);
+        if !tab_name.is_null() {
+            assert_eq!(tab["title"], tab_name, "{flags:?}");
         }
         assert!(tab["parent_session_id"].is_null());
         assert_eq!(tab["agent_profile"], "worker");
@@ -1282,7 +1268,8 @@ fn run_names_room_and_tab_independently_in_an_isolated_tty() {
                 "-c",
                 "exec /bin/sleep 60",
                 "fixture",
-                "--name=literal-argv"
+                "--name=literal-argv",
+                "--title=literal-argv"
             ])
         );
         let pty = sb
@@ -1492,15 +1479,17 @@ fn naming_help_matches_embedded_migration_manual() {
         "ddg run pi --new-room --name lab",
         "ddg run pi --new-room --room-name lab",
         "--new-room [--room-name <room>]",
-        "--name <alias>",
-        "--title <title>",
+        "[--name <name>]",
+        "initial terminal title",
+        "has no naming option",
         "room create [--name <name>]",
         "session move <session_id> (--room <room_id> | --new-room [name])",
     ] {
         assert!(help.contains(contract), "missing from help: {contract}");
         assert!(skill.contains(contract), "missing from skill: {contract}");
     }
-    assert!(help.contains("run --name sets the tab"));
+    assert!(!help.contains("--title"));
+    assert!(!skill.contains("--title"));
     assert!(!help.contains("--new-room [--name <name>]"));
 }
 

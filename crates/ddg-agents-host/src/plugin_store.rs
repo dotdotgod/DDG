@@ -737,6 +737,7 @@ fn valid_digest(s: &str) -> bool {
 }
 
 #[cfg(all(test, unix))]
+#[allow(dead_code, reason = "used only when this module is included by integration tests")]
 pub(crate) fn approve_integration_snapshot(state: &Path, source: &Path) -> PathBuf {
     let identity: serde_json::Value =
         serde_json::from_slice(&fs::read(state.join("server.json")).unwrap()).unwrap();
@@ -801,7 +802,7 @@ pub(crate) fn assert_cold_start_vectors(root: &Path) {
     let first = store.stage().unwrap();
     let manual = store.freeze_manual(&source, &first).unwrap();
     assert_eq!(manual.package_tree_sha256, MANUAL);
-    assert_eq!(manual.metadata.exec_bits["tool.CMD"], true);
+    assert!(manual.metadata.exec_bits["tool.CMD"]);
     let manual_entry = Entry::approved(
         manifest.clone(),
         PluginSource::ManualSnapshot {
@@ -829,8 +830,8 @@ pub(crate) fn assert_cold_start_vectors(root: &Path) {
     .unwrap()
     .unwrap();
     assert_eq!(release.package_tree_sha256, RELEASE);
-    assert_eq!(release.metadata.exec_bits["tool.CMD"], false);
-    assert_eq!(release.metadata.exec_bits["plugin.json"], true);
+    assert!(!release.metadata.exec_bits["tool.CMD"]);
+    assert!(release.metadata.exec_bits["plugin.json"]);
     let release_entry = Entry::approved(
         manifest.clone(),
         PluginSource::Release {

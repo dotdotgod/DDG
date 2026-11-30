@@ -107,21 +107,21 @@ pub fn valid_meta(meta: &RoomIconMeta) -> bool {
 }
 
 // Return pixels, not a GPUI image: the UI first checks the live request/room identity.
-pub fn verify_download(expected: &RoomIconMeta, result: RoomIconGetResult) -> Checked<RgbaImage> {
+pub fn verify_download(expected: &RoomIconMeta, result: RoomIconGetResult) -> Result<RgbaImage, &'static str> {
     if !valid_meta(expected)
         || result.icon != *expected
         || result.data_b64.len() > MAX_ROOM_ICON_B64_BYTES
     {
-        return Err(());
+        return Err(REJECTED);
     }
-    let bytes = STANDARD.decode(result.data_b64).map_err(|_| ())?;
+    let bytes = STANDARD.decode(result.data_b64).map_err(|_| REJECTED)?;
     if bytes.len() != expected.bytes as usize
         || sha256(&bytes) != expected.sha256
-        || validate_canonical_png(&bytes).map_err(|_| ())? != (expected.width, expected.height)
+        || validate_canonical_png(&bytes).map_err(|_| REJECTED)? != (expected.width, expected.height)
     {
-        return Err(());
+        return Err(REJECTED);
     }
-    read_png(&bytes, RasterBudget::Icon).map(bgra)
+    read_png(&bytes, RasterBudget::Icon).map(bgra).map_err(|()| REJECTED)
 }
 
 fn prepare(bytes: &[u8]) -> Checked<PreparedRoomIcon> {

@@ -8,7 +8,7 @@ Commands:
   ls | status                                      Overview (defaults to all hosts)
   skill [install [--dir <path>]]                    Print or install the agent manual
   run [agent] [--room <room_id> | --new-room [--room-name <room>] | --bg | --background]
-              [--cwd <dir>] [--name <alias>] [--title <title>] [--cols <n>] [--rows <n>] [-- <args...>]
+              [--cwd <dir>] [--name <name>] [--cols <n>] [--rows <n>] [-- <args...>]
   agent (a) ls | show <id> [--reveal-env]
   agent presets [--no-detect]                      List built-in presets for one host
   agent add --preset <id> [--label <label>] [--icon <icon>] [--cwd <dir>]
@@ -39,10 +39,10 @@ Commands:
                (--branch <name> | --new-branch <name> [--from <ref>] | --detach <ref>)
   worktree rm <room_id> <repo_id> <worktree_path> [--force | --force-locked]
   session (s) ls [--room <room_id>] [--include-hidden]
-  session create [--room <room_id> [--repo <repo_id> --worktree <path>] | --background] [--name <alias>] [--title <title>]
+  session create [--room <room_id> [--repo <repo_id> --worktree <path>] | --background] [--name <name>]
                  [--agent <id>] [--cwd <dir>] [--cols <n>] [--rows <n>] [-- <cmd-or-args...>]
   session split <session_id> [--horizontal | --vertical] [--ratio <15..85>]
-                 [--agent <id>] [--cwd <dir>] [--title <title>] [--cols <n>] [--rows <n>] [-- <cmd-or-args...>]
+                 [--agent <id>] [--cwd <dir>] [--cols <n>] [--rows <n>] [-- <cmd-or-args...>]
   session read <session_id> [--lines <n>] [--max-bytes <n>]
   session send <session_id> [text | --stdin] [--enter] [--expect-gen <n>]
   session move <session_id> (--room <room_id> | --new-room [name])
@@ -76,9 +76,10 @@ queries otherwise use the configured default.
 Attach sends TTY input; Ctrl-] detaches. With --json, attach emits newline-delimited
 JSON records with base64 terminal data. Use -h/--help or -V/--version.
 
-Tab naming (release introducing tab_create_name_v1): run --name sets the tab
-alias in any placement; --title remains the initial live title. --room-name
-requires --new-room. Replace the old 'ddg run pi --new-room --name lab' with
+Tab naming (requires tab_create_name_v1): for run and session create, --name sets
+the fixed tab name and initial terminal title. The process can still change
+the live title. Session split has no naming option. --room-name requires
+--new-room. Replace the old 'ddg run pi --new-room --name lab' with
 'ddg run pi --new-room --room-name lab'. Add --name first-tab to name both.
 
 Agent? Run: ddg --skill
@@ -403,7 +404,7 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
             0,
         ),
         Run => (
-            &["room", "name", "room-name", "cwd", "title", "cols", "rows"],
+            &["room", "name", "room-name", "cwd", "cols", "rows"],
             &["new-room", "bg"],
             0,
             1,
@@ -458,15 +459,13 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
         WorktreeRm => (&[], &["force", "force-locked"], 3, 3),
         SessionLs => (&["room"], &["include-hidden"], 0, 0),
         SessionCreate => (
-            &[
-                "room", "cwd", "name", "title", "cols", "rows", "agent", "repo", "worktree",
-            ],
+            &["room", "cwd", "name", "cols", "rows", "agent", "repo", "worktree"],
             &["background"],
             0,
             0,
         ),
         SessionSplit => (
-            &["ratio", "cwd", "title", "cols", "rows", "agent"],
+            &["ratio", "cwd", "cols", "rows", "agent"],
             &["horizontal", "vertical"],
             1,
             1,
@@ -979,6 +978,38 @@ mod tests {
     }
 
     #[test]
+    fn launch_rejects_title_options_but_preserves_literal_child_arguments() {
+        let unknown = "unknown option or unexpected option value; see ddg --help";
+        for (command, name_flags, name_error) in [
+            ("run --bg", "--name=a --name=b", "duplicate --name"),
+            ("session create", "--name=a --name=b", "duplicate --name"),
+            ("session split anchor", "--name=a", unknown),
+        ] {
+            let raw = |flags: &str| {
+                command
+                    .split_whitespace()
+                    .chain(flags.split_whitespace())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            };
+            for flags in ["--title worker", "--title=worker", "--title=", "--title"] {
+                let err = parse(&raw(&format!("{flags} -- cmd"))).unwrap_err();
+                assert_eq!(err.code, "invalid_params");
+                assert_eq!(err.message, unknown);
+            }
+            let argv = raw("-- cmd --title=literal --name=literal");
+            assert_eq!(
+                parse(&argv).unwrap().argv,
+                ["cmd", "--title=literal", "--name=literal"]
+            );
+
+            let err = parse(&raw(name_flags)).unwrap_err();
+            assert_eq!(err.code, "invalid_params");
+            assert_eq!(err.message, name_error);
+        }
+    }
+
+    #[test]
     fn parser_matrix() {
         for (argv, action, count) in [
             ("ls", Action::Overview, 0),
@@ -1001,7 +1032,7 @@ mod tests {
             ("r close abc --yes", Action::RoomClose, 1),
             ("s ls --room abc", Action::SessionLs, 0),
             (
-                "s create --background --title worker",
+                "s create --background --name worker",
                 Action::SessionCreate,
                 0,
             ),
@@ -1061,7 +1092,7 @@ mod tests {
 
     #[test]
     fn session_split_parses_options_and_executor() {
-        let raw = "session split anchor --vertical --ratio=85 --cwd /tmp --title pane --cols 80 --rows 24 -H work -- cmd --horizontal"
+        let raw = "session split anchor --vertical --ratio=85 --cwd /tmp --cols 80 --rows 24 -H work -- cmd --horizontal"
             .split_whitespace().map(str::to_owned).collect::<Vec<_>>();
         let args = parse(&raw).unwrap();
         assert_eq!(args.action, Action::SessionSplit);
@@ -1070,7 +1101,6 @@ mod tests {
         assert!(args.has("vertical") && !args.has("horizontal"));
         assert_eq!(args.number::<u16>("ratio").unwrap(), Some(85));
         assert_eq!(args.value("cwd"), Some("/tmp"));
-        assert_eq!(args.value("title"), Some("pane"));
         assert_eq!(args.argv, ["cmd", "--horizontal"]);
         assert!(parse(&["s", "split", "anchor"].map(str::to_owned)).is_ok());
         assert!(
