@@ -9577,7 +9577,7 @@
           "type": "object"
         }
       },
-      "summary": "Explicitly terminate a tab's PTY and remove the tab (and empty room) after reaping."
+      "summary": "Explicitly terminate a tab's PTY and remove the tab after reaping. Keep an empty standard room if it has a custom name or icon."
     },
     {
       "name": "host.tab_restart",

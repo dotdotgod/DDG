@@ -469,7 +469,7 @@ impl Catalog {
                     if let Some(layout) = &room.layout {
                         layout.validate_for_tabs(&room.tabs)?;
                     }
-                    (RoomVisibility::Visible, 1..=MAX_TABS_PER_ROOM)
+                    (RoomVisibility::Visible, 0..=MAX_TABS_PER_ROOM)
                 }
                 RoomKind::Background => {
                     validate_background_room_id(&room.id)
@@ -1871,7 +1871,8 @@ mod tests {
         }
 
         for (kind, visibility, count, valid) in [
-            ("standard", "visible", 0, false),
+            ("standard", "visible", 0, true),
+            ("standard", "hidden", 0, false),
             ("standard", "visible", 1, true),
             ("standard", "visible", 16, true),
             ("standard", "visible", 17, false),
@@ -1887,6 +1888,10 @@ mod tests {
                 "{kind} {visibility} {count}"
             );
         }
+        let mut empty_standard = room("standard", "visible", 0);
+        empty_standard["layout"] = json!({"groups": []});
+        assert!(validate(vec![empty_standard]).is_err());
+
         let mut background_with_layout = room("background", "hidden", 1);
         background_with_layout["layout"] = json!({"groups": [PaneNode::leaf(sample_tab(0).id)]});
         assert!(

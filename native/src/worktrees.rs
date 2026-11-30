@@ -930,17 +930,18 @@ impl Desktop {
         let available = self.is_active_connected() && self.active_scope_available();
         let room = self.room().unwrap();
         let full = room.tabs.len() >= MAX_TABS_PER_ROOM;
-        let label = room
-            .active_scope
-            .as_ref()
-            .map_or("No tabs in Room General.".into(), |scope| {
-                format!(
-                    "No tabs in {}.",
-                    sanitize_display_text(&scope.worktree_path, 256)
-                )
-            });
+        let scoped = !room.repos.is_empty();
+        let label = match &room.active_scope {
+            Some(scope) => format!(
+                "No tabs in {}.",
+                sanitize_display_text(&scope.worktree_path, 256)
+            ),
+            None if scoped => "No tabs in Room General.".into(),
+            None => "No tabs in this room.".into(),
+        };
+        let selector = if scoped { "empty-worktree-scope" } else { "empty-room-tabs" };
         div()
-            .debug_selector(|| "empty-worktree-scope".into())
+            .debug_selector(move || selector.into())
             .flex_1()
             .flex()
             .flex_col()
@@ -1251,7 +1252,7 @@ impl Desktop {
             }))
             .when(pending, |d| d.child(Self::worktree_badge("Dismissing this window will not cancel the host action.")))
             .children(modal.error.as_deref().map(|err| div().debug_selector(|| "worktree-error".into())
-                .children(err.lines().map(|line| Self::worktree_badge(line)))))
+                .children(err.lines().map(Self::worktree_badge))))
             .when(modal.force.is_some(), |d| d.child(Self::worktree_badge(if cfg!(target_os = "macos") {
                 "Force can discard local changes or remove a locked worktree. Confirm with Force Remove or ⌘⇧Enter."
             } else {

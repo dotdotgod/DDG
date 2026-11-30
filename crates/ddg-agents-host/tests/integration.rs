@@ -7,7 +7,7 @@ use common::HostSandbox;
 use ddg_agents_proto::host::{
     CatalogSubscribeResult, ExecutorSpec, RoomCreateParams, RoomCreateResult, RoomRenameParams,
     RoomRenameResult, TabAttachParams, TabAttachResult, TabCloseParams, TabCloseResult,
-    TabRestartParams, TabRestartResult, TabRuntimeState,
+    TabCreateResult, TabRestartParams, TabRestartResult, TabRuntimeState,
 };
 use ddg_agents_proto::terminal::ControlMode;
 use ddg_agents_vt::Vt;
@@ -181,17 +181,46 @@ fn two_clients_share_rooms_control_isolation_and_reboot_restore() {
         TabRuntimeState::Running { .. }
     ));
 
-    // Explicit close reaps PTY and prunes the empty room.
+    // Explicit close reaps the PTY but keeps the named room.
     let closed: TabCloseResult = c3
         .call(
             "host.tab_close",
             json!(TabCloseParams {
-                tab_id,
+                tab_id: tab_id.clone(),
                 request_id: Some("close-1".into()),
             }),
         )
         .unwrap();
+    assert!(!closed.removed_room);
+    let mut retained = renamed.room;
+    retained.tabs.clear();
+
+    drop(c3);
+    sb.stop_host();
+    sb.start_host();
+    let mut c4 = sb.bridge();
+    assert_eq!(c4.catalog().catalog.rooms, vec![retained.clone()]);
+    let reopened: TabCreateResult = c4
+        .call(
+            "host.tab_create",
+            json!({"room_id": retained.id, "cols": 80, "rows": 24}),
+        )
+        .unwrap();
+    assert_ne!(reopened.tab.id, tab_id);
+    retained.tabs.push(reopened.tab.clone());
+    assert_eq!(c4.catalog().catalog.rooms, vec![retained.clone()]);
+
+    // A blank alias normalizes to no name; an auto name alone cannot retain the room.
+    let cleared: RoomRenameResult = c4
+        .call(
+            "host.room_rename",
+            json!({"room_id": retained.id, "name": " \u{202e} "}),
+        )
+        .unwrap();
+    assert_eq!(cleared.room.name, None);
+    let closed: TabCloseResult = c4
+        .call("host.tab_close", json!({"tab_id": reopened.tab.id}))
+        .unwrap();
     assert!(closed.removed_room);
-    let final_sub: CatalogSubscribeResult = c3.call("host.catalog_subscribe", json!({})).unwrap();
-    assert!(final_sub.catalog.rooms.is_empty());
+    assert!(c4.catalog().catalog.rooms.is_empty());
 }

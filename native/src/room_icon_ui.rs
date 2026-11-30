@@ -201,7 +201,7 @@ impl Desktop {
         self.machine(&key.host_id)?
             .rooms
             .iter()
-            .find(|room| room.id == key.room_id && room.has_selectable_tabs())
+            .find(|room| room.id == key.room_id && room.is_selectable())
     }
 
     pub(crate) fn room_connection(&self, profile: &str) -> Option<RoomConnection> {
@@ -264,7 +264,7 @@ impl Desktop {
             for room in machine
                 .rooms
                 .iter()
-                .filter(|room| room.has_selectable_tabs())
+                .filter(|room| room.is_selectable())
             {
                 let Some(icon) = room.icon.as_ref() else {
                     continue;
@@ -308,7 +308,7 @@ impl Desktop {
                         && machine.rooms.iter().any(|room| {
                             room.id == failure.room_id
                                 && room.icon.as_ref() == Some(icon)
-                                && room.has_selectable_tabs()
+                                && room.is_selectable()
                         })
                 });
                 if queued.len() < HOST_IN_FLIGHT + HOST_WAITING && !failed {
