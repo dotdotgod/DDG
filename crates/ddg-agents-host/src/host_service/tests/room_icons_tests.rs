@@ -163,8 +163,11 @@ async fn replacing_the_icon_directory_during_staging_cannot_publish_or_clean_the
 }
 
 #[tokio::test]
-async fn save_pending_after_last_close_keeps_disk_refs_until_success() {
-    let f = Fixture::new(fixture_catalog()).await;
+async fn save_pending_after_last_close_keeps_the_icon_only_room() {
+    let mut catalog = fixture_catalog();
+    let room = &mut catalog.rooms[0];
+    room.layout = Some(RoomLayout::default_for_tabs(&room.tabs));
+    let f = Fixture::new(catalog).await;
     let room = install(&f.host, &upload(VISIBLE)).room;
     let hash = room.icon.unwrap().sha256;
     let dir = f.host.paths.state_dir.join("room-icons");
@@ -180,10 +183,12 @@ async fn save_pending_after_last_close_keeps_disk_refs_until_success() {
         .finish_exit(&term, &tab, status.clone(), false)
         .await
         .unwrap();
-    assert_eq!(
-        f.host.lock().catalog.rooms[0].icon.as_ref().unwrap().sha256,
-        hash
-    );
+    {
+        let st = f.host.lock();
+        let room = &st.catalog.rooms[0];
+        assert_eq!(room.icon.as_ref().unwrap().sha256, hash);
+        assert!(matches!(room.tabs[0].runtime, TabRuntimeState::Exited { .. }));
+    }
     assert!(blob.is_file());
 
     let held = file.with_extension("held");
@@ -193,7 +198,11 @@ async fn save_pending_after_last_close_keeps_disk_refs_until_success() {
     {
         let st = f.host.lock();
         assert!(st.catalog_save_pending);
-        assert!(!st.catalog.rooms.iter().any(|room| room.id == VISIBLE));
+        let retained = &st.catalog.rooms[0];
+        assert_eq!(retained.id, VISIBLE);
+        assert_eq!(retained.name, None);
+        assert!(retained.tabs.is_empty() && retained.layout.is_none());
+        assert_eq!(retained.icon.as_ref().unwrap().sha256, hash);
         assert!(st.persisted_icon_refs.contains(&hash));
     }
     assert!(blob.is_file());
@@ -201,15 +210,19 @@ async fn save_pending_after_last_close_keeps_disk_refs_until_success() {
     fs::rename(&held, file).unwrap();
     let (saved, _) = load_catalog(file, "test").unwrap();
     assert_eq!(saved.rooms[0].icon.as_ref().unwrap().sha256, hash);
+    assert_eq!(saved.rooms[0].tabs.len(), 1);
 
     f.host.flush_catalog().unwrap();
-    assert!(!f.host.lock().catalog_save_pending);
-    assert!(!f.host.lock().persisted_icon_refs.contains(&hash));
-    assert!(!blob.exists());
+    let (saved, _) = load_catalog(file, "test").unwrap();
+    let st = f.host.lock();
+    assert!(!st.catalog_save_pending);
+    assert!(st.persisted_icon_refs.contains(&hash));
+    assert_eq!(saved.rooms[0], st.catalog.rooms[0]);
+    assert!(blob.is_file());
 }
 
 #[tokio::test]
-async fn shared_digest_is_kept_until_the_last_successful_close() {
+async fn shared_digest_is_kept_until_cleared_from_both_empty_rooms() {
     let mut catalog = fixture_catalog();
     let second = "rm_00000000000000000000000002";
     let mut room = standard_room(second.to_owned(), None, None);
@@ -223,7 +236,7 @@ async fn shared_digest_is_kept_until_the_last_successful_close() {
     let dir = f.host.paths.state_dir.join("room-icons");
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     let term = f.host.term().unwrap();
-    for (room, remaining) in [(first, 1), (shared, 0)] {
+    for room in [first, shared] {
         let result = f
             .host
             .finish_exit(
@@ -237,7 +250,18 @@ async fn shared_digest_is_kept_until_the_last_successful_close() {
             )
             .await
             .unwrap();
-        assert!(result.removed_room);
+        assert!(!result.removed_room);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+    for (room_id, remaining) in [(VISIBLE, 1), (second, 0)] {
+        let result = install(&f.host, &RoomUpdateParams {
+            room_id: room_id.into(),
+            name: None,
+            icon: Some(RoomIconPatch::Clear),
+        });
+        assert_eq!(result.room.id, room_id);
+        assert!(result.room.tabs.is_empty());
+        assert_eq!(result.room.icon, None);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), remaining);
     }
 }

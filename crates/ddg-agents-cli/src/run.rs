@@ -121,6 +121,7 @@ pub async fn run(args: &Args<'_>, out: Output) -> Result {
     }
     let room_name = args.string("room-name");
     let in_new_room = !background && room_id.is_none();
+    let name = args.string("name");
     let params = TabCreateParams {
         worktree_scope: None,
         source_tab_id: None,
@@ -130,8 +131,8 @@ pub async fn run(args: &Args<'_>, out: Output) -> Result {
         room_id,
         background: false,
         space_cwd: launch.cwd,
-        name: args.string("name"),
-        title: args.string("title"),
+        title: name.clone(),
+        name,
         executor: launch.executor,
         cols: size.cols,
         rows: size.rows,
@@ -140,7 +141,7 @@ pub async fn run(args: &Args<'_>, out: Output) -> Result {
     let session = create_with_parent(&client, &params, args).await?;
     let (id, promote) = if let Some(session) = session {
         (session.session_id, in_new_room)
-    } else if in_new_room && params.title.is_none() && params.name.is_none() {
+    } else if in_new_room && params.name.is_none() {
         let room = client
             .room_create_with_agent(RoomCreateParams {
                 default_home_cwd: false,
@@ -162,7 +163,7 @@ pub async fn run(args: &Args<'_>, out: Output) -> Result {
             .ok_or_else(|| Error::new("internal", "created room has no session"))?;
         (tab.id, false)
     } else {
-        // shortcut: room_create cannot set the first tab's title or alias; promote after creating it.
+        // shortcut: room_create cannot name the first tab; promote after creating it.
         let result = client.tab_create_with_agent(params).await?;
         (result.tab.id, in_new_room)
     };

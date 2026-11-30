@@ -83,14 +83,14 @@ pub(super) fn verified_bundle(stage: &Path, artifact: &ReleaseArtifact) -> Resul
 
 pub(super) fn handoff(
     paths: &UpdatePaths,
-    stage: tempfile::TempDir,
-    unpacked: &Path,
+    staged: StagedRelease,
     bundle: PathBuf,
     target: &Path,
     verified: &VerifiedRelease,
     tag: &ReleaseTag,
     args: &Args<'_>,
 ) -> Result<ApplyOutcome> {
+    let StagedRelease { root: stage, unpacked } = staged;
     macos_preflight_check(target)?;
     let hashes = verified
         .artifact()
