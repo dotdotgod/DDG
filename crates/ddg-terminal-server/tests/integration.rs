@@ -63,7 +63,8 @@ impl Sandbox {
         cmd.args(args)
             .env("DDG_STATE_DIR", &self.state)
             .env("DDG_RUN_DIR", &self.run)
-            .env("DDG_HOLDER_GRACE_MS", "100");
+            .env("DDG_HOLDER_GRACE_MS", "100")
+            .env("DDG_DISABLE_LOGIN_PATH_IMPORT", "1");
         cmd
     }
 
@@ -227,6 +228,170 @@ fn ut_term_03_probes_holder_path_without_running_candidates() {
         let error = client.call_raw("pty.probe_bins", invalid).unwrap_err();
         assert_eq!(error["code"], -32602);
     }
+}
+
+#[test]
+fn default_zsh_reads_login_profile_before_interactive_rc() {
+    let zsh = "/bin/zsh";
+    if !std::path::Path::new(zsh).is_file() {
+        eprintln!("skipping real zsh PTY check: {zsh} is not installed");
+        return;
+    }
+    let mut sb = Sandbox::new("zsh");
+    std::fs::write(
+        sb.root.join(".zshenv"),
+        "unsetopt GLOBAL_RCS\nHISTFILE=/dev/null\nDDG_TEST_ORDER=\n",
+    )
+    .unwrap();
+    std::fs::write(sb.root.join(".zprofile"), "DDG_TEST_ORDER+=profile,\n").unwrap();
+    std::fs::write(
+        sb.root.join(".zshrc"),
+        "print -r -- DDG_ZSH_STARTUP:${options[login]}:${DDG_TEST_ORDER}rc\n",
+    )
+    .unwrap();
+    let core = sb
+        .cmd(&["core"])
+        .env("SHELL", zsh)
+        .env("HOME", &sb.root)
+        .env("ZDOTDIR", &sb.root)
+        .env("PATH", "/usr/bin:/bin")
+        .spawn()
+        .unwrap();
+    sb.children.push(core);
+    sb.wait_for_terminal_sock(Duration::from_secs(5));
+
+    let mut client = sb.connect_stdio();
+    for (argv, expected) in [
+        (None, "DDG_ZSH_STARTUP:on:profile,rc"),
+        (None, "DDG_ZSH_STARTUP:on:profile,rc"),
+        (Some([zsh]), "DDG_ZSH_STARTUP:off:rc"),
+    ] {
+        let spawned: PtySpawnResult = client
+            .call(
+                "pty.spawn",
+                json!({
+                    "session_id": KILL_TEST_SESSION, "run_generation": 1, "cols": 80, "rows": 24,
+                    "cwd": sb.root, "argv": argv,
+                }),
+            )
+            .unwrap();
+        wait_for_kill_test_screen(&mut client, KILL_TEST_SESSION, expected);
+        kill_test_pty(&mut client, spawned.pty_id);
+    }
+}
+
+#[test]
+fn holder_imports_login_path_once_and_scopes_it_to_session_commands() {
+    use ddg_agents_proto::terminal::{BinProbeStatus, PtyProbeBinsResult};
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut sb = Sandbox::new("login-path");
+    let login_bin = sb.root.join("login-bin");
+    let override_bin = sb.root.join("override-bin");
+    let inherited = sb.root.join("inherited-bin");
+    for dir in [&login_bin, &override_bin, &inherited] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let write_executable = |path: PathBuf, script: &str| {
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let shell = sb.root.join("bash");
+    write_executable(
+        shell.clone(),
+        "#!/bin/sh\n\
+        printf 'probe\\n' >> \"$HOME/probes\"\n\
+        printf '%s%s%s' \"$DDG_PATH_START\" \"$HOME/login-bin\" \"$DDG_PATH_END\"\n",
+    );
+    write_executable(
+        login_bin.join("pi"),
+        "#!/bin/sh\n\
+        : > \"$HOME/executed\"\n\
+        printf 'LOGIN_PATH_PI\\n'\n\
+        read hold\n",
+    );
+    write_executable(
+        override_bin.join("pi"),
+        "#!/bin/sh\nprintf 'EXPLICIT_PATH_PI\\n'\nread hold\n",
+    );
+    let probes = sb.root.join("probes");
+    sb.children.push(
+        sb.cmd(&["core"])
+            .env("HOME", &sb.root)
+            .env("ZDOTDIR", &sb.root)
+            .env("SHELL", &shell)
+            .env("PATH", &inherited)
+            .env_remove("ENV")
+            .env_remove("BASH_ENV")
+            .env_remove("DDG_DISABLE_LOGIN_PATH_IMPORT")
+            .env_remove("DDG_LOGIN_PATH_PROBE_ACTIVE")
+            .spawn()
+            .unwrap(),
+    );
+    sb.wait_for_terminal_sock(Duration::from_secs(5));
+    assert_eq!(std::fs::read_to_string(&probes).unwrap(), "probe\n");
+
+    let probe_pi = |client: &mut StdioClient| {
+        let result: PtyProbeBinsResult = client.call("pty.probe_bins", json!({})).unwrap();
+        assert_eq!(
+            result
+                .items
+                .iter()
+                .find(|item| item.bin == "pi")
+                .unwrap()
+                .status,
+            BinProbeStatus::Found
+        );
+    };
+    let mut client = sb.connect_stdio();
+    probe_pi(&mut client);
+    probe_pi(&mut client);
+    let executed = sb.root.join("executed");
+    assert!(
+        !executed.exists(),
+        "binary lookup must not execute its candidate"
+    );
+
+    let spawned = spawn_kill_test_pty(&mut client, &sb, KILL_TEST_SESSION, &["pi"], json!({}));
+    wait_for_kill_test_screen(&mut client, KILL_TEST_SESSION, "LOGIN_PATH_PI");
+    assert!(executed.exists());
+    kill_test_pty(&mut client, spawned.pty_id);
+
+    let spawned = spawn_kill_test_pty(
+        &mut client,
+        &sb,
+        KILL_TEST_SESSION,
+        &["pi"],
+        json!({"PATH": override_bin}),
+    );
+    wait_for_kill_test_screen(&mut client, KILL_TEST_SESSION, "EXPLICIT_PATH_PI");
+    kill_test_pty(&mut client, spawned.pty_id);
+
+    let spawned: PtySpawnResult = client.call("pty.spawn", json!({
+        "session_id": KILL_TEST_SESSION, "run_generation": 1, "cols": 80, "rows": 24,
+        "cwd": sb.root, "argv": ["/bin/sh", "-c", "test \"$PATH\" = \"$HOME/inherited-bin\" && printf 'PLUGIN_PATH_OK\\n'; read hold"],
+        "auth_policy": "no_session_bridge",
+    })).unwrap();
+    wait_for_kill_test_screen(&mut client, KILL_TEST_SESSION, "PLUGIN_PATH_OK");
+
+    drop(client);
+    let mut admin = UnixStream::connect(sb.run.join("terminal-admin.sock")).unwrap();
+    admin
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    admin.write_all(b"detach\n").unwrap();
+    let mut reply = String::new();
+    BufReader::new(admin).read_line(&mut reply).unwrap();
+    assert_eq!(reply, "{\"ok\":true}\n");
+    assert!(sb.children[0].wait().unwrap().success());
+    sb.spawn_core();
+
+    let mut reconnected = sb.connect_stdio();
+    probe_pi(&mut reconnected);
+    let list: PtyListResult = reconnected.call("pty.list", json!({})).unwrap();
+    assert!(list.ptys.iter().any(|pty| pty.pid == spawned.pid));
+    assert_eq!(std::fs::read_to_string(&probes).unwrap(), "probe\n");
+    kill_test_pty(&mut reconnected, spawned.pty_id);
 }
 
 struct StdioClient {

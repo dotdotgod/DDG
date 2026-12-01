@@ -148,6 +148,7 @@ pub fn spawn_pty(
     cols: u16,
     rows: u16,
     auth_policy: SpawnAuthPolicy,
+    _effective_path: Option<&OsStr>,
 ) -> io::Result<(PtyHandle, Child)> {
     let env = child_environment(env, auth_policy)?;
     let default_shell;
@@ -309,6 +310,7 @@ fn conpty_echo_resize_and_exit_leaves_no_active_processes() -> io::Result<()> {
         80,
         24,
         SpawnAuthPolicy::SessionBridge,
+        None,
     )?;
     pty.resize(100, 32)?;
     let mut output = pty.reader()?;

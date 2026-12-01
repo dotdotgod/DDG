@@ -97,7 +97,11 @@ ddg run pi                             # Run the saved Pi profile interactively
 
 `--detected` does not overwrite existing profiles or change the default agent. If nothing is detected and some or all results are inconclusive, it returns an error. With `--preset`, explicitly passing `--default` makes that profile the default. The detection host determines only where the scan runs; it does not pin the registered profile to a machine.
 
-Detection examines only absolute path entries in the `PATH` of the Holder that actually launches the process. It does not read login shell configuration or execute candidate binaries, and it does not guarantee installation, sign-in, or successful execution. If the app is started through Finder or Spotlight and its Holder inherits a different `PATH`, detection may miss a CLI that works in your terminal. On Windows, detection looks for directly executable `.exe` files. If only a `.cmd`, `.bat`, or `.ps1` wrapper is present, the result may be `unknown`.
+On macOS and Linux (including remote targets), a new commandless terminal starts a supported default shell as a login shell. Explicit commands still launch directly. Windows commandless terminals still use `COMSPEC`/`cmd.exe`.
+
+An eligible Unix Holder probes login startup files once at startup to get the `PATH` for preset detection and session commands; explicit command `PATH` overrides still win. Detection scans only absolute entries and does not run a shell or execute candidate binaries during the RPC. Restart the Holder to refresh its path after login-profile changes; reconnecting will not refresh it. On Windows, detection looks for directly executable `.exe` files; `.cmd`, `.bat`, and `.ps1` wrappers alone may yield `unknown`.
+
+Strict reboot Resume uses a separate cached lookup path in `ddg-host`. Local Docker discovery, `docker exec` connections, and buildx try inherited `PATH` first and use a cached login `PATH` on a miss, including from Finder. Neither lookup changes the process-wide `PATH`. Set `DDG_DISABLE_LOGIN_PATH_IMPORT=1` before starting the relevant process to skip the probe; commandless terminals still launch supported Unix shells as login shells.
 
 ## Tests and schema checks
 

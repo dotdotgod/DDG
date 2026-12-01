@@ -54,6 +54,15 @@ impl Account {
         })
     }
 
+    fn current_for_resume() -> Option<Self> {
+        // Hook discovery and version probes use Account::current() with inherited PATH.
+        let mut account = Self::current()?;
+        if let Some(path) = ddg_agents_os::shell::cached_login_path() {
+            account.path = env::split_paths(path).collect();
+        }
+        Some(account)
+    }
+
     pub fn executable(&self, name: &str) -> Option<PathBuf> {
         self.path
             .iter()
@@ -222,7 +231,7 @@ impl ResumeAdapter for Builtin {
 
 impl ResumeAdapterRegistry {
     pub(crate) fn with_builtin_adapters() -> Self {
-        Self::with_account(Account::current())
+        Self::with_account(Account::current_for_resume())
     }
 
     fn with_account(account: Option<Account>) -> Self {
@@ -254,3 +263,106 @@ impl ResumeAdapterRegistry {
 
 #[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(all(test, unix))]
+#[test]
+fn strict_resume_finds_provider_on_login_path_only() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::process::Command;
+
+    const FIXTURE: &str = "DDG_TEST_RESUME_LOGIN_PATH";
+    const ID: &str = "11111111-1111-4111-8111-111111111111";
+    if let Some(root) = env::var_os(FIXTURE).map(PathBuf::from) {
+        let bin = root.join("login tools/pi");
+        let cwd = root.join("work");
+        let tab: TabRecord = serde_json::from_value(serde_json::json!({
+            "id": "ses_fixture", "run_generation": 1, "runtime": {"state": "stopped_after_reboot"}
+        }))
+        .unwrap();
+        let binding = Binding {
+            provider: "pi".into(),
+            conversation_id: ID.into(),
+            canonical_cwd: cwd.to_str().unwrap().into(),
+            store_scope: None,
+            launch_mode: AgentLaunchMode::Direct,
+            invocation_nonce: "synthetic".into(),
+            generation: 1,
+            rev: 1,
+        };
+        let registry = ResumeAdapterRegistry::with_builtin_adapters();
+        assert_eq!(
+            registry.0["pi"].strict_open_argv(&binding, &tab),
+            Some(vec![
+                bin.to_str().unwrap().into(),
+                "--session".into(),
+                ID.into()
+            ])
+        );
+        // Hook discovery and its --version subprocess still use inherited PATH.
+        let inherited = root.join("inherited");
+        let account = Account::current().unwrap();
+        assert!(account.executable("pi").is_none());
+        assert_eq!(account.path, vec![inherited.clone()]);
+        assert_eq!(env::var_os("PATH").as_deref(), Some(inherited.as_os_str()));
+        return;
+    }
+
+    let root = env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(crate::paths::random_hex());
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let cwd = root.join("work");
+    let inherited = root.join("inherited");
+    let login = root.join("login tools");
+    for dir in [&cwd, &inherited, &login] {
+        fs::create_dir(dir).unwrap();
+    }
+    let cwd = cwd.to_str().unwrap();
+    let project = root.join(".pi/agent/sessions").join(format!(
+        "--{}--",
+        cwd.trim_start_matches('/').replace(['/', '\\', ':'], "-")
+    ));
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        project.join(format!("fixture_{ID}.jsonl")),
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"session","version":3,"id":ID,"cwd":cwd})
+        ),
+    )
+    .unwrap();
+    let shell = root.join("sh");
+    for (path, script) in [
+        (
+            &shell,
+            "#!/bin/sh\nprintf '%s%s%s' \"$DDG_PATH_START\" \"$HOME/login tools\" \"$DDG_PATH_END\"\n",
+        ),
+        (&login.join("pi"), "#!/bin/sh\nexit 99\n"),
+    ] {
+        fs::write(path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let output = Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "resume_adapters::strict_resume_finds_provider_on_login_path_only",
+            "--nocapture",
+        ])
+        .env_clear()
+        .env(FIXTURE, &root)
+        .env("HOME", &root)
+        .env("ZDOTDIR", &root)
+        .env("SHELL", &shell)
+        .env("PATH", &inherited)
+        .env("DDG_DISABLE_LOGIN_PATH_IMPORT", "0")
+        .output();
+    fs::remove_dir_all(root).unwrap();
+    let output = output.unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

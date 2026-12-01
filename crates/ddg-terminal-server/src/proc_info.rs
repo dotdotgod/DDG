@@ -410,6 +410,18 @@ mod tests {
     }
 
     #[test]
+    fn login_shell_argv_has_no_script_hint() {
+        for (raw_comm, comm, argv) in [
+            ("/bin/zsh", "zsh", &[b"/bin/zsh".as_slice(), b"-l"][..]),
+            ("-sh", "sh", &[b"-sh".as_slice()][..]),
+            ("-dash", "dash", &[b"-dash".as_slice()][..]),
+        ] {
+            assert_eq!(normalize_comm(raw_comm).as_deref(), Some(comm));
+            assert_eq!(classify_argv(comm, argv.iter().copied()), None);
+        }
+    }
+
+    #[test]
     fn classification_stops_before_unsafe_arguments() {
         for bad in [
             "-c",

@@ -3,6 +3,7 @@
 use crate::holder::SESSION_BRIDGE_ENV;
 use ddg_agents_proto::terminal::SpawnAuthPolicy;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -66,6 +67,7 @@ pub fn spawn_pty(
     cols: u16,
     rows: u16,
     auth_policy: SpawnAuthPolicy,
+    effective_path: Option<&OsStr>,
 ) -> io::Result<(PtyHandle, Child)> {
     let mut master_fd: RawFd = -1;
     let mut slave_fd: RawFd = -1;
@@ -94,19 +96,25 @@ pub fn spawn_pty(
     set_cloexec(master.as_raw_fd())?;
     set_cloexec(slave.as_raw_fd())?;
 
-    let default_shell;
-    let (program, args): (&str, &[String]) = if let Some((first, rest)) = argv.split_first() {
-        (first.as_str(), rest)
+    let mut cmd = if let Some((first, rest)) = argv.split_first() {
+        let mut cmd = Command::new(first);
+        cmd.args(rest);
+        if auth_policy == SpawnAuthPolicy::SessionBridge
+            && let Some(path) = effective_path
+        {
+            cmd.env("PATH", path);
+        }
+        cmd
     } else {
-        default_shell = std::env::var("SHELL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "/bin/sh".into());
-        (default_shell.as_str(), &[])
+        let launch =
+            ddg_agents_os::shell::resolve_default_shell(std::env::var("SHELL").ok().as_deref());
+        let mut cmd = Command::new(launch.program);
+        if let Some(arg0) = launch.arg0 {
+            cmd.arg0(arg0);
+        }
+        cmd.args(launch.args);
+        cmd
     };
-
-    let mut cmd = Command::new(program);
-    cmd.args(args);
     if !cwd.trim().is_empty() {
         cmd.current_dir(cwd);
     }
@@ -212,8 +220,16 @@ mod tests {
             let env = [("LC_ALL", ""), ("LC_CTYPE", ""), ("LANG", lang)]
                 .map(|(k, v)| (k.to_owned(), v.to_owned()))
                 .into();
-            let (pty, mut child) =
-                spawn_pty(&argv, &env, "", 80, 24, SpawnAuthPolicy::SessionBridge).unwrap();
+            let (pty, mut child) = spawn_pty(
+                &argv,
+                &env,
+                "",
+                80,
+                24,
+                SpawnAuthPolicy::SessionBridge,
+                None,
+            )
+            .unwrap();
             let mut output = String::new();
             pty.reader().unwrap().read_to_string(&mut output).unwrap();
             assert!(child.wait().unwrap().success());
@@ -269,8 +285,16 @@ mod tests {
                 "/usr/bin/env; printf 'ENV_END\\n'; read hold",
             ]
             .map(String::from);
-            let (pty, mut child) =
-                spawn_pty(&argv, &env, "", 80, 24, SpawnAuthPolicy::SessionBridge).unwrap();
+            let (pty, mut child) = spawn_pty(
+                &argv,
+                &env,
+                "",
+                80,
+                24,
+                SpawnAuthPolicy::SessionBridge,
+                None,
+            )
+            .unwrap();
             let mut reader = BufReader::new(pty.reader().unwrap());
             let mut output = Vec::new();
             loop {

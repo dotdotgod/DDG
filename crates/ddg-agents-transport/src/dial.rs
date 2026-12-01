@@ -486,7 +486,7 @@ pub async fn dial_with_policy(
         } => {
             let cmd = match ssh_host {
                 None => {
-                    let mut c = Command::new("docker");
+                    let mut c = crate::docker_bin::tokio_docker_command();
                     // Strictly `-i` only, NEVER `-t`!
                     c.args(["exec", "-i", container, "ddg-host", "connect"])
                         .stdin(Stdio::piped())
