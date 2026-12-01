@@ -497,6 +497,7 @@ mod tests {
                 last_cwd: None,
                 name: None,
                 title: String::new(),
+                resume: None,
                 executor: Default::default(),
                 plugin_origin: None,
                 worktree_scope: None,

@@ -40,6 +40,14 @@ use ddg_agents_proto::host::{
     WorktreeCreateParams, WorktreeCreateResult, WorktreeListParams, WorktreeListResult,
     WorktreeRemoveParams, WorktreeRemoveResult,
 };
+use ddg_agents_proto::host::{
+    FEATURE_AGENT_RESUME_V1, RecoveryCancelParams, RecoveryCancelResult, RecoverySnapshotParams,
+    RecoverySnapshotResult, RecoveryStartParams, RecoveryStartResult, ResumePolicyGetParams,
+    ResumeHooksInstallParams, ResumeHooksInstallResult, ResumeHooksStatusParams,
+    ResumeHooksStatusResult, ResumeHooksUninstallParams, ResumeHooksUninstallResult,
+    ResumePolicyGetResult, ResumePolicySetParams, ResumePolicySetResult, TabResumeParams,
+    TabResumeResult, TabSetResumeExcludedParams, TabSetResumeExcludedResult,
+};
 use ddg_agents_proto::rpc::{ErrorKind, Notification, Request, Response, RpcError};
 use ddg_agents_proto::terminal::{
     AgentStatus, ControlMode, ForegroundHint, PingResult, PtyClaimControlResult,
@@ -1152,6 +1160,23 @@ impl HostClient {
         decode_result(reply?.1)
     }
 
+    async fn resume_call<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<T, RpcError> {
+        let conn = self.require_connection()?;
+        if !conn.supports_feature(FEATURE_AGENT_RESUME_V1) {
+            return Err(RpcError::with_code(
+                ErrorKind::Unavailable,
+                "host_update_required",
+                "host does not advertise agent_resume_v1",
+                None,
+            ));
+        }
+        Self::call_typed_on(conn, method, params).await
+    }
+
     async fn call_typed_on<T: DeserializeOwned>(
         conn: Arc<ActiveConn>,
         method: &str,
@@ -1727,6 +1752,19 @@ host_rpc_methods! { call;
     plugin_overlay_promote: PluginOverlayPromoteParams => PluginOverlayPromoteResult,
 }
 
+host_rpc_methods! { resume_call;
+    tab_resume: TabResumeParams => TabResumeResult,
+    recovery_snapshot: RecoverySnapshotParams => RecoverySnapshotResult,
+    recovery_start: RecoveryStartParams => RecoveryStartResult,
+    recovery_cancel: RecoveryCancelParams => RecoveryCancelResult,
+    tab_set_resume_excluded: TabSetResumeExcludedParams => TabSetResumeExcludedResult,
+    resume_policy_get: ResumePolicyGetParams => ResumePolicyGetResult,
+    resume_policy_set: ResumePolicySetParams => ResumePolicySetResult,
+    resume_hooks_status: ResumeHooksStatusParams => ResumeHooksStatusResult,
+    resume_hooks_install: ResumeHooksInstallParams => ResumeHooksInstallResult,
+    resume_hooks_uninstall: ResumeHooksUninstallParams => ResumeHooksUninstallResult,
+}
+
 host_rpc_methods! { worktree_call;
     room_attach_repo: RoomAttachRepoParams => RoomAttachRepoResult,
     room_detach_repo: RoomDetachRepoParams => RoomDetachRepoResult,
@@ -2090,6 +2128,70 @@ mod tests {
     const ROOM_ID: &str = "rm_00000000000000000000000001";
     const TAB_ID: &str = "ses_00000000000000000000000001";
     const SENDER_ID: &str = "ses_00000000000000000000000002";
+
+    #[tokio::test]
+    async fn operator_resume_calls_are_gated_and_use_typed_wire_contracts() {
+        let (old, _old_events, mut old_peer) = mock_client();
+        let (client, _events, mut peer) =
+            mock_client_with_features(vec![FEATURE_AGENT_RESUME_V1.into()]);
+        macro_rules! check {
+            ($method:ident, $params:expr, $reply:expr) => {{
+                let params = $params;
+                let reply = $reply;
+                let err = old
+                    .$method(serde_json::from_value(params.clone()).unwrap())
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.data.code.as_deref(), Some("host_update_required"));
+                let (result, _) = tokio::join!(
+                    client.$method(serde_json::from_value(params.clone()).unwrap()),
+                    rpc_reply(&mut peer, concat!("host.", stringify!($method)), params, reply.clone())
+                );
+                let result = result.unwrap();
+                assert_eq!(result, serde_json::from_value(reply).unwrap());
+                result
+            }};
+        }
+        let policy = json!({"policy": "off", "hook_consent": {
+            "approved_providers": [], "auto_link_future_detected": false
+        }, "remote_auto_resume_approved": false});
+        let resumed = check!(tab_resume, json!({
+            "tab_id": TAB_ID, "expected_run_generation": 3, "expected_binding_rev": 7,
+            "cols": 80, "rows": 24, "default_size": true, "trigger": "manual"
+        }), json!({"tab": {
+            "id": TAB_ID, "run_generation": 4, "executor": {"kind": "default_shell"},
+            "runtime": {"state": "running", "pty_id": 1, "pid": 2}
+        }}));
+        assert_eq!(resumed.tab.executor, ExecutorSpec::DefaultShell);
+        check!(recovery_snapshot, json!({}), json!({
+            "host_id": "peer", "recovery_epoch": "epoch", "cancelled": false,
+            "policy": "off", "candidates": []
+        }));
+        check!(recovery_start, json!({
+            "recovery_epoch": "epoch", "targets": [{"tab_id": TAB_ID,
+                "expected_run_generation": 3, "expected_binding_rev": 7}],
+            "cols": 80, "rows": 24, "default_size": true
+        }), json!({"queued_tab_ids": [TAB_ID]}));
+        check!(recovery_cancel, json!({"recovery_epoch": "epoch"}), json!({"cancelled": true}));
+        check!(tab_set_resume_excluded, json!({
+            "tab_id": TAB_ID, "expected_run_generation": 3, "expected_binding_rev": 7,
+            "auto_resume_excluded": true
+        }), json!({"resume": {"provider": "pi", "availability": "ready", "binding_rev": 8,
+            "auto_resume_excluded": true}}));
+        check!(resume_policy_get, json!({}), policy.clone());
+        check!(resume_policy_set, json!({"policy": "off"}), policy);
+        let hooks = json!({"auto_link_future_detected": false, "providers": []});
+        check!(resume_hooks_status, json!({}), hooks.clone());
+        check!(resume_hooks_install, json!({"providers": ["pi"], "grant_consent": false}), hooks.clone());
+        check!(resume_hooks_uninstall, json!({"providers": [], "revoke_consent": true}), hooks);
+
+        let mut byte = [0];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), old_peer.read(&mut byte))
+                .await
+                .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn room_icon_calls_require_feature_and_use_the_typed_wire_contract() {

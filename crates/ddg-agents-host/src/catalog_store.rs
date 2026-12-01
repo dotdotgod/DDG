@@ -86,7 +86,7 @@ pub fn load_catalog(path: &Path, host_id: &str) -> io::Result<(Catalog, Option<R
         }
         Err(e) => return Err(e),
     };
-    let raw = serde_json::from_slice::<Value>(&bytes).ok();
+    let mut raw = serde_json::from_slice::<Value>(&bytes).ok();
     if raw.as_ref().is_some_and(is_v1) {
         let backup = preserve(path, &bytes, "v1.bak")?;
         let catalog = Catalog::empty(host_id);
@@ -101,8 +101,23 @@ pub fn load_catalog(path: &Path, host_id: &str) -> io::Result<(Catalog, Option<R
         save_catalog(path, &catalog, Some(&notice))?;
         return Ok((catalog, Some(notice)));
     }
-    match Catalog::from_json_bytes(&bytes) {
-        Ok(mut catalog) => {
+    // Ignore the entire untrusted projection, even if it has the wrong wire shape.
+    let catalog = raw.as_mut().filter(|_| bytes.len() <= MAX_CATALOG_BYTES).and_then(|value| {
+        if let Some(rooms) = value.get_mut("rooms").and_then(Value::as_array_mut) {
+            for room in rooms {
+                if let Some(tabs) = room.get_mut("tabs").and_then(Value::as_array_mut) {
+                    for tab in tabs.iter_mut().filter_map(Value::as_object_mut) {
+                        tab.remove("resume");
+                    }
+                }
+            }
+        }
+        let catalog: Catalog = serde_json::from_value(value.clone()).ok()?;
+        catalog.validate().ok()?;
+        Some(catalog)
+    });
+    match catalog {
+        Some(mut catalog) => {
             catalog.host_id = host_id.to_owned();
             for room in &mut catalog.rooms {
                 room.name = display_name(room.name.take());
@@ -120,7 +135,7 @@ pub fn load_catalog(path: &Path, host_id: &str) -> io::Result<(Catalog, Option<R
                 .and_then(reset_notice);
             Ok((catalog, notice))
         }
-        Err(_) => {
+        None => {
             preserve(path, &bytes, "corrupt")?;
             fs::remove_file(path)?;
             eprintln!("ddg-host: preserved corrupt catalog");
@@ -298,6 +313,7 @@ mod tests {
             icon: None,
             tabs: vec![
                 TabRecord {
+                    resume: None,
                     worktree_scope: None,
                     id: ddg_agents_proto::id::generate_session_id().unwrap(),
                     run_generation: 1,
@@ -317,6 +333,7 @@ mod tests {
                     plugin_origin: None,
                 },
                 TabRecord {
+                    resume: None,
                     worktree_scope: None,
                     agent_profile: None,
                     parent_host_id: None,

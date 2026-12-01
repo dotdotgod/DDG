@@ -15,7 +15,7 @@ struct Command {
     enter: bool,
 }
 
-const USAGE: &str = "usage: ddg-host <serve|connect|health|host list|session <create|list|move|close|restart|screen|write>|repo <attach|detach>|worktree <ls|add|rm>|msg <send|recv|subscribe>>; Agent? Run: ddg-host --skill";
+const USAGE: &str = "usage: ddg-host <serve|connect|health|host list|session <create|list|move|close|restart|screen|write|bind-agent|unbind-agent>|repo <attach|detach>|worktree <ls|add|rm>|msg <send|recv|subscribe>>; Agent? Run: ddg-host --skill";
 const SKILL: &str = include_str!("SKILL.md");
 const MAX_INPUT: usize = 65536;
 
@@ -63,6 +63,12 @@ fn parse(args: &[String]) -> Result<Command, RpcError> {
             &["room", "repo", "force-level"],
             &[],
         ),
+        ("session", "bind-agent") => (
+            "host.session_bind_agent",
+            &["provider", "conversation-id", "cwd", "store-scope", "launch-mode", "invocation-nonce"],
+            &[],
+        ),
+        ("session", "unbind-agent") => ("host.session_unbind_agent", &["invocation-nonce"], &[]),
         ("session", "list") => ("host.session_list", &["host", "room"], &["include-hidden"]),
         ("session", "move") => ("host.session_move", &["room", "host", "new-room"], &[]),
         ("session", "close") => ("host.session_close", &["host"], &[]),
@@ -265,6 +271,23 @@ fn parse(args: &[String]) -> Result<Command, RpcError> {
                 }
             };
             params["target"] = json!(target);
+        }
+        "host.session_bind_agent" => {
+            for (arg, field) in [
+                ("provider", "provider"), ("conversation-id", "conversation_id"),
+                ("cwd", "canonical_cwd"), ("launch-mode", "launch_mode"),
+                ("invocation-nonce", "invocation_nonce"),
+            ] {
+                params[field] = json!(required(arg)?);
+            }
+            if let Some(scope) = flag("store-scope") {
+                params["store_scope"] = json!(scope);
+            }
+        }
+        "host.session_unbind_agent" => {
+            if let Some(nonce) = flag("invocation-nonce") {
+                params["invocation_nonce"] = json!(nonce);
+            }
         }
         "host.session_screen" => {
             params["lines"] = json!(number("lines", flag("lines"))?.unwrap_or(24_u32));

@@ -20,6 +20,14 @@ The following are arguments to `ddg-host`. Responses are JSON by default; do not
 - `session restart <session_id> [--host <id>]`: start a new run, terminating the current run if it is active. `session close <session_id> [--host <id>]`: terminate the session, not just detach. Never close or restart another user's sessions without authorization.
 - `session screen <session_id> [--host <id>] [--lines <n>] [--max-bytes <n>]`: read terminal text. `session write <session_id> [--host <id>] [text | --stdin] [--enter] [--expect-gen <n>]`: send PTY input without taking the interactive control lease. Read the generation and pass `--expect-gen` when a restart could race the write. `--enter` appends a carriage return.
 
+### Link an agent conversation to this run
+
+- `ddg-host session bind-agent --provider <pi|antigravity|claude-code|codex|opencode> --conversation-id <id> --cwd <canonical-absolute-dir> --launch-mode <direct|interactive_shell> --invocation-nonce <nonce> [--store-scope <scope>]`
+  OpenCode v2 links the active interactive TUI session. Recovery uses `opencode --session <id>`; if the saved ID is missing, OpenCode can create it on the first prompt.
+- `ddg-host session unbind-agent [--invocation-nonce <nonce>]`: clear this run’s binding. A mismatched nonce leaves a newer binding intact.
+
+Use the injected session token and socket. Neither command accepts a target, host, token argument or launch command. Use a fresh nonce per agent invocation; don't log private IDs, paths, or tokens. A successful bind only records the conversation: without a verified adapter the host reports `manual_picker_only` and launches nothing.
+
 ### Naming a new tab
 
 Use `--name` to set the fixed tab name (`tab.name`) and initial live terminal title. For example, `ddg-host session create --name rules-sol -- pi` starts a named hidden session. The process can change the live title without affecting the fixed tab name. This does not rename an existing tab.

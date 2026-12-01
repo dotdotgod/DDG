@@ -1,5 +1,5 @@
 use crate::{
-    CatalogSnapshot, agent,
+    CatalogSnapshot, ResolvedSize, agent,
     args::{Action, Args},
     attach, connect, dimensions,
     output::{Error, Output, Result, cell, tab_error, table},
@@ -7,14 +7,15 @@ use crate::{
 };
 use ddg_agents_proto::{
     host::{
-        SessionMoveTarget, SplitAxis, TabCreateParams, TabCreateResult, TabRuntimeState,
+        RecoverySnapshotParams, ResumeAvailability, ResumeTrigger, SessionMoveTarget, SplitAxis,
+        TabCreateParams, TabCreateResult, TabResumeParams, TabResumeResult, TabRuntimeState,
         TabSplitParams, WorktreeScope,
     },
     id::encode_base64,
     process_name::{strip_bare_backup_title, strip_update_backup_suffix},
     terminal::{AgentState, BlockedKind, ForegroundHint},
 };
-use ddg_agents_transport::HostsConfig;
+use ddg_agents_transport::{HostClient, HostsConfig};
 use serde::Serialize;
 use serde_json::json;
 use std::{
@@ -160,6 +161,66 @@ fn input_data(mut input: impl Read, enter: bool) -> Result<String> {
         ));
     }
     Ok(encode_base64(&bytes))
+}
+
+async fn resume(
+    client: &HostClient,
+    id: &str,
+    expect_gen: Option<u64>,
+    expect_rev: Option<u64>,
+    size: ResolvedSize,
+) -> Result<TabResumeResult> {
+    let snapshot = client.recovery_snapshot(RecoverySnapshotParams {}).await?;
+    let candidate = snapshot
+        .candidates
+        .into_iter()
+        .find(|candidate| candidate.tab_id == id)
+        .ok_or_else(|| {
+            Error::new(
+                "resume_unavailable",
+                "session is not a stopped recovery candidate",
+            )
+        })?;
+    let binding = candidate.resume.ok_or_else(|| {
+        Error::new(
+            "resume_unavailable",
+            "session has no saved conversation binding",
+        )
+    })?;
+    match binding.availability {
+        ResumeAvailability::Ready => {}
+        ResumeAvailability::Unavailable => {
+            return Err(Error::new(
+                "resume_unavailable",
+                "saved conversation is unavailable",
+            ));
+        }
+        ResumeAvailability::Stale => {
+            return Err(Error::new(
+                "resume_stale",
+                "saved conversation binding is stale",
+            ));
+        }
+        ResumeAvailability::ManualPickerOnly => {
+            return Err(Error::new(
+                "manual_picker_only",
+                "DDG cannot safely reopen this conversation; use the provider's picker manually",
+            ));
+        }
+    }
+    // The host rechecks both revisions atomically; the snapshot only fills omitted guards.
+    Ok(client
+        .tab_resume(TabResumeParams {
+            tab_id: id.into(),
+            expected_run_generation: expect_gen.unwrap_or(candidate.run_generation),
+            expected_binding_rev: expect_rev.unwrap_or(binding.binding_rev),
+            cols: size.cols,
+            rows: size.rows,
+            default_size: size.default_size,
+            trigger: ResumeTrigger::Manual,
+            recovery_epoch: None,
+        })
+        .await?)
 }
 
 pub async fn run(mut args: Args<'_>, config: &HostsConfig, out: Output) -> Result {
@@ -338,6 +399,20 @@ pub async fn run(mut args: Args<'_>, config: &HostsConfig, out: Output) -> Resul
                 )
             })
         }
+        SessionResume => {
+            let size = dimensions(&args)?;
+            let expect_gen = args.number("expect-gen")?;
+            let expect_rev = args.number("expect-rev")?;
+            let (client, _events) = connect(host).await?;
+            let result = resume(&client, id, expect_gen, expect_rev, size).await?;
+            out.show(&result, || {
+                format!(
+                    "resumed {} (generation {})\n",
+                    cell(id),
+                    result.tab.run_generation
+                )
+            })
+        }
         SessionClose => {
             let (client, _events) = connect(host).await?;
             let result = client.tab_close(id.into(), None).await?;
@@ -364,6 +439,160 @@ pub async fn run(mut args: Args<'_>, config: &HostsConfig, out: Output) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resume_uses_manual_rpc_and_never_restarts_on_failure() {
+        use ddg_agents_os::ipc::LocalListener;
+        use ddg_agents_proto::{
+            frame::{CONTROL_CHANNEL, Frame, FrameKind, HEADER_LEN, decode_header},
+            host::FEATURE_AGENT_RESUME_V1,
+            rpc::{ErrorKind, Request, Response, RpcError},
+            terminal::PROTOCOL_VERSION,
+        };
+        use ddg_agents_transport::{HostProfile, HostTransport};
+        use tokio::io::{
+            AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+        };
+
+        async fn reply(
+            peer: &mut (impl AsyncBufRead + AsyncWrite + Unpin),
+            method: &str,
+            params: serde_json::Value,
+            response: impl FnOnce(Request) -> Response,
+        ) {
+            let mut header = [0; HEADER_LEN];
+            peer.read_exact(&mut header).await.unwrap();
+            let (channel, kind, len) = decode_header(&header).unwrap();
+            assert_eq!((channel, kind), (CONTROL_CHANNEL, FrameKind::Data));
+            let mut data = vec![0; len];
+            peer.read_exact(&mut data).await.unwrap();
+            let request: Request = serde_json::from_slice(&data).unwrap();
+            assert_eq!(request.method, method);
+            assert_eq!(request.params, params);
+            let frame = Frame::data(channel, serde_json::to_vec(&response(request)).unwrap());
+            peer.write_all(&frame.encode().unwrap()).await.unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("h.sock");
+        let listener = LocalListener::bind(&socket).unwrap().into_tokio().unwrap();
+        let profile = HostProfile {
+            transport: HostTransport::Local {
+                sock_path: Some(socket.to_str().unwrap().into()),
+            },
+            ..HostProfile::local_default()
+        };
+        for (supported, availability, guards, error) in [
+            (false, None, (None, None), Some("host_update_required")),
+            (true, None, (None, None), Some("resume_unavailable")),
+            (
+                true,
+                Some("unavailable"),
+                (None, None),
+                Some("resume_unavailable"),
+            ),
+            (true, Some("stale"), (None, None), Some("resume_stale")),
+            (
+                true,
+                Some("manual_picker_only"),
+                (None, None),
+                Some("manual_picker_only"),
+            ),
+            (
+                true,
+                Some("ready"),
+                (Some(2), None),
+                Some("generation_mismatch"),
+            ),
+            (
+                true,
+                Some("ready"),
+                (None, Some(6)),
+                Some("binding_rev_mismatch"),
+            ),
+            (true, Some("ready"), (None, None), None),
+        ] {
+            let operator = async {
+                let (client, _events) = connect(&profile).await.unwrap();
+                let result = resume(
+                    &client,
+                    "ses_test",
+                    guards.0,
+                    guards.1,
+                    ResolvedSize {
+                        cols: 90,
+                        rows: 30,
+                        default_size: false,
+                    },
+                )
+                .await;
+                client.close();
+                if let Some(code) = error {
+                    let err = result.unwrap_err();
+                    assert_eq!(err.code, code);
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(&Output(true).error_line(&err))
+                            .unwrap()["error"]["code"],
+                        code
+                    );
+                } else {
+                    let result = serde_json::to_value(result.unwrap()).unwrap();
+                    assert_eq!(result["tab"]["run_generation"], 4);
+                    assert_eq!(result["tab"]["executor"]["kind"], "default_shell");
+                }
+            };
+            let server = async {
+                let mut peer = BufReader::new(listener.accept().await.unwrap().0);
+                let mut hello = String::new();
+                peer.read_line(&mut hello).await.unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Request>(&hello).unwrap().method,
+                    "hello"
+                );
+                let features = if supported {
+                    vec![FEATURE_AGENT_RESUME_V1]
+                } else {
+                    vec![]
+                };
+                let hello = Response::ok(
+                    json!(1),
+                    json!({"protocol_version": PROTOCOL_VERSION,
+                    "host_id": "mock", "boot_generation": 1, "conn_id": 1, "features": features}),
+                );
+                peer.write_all(format!("{}\n", serde_json::to_string(&hello).unwrap()).as_bytes())
+                    .await
+                    .unwrap();
+                if supported {
+                    let mut candidate =
+                        json!({"tab_id": "ses_test", "room_id": "rm_test", "run_generation": 3});
+                    if let Some(availability) = availability {
+                        candidate["resume"] = json!({"provider": "opencode", "availability": availability, "binding_rev": 7});
+                    }
+                    reply(&mut peer, "host.recovery_snapshot", json!({}), |request| Response::ok(request.id,
+                        json!({"host_id": "mock", "policy": "off", "cancelled": true, "candidates": [candidate]}))).await;
+                    if availability == Some("ready") {
+                        reply(&mut peer, "host.tab_resume", json!({"tab_id": "ses_test",
+                            "expected_run_generation": guards.0.unwrap_or(3), "expected_binding_rev": guards.1.unwrap_or(7),
+                            "trigger": "manual", "cols": 90, "rows": 30, "default_size": false}), |request| {
+                                match error {
+                                    Some(code) => Response::err(request.id, RpcError::with_code(ErrorKind::Conflict, code, "resume guard mismatch", None)),
+                                    None => Response::ok(request.id, json!({"tab": {"id": "ses_test", "run_generation": 4,
+                                        "executor": {"kind": "default_shell"}, "runtime": {"state": "running", "pty_id": 1, "pid": 2}}})),
+                                }
+                            }).await;
+                    }
+                }
+                // No retry, picker, or restart RPC, even after a host-side guard error.
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                tokio::join!(operator, server);
+            })
+            .await
+            .unwrap();
+        }
+    }
 
     #[test]
     fn lists_activity_for_the_current_run_only() {

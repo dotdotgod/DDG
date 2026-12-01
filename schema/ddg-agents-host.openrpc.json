@@ -188,6 +188,15 @@
             ],
             "type": "string"
           },
+          "ResumeAvailability": {
+            "enum": [
+              "ready",
+              "manual_picker_only",
+              "stale",
+              "unavailable"
+            ],
+            "type": "string"
+          },
           "RoomIconMeta": {
             "additionalProperties": false,
             "properties": {
@@ -390,6 +399,16 @@
                   "null"
                 ]
               },
+              "resume": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TabResumeSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "run_generation": {
                 "format": "uint64",
                 "minimum": 1,
@@ -423,6 +442,39 @@
               "id",
               "run_generation",
               "runtime"
+            ],
+            "type": "object"
+          },
+          "TabResumeSummary": {
+            "properties": {
+              "auto_resume_excluded": {
+                "default": false,
+                "type": "boolean"
+              },
+              "availability": {
+                "$ref": "#/$defs/ResumeAvailability"
+              },
+              "binding_rev": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "provider": {
+                "description": "Verified provider label, never caller-supplied binding data.",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Host-generated reason, never a provider error, ID or path.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "provider",
+              "availability",
+              "binding_rev"
             ],
             "type": "object"
           },
@@ -2644,6 +2696,15 @@
               ],
               "type": "object"
             },
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
             "RoomIconMeta": {
               "additionalProperties": false,
               "properties": {
@@ -2895,6 +2956,16 @@
                     "null"
                   ]
                 },
+                "resume": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TabResumeSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "run_generation": {
                   "format": "uint64",
                   "minimum": 1,
@@ -2928,6 +2999,39 @@
                 "id",
                 "run_generation",
                 "runtime"
+              ],
+              "type": "object"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
               ],
               "type": "object"
             },
@@ -3414,6 +3518,15 @@
               ],
               "type": "string"
             },
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
             "RoomIconMeta": {
               "additionalProperties": false,
               "properties": {
@@ -3616,6 +3729,16 @@
                     "null"
                   ]
                 },
+                "resume": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TabResumeSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "run_generation": {
                   "format": "uint64",
                   "minimum": 1,
@@ -3649,6 +3772,39 @@
                 "id",
                 "run_generation",
                 "runtime"
+              ],
+              "type": "object"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
               ],
               "type": "object"
             },
@@ -3957,6 +4113,15 @@
               ],
               "type": "string"
             },
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
             "RoomIconMeta": {
               "additionalProperties": false,
               "properties": {
@@ -4159,6 +4324,16 @@
                     "null"
                   ]
                 },
+                "resume": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TabResumeSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "run_generation": {
                   "format": "uint64",
                   "minimum": 1,
@@ -4192,6 +4367,39 @@
                 "id",
                 "run_generation",
                 "runtime"
+              ],
+              "type": "object"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
               ],
               "type": "object"
             },
@@ -4599,6 +4807,15 @@
               ],
               "type": "string"
             },
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
             "RoomIconMeta": {
               "additionalProperties": false,
               "properties": {
@@ -4801,6 +5018,16 @@
                     "null"
                   ]
                 },
+                "resume": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TabResumeSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "run_generation": {
                   "format": "uint64",
                   "minimum": 1,
@@ -4834,6 +5061,39 @@
                 "id",
                 "run_generation",
                 "runtime"
+              ],
+              "type": "object"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
               ],
               "type": "object"
             },
@@ -5166,6 +5426,15 @@
               ],
               "type": "string"
             },
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
             "TabRecord": {
               "properties": {
                 "agent_profile": {
@@ -5225,6 +5494,16 @@
                     "null"
                   ]
                 },
+                "resume": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TabResumeSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "run_generation": {
                   "format": "uint64",
                   "minimum": 1,
@@ -5258,6 +5537,39 @@
                 "id",
                 "run_generation",
                 "runtime"
+              ],
+              "type": "object"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
               ],
               "type": "object"
             },
@@ -5656,6 +5968,15 @@
               ],
               "type": "string"
             },
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
             "RoomIconMeta": {
               "additionalProperties": false,
               "properties": {
@@ -5858,6 +6179,16 @@
                     "null"
                   ]
                 },
+                "resume": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TabResumeSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "run_generation": {
                   "format": "uint64",
                   "minimum": 1,
@@ -5891,6 +6222,39 @@
                 "id",
                 "run_generation",
                 "runtime"
+              ],
+              "type": "object"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
               ],
               "type": "object"
             },
@@ -6205,6 +6569,15 @@
               ],
               "type": "string"
             },
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
             "RoomIconMeta": {
               "additionalProperties": false,
               "properties": {
@@ -6407,6 +6780,16 @@
                     "null"
                   ]
                 },
+                "resume": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TabResumeSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "run_generation": {
                   "format": "uint64",
                   "minimum": 1,
@@ -6440,6 +6823,39 @@
                 "id",
                 "run_generation",
                 "runtime"
+              ],
+              "type": "object"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
               ],
               "type": "object"
             },
@@ -6751,6 +7167,15 @@
               ],
               "type": "string"
             },
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
             "RoomIconMeta": {
               "additionalProperties": false,
               "properties": {
@@ -6953,6 +7378,16 @@
                     "null"
                   ]
                 },
+                "resume": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TabResumeSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "run_generation": {
                   "format": "uint64",
                   "minimum": 1,
@@ -6986,6 +7421,39 @@
                 "id",
                 "run_generation",
                 "runtime"
+              ],
+              "type": "object"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
               ],
               "type": "object"
             },
@@ -8029,6 +8497,15 @@
               ],
               "type": "string"
             },
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
             "RoomIconMeta": {
               "additionalProperties": false,
               "properties": {
@@ -8231,6 +8708,16 @@
                     "null"
                   ]
                 },
+                "resume": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TabResumeSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "run_generation": {
                   "format": "uint64",
                   "minimum": 1,
@@ -8264,6 +8751,39 @@
                 "id",
                 "run_generation",
                 "runtime"
+              ],
+              "type": "object"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
               ],
               "type": "object"
             },
@@ -8642,6 +9162,15 @@
               ],
               "type": "string"
             },
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
             "TabRecord": {
               "properties": {
                 "agent_profile": {
@@ -8701,6 +9230,16 @@
                     "null"
                   ]
                 },
+                "resume": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TabResumeSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "run_generation": {
                   "format": "uint64",
                   "minimum": 1,
@@ -8734,6 +9273,39 @@
                 "id",
                 "run_generation",
                 "runtime"
+              ],
+              "type": "object"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
               ],
               "type": "object"
             },
@@ -9139,6 +9711,15 @@
         "name": "result",
         "schema": {
           "$defs": {
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
             "RoomKind": {
               "enum": [
                 "standard",
@@ -9168,6 +9749,16 @@
                   "type": [
                     "string",
                     "null"
+                  ]
+                },
+                "resume": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TabResumeSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
                   ]
                 },
                 "room_id": {
@@ -9203,6 +9794,39 @@
                 "title",
                 "run_generation",
                 "runtime"
+              ],
+              "type": "object"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
               ],
               "type": "object"
             },
@@ -9735,6 +10359,15 @@
               ],
               "type": "string"
             },
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
             "TabRecord": {
               "properties": {
                 "agent_profile": {
@@ -9794,6 +10427,16 @@
                     "null"
                   ]
                 },
+                "resume": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TabResumeSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "run_generation": {
                   "format": "uint64",
                   "minimum": 1,
@@ -9827,6 +10470,39 @@
                 "id",
                 "run_generation",
                 "runtime"
+              ],
+              "type": "object"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
               ],
               "type": "object"
             },
@@ -9917,6 +10593,1491 @@
         }
       },
       "summary": "Explicitly start a new PTY on an exited or post-reboot stopped tab."
+    },
+    {
+      "name": "host.tab_resume",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$defs": {
+              "ResumeTrigger": {
+                "enum": [
+                  "manual",
+                  "native_batch",
+                  "lazy_on_select"
+                ],
+                "type": "string"
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "description": "Operator-only. Unlike restart, this may only start a stopped-after-reboot tab.",
+            "properties": {
+              "cols": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "default_size": {
+                "type": "boolean"
+              },
+              "expected_binding_rev": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "expected_run_generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "recovery_epoch": {
+                "description": "Automatic triggers must match the host's verified reboot epoch.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "rows": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "tab_id": {
+                "type": "string"
+              },
+              "trigger": {
+                "$ref": "#/$defs/ResumeTrigger",
+                "description": "A trigger is intent, not proof of eligibility or authorization."
+              }
+            },
+            "required": [
+              "tab_id",
+              "expected_run_generation",
+              "expected_binding_rev",
+              "cols",
+              "rows",
+              "default_size",
+              "trigger"
+            ],
+            "title": "TabResumeParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "ExecutorSpec": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "default_shell",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "argv": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "env": {
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "type": "object"
+                    },
+                    "kind": {
+                      "const": "command",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "argv"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginTabOrigin": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "action_id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "action_tui",
+                      "type": "string"
+                    },
+                    "mode": {
+                      "$ref": "#/$defs/PluginTuiMode"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "scope_room_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "scope_tab_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest",
+                    "action_id",
+                    "mode"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "reverse_rpc",
+                      "type": "string"
+                    },
+                    "plugin_name": {
+                      "type": "string"
+                    },
+                    "source_digest": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "plugin_name",
+                    "source_digest"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "PluginTuiMode": {
+              "enum": [
+                "overlay",
+                "tab"
+              ],
+              "type": "string"
+            },
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
+            "TabRecord": {
+              "properties": {
+                "agent_profile": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "executor": {
+                  "$ref": "#/$defs/ExecutorSpec",
+                  "default": {
+                    "kind": "default_shell"
+                  }
+                },
+                "id": {
+                  "type": "string"
+                },
+                "last_cwd": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "parent_host_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "parent_session_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "plugin_origin": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/PluginTabOrigin"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "pty_id": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "resume": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TabResumeSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "run_generation": {
+                  "format": "uint64",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "runtime": {
+                  "$ref": "#/$defs/TabRuntimeState"
+                },
+                "space_cwd": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "title": {
+                  "default": "",
+                  "type": "string"
+                },
+                "worktree_scope": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/WorktreeScope"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "run_generation",
+                "runtime"
+              ],
+              "type": "object"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
+              ],
+              "type": "object"
+            },
+            "TabRuntimeState": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "pid": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "pty_id": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "state": {
+                      "const": "running",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "pty_id",
+                    "pid"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "state": {
+                      "const": "exited",
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "status"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "state": {
+                      "const": "stopped_after_reboot",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "WorktreeScope": {
+              "properties": {
+                "repo_id": {
+                  "type": "string"
+                },
+                "worktree_path": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "repo_id",
+                "worktree_path"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "tab": {
+              "$ref": "#/$defs/TabRecord"
+            }
+          },
+          "required": [
+            "tab"
+          ],
+          "title": "TabResumeResult",
+          "type": "object"
+        }
+      },
+      "summary": "As the operator, reopen the verified existing conversation of a visible stopped tab as a fresh run. Requires agent_resume_v1."
+    },
+    {
+      "name": "host.recovery_snapshot",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "title": "RecoverySnapshotParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "RecoveryCandidate": {
+              "properties": {
+                "resume": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TabResumeSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Absent for unbound tabs shown in the manual selection section."
+                },
+                "room_id": {
+                  "type": "string"
+                },
+                "run_generation": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "tab_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "tab_id",
+                "room_id",
+                "run_generation"
+              ],
+              "type": "object"
+            },
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
+            "ResumePolicy": {
+              "enum": [
+                "default_native_batch",
+                "lazy_on_select",
+                "off"
+              ],
+              "type": "string"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "cancelled": {
+              "type": "boolean"
+            },
+            "candidates": {
+              "items": {
+                "$ref": "#/$defs/RecoveryCandidate"
+              },
+              "type": "array"
+            },
+            "host_id": {
+              "type": "string"
+            },
+            "policy": {
+              "$ref": "#/$defs/ResumePolicy"
+            },
+            "recovery_epoch": {
+              "description": "Absent when host reboot cannot be verified (not a recoverable epoch).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "host_id",
+            "cancelled",
+            "policy",
+            "candidates"
+          ],
+          "title": "RecoverySnapshotResult",
+          "type": "object"
+        }
+      },
+      "summary": "Read the connected host's recovery candidates as the operator without starting anything. Requires agent_resume_v1."
+    },
+    {
+      "name": "host.recovery_start",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$defs": {
+              "RecoveryStartIntent": {
+                "enum": [
+                  "countdown",
+                  "operator_click"
+                ],
+                "type": "string"
+              },
+              "RecoveryTarget": {
+                "additionalProperties": false,
+                "description": "Pair of revisions captured for a displayed tab. Recheck both before launch.",
+                "properties": {
+                  "expected_binding_rev": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "expected_run_generation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "tab_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "tab_id",
+                  "expected_run_generation",
+                  "expected_binding_rev"
+                ],
+                "type": "object"
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "description": "Operator-only Native batch submission after displaying a recovery snapshot.",
+            "properties": {
+              "cols": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "default_size": {
+                "type": "boolean"
+              },
+              "intent": {
+                "$ref": "#/$defs/RecoveryStartIntent",
+                "description": "Omit countdown on the wire so older hosts with strict request schemas still accept it."
+              },
+              "recovery_epoch": {
+                "type": "string"
+              },
+              "rows": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "targets": {
+                "description": "Only the selected displayed targets; an empty list never means all tabs.",
+                "items": {
+                  "$ref": "#/$defs/RecoveryTarget"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "recovery_epoch",
+              "targets",
+              "cols",
+              "rows",
+              "default_size"
+            ],
+            "title": "RecoveryStartParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "queued_tab_ids": {
+              "description": "Accepted for the queue, not a guarantee of launch.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "queued_tab_ids"
+          ],
+          "title": "RecoveryStartResult",
+          "type": "object"
+        }
+      },
+      "summary": "As the operator, queue only the selected candidates from the displayed Native recovery snapshot for its verified epoch. Requires agent_resume_v1."
+    },
+    {
+      "name": "host.recovery_cancel",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "recovery_epoch": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "recovery_epoch"
+            ],
+            "title": "RecoveryCancelParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "cancelled": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "cancelled"
+          ],
+          "title": "RecoveryCancelResult",
+          "type": "object"
+        }
+      },
+      "summary": "As the operator, cancel pending recovery for the given epoch without terminating started runs. Requires agent_resume_v1."
+    },
+    {
+      "name": "host.tab_set_resume_excluded",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "auto_resume_excluded": {
+                "type": "boolean"
+              },
+              "expected_binding_rev": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "expected_run_generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "tab_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "tab_id",
+              "expected_run_generation",
+              "expected_binding_rev",
+              "auto_resume_excluded"
+            ],
+            "title": "TabSetResumeExcludedParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "resume": {
+              "$ref": "#/$defs/TabResumeSummary"
+            }
+          },
+          "required": [
+            "resume"
+          ],
+          "title": "TabSetResumeExcludedResult",
+          "type": "object"
+        }
+      },
+      "summary": "Persist a tab's automatic recovery exclusion as the operator. Requires agent_resume_v1."
+    },
+    {
+      "name": "host.resume_policy_get",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "title": "ResumePolicyGetParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "ResumeHookConsent": {
+              "additionalProperties": false,
+              "properties": {
+                "approved_providers": {
+                  "description": "Built-in providers explicitly approved on this host and OS user.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "auto_link_future_detected": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "approved_providers",
+                "auto_link_future_detected"
+              ],
+              "type": "object"
+            },
+            "ResumePolicy": {
+              "enum": [
+                "default_native_batch",
+                "lazy_on_select",
+                "off"
+              ],
+              "type": "string"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "hook_consent": {
+              "$ref": "#/$defs/ResumeHookConsent"
+            },
+            "policy": {
+              "$ref": "#/$defs/ResumePolicy"
+            },
+            "remote_auto_resume_approved": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "policy",
+            "hook_consent",
+            "remote_auto_resume_approved"
+          ],
+          "title": "ResumePolicyGetResult",
+          "type": "object"
+        }
+      },
+      "summary": "Read recovery policy and hook consent for the connected host and OS user as the operator. Requires agent_resume_v1."
+    },
+    {
+      "name": "host.resume_policy_set",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$defs": {
+              "ResumeHookConsent": {
+                "additionalProperties": false,
+                "properties": {
+                  "approved_providers": {
+                    "description": "Built-in providers explicitly approved on this host and OS user.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "auto_link_future_detected": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "approved_providers",
+                  "auto_link_future_detected"
+                ],
+                "type": "object"
+              },
+              "ResumePolicy": {
+                "enum": [
+                  "default_native_batch",
+                  "lazy_on_select",
+                  "off"
+                ],
+                "type": "string"
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "description": "Patch the connected host and OS user only; omitted fields stay unchanged.",
+            "properties": {
+              "hook_consent": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ResumeHookConsent"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "policy": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ResumePolicy"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "remote_auto_resume_approved": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              }
+            },
+            "title": "ResumePolicySetParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "ResumeHookConsent": {
+              "additionalProperties": false,
+              "properties": {
+                "approved_providers": {
+                  "description": "Built-in providers explicitly approved on this host and OS user.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "auto_link_future_detected": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "approved_providers",
+                "auto_link_future_detected"
+              ],
+              "type": "object"
+            },
+            "ResumePolicy": {
+              "enum": [
+                "default_native_batch",
+                "lazy_on_select",
+                "off"
+              ],
+              "type": "string"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "hook_consent": {
+              "$ref": "#/$defs/ResumeHookConsent"
+            },
+            "policy": {
+              "$ref": "#/$defs/ResumePolicy"
+            },
+            "remote_auto_resume_approved": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "policy",
+            "hook_consent",
+            "remote_auto_resume_approved"
+          ],
+          "title": "ResumePolicyGetResult",
+          "type": "object"
+        }
+      },
+      "summary": "Set recovery policy and hook consent for the connected host and OS user as the operator. Requires agent_resume_v1."
+    },
+    {
+      "name": "host.resume_hooks_status",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "description": "Operator-only. Read hook status for the connected host and OS user.",
+            "title": "ResumeHooksStatusParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "ResumeHookProviderStatus": {
+              "additionalProperties": false,
+              "properties": {
+                "approved": {
+                  "type": "boolean"
+                },
+                "provider": {
+                  "description": "Built-in provider ID, not a binary or settings path.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason; never a raw provider error, private path, config or secret.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "state": {
+                  "$ref": "#/$defs/ResumeHookState"
+                },
+                "supports_auto_resume": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "provider",
+                "state",
+                "approved",
+                "supports_auto_resume"
+              ],
+              "type": "object"
+            },
+            "ResumeHookState": {
+              "enum": [
+                "not_installed",
+                "installed",
+                "conflict",
+                "manual_picker_only",
+                "binary_not_found"
+              ],
+              "type": "string"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "auto_link_future_detected": {
+              "type": "boolean"
+            },
+            "providers": {
+              "items": {
+                "$ref": "#/$defs/ResumeHookProviderStatus"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "auto_link_future_detected",
+            "providers"
+          ],
+          "title": "ResumeHooksStatusResult",
+          "type": "object"
+        }
+      },
+      "summary": "Read resume hook status for the connected host and OS user as the operator. Requires agent_resume_v1."
+    },
+    {
+      "name": "host.resume_hooks_install",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "description": "Operator-only. Install hooks for the selected providers, subject to consent.",
+            "properties": {
+              "auto_link_future_detected": {
+                "description": "Omission leaves the connected host's setting unchanged.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "grant_consent": {
+                "type": "boolean"
+              },
+              "providers": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "providers",
+              "grant_consent"
+            ],
+            "title": "ResumeHooksInstallParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "ResumeHookProviderStatus": {
+              "additionalProperties": false,
+              "properties": {
+                "approved": {
+                  "type": "boolean"
+                },
+                "provider": {
+                  "description": "Built-in provider ID, not a binary or settings path.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason; never a raw provider error, private path, config or secret.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "state": {
+                  "$ref": "#/$defs/ResumeHookState"
+                },
+                "supports_auto_resume": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "provider",
+                "state",
+                "approved",
+                "supports_auto_resume"
+              ],
+              "type": "object"
+            },
+            "ResumeHookState": {
+              "enum": [
+                "not_installed",
+                "installed",
+                "conflict",
+                "manual_picker_only",
+                "binary_not_found"
+              ],
+              "type": "string"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "auto_link_future_detected": {
+              "type": "boolean"
+            },
+            "providers": {
+              "items": {
+                "$ref": "#/$defs/ResumeHookProviderStatus"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "auto_link_future_detected",
+            "providers"
+          ],
+          "title": "ResumeHooksStatusResult",
+          "type": "object"
+        }
+      },
+      "summary": "As the operator, install resume hooks subject to consent for the connected host and OS user. Requires agent_resume_v1."
+    },
+    {
+      "name": "host.resume_hooks_uninstall",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "description": "Operator-only. Remove only DDG-managed hooks for the selected providers.",
+            "properties": {
+              "providers": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "revoke_consent": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "providers",
+              "revoke_consent"
+            ],
+            "title": "ResumeHooksUninstallParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "ResumeHookProviderStatus": {
+              "additionalProperties": false,
+              "properties": {
+                "approved": {
+                  "type": "boolean"
+                },
+                "provider": {
+                  "description": "Built-in provider ID, not a binary or settings path.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason; never a raw provider error, private path, config or secret.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "state": {
+                  "$ref": "#/$defs/ResumeHookState"
+                },
+                "supports_auto_resume": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "provider",
+                "state",
+                "approved",
+                "supports_auto_resume"
+              ],
+              "type": "object"
+            },
+            "ResumeHookState": {
+              "enum": [
+                "not_installed",
+                "installed",
+                "conflict",
+                "manual_picker_only",
+                "binary_not_found"
+              ],
+              "type": "string"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "auto_link_future_detected": {
+              "type": "boolean"
+            },
+            "providers": {
+              "items": {
+                "$ref": "#/$defs/ResumeHookProviderStatus"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "auto_link_future_detected",
+            "providers"
+          ],
+          "title": "ResumeHooksStatusResult",
+          "type": "object"
+        }
+      },
+      "summary": "As the operator, remove only DDG-managed resume hooks for the connected host and OS user. Requires agent_resume_v1."
+    },
+    {
+      "name": "host.session_bind_agent",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$defs": {
+              "AgentLaunchMode": {
+                "enum": [
+                  "direct",
+                  "interactive_shell"
+                ],
+                "type": "string"
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "description": "Private, same-host bridge request. Only the token identifies the target run.",
+            "properties": {
+              "canonical_cwd": {
+                "type": "string"
+              },
+              "conversation_id": {
+                "type": "string"
+              },
+              "invocation_nonce": {
+                "type": "string"
+              },
+              "launch_mode": {
+                "$ref": "#/$defs/AgentLaunchMode"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "session_token": {
+                "type": "string"
+              },
+              "store_scope": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "session_token",
+              "provider",
+              "conversation_id",
+              "canonical_cwd",
+              "launch_mode",
+              "invocation_nonce"
+            ],
+            "title": "SessionBindAgentParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "resume": {
+              "$ref": "#/$defs/TabResumeSummary"
+            }
+          },
+          "required": [
+            "resume"
+          ],
+          "title": "SessionBindAgentResult",
+          "type": "object"
+        }
+      },
+      "summary": "Bind the existing provider conversation to the current run identified by the required session token on this host only; no operator fallback or relay. Requires agent_resume_v1."
+    },
+    {
+      "name": "host.session_unbind_agent",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "description": "Private, same-host bridge request. Only the token identifies the target run.",
+            "properties": {
+              "invocation_nonce": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "session_token": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "session_token"
+            ],
+            "title": "SessionUnbindAgentParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "unbound": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "unbound"
+          ],
+          "title": "SessionUnbindAgentResult",
+          "type": "object"
+        }
+      },
+      "summary": "Clear the binding of the current run identified by the required session token on this host only; no operator fallback or relay. Requires agent_resume_v1."
     },
     {
       "name": "host.session_create",
@@ -10085,6 +12246,15 @@
         "name": "result",
         "schema": {
           "$defs": {
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
             "RoomKind": {
               "enum": [
                 "standard",
@@ -10114,6 +12284,16 @@
                   "type": [
                     "string",
                     "null"
+                  ]
+                },
+                "resume": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TabResumeSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
                   ]
                 },
                 "room_id": {
@@ -10149,6 +12329,39 @@
                 "title",
                 "run_generation",
                 "runtime"
+              ],
+              "type": "object"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
               ],
               "type": "object"
             },
@@ -10450,6 +12663,15 @@
               ],
               "type": "string"
             },
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
             "RoomIconMeta": {
               "additionalProperties": false,
               "properties": {
@@ -10652,6 +12874,16 @@
                     "null"
                   ]
                 },
+                "resume": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TabResumeSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "run_generation": {
                   "format": "uint64",
                   "minimum": 1,
@@ -10685,6 +12917,39 @@
                 "id",
                 "run_generation",
                 "runtime"
+              ],
+              "type": "object"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
               ],
               "type": "object"
             },
@@ -11000,6 +13265,15 @@
               ],
               "type": "string"
             },
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
             "RoomIconMeta": {
               "additionalProperties": false,
               "properties": {
@@ -11202,6 +13476,16 @@
                     "null"
                   ]
                 },
+                "resume": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TabResumeSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "run_generation": {
                   "format": "uint64",
                   "minimum": 1,
@@ -11235,6 +13519,39 @@
                 "id",
                 "run_generation",
                 "runtime"
+              ],
+              "type": "object"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
               ],
               "type": "object"
             },
@@ -12056,6 +14373,15 @@
               ],
               "type": "object"
             },
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
             "RoomKind": {
               "enum": [
                 "standard",
@@ -12107,6 +14433,16 @@
                     "null"
                   ]
                 },
+                "resume": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TabResumeSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "room_id": {
                   "type": "string"
                 },
@@ -12140,6 +14476,39 @@
                 "title",
                 "run_generation",
                 "runtime"
+              ],
+              "type": "object"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
               ],
               "type": "object"
             },
@@ -12304,6 +14673,15 @@
         "name": "result",
         "schema": {
           "$defs": {
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
             "RoomKind": {
               "enum": [
                 "standard",
@@ -12333,6 +14711,16 @@
                   "type": [
                     "string",
                     "null"
+                  ]
+                },
+                "resume": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TabResumeSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
                   ]
                 },
                 "room_id": {
@@ -12368,6 +14756,39 @@
                 "title",
                 "run_generation",
                 "runtime"
+              ],
+              "type": "object"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
               ],
               "type": "object"
             },
@@ -12529,6 +14950,15 @@
         "name": "result",
         "schema": {
           "$defs": {
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
             "RoomKind": {
               "enum": [
                 "standard",
@@ -12558,6 +14988,16 @@
                   "type": [
                     "string",
                     "null"
+                  ]
+                },
+                "resume": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TabResumeSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
                   ]
                 },
                 "room_id": {
@@ -12593,6 +15033,39 @@
                 "title",
                 "run_generation",
                 "runtime"
+              ],
+              "type": "object"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
               ],
               "type": "object"
             },
@@ -14401,6 +16874,15 @@
               ],
               "type": "string"
             },
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
             "TabRecord": {
               "properties": {
                 "agent_profile": {
@@ -14460,6 +16942,16 @@
                     "null"
                   ]
                 },
+                "resume": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TabResumeSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "run_generation": {
                   "format": "uint64",
                   "minimum": 1,
@@ -14493,6 +16985,39 @@
                 "id",
                 "run_generation",
                 "runtime"
+              ],
+              "type": "object"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
               ],
               "type": "object"
             },
@@ -14811,6 +17336,15 @@
               ],
               "type": "string"
             },
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
             "TabRecord": {
               "properties": {
                 "agent_profile": {
@@ -14870,6 +17404,16 @@
                     "null"
                   ]
                 },
+                "resume": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TabResumeSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "run_generation": {
                   "format": "uint64",
                   "minimum": 1,
@@ -14903,6 +17447,39 @@
                 "id",
                 "run_generation",
                 "runtime"
+              ],
+              "type": "object"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
               ],
               "type": "object"
             },
@@ -16508,6 +19085,15 @@
               ],
               "type": "string"
             },
+            "ResumeAvailability": {
+              "enum": [
+                "ready",
+                "manual_picker_only",
+                "stale",
+                "unavailable"
+              ],
+              "type": "string"
+            },
             "RoomIconMeta": {
               "additionalProperties": false,
               "properties": {
@@ -16710,6 +19296,16 @@
                     "null"
                   ]
                 },
+                "resume": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TabResumeSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "run_generation": {
                   "format": "uint64",
                   "minimum": 1,
@@ -16743,6 +19339,39 @@
                 "id",
                 "run_generation",
                 "runtime"
+              ],
+              "type": "object"
+            },
+            "TabResumeSummary": {
+              "properties": {
+                "auto_resume_excluded": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "availability": {
+                  "$ref": "#/$defs/ResumeAvailability"
+                },
+                "binding_rev": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "provider": {
+                  "description": "Verified provider label, never caller-supplied binding data.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Host-generated reason, never a provider error, ID or path.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "provider",
+                "availability",
+                "binding_rev"
               ],
               "type": "object"
             },

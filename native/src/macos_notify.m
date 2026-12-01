@@ -5,6 +5,13 @@
 #include <stdint.h>
 #include <string.h>
 
+bool ddg_recovery_window_unlocked(void) {
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    if (![NSApp isActive] || ![session[@"kCGSSessionOnConsoleKey"] isEqual:@YES]) return false;
+    NSNumber *locked = session[@"CGSSessionScreenIsLocked"];
+    return !locked || [locked isEqual:@NO];
+}
+
 static UNUserNotificationCenter *center;
 static void (*onClick)(const uint8_t *, size_t);
 static void (*onPermission)(uint8_t);

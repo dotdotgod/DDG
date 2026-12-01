@@ -10,6 +10,7 @@ pub enum SettingsTab {
     Machines,
     Notifications,
     Plugins,
+    Recovery,
     Version,
 }
 
@@ -173,6 +174,7 @@ impl Desktop {
                         "Notifications",
                     ),
                     (SettingsTab::Plugins, "settings-tab-plugins", Icon::Terminal, "Plugins"),
+                    (SettingsTab::Recovery, "settings-tab-recovery", Icon::Settings, "Recovery"),
                     (
                         SettingsTab::Version,
                         "settings-tab-version",
@@ -180,6 +182,7 @@ impl Desktop {
                         "Version Info",
                     ),
                 ]
+                .into_iter().filter(|(tab, _, _, _)| *tab != SettingsTab::Recovery || self.recovery_settings_visible())
                 .map(|(tab, id, glyph, label)| {
                     Self::action_button_with_style(
                         cx,
@@ -242,6 +245,7 @@ impl Desktop {
             SettingsTab::Machines => pane.child(self.settings_machines_body(cx)),
             SettingsTab::Notifications => pane.child(self.settings_notification_body(cx)),
             SettingsTab::Plugins => pane.child(self.plugin_settings_view(cx)),
+            SettingsTab::Recovery => pane.child(self.recovery_settings(cx)),
             SettingsTab::Version => {
                 let (body, confirmation) = self.version_info_body(&settings.version, cx);
                 pane.child(body).children(confirmation)
