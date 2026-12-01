@@ -8,7 +8,7 @@ use ddg_agents_os::ipc::{LocalStream, connect};
 use ddg_agents_proto::BUILTIN_AGENT_PRESET_BINS;
 use ddg_agents_proto::holder as proto;
 use std::collections::{HashMap, VecDeque};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
 #[cfg(unix)]
@@ -185,6 +185,7 @@ struct Holder {
     grace: Duration,
     bin_path: PathBuf,
     paths: Paths,
+    effective_path: Option<OsString>,
     #[cfg(unix)]
     socket: PathBuf,
 }
@@ -222,6 +223,7 @@ pub fn run(socket: PathBuf, bin_path: PathBuf) -> io::Result<()> {
             socket.display()
         )));
     }
+    let effective_path = ddg_agents_os::shell::resolve_login_path();
     #[cfg(unix)]
     let listener = {
         paths::remove_if_exists(&socket);
@@ -255,6 +257,7 @@ pub fn run(socket: PathBuf, bin_path: PathBuf) -> io::Result<()> {
         grace: grace.clamp(Duration::from_millis(1), Duration::from_secs(60)),
         bin_path,
         paths,
+        effective_path,
         #[cfg(unix)]
         socket,
     });
@@ -274,8 +277,10 @@ pub fn run(socket: PathBuf, bin_path: PathBuf) -> io::Result<()> {
             }
         };
         std::thread::spawn(move || {
-            if let Err(e) = holder.serve(stream, || probe_path(std::env::var_os("PATH").as_deref()))
-            {
+            let probe_holder = Arc::clone(&holder);
+            if let Err(e) = holder.serve(stream, move || {
+                probe_path(probe_holder.effective_path.as_deref())
+            }) {
                 let _ = writeln!(io::stderr(), "holder: core connection error: {e}");
             }
         });
@@ -565,6 +570,7 @@ impl Holder {
             spec.cols,
             spec.rows,
             spec.auth_policy,
+            self.effective_path.as_deref(),
         )
         .and_then(|(pty, child)| Ok((pty.reader()?, pty.writer()?, pty, child)));
         let reply = match started {
@@ -893,6 +899,7 @@ mod tests {
             grace: Duration::ZERO,
             bin_path: PathBuf::new(),
             paths: Paths::from_env().unwrap(),
+            effective_path: None,
             socket: PathBuf::new(),
         });
         let (started, running) = mpsc::channel();

@@ -12,6 +12,7 @@ pub mod paths;
 pub mod process;
 
 pub mod replace;
+pub mod shell;
 
 #[cfg(all(test, unix))]
 mod tests;

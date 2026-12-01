@@ -74,6 +74,7 @@ impl Sandbox {
         cmd.env("DDG_STATE_DIR", self.root.join("state"))
             .env("DDG_RUN_DIR", self.root.join("run"))
             .env("DDG_CONFIG_DIR", self.root.join("config"))
+            .env("DDG_DISABLE_LOGIN_PATH_IMPORT", "1")
             .env("DDG_PLUGINS_DIR", self.root.join("plugins"))
             .env("DDG_TERMINAL_SERVER_BIN", sibling("ddg-terminal-server"))
             .env("DDG_AGENTS_HOST_BIN", sibling("ddg-host"))

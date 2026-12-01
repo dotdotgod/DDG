@@ -655,7 +655,7 @@ pub fn parse_ssh_config_hosts(text: &str) -> Vec<String> {
 
 /// Lists locally running Docker container names (`docker ps --format {{.Names}}`).
 pub fn discover_docker_containers() -> Vec<String> {
-    let Ok(output) = std::process::Command::new("docker")
+    let Ok(output) = crate::docker_bin::docker_command()
         .args(["ps", "--format", "{{.Names}}"])
         .output()
     else {

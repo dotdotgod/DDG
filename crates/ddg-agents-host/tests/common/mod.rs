@@ -78,6 +78,7 @@ impl HostSandbox {
             .env("DDG_STATE_DIR", &self.state)
             .env("DDG_RUN_DIR", &self.run)
             .env("DDG_CONFIG_DIR", &self.config)
+            .env("DDG_DISABLE_LOGIN_PATH_IMPORT", "1")
             .env_remove("DDG_HUB_ENABLED")
             .env_remove("DDG_SESSION_TOKEN")
             .env("DDG_PLUGINS_DIR", self.root.join("plugins"))

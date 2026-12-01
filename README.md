@@ -2,6 +2,12 @@
 
 DDG is a multi-host desktop terminal and agent workspace built with GPUI and native `libghostty-vt 1.0.1`. Each host—a local Mac, a remote server, or a Docker container—runs a pair of processes (`ddg-terminal-server` and `ddg-host`) that keep PTYs and the room and tab catalog available across client connections. The official GPUI client (`native/`) and custom OpenRPC clients can connect over four transports: a local socket, OpenSSH, `docker exec -i`, or a container's SSH daemon.
 
+## Shells and executable lookup
+
+Commandless terminals use a login shell on macOS and Linux (including remote hosts and containers) when the target's default shell is supported. Explicit commands are not wrapped in a shell; Windows still uses `COMSPEC`/`cmd.exe` for commandless terminals.
+
+On Unix, a fresh Holder makes one bounded login-shell probe for the `PATH` used by agent preset detection and session commands. Restart the Holder to pick up login-profile changes; reconnecting to it does not refresh that snapshot. `ddg-host` caches its own lookup path for strict reboot Resume. Local Docker discovery, connections, and buildx try inherited `PATH` first, then a cached login `PATH` on a miss (for example, when launched from Finder). None of these lookups change the process-wide `PATH`. Set `DDG_DISABLE_LOGIN_PATH_IMPORT=1` in the relevant process's startup environment to skip the probe without disabling interactive login shells.
+
 ## macOS installation
 
 Choose `ddg-agents-<version>-darwin-arm64.app.zip` for Apple Silicon or `ddg-agents-<version>-darwin-x86_64.app.zip` for Intel Macs. Extract the archive, move `DDG.app` to a writable Applications folder (such as `~/Applications`), and launch it. The minimum macOS version for Intel has not yet been tested on physical hardware: the app declares 11.0, and the Ghostty VT Intel slice requires 13.0.

@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod client;
 pub mod dial;
+mod docker_bin;
 pub mod install;
 pub mod presets;
 pub mod profile;

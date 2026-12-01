@@ -535,7 +535,7 @@ pub async fn resolve_or_build_binaries_with_progress(
         } else {
             dest_field
         };
-        let mut child = Command::new("docker")
+        let mut child = crate::docker_bin::tokio_docker_command()
             .args([
                 "buildx",
                 "build",
