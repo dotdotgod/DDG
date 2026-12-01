@@ -42,6 +42,7 @@ use std::time::Duration;
 use tokio::sync::{Notify, RwLock, Semaphore, mpsc, watch};
 
 pub(crate) mod worktrees;
+mod resume;
 
 struct CatalogSub {
     conn_id: u64,
@@ -60,6 +61,7 @@ struct Operations {
     plugin: PluginState,
     in_flight_creates: HashMap<String, usize>,
     in_flight_restarts: HashSet<String>,
+    resuming: HashMap<TabId, (String, String)>,
     in_flight_closes: HashSet<String>,
     spawning: HashMap<(String, u64), watch::Sender<()>>,
     idempotency: HashMap<IdempotencyKey, Option<Value>>,
@@ -91,6 +93,7 @@ impl Drop for Guard<'_> {
             }
             Reservation::Restart(id) => {
                 ops.in_flight_restarts.remove(id);
+                ops.resuming.remove(id);
             }
             Reservation::Close(id) => {
                 ops.in_flight_closes.remove(id);
@@ -159,6 +162,8 @@ struct HostState {
     subs: Vec<CatalogSub>,
     clients: Vec<ClientNoticeSink>,
     tokens: TokenStore,
+    resume: crate::resume_store::ResumeStore,
+    recovery: crate::resume_policy::RecoveryState,
     ops: Operations,
     term: Arc<TermConn>,
 }
@@ -169,6 +174,9 @@ pub struct HostService {
     pub plugins: Arc<PluginHost>,
     pub relay: Relay,
     state: Mutex<HostState>,
+    resume_adapters: crate::resume_store::ResumeAdapterRegistry,
+    recovery_slots: Semaphore,
+    recovery_batch: Arc<Semaphore>,
     audit: Mutex<File>,
     next_conn_id: AtomicU64,
     pub stop: Notify,
@@ -299,6 +307,24 @@ impl HostService {
             }
         }
         reconcile_with_live_ptys(&mut catalog, &ptys);
+        let resume_adapters = crate::resume_store::ResumeAdapterRegistry::with_builtin_adapters();
+        let mut resume = crate::resume_store::ResumeStore::load(&paths.resume_file(), &host_id)?;
+        if resume.prune(&catalog) {
+            resume.save(&paths.resume_file())?;
+        }
+        resume.project(&mut catalog, &resume_adapters);
+        let policy_path = paths.resume_policy_file();
+        let mut recovery = crate::resume_policy::RecoveryState::load(&policy_path, &host_id)?;
+        if recovery.observe_boot(crate::resume_policy::boot_id()) {
+            for room in &catalog.rooms {
+                for tab in &room.tabs {
+                    if resume::visible_standard(room) && resume::stopped(tab) {
+                        recovery.record_stopped(tab);
+                    }
+                }
+            }
+        }
+        recovery.save(&policy_path)?;
         let mut tokens = restored.unwrap_or_default();
         tokens.reconcile_with_live_ptys(&ptys);
 
@@ -307,6 +333,9 @@ impl HostService {
             host_id,
             plugins: PluginHost::empty(),
             relay,
+            resume_adapters,
+            recovery_slots: Semaphore::new(2),
+            recovery_batch: Arc::new(Semaphore::new(1)),
             state: Mutex::new(HostState {
                 catalog,
                 persisted_icon_refs,
@@ -317,6 +346,8 @@ impl HostService {
                 subs: Vec::new(),
                 clients: Vec::new(),
                 tokens,
+                resume,
+                recovery,
                 ops: Operations::default(),
                 term: term.clone(),
             }),
@@ -609,9 +640,11 @@ impl HostService {
             channel,
             tx,
         });
+        let mut catalog = st.catalog.clone();
+        st.resume.project(&mut catalog, &self.resume_adapters);
         CatalogSubscribeResult {
             seq: st.seq,
-            catalog: st.catalog.clone(),
+            catalog,
             activities: st.activities.values().cloned().collect(),
             channel: Some(channel),
             reset_notice: st.reset_notice.clone(),
@@ -708,6 +741,7 @@ impl HostService {
         let mut catalog = st.catalog.clone();
         reconcile_with_live_ptys(&mut catalog, ptys);
         st.tokens.reconcile_with_live_ptys(ptys);
+        let _ = self.prune_resume(st, &mut catalog);
         let changed = catalog != st.catalog;
         if changed {
             st.catalog = catalog;
@@ -1044,6 +1078,9 @@ impl HostService {
         } else {
             record_exit_activity(&mut st, &tab.id, result.exit_code);
         }
+        let mut catalog = st.catalog.clone();
+        let private_saved = self.prune_resume(&mut st, &mut catalog);
+        st.catalog = catalog;
         let saved = self.publish_observed(&mut st);
         if !close && !background {
             Self::activity_changed(&mut st, &room_id, &tab.id);
@@ -1057,7 +1094,7 @@ impl HostService {
             },
             &tab.id,
         );
-        saved.map(|()| TabCloseResult { removed_room })
+        saved.and(private_saved).map(|()| TabCloseResult { removed_room })
     }
 
     fn begin_request<T: DeserializeOwned>(
@@ -1262,15 +1299,7 @@ impl HostService {
             }
             (Some(plugin.root), SpawnAuthPolicy::NoSessionBridge)
         } else {
-            let token = self.lock().tokens.issue(&tab.id, tab.run_generation)?;
-            env.extend(SESSION_ENV_KEYS.into_iter().map(str::to_owned).zip([
-                tab.id.clone(),
-                room_id.to_owned(),
-                self.host_id.clone(),
-                self.paths.host_sock.to_string_lossy().into_owned(),
-                self.paths.terminal_sock.to_string_lossy().into_owned(),
-                token,
-            ]));
+            env.extend(self.spawn_session_env(&mut self.lock(), tab, room_id)?);
             (cwd, SpawnAuthPolicy::default())
         };
         let result: Result<PtySpawnResult, RpcError> = term
@@ -1304,6 +1333,17 @@ impl HostService {
                 Err(e)
             }
         }
+    }
+
+    fn spawn_session_env(
+        &self, st: &mut HostState, tab: &TabRecord, room_id: &str,
+    ) -> Result<std::collections::BTreeMap<String, String>, RpcError> {
+        let token = st.tokens.issue(&tab.id, tab.run_generation)?;
+        Ok(SESSION_ENV_KEYS.into_iter().map(str::to_owned).zip([
+            tab.id.clone(), room_id.to_owned(), self.host_id.clone(),
+            self.paths.host_sock.to_string_lossy().into_owned(),
+            self.paths.terminal_sock.to_string_lossy().into_owned(), token,
+        ]).collect())
     }
 
     async fn plugin_launch(
@@ -1999,6 +2039,7 @@ impl HostService {
             .checked_add(1)
             .ok_or_else(|| internal("run generation exhausted"))?;
         tab.pty_id = None;
+        tab.resume = None;
         let cwd = if tab.plugin_origin.is_some() {
             tab.space_cwd.clone()
         } else {
@@ -2037,6 +2078,7 @@ impl HostService {
                 Self::activity_changed(&mut st, &room_id, id);
             }
         }
+        self.invalidate_binding(id)?;
         let _spawning = self.spawning(&tab);
         self.spawn(&term, &room_id, &mut tab, cwd, root, (size, default_size))
             .await?;
@@ -2348,6 +2390,7 @@ impl HostService {
             title: tab.title.clone(),
             run_generation: tab.run_generation,
             runtime: tab.runtime.clone(),
+            resume: tab.resume.clone(),
         }
     }
 
@@ -3479,6 +3522,7 @@ fn new_tab(
     name: Option<String>,
 ) -> Result<TabRecord, RpcError> {
     Ok(TabRecord {
+        resume: None,
         worktree_scope: None,
         id: generate_session_id().map_err(internal)?,
         run_generation: 1,

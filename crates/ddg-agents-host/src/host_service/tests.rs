@@ -1,6 +1,7 @@
 use super::*;
 
 mod room_icons_tests;
+mod resume_tests;
 use ddg_agents_proto::frame::{HEADER_LEN, decode_header};
 use ddg_agents_proto::rpc::{Request, Response};
 use std::path::PathBuf;
@@ -70,6 +71,9 @@ impl Fixture {
             .set_permissions(Permissions::from_mode(0o644))
             .unwrap();
         let host = Arc::new(HostService {
+            resume_adapters: Default::default(),
+            recovery_slots: Semaphore::new(2),
+            recovery_batch: Arc::new(Semaphore::new(1)),
             audit: Mutex::new(open_audit(&audit_path).unwrap()),
             host_id: "test".into(),
             paths,
@@ -85,6 +89,8 @@ impl Fixture {
                 subs: vec![],
                 clients: vec![],
                 tokens: TokenStore::default(),
+                resume: crate::resume_store::ResumeStore::load(&root.join("agent_resume.json"), "test").unwrap(),
+                recovery: crate::resume_policy::RecoveryState::new("test"),
                 ops: Operations::default(),
                 term: term.unwrap(),
             }),
@@ -143,7 +149,10 @@ async fn relay_rejects_operator_only_methods() {
     let (ready, go) = tokio::sync::oneshot::channel();
     let relay = tokio::spawn(wire.run(f.host.clone(), 1, go));
     ready.send(()).unwrap();
-    for method in ["host.agent_presets_detect", "host.room_update", "host.room_icon_get"] {
+    for method in ["host.agent_presets_detect", "host.room_update", "host.room_icon_get",
+        "host.session_bind_agent", "host.session_unbind_agent", "host.tab_resume",
+        "host.tab_set_resume_excluded", "host.recovery_snapshot", "host.recovery_start",
+        "host.recovery_cancel", "host.resume_policy_get", "host.resume_policy_set"] {
         assert!(!crate::hub::allowed(method));
         let req = RelayFrame::Request {
             envelope: RelayEnvelope {
@@ -288,6 +297,7 @@ async fn worktree_bridge_rejects_a_valid_plugin_origin_pty_token() {
 
 fn running_tab(id: &str, pty_id: u32, parent: Option<String>) -> TabRecord {
     TabRecord {
+        resume: None,
         worktree_scope: None,
         id: id.into(),
         pty_id: Some(pty_id),

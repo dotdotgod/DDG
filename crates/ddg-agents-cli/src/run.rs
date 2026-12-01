@@ -12,7 +12,6 @@ use ddg_agents_proto::host::{
 use ddg_agents_proto::rpc::error_code::TOKEN_INVALID;
 use ddg_agents_transport::{HostClient, HostProfile};
 use serde_json::json;
-use std::io::{self, IsTerminal};
 
 fn check_attach(background: bool, tty: bool, json: bool) -> Result {
     if !background && (!tty || json) {
@@ -94,13 +93,9 @@ fn current_visible_room<'a>(catalog: &'a Catalog, session_id: &str) -> Option<&'
         .map(|room| room.id.as_str())
 }
 
-pub async fn run(args: &Args<'_>, out: Output) -> Result {
+pub async fn run(args: &Args<'_>, out: Output, tty: bool) -> Result {
     let background = args.has("bg");
-    check_attach(
-        background,
-        io::stdin().is_terminal() && io::stdout().is_terminal(),
-        args.json,
-    )?;
+    check_attach(background, tty, args.json)?;
     let size = dimensions(args)?;
     let config = load_config(&config_path(args)?)?;
     let host: &HostProfile = selected(args, &config)?;
@@ -118,6 +113,14 @@ pub async fn run(args: &Args<'_>, out: Output) -> Result {
         if let Some(channel) = subscription.channel {
             client.detach_channel(channel);
         }
+    }
+    if !background
+        && room_id
+            .as_deref()
+            .is_none_or(|id| ddg_agents_proto::id::parse_standard_room_id(id).is_ok())
+        && let Some(provider) = agent::hook_provider(&launch)
+    {
+        agent::ensure_resume_hook(&client, provider).await;
     }
     let room_name = args.string("room-name");
     let in_new_room = !background && room_id.is_none();

@@ -4,16 +4,23 @@ use crate::{
     output::{Error, Output, Result, cell, table},
     selected,
 };
-use ddg_agents_proto::host::{ExecutorSpec, PresetDetectStatus};
+use ddg_agents_proto::host::{
+    ExecutorSpec, FEATURE_AGENT_RESUME_V1, PresetDetectStatus, ResumeHookState,
+    ResumeHooksInstallParams, ResumeHooksStatusParams, ResumeHooksUninstallParams,
+    validate_agent_profile_slug,
+};
+use ddg_agents_proto::id::parse_standard_room_id;
 use ddg_agents_transport::{
-    HostProfile, HostTransport, PresetDetectError, PresetDetectOutcome,
+    HostClient, HostProfile, HostTransport, PresetDetectError, PresetDetectOutcome,
     agent::{AgentConfigError, AgentHostOverride, AgentProfile, AgentsConfig, ConfigStamp},
     presets::{AgentPreset, BUILTIN_AGENT_PRESETS, find_agent_preset},
 };
 use serde::Serialize;
 use serde_json::json;
 use std::{
+    cell::Cell,
     fmt::Write,
+    io::{self, Write as _},
     path::{Path, PathBuf},
 };
 
@@ -69,6 +76,7 @@ fn find<'a>(config: &'a AgentsConfig, id: &str) -> Result<&'a AgentProfile> {
 
 pub struct Launch {
     pub agent_profile: Option<String>,
+    preset: Option<&'static AgentPreset>,
     pub executor: ExecutorSpec,
     pub cwd: Option<String>,
 }
@@ -94,6 +102,14 @@ pub fn resolve(
     );
     Ok(Launch {
         agent_profile: Some(profile.id.clone()),
+        // v1 stores no provenance bit; only recognize the preset's launch shape and icon.
+        preset: find_agent_preset(&profile.id).filter(|preset| {
+            profile.icon.as_deref() == Some(preset.icon)
+                && profile
+                    .argv
+                    .first()
+                    .is_some_and(|bin| bin == preset.detect_bin)
+        }),
         executor: resolved.executor,
         cwd: resolved.cwd,
     })
@@ -101,7 +117,13 @@ pub fn resolve(
 
 pub fn for_create(args: &mut Args<'_>, host: &HostProfile) -> Result<Launch> {
     if let Some(id) = args.value("agent") {
-        return resolve(&load(args)?, Some(id), args, host);
+        let launch = resolve(&load(args)?, Some(id), args, host)?;
+        let _ = CREATE_HOOK.try_with(|pending| {
+            if pending.get().0 && interactive_create(args) {
+                pending.set((true, hook_provider(&launch)));
+            }
+        });
+        return Ok(launch);
     }
     let argv = std::mem::take(&mut args.argv);
     let executor = if argv.is_empty() {
@@ -114,8 +136,229 @@ pub fn for_create(args: &mut Args<'_>, host: &HostProfile) -> Result<Launch> {
     };
     Ok(Launch {
         agent_profile: None,
+        preset: None,
         executor,
         cwd: args.string("cwd"),
+    })
+}
+
+tokio::task_local! {
+    // The create handlers resolve the launch before calling the shared connect function.
+    pub(crate) static CREATE_HOOK: Cell<(bool, Option<&'static str>)>;
+}
+
+fn interactive_create(args: &Args<'_>) -> bool {
+    match args.action {
+        Action::RoomCreate | Action::SessionSplit => true,
+        Action::SessionCreate => args
+            .value("room")
+            .is_some_and(|id| parse_standard_room_id(id).is_ok()),
+        _ => false,
+    }
+}
+
+pub(crate) fn hook_provider(launch: &Launch) -> Option<&'static str> {
+    let preset = launch.preset?;
+    let ExecutorSpec::Command { argv, env } = &launch.executor else {
+        return None;
+    };
+    let (bin, args) = argv.split_first()?;
+    // The wire API installs for the host's standard preset, not an arbitrary path or store.
+    if bin != preset.detect_bin
+        || env.keys().any(|key| {
+            matches!(
+                key.as_str(),
+                "PATH" | "HOME" | "USERPROFILE" | "CODEX_HOME" | "PI_CODING_AGENT_DIR"
+            ) || key.starts_with("XDG_")
+        })
+    {
+        return None;
+    }
+    // Unrecognized modes still launch, but don't mutate provider config before launch.
+    let mut args = args.iter().map(String::as_str).peekable();
+    while let Some(arg) = args.next() {
+        let (flag, value) = arg
+            .split_once('=')
+            .map_or((arg, None), |(flag, value)| (flag, Some(value)));
+        match (preset.id, flag) {
+            ("pi", "--provider" | "--model" | "--thinking" | "--session")
+            | ("antigravity", "--conversation" | "--model")
+            | ("claude-code", "--model" | "--resume")
+            | ("codex", "--model" | "-m")
+            | ("opencode", "--session" | "-s") => {
+                let value = value.or_else(|| args.next_if(|arg| !arg.starts_with('-')))?;
+                if value.is_empty() {
+                    return None;
+                }
+            }
+            ("pi" | "antigravity" | "claude-code" | "opencode", "--continue")
+            | ("opencode", "-c") if value.is_none() => {}
+            _ => return None,
+        }
+    }
+    Some(preset.id)
+}
+
+fn same_host_session(client: &HostClient) -> bool {
+    client.hello().is_some_and(|hello| {
+        std::env::var("DDG_HOST_ID").as_deref() == Ok(hello.host_id.as_str())
+            && std::env::var_os("DDG_SESSION_TOKEN").is_some_and(|token| !token.is_empty())
+    })
+}
+
+pub(crate) async fn ensure_resume_hook(client: &HostClient, provider: &'static str) {
+    // Don't try operator-only setup ahead of a same-host session token launch.
+    if !client.supports_feature(FEATURE_AGENT_RESUME_V1) || same_host_session(client) {
+        return;
+    }
+    let warning = match client.resume_hooks_status(ResumeHooksStatusParams {}).await {
+        Ok(status) => match status.providers.iter().find(|row| row.provider == provider) {
+            Some(row) if row.state == ResumeHookState::Installed => return,
+            Some(row) if row.state == ResumeHookState::NotInstalled => {
+                if !row.approved && !status.auto_link_future_detected {
+                    "not approved; use ddg agent resume-hooks install on this host to opt in"
+                } else {
+                    let install = client
+                        .resume_hooks_install(ResumeHooksInstallParams {
+                            providers: vec![provider.into()],
+                            grant_consent: false,
+                            auto_link_future_detected: None,
+                        })
+                        .await;
+                    if install.is_ok_and(|result| {
+                        result.providers.iter().any(|row| {
+                            row.provider == provider && row.state == ResumeHookState::Installed
+                        })
+                    }) {
+                        return;
+                    }
+                    "installation was not confirmed"
+                }
+            }
+            _ => "not available; check ddg agent resume-hooks status on this host",
+        },
+        Err(_) => "could not read hook status",
+    };
+    let _ = writeln!(
+        io::stderr().lock(),
+        "[ddg] {provider} resume hook: {warning}; launching without a confirmed hook"
+    );
+}
+
+fn confirm_install(yes: bool, tty: bool, prompt: impl FnOnce() -> Result<bool>) -> Result {
+    if yes {
+        return Ok(());
+    }
+    if !tty {
+        return Err(Error::new(
+            "approval_required",
+            "resume hook installation requires --yes or interactive confirmation",
+        ));
+    }
+    if !prompt()? {
+        return Err(Error::new(
+            "approval_required",
+            "resume hook installation not confirmed",
+        ));
+    }
+    Ok(())
+}
+
+pub async fn run_resume_hooks(args: &Args<'_>, out: Output, confirm_tty: bool) -> Result {
+    let providers = args.pos.iter().map(|&provider| {
+        validate_agent_profile_slug(provider)
+            .ok()
+            .and_then(|()| find_agent_preset(provider))
+            .map(|preset| preset.id.to_owned())
+            .ok_or_else(|| Error::usage("expected a built-in provider slug: pi, antigravity, claude-code, codex, or opencode"))
+    }).collect::<Result<Vec<_>>>()?;
+    let config = load_config(&config_path(args)?)?;
+    let host = selected(args, &config)?;
+    let install = args.action == Action::ResumeHooksInstall;
+    if install {
+        confirm_install(args.has("yes"), confirm_tty, || {
+            let selection = if providers.is_empty() {
+                "host-selected providers".into()
+            } else {
+                providers.join(", ")
+            };
+            let auto_link = if args.has("auto-link") {
+                " and enable auto-link for future detected providers"
+            } else {
+                ""
+            };
+            {
+                let mut stderr = io::stderr().lock();
+                write!(
+                    stderr,
+                    "Approve resume hooks for {selection} on {} (may modify provider settings for the host OS user){auto_link}? [y/N] ",
+                    cell(&host.id)
+                )?;
+                stderr.flush()?;
+            }
+            let mut answer = String::new();
+            io::stdin().read_line(&mut answer)?;
+            Ok(matches!(
+                answer.trim().to_ascii_lowercase().as_str(),
+                "y" | "yes"
+            ))
+        })?;
+    }
+    let (client, _events) = connect(host).await?;
+    if same_host_session(&client) {
+        return Err(Error::new(
+            "permission_denied",
+            "resume hook management requires an operator connection",
+        ));
+    }
+    let status = match args.action {
+        Action::ResumeHooksStatus => {
+            client
+                .resume_hooks_status(ResumeHooksStatusParams {})
+                .await?
+        }
+        Action::ResumeHooksInstall => {
+            client
+                .resume_hooks_install(ResumeHooksInstallParams {
+                    providers,
+                    grant_consent: true,
+                    auto_link_future_detected: args.has("auto-link").then_some(true),
+                })
+                .await?
+        }
+        Action::ResumeHooksUninstall => {
+            client
+                .resume_hooks_uninstall(ResumeHooksUninstallParams {
+                    providers,
+                    revoke_consent: args.has("revoke"),
+                })
+                .await?
+        }
+        _ => unreachable!(),
+    };
+    out.show(&status, || {
+        let mut text = format!(
+            "Resume hooks on {} (auto-link: {})\n",
+            cell(&host.id),
+            status.auto_link_future_detected
+        );
+        text.push_str(&table(
+            ["PROVIDER", "STATE", "APPROVED", "AUTO RESUME", "REASON"],
+            status.providers.iter().map(|row| {
+                [
+                    cell(&row.provider),
+                    serde_json::to_value(row.state)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .into(),
+                    row.approved.to_string(),
+                    row.supports_auto_resume.to_string(),
+                    row.reason.as_deref().map(cell).unwrap_or_default(),
+                ]
+            }),
+        ));
+        text
     })
 }
 
@@ -606,6 +849,85 @@ mod agent_and_run_logic {
     }
 
     // UT-CLI-01: exercise the real dial and wire negotiation on an isolated socket.
+    #[test]
+    fn resume_hook_consent_requires_yes_or_an_affirmative_tty_reply() {
+        assert!(confirm_install(true, false, || panic!("must not prompt")).is_ok());
+        assert_eq!(
+            confirm_install(false, false, || panic!("not a TTY"))
+                .unwrap_err()
+                .code,
+            "approval_required"
+        );
+        assert_eq!(
+            confirm_install(false, true, || Ok(false)).unwrap_err().code,
+            "approval_required"
+        );
+        assert!(confirm_install(false, true, || Ok(true)).is_ok());
+    }
+
+    #[test]
+    fn resume_hook_eligibility_uses_preset_and_final_argv() {
+        let host = HostProfile::local_default();
+        let args = ["run", "pi", "--", "--model", "example"].map(str::to_owned);
+        let args = crate::args::parse(&args).unwrap();
+        let mut config = AgentsConfig::default();
+        for (id, expected) in [
+            ("pi", Some("pi")),
+            ("antigravity", Some("antigravity")),
+            ("claude-code", Some("claude-code")),
+            ("codex", Some("codex")),
+            ("opencode", None),
+        ] {
+            config.agents = vec![find_agent_preset(id).unwrap().to_profile()];
+            assert_eq!(
+                hook_provider(&resolve(&config, Some(id), &args, &host).unwrap()),
+                expected
+            );
+        }
+        for (flags, expected) in [
+            (&[][..], Some("opencode")),
+            (&["--session", "ses_fixture"][..], Some("opencode")),
+            (&["-m", "example"][..], None),
+        ] {
+            let mut raw = vec!["run".into(), "opencode".into()];
+            if !flags.is_empty() {
+                raw.push("--".into());
+                raw.extend(flags.iter().map(|flag| (*flag).to_owned()));
+            }
+            let args = crate::args::parse(&raw).unwrap();
+            assert_eq!(
+                hook_provider(&resolve(&config, Some("opencode"), &args, &host).unwrap()),
+                expected
+            );
+        }
+        config.agents = vec![find_agent_preset("pi").unwrap().to_profile()];
+        config.agents[0].icon = None;
+        assert_eq!(
+            hook_provider(&resolve(&config, Some("pi"), &args, &host).unwrap()),
+            None
+        );
+        config.agents[0].icon = Some("pi".into());
+        for argv in [
+            vec!["/custom/pi"],
+            vec!["sh", "-c", "pi"],
+            vec!["pi", "-p"],
+            vec!["pi", "--mode=json"],
+        ] {
+            config.agents[0].host_overrides.insert(
+                host.id.clone(),
+                AgentHostOverride {
+                    argv: Some(argv.into_iter().map(str::to_owned).collect()),
+                    cwd: None,
+                    env: Default::default(),
+                },
+            );
+            assert_eq!(
+                hook_provider(&resolve(&config, Some("pi"), &args, &host).unwrap()),
+                None
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn preset_detection_distinguishes_legacy_offline_and_live_hosts() {

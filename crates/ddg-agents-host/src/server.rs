@@ -7,12 +7,13 @@ use crate::host_service::HostService;
 use crate::hub::{self, Relay};
 use crate::paths::{self, Paths};
 use crate::term_conn::TermConn;
+use crate::resume_policy::proxy_peer;
 use ddg_agents_os::ipc::{self, AsyncStream};
 use ddg_agents_proto::frame::{
     CONTROL_CHANNEL, Frame, FrameKind, HEADER_LEN, MAX_PAYLOAD, decode_credit, decode_header, encode_frame,
 };
 use ddg_agents_proto::host::{
-    FEATURE_AGENT_PRESETS_V1, FEATURE_DEFAULT_SIZE_FIT_V1, FEATURE_GIT_WORKTREES_V1,
+    FEATURE_AGENT_RESUME_V1, FEATURE_AGENT_PRESETS_V1, FEATURE_DEFAULT_SIZE_FIT_V1, FEATURE_GIT_WORKTREES_V1,
     FEATURE_PLUGINS_V1, FEATURE_ROOM_ICONS_V1, FEATURE_TAB_CREATE_NAME_V1,
     HostAgentPresetsDetectParams, HostHelloResult,
     MsgRecvParams, PluginActionRunParams, PluginBadgesGetParams, PluginInspectParams,
@@ -21,7 +22,10 @@ use ddg_agents_proto::host::{
     RoomRenameParams, RoomSetLayoutParams, TabAttachParams, TabAttachResult, TabClaimControlParams,
     TabCloseParams, TabCreateParams, TabMarkSeenParams, TabMoveParams, TabMsgSendParams,
     TabReleaseControlParams, TabRenameParams, TabRestartParams, TabScreenParams, TabSplitParams,
-    TabWriteParams,
+    TabWriteParams, SessionBindAgentParams, SessionUnbindAgentParams, TabResumeParams,
+    ResumeHooksStatusParams, ResumeHooksInstallParams, ResumeHooksUninstallParams,
+    TabSetResumeExcludedParams, ResumePolicyGetParams, ResumePolicySetParams,
+    RecoverySnapshotParams, RecoveryStartParams, RecoveryCancelParams,
 };
 use ddg_agents_proto::openrpc::agents_host_openrpc;
 use ddg_agents_proto::rpc::{ErrorKind, Request, Response, RpcError};
@@ -508,6 +512,7 @@ async fn dispatch_rpc(
                     "passthrough_v1".into(),
                     "agent_activity_v1".into(),
                     FEATURE_AGENT_PRESETS_V1.into(),
+                    FEATURE_AGENT_RESUME_V1.into(),
                     FEATURE_GIT_WORKTREES_V1.into(),
                     FEATURE_TAB_CREATE_NAME_V1.into(),
                     FEATURE_PLUGINS_V1.into(),
@@ -685,6 +690,23 @@ async fn dispatch_rpc(
                 .map(|r| json!(r)),
             Err(e) => Err(e),
         },
+        "host.session_bind_agent" | "host.session_unbind_agent" => {
+            if session.relay_seen.load(Ordering::Acquire) || is_plugin_peer(host, session) {
+                Err(RpcError::permission_denied("agent binding requires a local session connection"))
+            } else if !req.params["session_token"].is_string() {
+                Err(RpcError::token_invalid("session token required"))
+            } else if req.method == "host.session_bind_agent" {
+                parse_resume_params::<SessionBindAgentParams>(req.params)
+                    .and_then(|p| host.bind_agent(p).map(|r| json!(r)))
+            } else {
+                parse_resume_params::<SessionUnbindAgentParams>(req.params)
+                    .and_then(|p| host.unbind_agent(p).map(|r| json!(r)))
+            }
+        }
+        "host.tab_resume" | "host.tab_set_resume_excluded" | "host.resume_policy_get"
+        | "host.resume_policy_set" | "host.recovery_snapshot" | "host.recovery_start"
+        | "host.recovery_cancel" | "host.resume_hooks_status" | "host.resume_hooks_install"
+        | "host.resume_hooks_uninstall" => dispatch_resume_operator(host, session, &req.method, req.params, is_framed).await,
         "host.tab_attach" => {
             if !is_framed {
                 Err(RpcError::invalid_params(
@@ -767,6 +789,93 @@ async fn dispatch_rpc(
         Err(e) => Response::err(id, e),
     };
     (resp, upgrade, after_reply)
+}
+
+// Serde's diagnostic can include the caller's raw field names or values.
+fn parse_resume_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
+    if !params.is_object() {
+        return Err(RpcError::invalid_params("invalid resume parameters"));
+    }
+    serde_json::from_value(params).map_err(|_| RpcError::invalid_params("invalid resume parameters"))
+}
+
+async fn dispatch_resume_operator(
+    host: &Arc<HostService>, session: &Arc<ClientSession>, method: &str, params: Value,
+    framed: bool,
+) -> Result<Value, RpcError> {
+    let peer_host = Arc::downgrade(host);
+    let peer_session = Arc::downgrade(session);
+    let operator = move || peer_host.upgrade().zip(peer_session.upgrade()).is_some_and(|(host, session)| {
+        plugin_operator(&session) && !session.relay_seen.load(Ordering::Acquire)
+            && session.peer.is_some_and(|p| ipc::peer_is_current_user(&p)
+                && p.pid.is_some_and(|pid| !host.plugins.owns_pid(pid)))
+    });
+    let denied = || RpcError::permission_denied("resume requires an operator connection");
+    if params.get("session_token").is_some() || !operator() || is_plugin_peer(host, session) {
+        return Err(denied());
+    }
+    authorize_plugin_operator(host, session).await.map_err(|_| denied())?;
+    if !operator() { return Err(denied()); }
+    match method {
+        "host.tab_resume" => {
+            let p = parse_resume_params::<TabResumeParams>(params)?;
+            if p.trigger != ddg_agents_proto::host::ResumeTrigger::Manual && !framed { return Err(denied()); }
+            host.resume_one(p, proxy_peer(session.peer), &operator, None).await.map(|r| json!(r))
+        }
+        "host.tab_set_resume_excluded" => host.set_resume_excluded(parse_resume_params::<TabSetResumeExcludedParams>(params)?)
+            .map(|r| json!(r)),
+        "host.resume_policy_get" => {
+            let _: ResumePolicyGetParams = parse_resume_params(params)?;
+            Ok(json!(host.resume_policy()))
+        }
+        "host.resume_policy_set" => {
+            let params = parse_resume_params::<ResumePolicySetParams>(params)?;
+            let host = host.clone();
+            let session = session.clone();
+            tokio::task::spawn_blocking(move || {
+                let _guard = crate::resume_hooks::OPERATIONS.lock().unwrap();
+                if !plugin_operator(&session) || session.relay_seen.load(Ordering::Acquire) {
+                    return Err(denied());
+                }
+                host.set_resume_policy(params).map(|r| json!(r))
+            }).await.map_err(|_| RpcError::new(ErrorKind::Internal, "resume policy operation failed", None))?
+        }
+        "host.resume_hooks_status" | "host.resume_hooks_install" | "host.resume_hooks_uninstall" => {
+            let host = host.clone();
+            let session = session.clone();
+            let method = method.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let _guard = crate::resume_hooks::OPERATIONS.lock().unwrap();
+                if !plugin_operator(&session) || session.relay_seen.load(Ordering::Acquire)
+                    || is_plugin_peer(&host, &session)
+                {
+                    return Err(denied());
+                }
+                match method.as_str() {
+                    "host.resume_hooks_status" => {
+                        let _: ResumeHooksStatusParams = parse_resume_params(params)?;
+                        Ok(json!(host.resume_hooks_status()))
+                    }
+                    "host.resume_hooks_install" => host.resume_hooks_install(parse_resume_params::<ResumeHooksInstallParams>(params)?)
+                        .map(|r| json!(r)),
+                    _ => host.resume_hooks_uninstall(parse_resume_params::<ResumeHooksUninstallParams>(params)?)
+                        .map(|r| json!(r)),
+                }
+            }).await.map_err(|_| RpcError::new(ErrorKind::Internal, "resume hook operation failed", None))?
+        }
+        "host.recovery_snapshot" => {
+            let _: RecoverySnapshotParams = parse_resume_params(params)?;
+            Ok(json!(host.recovery_snapshot()))
+        }
+        "host.recovery_start" => {
+            if !framed { return Err(denied()); }
+            host.recovery_start(parse_resume_params::<RecoveryStartParams>(params)?, proxy_peer(session.peer), operator)
+                .map(|r| json!(r))
+        }
+        "host.recovery_cancel" => host.recovery_cancel(parse_resume_params::<RecoveryCancelParams>(params)?)
+            .map(|r| json!(r)),
+        _ => unreachable!(),
+    }
 }
 
 async fn dispatch_plugin(

@@ -42,6 +42,8 @@ impl HostSandbox {
                 Err(err) => panic!("could not create fixture directory: {err}"),
             }
         };
+        // Hook installation opens each ancestor with O_NOFOLLOW (macOS /tmp is a link).
+        let root = root.canonicalize().unwrap();
         let state = root.join("st");
         let run = root.join("rn");
         let config = root.join("cfg");
@@ -86,19 +88,17 @@ impl HostSandbox {
     }
 
     pub fn start_host(&mut self) {
-        self.start_host_as(false);
+        self.start_host_with(|_| {});
     }
 
     pub fn start_hub(&mut self) {
-        self.start_host_as(true);
+        self.start_host_with(|command| { command.env("DDG_HUB_ENABLED", "1"); });
     }
 
-    fn start_host_as(&mut self, hub: bool) {
+    pub fn start_host_with(&mut self, configure: impl FnOnce(&mut Command)) {
         let mut command = Command::new(Self::host_bin());
         self.configure(command.arg("serve"));
-        if hub {
-            command.env("DDG_HUB_ENABLED", "1");
-        }
+        configure(&mut command);
         self.host = Some(command.spawn().unwrap());
         wait_for_socket(&self.run.join("host.sock"));
     }

@@ -9,6 +9,10 @@ mod hub;
 mod paths;
 mod plugin_host;
 mod room_icons;
+mod resume_adapters;
+mod resume_hooks;
+mod resume_policy;
+mod resume_store;
 mod plugin_store;
 mod server;
 mod term_conn;
@@ -27,6 +31,12 @@ fn main() {
         Some("__apply-daemon-swap" | "__rollback-daemon-swap")
     ) {
         daemon_swap::run(&args);
+        return;
+    }
+    if let [command, provider] = args.as_slice()
+        && command == "__resume-hook"
+    {
+        resume_hooks::run_helper(provider);
         return;
     }
     let res = match args.first().map(String::as_str) {

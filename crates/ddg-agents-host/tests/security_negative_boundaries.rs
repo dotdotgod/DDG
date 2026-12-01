@@ -462,6 +462,9 @@ fn update_admin_is_private_and_rejects_known_child_pids() {
         "host.plugin_action_run",
         "host.plugin_overlay_close",
         "host.plugin_overlay_promote",
+        "host.resume_hooks_status",
+        "host.resume_hooks_install",
+        "host.resume_hooks_uninstall",
     ];
     for (method, socket) in [
         ("prepare_reload", path.clone()),

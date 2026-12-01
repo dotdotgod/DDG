@@ -287,9 +287,19 @@ impl TermConn {
         method: &str,
         params: Value,
     ) -> Result<T, RpcError> {
-        let val = self.call_with_stream(method, params, None).await?;
-        serde_json::from_value(val)
-            .map_err(|e| RpcError::new(ErrorKind::Internal, e.to_string(), None))
+        self.begin_call(method, params)?.await
+    }
+
+    // Enqueue synchronously so state mutations and a checked spawn have a
+    // single ordering point. Only the reply wait runs outside the state lock.
+    pub(crate) fn begin_call<T: DeserializeOwned>(
+        &self, method: &str, params: Value,
+    ) -> Result<impl Future<Output = Result<T, RpcError>> + use<'_, T>, RpcError> {
+        let reply = self.begin_call_with_stream(method, params, None)?;
+        Ok(async move {
+            serde_json::from_value(reply.await?)
+                .map_err(|_| RpcError::new(ErrorKind::Internal, "invalid terminal reply", None))
+        })
     }
 
     pub async fn call_into_stream<T: DeserializeOwned>(
@@ -313,6 +323,12 @@ impl TermConn {
         params: Value,
         sink: Option<StreamSink>,
     ) -> Result<Value, RpcError> {
+        self.begin_call_with_stream(method, params, sink)?.await
+    }
+
+    fn begin_call_with_stream(
+        &self, method: &str, params: Value, sink: Option<StreamSink>,
+    ) -> Result<impl Future<Output = Result<Value, RpcError>> + use<'_>, RpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = Request::new(id, method, params);
         let bytes = serde_json::to_vec(&req)
@@ -349,6 +365,9 @@ impl TermConn {
                 .saturating_add(Duration::from_secs(15)),
             _ => Duration::from_secs(15),
         };
+        let method = method.to_owned();
+        Ok(async move {
+        let _pending = _pending;
         let resp = tokio::time::timeout(timeout, rx)
             .await
             .map_err(|_| {
@@ -369,6 +388,7 @@ impl TermConn {
             Some(err) => Err(err),
             None => Ok(resp.result.unwrap_or(Value::Null)),
         }
+        })
     }
 }
 

@@ -85,6 +85,14 @@ impl Paths {
         self.state_dir.join("plugins")
     }
 
+    pub fn resume_file(&self) -> PathBuf {
+        self.state_dir.join("agent_resume.json")
+    }
+
+    pub fn resume_policy_file(&self) -> PathBuf {
+        self.state_dir.join("resume_policy.json")
+    }
+
     pub fn pid_file(&self) -> PathBuf {
         self.run_dir.join("host.pid")
     }

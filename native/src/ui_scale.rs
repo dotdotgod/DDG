@@ -154,6 +154,8 @@ pub struct UiPrefs {
     pub collapsed_sections: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub seeded_preset_ids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub dismissed_link_offers: BTreeSet<String>,
     #[serde(default, deserialize_with = "deserialize_notification_prefs")]
     pub notifications: NotificationPrefs,
 }
@@ -172,6 +174,7 @@ impl From<UiScale> for UiPrefs {
             pinned_agents: Vec::new(),
             collapsed_sections: BTreeSet::new(),
             seeded_preset_ids: BTreeSet::new(),
+            dismissed_link_offers: BTreeSet::new(),
             notifications: NotificationPrefs::default(),
         }
     }
@@ -226,6 +229,7 @@ impl UiPrefs {
         let latest = Self::load_or_missing(path)?;
         let mut next = self.clone();
         next.seeded_preset_ids.extend(latest.seeded_preset_ids);
+        next.dismissed_link_offers.extend(latest.dismissed_link_offers);
         next.notifications = latest.notifications;
         next.write_locked(path)
     }

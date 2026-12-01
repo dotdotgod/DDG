@@ -11,6 +11,10 @@ Commands:
               [--cwd <dir>] [--name <name>] [--cols <n>] [--rows <n>] [-- <args...>]
   agent (a) ls | show <id> [--reveal-env]
   agent presets [--no-detect]                      List built-in presets for one host
+  agent resume-hooks status [--json] [-H <id>]
+  agent resume-hooks install [provider...] [--auto-link] [--yes] [--json] [-H <id>]
+  agent resume-hooks uninstall [provider...] [--revoke] [--json] [-H <id>]
+    Install requires --yes or interactive confirmation.
   agent add --preset <id> [--label <label>] [--icon <icon>] [--cwd <dir>]
                           [--env KEY=VALUE] [--default]
   agent add --detected                             Add missing detected presets for one host
@@ -47,6 +51,7 @@ Commands:
   session send <session_id> [text | --stdin] [--enter] [--expect-gen <n>]
   session move <session_id> (--room <room_id> | --new-room [name])
   session restart <session_id> [--cols <n>] [--rows <n>]
+  session resume <session_id> [--expect-gen <n>] [--expect-rev <n>] [--cols <n>] [--rows <n>]
   session close <session_id>
   session attach <session_id> [--readonly] [--force] [--history <n>]
   session wait <session_id> [--output <pattern>] [--timeout <seconds>] [--or-message]
@@ -96,6 +101,9 @@ pub enum Action {
     AgentLs,
     AgentShow,
     AgentPresets,
+    ResumeHooksStatus,
+    ResumeHooksInstall,
+    ResumeHooksUninstall,
     AgentAdd,
     AgentSet,
     AgentDefault,
@@ -124,6 +132,7 @@ pub enum Action {
     SessionSend,
     SessionMove,
     SessionRestart,
+    SessionResume,
     SessionClose,
     SessionAttach,
     SessionWait,
@@ -275,6 +284,15 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
                 rest,
             ),
             ["__update-apply-helper", rest @ ..] => (UpdateApplyHelper, rest),
+            ["agent" | "a", "resume-hooks", sub, rest @ ..] => (
+                match *sub {
+                    "status" => ResumeHooksStatus,
+                    "install" => ResumeHooksInstall,
+                    "uninstall" => ResumeHooksUninstall,
+                    _ => return Err(Error::usage("unknown resume-hooks command; see ddg --help")),
+                },
+                rest,
+            ),
             ["agent" | "a", sub, rest @ ..] => (
                 match *sub {
                     "ls" => AgentLs,
@@ -338,6 +356,7 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
                     "send" => SessionSend,
                     "move" => SessionMove,
                     "restart" => SessionRestart,
+                    "resume" => SessionResume,
                     "close" => SessionClose,
                     "attach" => SessionAttach,
                     "wait" => SessionWait,
@@ -411,6 +430,8 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
         ),
         AgentShow => (&[], &["reveal-env"], 1, 1),
         AgentPresets => (&[], &["no-detect"], 0, 0),
+        ResumeHooksInstall => (&[], &["auto-link", "yes"], 0, usize::MAX),
+        ResumeHooksUninstall => (&[], &["revoke"], 0, usize::MAX),
         AgentAdd | AgentSet => (
             &[
                 "label",
@@ -474,6 +495,7 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
         SessionSend => (&["expect-gen"], &["stdin", "enter"], 1, 2),
         SessionMove => (&["room", "new-room"], &[], 1, 1),
         SessionRestart => (&["cols", "rows"], &[], 1, 1),
+        SessionResume => (&["expect-gen", "expect-rev", "cols", "rows"], &[], 1, 1),
         SessionAttach => (&["history"], &["readonly", "force"], 1, 1),
         SessionWait => (&["output", "timeout"], &["or-message"], 1, 1),
         MsgSend => (&["to"], &["stdin"], 0, 2),
@@ -558,7 +580,14 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
             args.argv = tail.into_iter().map(str::to_owned).collect();
         } else if matches!(
             action,
-            AgentLs | AgentShow | AgentPresets | AgentDefault | AgentRm
+            AgentLs
+                | AgentShow
+                | AgentPresets
+                | AgentDefault
+                | AgentRm
+                | ResumeHooksStatus
+                | ResumeHooksInstall
+                | ResumeHooksUninstall
         ) {
             return Err(Error::usage("unexpected --; see ddg --help"));
         } else {
@@ -1067,6 +1096,33 @@ mod tests {
             let raw: Vec<_> = argv.split_whitespace().map(str::to_owned).collect();
             let parsed = parse(&raw).unwrap_or_else(|e| panic!("{argv}: {}", e.message));
             assert_eq!((parsed.action, parsed.pos.len()), (action, count), "{argv}");
+        }
+    }
+
+    #[test]
+    fn session_resume_flags() {
+        let raw = "session resume ses_test --expect-gen 3 --expect-rev=7 --cols 91 --rows 31 --json -H local"
+            .split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        let args = parse(&raw).unwrap();
+        assert_eq!(args.action, Action::SessionResume);
+        assert_eq!(args.pos, ["ses_test"]);
+        assert_eq!(args.host, Some("local"));
+        assert!(args.json);
+        assert_eq!(args.number::<u64>("expect-gen").unwrap(), Some(3));
+        assert_eq!(args.number::<u64>("expect-rev").unwrap(), Some(7));
+        assert_eq!(args.number::<u16>("cols").unwrap(), Some(91));
+        assert_eq!(args.number::<u16>("rows").unwrap(), Some(31));
+        for invalid in [
+            "session resume",
+            "session resume ses_test -H all",
+            "session resume ses_test --expect-rev",
+            "session resume ses_test -- /bin/sh",
+        ] {
+            let raw = invalid
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert!(parse(&raw).is_err(), "{invalid}");
         }
     }
 

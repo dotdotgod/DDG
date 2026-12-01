@@ -6,7 +6,15 @@ use crate::config_watch::{ConfigReloadState, auto_seed_detected_presets, spawn_c
 use crate::ui_scale::UiPrefs;
 use crate::worktrees::{WorktreeCommand, WorktreeConnection, WorktreeReply, WorktreeTicket};
 use crate::plugin_ui::{PluginCall, PluginReply};
-use ddg_agents_proto::host::{FEATURE_PLUGINS_V1, PluginStreamEvent};
+use ddg_agents_proto::host::{FEATURE_AGENT_RESUME_V1, FEATURE_PLUGINS_V1, PluginStreamEvent};
+use ddg_agents_proto::host::{
+    RecoveryCancelParams, RecoveryCancelResult, RecoverySnapshotParams, RecoverySnapshotResult,
+    RecoveryStartParams, RecoveryStartResult, ResumeHooksInstallParams, ResumeHooksInstallResult,
+    ResumeHooksStatusParams, ResumeHooksStatusResult, ResumeHooksUninstallParams,
+    ResumeHooksUninstallResult, ResumePolicyGetParams, ResumePolicyGetResult, ResumePolicySetParams,
+    ResumePolicySetResult, TabResumeParams, TabResumeResult, TabSetResumeExcludedParams,
+    TabSetResumeExcludedResult,
+};
 use ddg_agents_proto::host::{
     Catalog, ExecutorSpec, FEATURE_AGENT_PRESETS_V1, HostHelloResult, PresetDetectStatus,
     ResetNotice, RoomCreateParams, RoomIconGetParams, RoomIconMeta, RoomId, RoomLayout,
@@ -45,7 +53,83 @@ impl PluginSnapshotQueue {
     }
 }
 
+// Type the operator commands and their replies together; no binding IDs cross this bridge.
+macro_rules! recovery_calls {
+    ($($variant:ident: $method:ident($params:ty) -> $result:ty),+ $(,)?) => {
+        pub enum RecoveryCommand { $($variant($params)),+ }
+        pub enum RecoveryReply { $($variant($result)),+ }
+        impl RecoveryCommand {
+            async fn call(self, client: &HostClient) -> Result<RecoveryReply, String> {
+                match self {
+                    $(Self::$variant(params) => client.$method(params).await.map(RecoveryReply::$variant)),+
+                }.map_err(|e| e.message)
+            }
+        }
+    };
+}
+recovery_calls! {
+    Snapshot: recovery_snapshot(RecoverySnapshotParams) -> RecoverySnapshotResult,
+    Start: recovery_start(RecoveryStartParams) -> RecoveryStartResult,
+    Cancel: recovery_cancel(RecoveryCancelParams) -> RecoveryCancelResult,
+    Resume: tab_resume(TabResumeParams) -> TabResumeResult,
+    Exclude: tab_set_resume_excluded(TabSetResumeExcludedParams) -> TabSetResumeExcludedResult,
+    Policy: resume_policy_get(ResumePolicyGetParams) -> ResumePolicyGetResult,
+    SetPolicy: resume_policy_set(ResumePolicySetParams) -> ResumePolicySetResult,
+    Hooks: resume_hooks_status(ResumeHooksStatusParams) -> ResumeHooksStatusResult,
+    Install: resume_hooks_install(ResumeHooksInstallParams) -> ResumeHooksInstallResult,
+    Uninstall: resume_hooks_uninstall(ResumeHooksUninstallParams) -> ResumeHooksUninstallResult,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryConnection {
+    generation: u64,
+    identity: PresetConnection,
+}
+
+impl RecoveryConnection {
+    pub fn host_id(&self) -> &str { &self.identity.host_id }
+
+    fn capture(client: &HostClient, generation: u64, epoch: &AtomicU64) -> Option<Self> {
+        let identity = PresetConnection::capture(client, epoch)?;
+        identity.resume_supported.then_some(Self { generation, identity })
+    }
+}
+
+fn builtin_launch(profile: Option<&str>, executor: &ExecutorSpec) -> Option<&'static str> {
+    let preset = ddg_agents_transport::presets::BUILTIN_AGENT_PRESETS.iter()
+        .find(|p| Some(p.id) == profile)?;
+    matches!(executor, ExecutorSpec::Command { argv, env } if argv == preset.argv && env.is_empty())
+        .then_some(preset.id)
+}
+
+#[cfg(test)]
+#[test]
+fn launch_hook_only_matches_unmodified_builtin_commands() {
+    let command = |args: &[&str]| ExecutorSpec::Command {
+        argv: args.iter().map(|s| s.to_string()).collect(), env: Default::default(),
+    };
+    assert_eq!(builtin_launch(Some("pi"), &command(&["pi"])), Some("pi"));
+    assert_eq!(builtin_launch(Some("pi"), &command(&["pi", "-p"])), None);
+    assert_eq!(builtin_launch(Some("pi"), &command(&["other"])), None);
+    assert_eq!(builtin_launch(Some("custom"), &command(&["pi"])), None);
+    assert_eq!(builtin_launch(Some("opencode"), &command(&["opencode"])), Some("opencode"));
+}
+
+async fn ensure_launch_hook(client: &HostClient, provider: &str, live: impl Fn() -> bool) -> bool {
+    use ddg_agents_proto::host::ResumeHookState;
+    let Ok(status) = client.resume_hooks_status(ResumeHooksStatusParams {}).await else { return false; };
+    if !live() { return false; }
+    let Some(p) = status.providers.iter().find(|p| p.provider == provider) else { return false; };
+    if p.state == ResumeHookState::Installed { return true; }
+    if p.state != ResumeHookState::NotInstalled || !(p.approved || status.auto_link_future_detected) { return false; }
+    client.resume_hooks_install(ResumeHooksInstallParams {
+        providers: vec![provider.into()], grant_consent: false, auto_link_future_detected: None,
+    }).await.is_ok_and(|result| result.providers.iter().any(|p| p.provider == provider && p.state == ResumeHookState::Installed))
+}
+
 pub enum BridgeEvent {
+    Recovery(RecoveryConnection, u64, Result<RecoveryReply, String>),
+    RecoveryPresets(RecoveryConnection, Vec<String>),
     StateChanged(ConnectionState),
     PluginSnapshot(PluginConnection, PluginSnapshotQueue),
     PluginStreamFailed(PluginConnection, String),
@@ -246,6 +330,7 @@ pub struct PresetConnection {
     boot_generation: u64,
     epoch: u64,
     supported: bool,
+    resume_supported: bool,
 }
 
 impl PresetConnection {
@@ -256,6 +341,7 @@ impl PresetConnection {
             boot_generation: hello.boot_generation,
             epoch,
             supported: hello.features.iter().any(|f| f == FEATURE_AGENT_PRESETS_V1),
+            resume_supported: hello.features.iter().any(|f| f == FEATURE_AGENT_RESUME_V1),
         }
     }
 
@@ -610,6 +696,24 @@ pub struct HostBridge {
     pub(crate) test_attach_requests: Option<std::cell::RefCell<Vec<TestTerminalRequest>>>,
     #[cfg(test)]
     pub(crate) test_plugins: Option<TestPlugins>,
+    #[cfg(test)]
+    pub(crate) test_recovery: Option<TestRecovery>,
+}
+
+#[cfg(test)]
+pub(crate) struct TestRecovery {
+    pub conn: RecoveryConnection,
+    pub requests: std::cell::RefCell<Vec<(u64, RecoveryCommand)>>,
+}
+
+#[cfg(test)]
+impl RecoveryConnection {
+    pub(crate) fn fixture() -> Self {
+        Self { generation: 1, identity: PresetConnection {
+            host_id: "test-local".into(), conn_id: 1, boot_generation: 1,
+            epoch: 1, supported: true, resume_supported: true,
+        } }
+    }
 }
 
 #[cfg(test)]
@@ -659,7 +763,7 @@ pub(crate) struct TestRoomIcons {
 impl TestRoomIcons {
     pub fn connection(host_id: &str, epoch: u64, supported: bool) -> RoomConnection {
         RoomConnection {
-            identity: PresetConnection { host_id: host_id.into(), epoch, conn_id: 1, boot_generation: 1, supported: false },
+            identity: PresetConnection { host_id: host_id.into(), epoch, conn_id: 1, boot_generation: 1, supported: false, resume_supported: false },
             generation: 1,
             supported,
         }
@@ -675,6 +779,7 @@ impl TestRename {
             boot_generation: 1,
             epoch: self.generation,
             supported: false,
+            resume_supported: false,
         }
     }
 }
@@ -732,6 +837,8 @@ impl HostBridge {
             test_attach_requests: None,
             #[cfg(test)]
             test_plugins: None,
+            #[cfg(test)]
+            test_recovery: None,
         };
         for profile in profiles {
             bridge.add_or_update_machine(profile.clone());
@@ -1050,6 +1157,8 @@ impl HostBridge {
                 | BridgeEvent::PluginReply(connection, ..),
             ) => *generation == self.generation(id)
                 && self.plugin_connection(id).as_ref() == Some(connection),
+            BridgeMessage::Host(id, generation, BridgeEvent::Recovery(connection, ..) | BridgeEvent::RecoveryPresets(connection, ..)) =>
+                *generation == self.generation(id) && self.recovery_connection(id).as_ref() == Some(connection),
             BridgeMessage::Host(id, generation, _) => *generation == self.generation(id),
             BridgeMessage::RoomIcon(target, _) => {
                 self.room_connection(&target.profile).as_ref() == Some(&target.connection)
@@ -1067,6 +1176,37 @@ impl HostBridge {
         }
     }
 
+    pub fn recovery_connection(&self, host: &str) -> Option<RecoveryConnection> {
+        #[cfg(test)]
+        if let Some(test) = &self.test_recovery { return (host == "local").then(|| test.conn.clone()); }
+        let state = self.clients.get(host)?;
+        RecoveryConnection::capture(&state.client, state.generation, &state.preset_epoch)
+    }
+
+    pub fn recovery(&self, host: &str, connection: &RecoveryConnection, command: RecoveryCommand) -> Option<u64> {
+        if self.recovery_connection(host).as_ref() != Some(connection) { return None; }
+        let request = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        if let Some(test) = &self.test_recovery { test.requests.borrow_mut().push((request, command)); return Some(request); }
+        let state = self.clients.get(host)?;
+        let client = state.client.clone();
+        let epoch = state.preset_epoch.clone();
+        let generation = state.generation;
+        let connection = connection.clone();
+        let host = host.to_owned();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            // Reconnect and the first RPC poll run on the same current-thread runtime.
+            let live = || RecoveryConnection::capture(&client, generation, &epoch).as_ref() == Some(&connection);
+            if !live() { return; }
+            let reply = command.call(&client).await;
+            if live() {
+                let _ = tx.send(BridgeMessage::Host(host, Some(generation), BridgeEvent::Recovery(connection, request, reply)));
+            }
+        });
+        Some(request)
+    }
+
     pub fn worktree_connection(&self, machine: &str) -> Option<WorktreeConnection> {
         #[cfg(test)]
         if let Some(test) = &self.test_worktrees {
@@ -1077,6 +1217,7 @@ impl HostBridge {
                 boot_generation: 1,
                 epoch: generation,
                 supported: false,
+                resume_supported: false,
             }));
         }
         let state = self.clients.get(machine)?;
@@ -1112,6 +1253,17 @@ impl HostBridge {
         self.rt.spawn(async move {
             if PresetConnection::capture(&client, &epoch).as_ref() != Some(&ticket.connection.1) {
                 return;
+            }
+            let provider = match &command {
+                WorktreeCommand::Tab(p) => builtin_launch(p.agent_profile.as_deref(), &p.executor),
+                WorktreeCommand::Split(p) => builtin_launch(p.agent_profile.as_deref(), &p.executor),
+                _ => None,
+            };
+            if let Some(provider) = provider.filter(|_| ticket.connection.1.resume_supported) {
+                let live = || PresetConnection::capture(&client, &epoch).as_ref() == Some(&ticket.connection.1);
+                let installed = ensure_launch_hook(&client, provider, live).await;
+                if !live() { return; }
+                if !installed { let _ = tx.send(BridgeMessage::Error("Launching without conversation linking. Review Recovery settings to enable or retry linking.".into())); }
             }
             let result = match command {
                 WorktreeCommand::List(params) => client.worktree_list(params).await.map(WorktreeReply::List),
@@ -1299,13 +1451,11 @@ impl HostBridge {
         let Some(state) = self.clients.get_mut(host_id) else {
             return;
         };
-        if !matches!(state.client.profile().transport, HostTransport::Local { .. }) {
-            return;
-        }
+        let local = matches!(state.client.profile().transport, HostTransport::Local { .. });
         let Some(connection) = state.preset_connection() else {
             return;
         };
-        if !connection.supported || state.seeded_connection.as_ref() == Some(&connection) {
+        if !connection.supported || (!local && !connection.resume_supported) || state.seeded_connection.as_ref() == Some(&connection) {
             return;
         }
         state.seeded_connection = Some(connection.clone());
@@ -1313,7 +1463,7 @@ impl HostBridge {
             &self.clients[host_id],
             connection,
             None,
-            Some((ui_path, agents_path)),
+            local.then_some((ui_path, agents_path)),
         );
     }
 
@@ -1373,15 +1523,16 @@ impl HostBridge {
             let Some(result) = result.filter(|_| current()) else {
                 return;
             };
-            if let Some((ui_path, agents_path)) = flight.seed_paths
-                && let Ok(PresetDetectOutcome::Detected(items)) = &result
-            {
+            if let Ok(PresetDetectOutcome::Detected(items)) = &result {
                 let found: Vec<_> = items
                     .iter()
                     .filter(|item| item.status == PresetDetectStatus::Found)
                     .map(|item| item.id.clone())
                     .collect();
-                if !found.is_empty() && current() {
+                if let Some(connection) = RecoveryConnection::capture(&client, generation, &epoch) {
+                    let _ = tx.send(BridgeMessage::Host(host_id.clone(), Some(generation), BridgeEvent::RecoveryPresets(connection, found.clone())));
+                }
+                if let Some((ui_path, agents_path)) = flight.seed_paths && !found.is_empty() && current() {
                     tokio::task::spawn_blocking(move || {
                         if PresetConnection::capture(&client, &epoch).as_ref() == Some(&snapshot)
                             && let Err(err) =
@@ -1558,10 +1709,11 @@ impl HostBridge {
         resolved: ResolvedAgent,
         (cols, rows): (u16, u16),
     ) {
-        let Some(client) = self.client(host) else {
-            return;
-        };
-        let generation = self.generation(host);
+        let Some(state) = self.clients.get(host) else { return; };
+        let client = state.client.clone();
+        let epoch = state.preset_epoch.clone();
+        let conn = state.preset_connection();
+        let generation = Some(state.generation);
         let host = host.to_owned();
         let tx = self.tx.clone();
         let request_id = Some(self.next_req_id("agent-launch"));
@@ -1571,6 +1723,14 @@ impl HostBridge {
             cwd: space_cwd,
         } = resolved;
         self.rt.spawn(async move {
+            let live = || conn.is_some() && PresetConnection::capture(&client, &epoch) == conn;
+            if !live() { return; }
+            if let Some(provider) = builtin_launch(agent_profile.as_deref(), &executor)
+                .filter(|_| conn.as_ref().is_some_and(|c| c.resume_supported)) {
+                let installed = ensure_launch_hook(&client, provider, live).await;
+                if !live() { return; }
+                if !installed { let _ = tx.send(BridgeMessage::Error("Launching without conversation linking. Review Recovery settings to enable or retry linking.".into())); }
+            }
             let result = match target {
                 LaunchTarget::Room => client
                     .room_create_with_agent(RoomCreateParams {

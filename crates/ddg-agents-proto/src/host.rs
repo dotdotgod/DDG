@@ -13,7 +13,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
+mod resume;
+pub use resume::*;
+
 pub const FEATURE_AGENT_PRESETS_V1: &str = "agent_presets_v1";
+pub const FEATURE_AGENT_RESUME_V1: &str = "agent_resume_v1";
 pub const FEATURE_GIT_WORKTREES_V1: &str = "git_worktrees_v1";
 pub const MAX_REPOS_PER_ROOM: usize = 16;
 pub const FEATURE_TAB_CREATE_NAME_V1: &str = "tab_create_name_v1";
@@ -96,6 +100,8 @@ pub struct TabRecord {
     pub plugin_origin: Option<PluginTabOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_scope: Option<WorktreeScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<TabResumeSummary>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1209,6 +1215,8 @@ pub struct SessionSummary {
     #[schemars(range(min = 1))]
     pub run_generation: u64,
     pub runtime: TabRuntimeState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<TabResumeSummary>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1926,6 +1934,7 @@ mod tests {
             pty_id: None,
             runtime: TabRuntimeState::StoppedAfterReboot,
             plugin_origin: None,
+            resume: None,
         }
     }
 

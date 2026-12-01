@@ -3,6 +3,7 @@ mod agent_list;
 mod agent_modal;
 mod config_watch;
 mod host_bridge;
+mod recovery_ui;
 mod plugin_ui;
 use plugin_ui::{PluginCall, PluginPalette, PluginTuiOverlay, PluginUi};
 mod icons;
@@ -193,6 +194,9 @@ struct TabView {
     pending_seen_seq: u64,
     name: Option<String>,
     title: String,
+    resume: Option<ddg_agents_proto::host::TabResumeSummary>,
+    cwd: Option<String>,
+    plugin_owned: bool,
     run_generation: u64,
     runtime: TabRuntimeState,
     channel: Option<u32>,
@@ -230,6 +234,9 @@ impl TabView {
             pending_seen_seq: 0,
             name: Self::record_name(rec),
             title: rec.title.clone(),
+            resume: rec.resume.clone(),
+            cwd: rec.last_cwd.clone().or_else(|| rec.space_cwd.clone()),
+            plugin_owned: rec.plugin_origin.is_some(),
             run_generation: rec.run_generation,
             runtime: rec.runtime.clone(),
             channel: None,
@@ -279,6 +286,9 @@ impl TabView {
             pending_seen_seq: 0,
             name: self.name.clone(),
             title: self.title.clone(),
+            resume: self.resume.clone(),
+            cwd: self.cwd.clone(),
+            plugin_owned: self.plugin_owned,
             runtime: self.runtime.clone(),
             run_generation: self.run_generation,
             channel: None,
@@ -381,6 +391,7 @@ fn accept_tab_attach(tab: Option<&mut TabView>, handle: &TabStreamHandle) -> Opt
 
 struct RoomView {
     id: RoomId,
+    standard: bool,
     repos: Vec<AttachedRepoRecord>,
     active_scope: Option<WorktreeScope>,
     last_focused_tab: Vec<(Option<WorktreeScope>, TabId)>,
@@ -431,6 +442,7 @@ impl RoomView {
         Self {
             id: rec.id.clone(),
             tabs,
+            standard: rec.kind == RoomKind::Standard && rec.visibility == RoomVisibility::Visible,
             repos: rec.repos.clone(),
             active_scope: None,
             last_focused_tab: Vec::new(),
@@ -1359,6 +1371,7 @@ struct Desktop {
     plugin_tui_overlay: Option<PluginTuiOverlay>,
     plugins: PluginUi,
     window_active: bool,
+    recovery: recovery_ui::RecoveryUi,
     terminal_input: Option<Entity<terminal_input::TerminalInput>>,
     find: Option<FindSession>,
     find_frame: Option<FindFrame>,
@@ -1679,6 +1692,9 @@ fn sync_machine_rooms(
                     } else if rec.run_generation == tab.run_generation {
                         tab.name = TabView::record_name(rec);
                         tab.title.clone_from(&rec.title);
+                        tab.resume.clone_from(&rec.resume);
+                        tab.cwd = rec.last_cwd.clone().or_else(|| rec.space_cwd.clone());
+                        tab.plugin_owned = rec.plugin_origin.is_some();
                         tab.runtime.clone_from(&rec.runtime);
                         if !tab.is_running() {
                             stale.extend(tab.channel.take());
@@ -1832,6 +1848,7 @@ impl Desktop {
         cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
             if !this.window_active {
+                this.pause_recovery();
                 this.spinner_task = None;
                 this.sidebar_split_drag = None;
                 this.cancel_terminal_mouse();
@@ -1867,6 +1884,7 @@ impl Desktop {
             plugin_tui_overlay: None,
             plugins: PluginUi::load(),
             window_active: window.is_window_active(),
+            recovery: Default::default(),
             terminal_input: None,
             find: None,
             find_frame: None,
@@ -3457,6 +3475,7 @@ impl Desktop {
         self.dismiss_unavailable_tab_rename();
         self.schedule_room_icons();
         self.resolve_plugin_tab();
+        self.refresh_recovery_snapshot(host_id);
         self.ensure_selected_attached();
     }
 
@@ -3482,6 +3501,12 @@ impl Desktop {
                     self.preset_connection = connection;
                 }
             }
+            BridgeEvent::Recovery(connection, request, reply) => {
+                self.recovery_reply(host_id, connection, request, reply);
+            }
+            BridgeEvent::RecoveryPresets(connection, found) => {
+                self.recovery_presets(host_id, &connection, found);
+            }
             BridgeEvent::VersionInfo(version) => {
                 if let Some(machine) = self.machine_mut(host_id) {
                     machine.remote_update.version = version;
@@ -3498,6 +3523,7 @@ impl Desktop {
                 self.plugin_event(host_id, connection, req_id, reply, generation, inbox);
             }
             BridgeEvent::StateChanged(state) => {
+                self.recovery_connection_changed(host_id, &state);
                 self.plugins.invalidate_host(host_id);
                 self.agent_ui.invalidate();
                 let lost_conn = !matches!(state, ConnectionState::Connected { .. });
@@ -4059,6 +4085,7 @@ impl Desktop {
                 break;
             }
         }
+        self.finish_recovery_close(window, cx);
         perf(|p| {
             p.drains += 1;
             p.empty_drains += u64::from(messages == 0);
@@ -8471,10 +8498,14 @@ impl Desktop {
                                 .position(|group| room.in_active_scope(group) && group.contains(&primary))
                         {
                             if room.selected_group == index {
+                                let selected = room.focused_tab_id().unwrap_or(&primary).to_owned();
+                                if this.try_lazy_resume(&selected, window) { cx.notify(); return; }
                                 this.open_tab_rename(window, cx);
                                 return;
                             }
                             room.select_group(index);
+                            let selected = room.focused_tab_id().unwrap_or(&primary).to_owned();
+                            this.try_lazy_resume(&selected, window);
                             this.ensure_selected_attached();
                             this.focus.focus(window);
                             cx.notify();
@@ -9062,6 +9093,7 @@ impl Desktop {
                                         })),
                                 )
                         }))
+                        .children((!peek && connected).then(|| self.tab_recovery_banner(&host_id, &tab_id, cx)).flatten())
                         .child(
                             self.terminal_body_events(&host_id, &tab_id, cx)
                                 .relative()
@@ -9206,6 +9238,13 @@ impl Desktop {
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recovery_review_has_input() {
+            self.pause_recovery();
+            cx.stop_propagation();
+            window.prevent_default();
+            cx.notify();
+            return;
+        }
         if self.invalidate_find_if_stale(window) {
             cx.notify();
         }
@@ -10057,7 +10096,7 @@ impl Desktop {
     }
 
     fn terminal_key_context(&self) -> bool {
-        self.window_active && self.active_overlay.is_none() && self.plugin_terminal_input_allowed()
+        self.window_active && self.active_overlay.is_none() && !self.recovery_review_has_input() && self.plugin_terminal_input_allowed()
     }
 
     fn terminal_tab(&self, host: &str, tab_id: &str) -> Option<&TabView> {
@@ -11065,6 +11104,9 @@ impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.observe_plugin_view();
         self.restore_pending_plugin_focus(window);
+        self.maybe_auto_link(window);
+        let recovery = self.recovery_view(window, cx);
+        let link_offer = self.recovery_link_offer(window, cx);
         perf(|p| p.desktop_renders += 1);
         self.sync_worktree_context();
         self.sync_worktree_inventory();
@@ -11641,6 +11683,8 @@ impl Render for Desktop {
                     .children(terminal)
                     .children(self.notification_toasts(cx)),
             )
+            .children(link_offer)
+            .children(recovery)
             .children(self.worktree_modal_view(cx))
             .children(self.rename_modal(cx))
             .children(self.peek_end_modal(cx))
@@ -11715,7 +11759,7 @@ fn main() {
                     window.on_window_should_close(cx, move |_, cx| {
                         desktop
                             .update(cx, |this, cx| {
-                                let hold = this.hold_update_quit();
+                                let hold = this.hold_update_quit() || this.hold_recovery_close(false);
                                 if hold {
                                     cx.notify();
                                 }
@@ -11754,7 +11798,7 @@ fn main() {
             cx.on_action(move |_: &Quit, cx| {
                 if !quit_desktop
                     .update(cx, |this, cx| {
-                        let hold = this.hold_update_quit();
+                        let hold = this.hold_update_quit() || this.hold_recovery_close(true);
                         if hold {
                             cx.notify();
                         }
@@ -11890,6 +11934,7 @@ mod tests {
             title: String::new(),
             executor: ExecutorSpec::DefaultShell,
             plugin_origin: None,
+            resume: None,
             pty_id: running.then_some(id),
             runtime: if running {
                 TabRuntimeState::Running {
