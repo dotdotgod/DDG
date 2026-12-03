@@ -39,7 +39,7 @@ pub(super) enum PluginReply {
     Terminated,
     Promoted(Box<PluginOverlayPromoteResult>),
     Attached(TabStreamHandle),
-    Claimed,
+    Claimed(u64),
     Detached,
 }
 
@@ -250,7 +250,8 @@ pub(super) struct PluginUi {
     view_generation: Arc<AtomicU64>,
     request: Option<PendingAction>,
     pending_tab: Option<PendingPluginTab>,
-    releasing: HashMap<(String, TabId), u64>,
+    pub(super) releasing: HashMap<(String, TabId), u64>,
+    focus_after_termination: bool,
     settings_host: Option<String>,
     revoke: Option<(String, PluginConnection, PluginInfo)>,
     admin_notice: Option<(String, String)>,
@@ -922,6 +923,7 @@ impl Desktop {
                 })) => {
                     let mut view = TabView::from_record(&tab, self.viewport_grid);
                     if view.begin_attach() {
+                        view.control.conn_id = self.connection_id(host);
                         view.attach_request = self.bridge.plugin_call(
                             host,
                             connection.clone(),
@@ -1031,9 +1033,16 @@ impl Desktop {
                             .attach_failed(&sanitize_display_text(&err, 240));
                     }
                 } else if state.claim_req == Some(req_id) {
+                    let result = match result {
+                        Ok(PluginReply::Claimed(epoch)) => Ok(epoch),
+                        Err(error) => Err(error),
+                        _ => return,
+                    };
                     state.claim_req = None;
-                    if let Err(err) = result {
-                        self.notice = Some(sanitize_display_text(&err, 240));
+                    if let Some(conn_id) = self.connection_id(host)
+                        && let Some(error) = self.peek.as_mut().unwrap().tab.finish_control_claim(req_id, conn_id, result)
+                    {
+                        self.notice = Some(sanitize_display_text(&error, 240));
                     }
                 } else if state.pending == Some(req_id) {
                     state.pending = None;
@@ -1053,6 +1062,7 @@ impl Desktop {
                         }
                         Ok(PluginReply::Terminated) => {
                             self.close_peek(false);
+                            self.plugins.focus_after_termination = true;
                             self.ensure_selected_attached();
                         }
                         Err(err) => self.notice = Some(sanitize_display_text(&err, 240)),
@@ -1151,7 +1161,23 @@ impl Desktop {
     pub(super) fn restore_pending_plugin_focus(&mut self, window: &mut Window) {
         if let Some(focus) = self.plugins.return_focus.take() {
             restore_plugin_focus(focus, window);
+            let terminated = std::mem::take(&mut self.plugins.focus_after_termination);
+            if (terminated || self.plugin_tui_overlay.is_some()) && self.focus.is_focused(window) {
+                self.record_focus_control();
+                self.advance_focus_control();
+            }
         }
+    }
+
+    pub(super) fn claim_plugin_focus(&mut self, host: &str, id: &str) -> Option<u64> {
+        let state = self.plugin_tui_overlay.as_mut()?;
+        let claim = Arc::new(host_bridge::PeekClaim::default());
+        let req = self.bridge.plugin_call(host, state.connection.clone(), PluginCall::Claim {
+            tab: id.to_owned(), claim: claim.clone(),
+        })?;
+        state.claim_req = Some(req);
+        self.peek.as_mut()?.claim = Some(claim);
+        Some(req)
     }
 
     pub(super) fn plugin_terminal_input_allowed(&self) -> bool {
@@ -1187,7 +1213,9 @@ impl Desktop {
     fn detach_plugin_overlay(&mut self, window: &mut Window) {
         self.close_peek(false);
         self.restore_pending_plugin_focus(window);
+        if self.focus.is_focused(window) { self.record_focus_control(); }
         self.ensure_selected_attached();
+        self.advance_focus_control();
     }
 
     fn end_plugin_overlay(&mut self) {
@@ -1291,7 +1319,9 @@ impl Desktop {
         } else if !running || peek.tab.channel.is_none() {
             &peek.tab.status
         } else if peek.tab.mode == ControlMode::Control {
-            "Controlling"
+            "Control"
+        } else if state.claim_req.is_some() {
+            "Taking control…"
         } else {
             "Read-only"
         };
@@ -1306,13 +1336,14 @@ impl Desktop {
             .room()
             .filter(|r| peek.host == self.active_host_id && r.tabs.len() < MAX_TABS_PER_ROOM)
             .map(|r| r.id.clone());
-        let mut actions = div()
-            .id("plugin-overlay-actions")
+        let actions = div()
             .flex()
             .items_center()
             .gap_1()
-            .overflow_x_scroll()
             .whitespace_nowrap();
+        #[cfg(test)]
+        let actions = Self::track_terminal_children(actions, "plugin-actions");
+        let mut actions = actions.id("plugin-overlay-actions").overflow_x_scroll();
         if state.confirm_terminate {
             actions = actions
                 .child("Terminate this TUI process?")
@@ -1336,47 +1367,10 @@ impl Desktop {
             actions = actions.child(Self::action_button(
                 cx,
                 "plugin-overlay-detach",
-                "Detach (⇧Esc)",
+                Self::terminal_action_label("Detach (⇧Esc)"),
                 |this, window, _| this.detach_plugin_overlay(window),
             ));
             if connected && running && state.pending.is_none() {
-                if peek.tab.channel.is_some()
-                    && peek.tab.mode == ControlMode::Readonly
-                    && state.claim_req.is_none()
-                    && !self
-                        .plugins
-                        .releasing
-                        .contains_key(&(peek.host.clone(), peek.tab.id.clone()))
-                {
-                    actions = actions.child(Self::action_button(
-                        cx,
-                        "plugin-overlay-claim",
-                        "Take Control",
-                        |this, _, _| {
-                            if let Some((state, peek)) =
-                                this.plugin_tui_overlay.as_mut().zip(this.peek.as_mut())
-                                && state.claim_req.is_none()
-                                && peek.tab.mode == ControlMode::Readonly
-                                && peek.tab.channel.is_some()
-                                && !this
-                                    .plugins
-                                    .releasing
-                                    .contains_key(&(peek.host.clone(), peek.tab.id.clone()))
-                            {
-                                let claim = Arc::new(host_bridge::PeekClaim::default());
-                                state.claim_req = this.bridge.plugin_call(
-                                    &peek.host,
-                                    state.connection.clone(),
-                                    PluginCall::Claim {
-                                        tab: peek.tab.id.clone(),
-                                        claim: claim.clone(),
-                                    },
-                                );
-                                peek.claim = Some(claim);
-                            }
-                        },
-                    ));
-                }
                 if let Some(room) = room.filter(|_| state.claim_req.is_none()) {
                     actions = actions.child(Self::action_button(
                         cx,
@@ -2110,21 +2104,46 @@ mod tests {
                     })), None, inbox);
                 let attach = d.peek.as_ref().unwrap().tab.attach_request.unwrap();
                 d.plugin_event("local", connection.clone(), attach, Ok(PluginReply::Attached(TabStreamHandle {
-                    tab_id: rec.id, channel: 100, mode: ControlMode::Control, control_epoch: 1,
+                    tab_id: rec.id, channel: 100, mode: ControlMode::Readonly, control_epoch: 1,
                     cols: 80, rows: 24, run_generation: rec.run_generation,
                 })), None, inbox);
-                let lease = host_bridge::PeekClaim::test_acquired();
-                d.peek.as_mut().unwrap().claim = Some(lease);
+
             };
             let press = |d: &mut Desktop, chord, window: &mut Window, cx: &mut Context<Desktop>| {
                 d.key(&KeyDownEvent { keystroke: Keystroke::parse(chord).unwrap(), is_held: false }, window, cx);
             };
             let requests = |d: &Desktop| d.bridge.test_plugins.as_ref().unwrap().requests.take();
 
-            for chord in ["shift-escape", "ctrl-]"] {
-                open(d, &mut inbox);
+            let grant = |d: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>, inbox: &mut BridgeInbox, notification_first| {
                 d.restore_pending_plugin_focus(window);
-                requests(d);
+                let req = d.plugin_tui_overlay.as_ref().unwrap().claim_req.unwrap();
+                assert_eq!(requests(d).into_iter().filter(|(_, call)| matches!(call, PluginCall::Claim { .. })).count(), 1);
+                press(d, "x", window, cx);
+                assert!(requests(d).is_empty());
+                let tab = &d.peek.as_ref().unwrap().tab;
+                let notice = || BridgeEvent::TabControlChanged {
+                    tab_id: tab.id.clone(), pty_id: tab.pty_id().unwrap(), conn_id: 1,
+                    mode: ControlMode::Control, control_epoch: Some(2),
+                };
+                let notice = notice();
+                if notification_first {
+                    d.handle_host_event("local", None, notice, inbox, cx);
+                    assert!(d.control_target().is_none());
+                }
+                d.peek.as_ref().unwrap().claim.as_ref().unwrap().finish(Some(2));
+                d.plugin_event("local", connection.clone(), req, Ok(PluginReply::Claimed(2)), None, inbox);
+                assert!(d.control_target().is_some());
+                if !notification_first {
+                    let tab = &d.peek.as_ref().unwrap().tab;
+                    d.handle_host_event("local", None, BridgeEvent::TabControlChanged {
+                        tab_id: tab.id.clone(), pty_id: tab.pty_id().unwrap(), conn_id: 1,
+                        mode: ControlMode::Control, control_epoch: Some(2),
+                    }, inbox, cx);
+                }
+            };
+            for (i, chord) in ["shift-escape", "ctrl-]"].into_iter().enumerate() {
+                open(d, &mut inbox);
+                grant(d, window, cx, &mut inbox, i == 0);
                 press(d, "escape", window, cx);
                 assert!(matches!(&requests(d)[..], [(_, PluginCall::Input(100, bytes))] if bytes == b"\x1b"));
                 press(d, chord, window, cx);
@@ -2137,8 +2156,8 @@ mod tests {
             open(d, &mut inbox);
             d.restore_pending_plugin_focus(window);
             requests(d);
-            let late = Arc::new(host_bridge::PeekClaim::default());
-            d.peek.as_mut().unwrap().claim = Some(late.clone());
+            let late = d.peek.as_ref().unwrap().claim.as_ref().unwrap().clone();
+            let late_req = d.plugin_tui_overlay.as_ref().unwrap().claim_req.unwrap();
             press(d, "shift-escape", window, cx);
             assert!(requests(d).is_empty());
             assert_eq!(late.test_closed(), Some((Some(100), true)));
@@ -2146,6 +2165,11 @@ mod tests {
             open(d, &mut inbox);
             d.restore_pending_plugin_focus(window);
             requests(d);
+            assert!(d.plugin_tui_overlay.as_ref().unwrap().claim_req.is_none());
+            assert!(d.control_target().is_none());
+            d.plugin_event("local", connection.clone(), late_req, Ok(PluginReply::Detached), None, &mut inbox);
+            d.advance_focus_control();
+            grant(d, window, cx, &mut inbox, true);
             press(d, "secondary-w", window, cx);
             assert!(!d.plugin_tui_overlay.as_ref().unwrap().confirm_terminate);
             let plain_close = requests(d);
@@ -2170,7 +2194,7 @@ mod tests {
             d.plugin_event("local", connection.clone(), detached[0].0, Ok(PluginReply::Detached), None, &mut inbox);
 
             open(d, &mut inbox);
-            requests(d);
+            grant(d, window, cx, &mut inbox, false);
             let target = d.active_room_id.clone().unwrap();
             let rec = tab_rec(5, true);
             d.promote_plugin_overlay(&target);
@@ -2188,7 +2212,27 @@ mod tests {
             assert!(matches!(&detached_request[..], [(_, PluginCall::Detach { channel: Some(100), release: true, .. })]));
             d.plugin_event("local", connection.clone(), detached_request[0].0, Ok(PluginReply::Detached), None, &mut inbox);
             assert_eq!(d.room().unwrap().focused_tab_id(), Some(rec.id.as_str()));
+
+            open(d, &mut inbox);
+            grant(d, window, cx, &mut inbox, false);
+            let tab = &d.peek.as_ref().unwrap().tab;
+            d.handle_host_event("local", None, BridgeEvent::TabControlChanged {
+                tab_id: tab.id.clone(), pty_id: tab.pty_id().unwrap(), conn_id: 1,
+                mode: ControlMode::Readonly, control_epoch: Some(3),
+            }, &mut inbox, cx);
+            assert!(requests(d).is_empty());
+            cx.notify();
         }));
+        Desktop::assert_terminal_actions(cx, "terminal-action-text:Detach (⇧Esc)");
+        assert_eq!(TERMINAL_CHILD_COUNTS.with_borrow(|c| c["plugin-actions"]), 3);
+        let body = cx.debug_bounds("terminal-body-ses_00000000000000000000000005").unwrap();
+        cx.simulate_click(body.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let d = view.read(app);
+            let requests = d.bridge.test_plugins.as_ref().unwrap().requests.take();
+            assert!(matches!(&requests[..], [(_, PluginCall::Claim { tab, .. })] if tab == &tab_rec(5, true).id));
+        });
     }
 
     #[gpui::test]

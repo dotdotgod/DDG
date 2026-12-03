@@ -30,7 +30,7 @@ impl Desktop {
     }
 
     pub(super) fn drop_target(&self, tab_id: &str) -> Option<InputTarget> {
-        if self.file_drop_blocked() {
+        if self.file_drop_blocked() || !self.terminal_has_keyboard() {
             return None;
         }
         let (host, tab, run, channel) = self.active_controllable_terminal()?;
@@ -39,11 +39,7 @@ impl Desktop {
 
     fn active_controllable_terminal(&self) -> Option<(&str, &str, u64, u32)> {
         let (host, tab) = self.active_terminal_target()?;
-        if !self.machine(host)?.is_connected()
-            || !tab.is_running()
-            || tab.closing
-            || tab.mode != ControlMode::Control
-        {
+        if !self.terminal_channel_allowed(host, tab) {
             return None;
         }
         Some((host, &tab.id, tab.run_generation, tab.channel?))
@@ -163,9 +159,19 @@ impl EntityInputHandler for TerminalInput {
         range: Option<Range<usize>>,
         text: &str,
         selected: Option<Range<usize>>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let input_id = cx.entity_id();
+        let current = self.desktop.update(cx, |desktop, _| {
+            desktop.input_target(window).as_ref() == Some(&self.target)
+                && desktop.terminal_input.as_ref().is_some_and(|input| input.entity_id() == input_id)
+        }).unwrap_or(false);
+        if !current {
+            self.marked.clear();
+            self.selection = 0..0;
+            return;
+        }
         self.replace(range, text);
         let end = self.marked.encode_utf16().count();
         self.selection = selected.unwrap_or(end..end);
