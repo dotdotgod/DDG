@@ -1265,6 +1265,7 @@ type SpinnerSlots = Rc<RefCell<Vec<(Bounds<Pixels>, ContentMask<Pixels>)>>>;
 
 struct SpinnerClock {
     slots: SpinnerSlots,
+    painted: Arc<tokio::sync::Notify>,
     frame: usize,
 }
 
@@ -1272,10 +1273,14 @@ impl Render for SpinnerClock {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         perf(|p| p.spinner_renders += 1);
         let slots = self.slots.clone();
+        let painted = self.painted.clone();
         let angle = radians(self.frame as f32 * std::f32::consts::FRAC_PI_4);
         canvas(
             |_, _, _| (),
             move |_, _, window, cx| {
+                if !slots.borrow().is_empty() {
+                    painted.notify_one();
+                }
                 for (bounds, mask) in slots.borrow().iter() {
                     let center = bounds.center().scale(window.scale_factor());
                     let matrix = TransformationMatrix::unit()
@@ -2036,6 +2041,7 @@ impl Desktop {
         let spinner_slots = SpinnerSlots::default();
         let spinner = cx.new(|_| SpinnerClock {
             slots: spinner_slots.clone(),
+            painted: Default::default(),
             frame: 0,
         });
         let active_host_id = hosts.default_profile().id;
@@ -2048,7 +2054,6 @@ impl Desktop {
                 this.focus_control = None;
                 this.startup_focus = false;
                 this.pause_recovery();
-                this.spinner_task = None;
                 this.sidebar_split_drag = None;
                 this.cancel_terminal_mouse();
                 this.pending_paste = None;
@@ -5231,8 +5236,8 @@ impl Desktop {
 
     fn has_visible_working_spinner(&self) -> bool {
         // An opaque Desktop overlay must cover the original static icon, not a
-        // sibling-layer icon. Deactivation likewise needs no animation timer.
-        if !self.window_active || self.active_overlay.is_some() {
+        // sibling-layer icon. A visible window does not need keyboard focus.
+        if self.active_overlay.is_some() {
             return false;
         }
         let working = |tab: &TabView| {
@@ -5261,10 +5266,13 @@ impl Desktop {
         if !self.has_visible_working_spinner() {
             self.spinner_task = None;
         } else if self.spinner_task.is_none() {
-            self.spinner_task = Some(self.spinner.update(cx, |_, cx| {
-                cx.spawn(async |clock, cx| {
+            self.spinner_task = Some(self.spinner.update(cx, |clock, cx| {
+                let painted = clock.painted.clone();
+                cx.spawn(async move |clock, cx| {
                     let executor = cx.background_executor().clone();
                     loop {
+                        // No paints in an occluded window: park until a badge is drawn again.
+                        painted.notified().await;
                         executor.timer(SPINNER_INTERVAL).await;
                         if clock
                             .update(cx, |clock, cx| {
@@ -18858,14 +18866,16 @@ mod tests {
             cx.update(|_, app| {
                 let d = view.read(app);
                 assert!(!d.window_active);
-                assert!(d.spinner_task.is_none() && d.spinner_slots.borrow().is_empty());
+                assert!(d.spinner_task.is_some() && !d.spinner_slots.borrow().is_empty());
             });
             PERF.with_borrow_mut(std::mem::take);
-            timer.advance_clock(3 * SPINNER_INTERVAL);
+            timer.advance_clock(SPINNER_INTERVAL);
             cx.run_until_parked();
             let inactive = PERF.with_borrow_mut(std::mem::take);
-            assert!(inactive.notifies.is_empty() && inactive.drains == 0);
-            assert_eq!(cx.update(|_, app| clock.read(app).frame), (frame + 1) % 8);
+            assert_eq!(inactive.notifies.get("spinner"), Some(&1));
+            assert_eq!(inactive.desktop_renders, 0);
+            assert!(inactive.panes.is_empty());
+            assert_eq!(cx.update(|_, app| clock.read(app).frame), (frame + 2) % 8);
             TEST_PERF.set(false);
         }
 

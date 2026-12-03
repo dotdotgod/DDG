@@ -61,6 +61,8 @@ The sidebar list area is split 60:40 by default between `Rooms` at the top and `
 
 Room shortcuts cycle in sidebar order through visible rooms on all connected machines whose current catalog has been received. Switching expands the destination machine automatically and preserves the destination room's selected tab, pane focus, and zoom state. It does not move sessions between rooms or machines.
 
+Working indicators in tabs and the sidebar keep spinning while visible, even when another window has keyboard focus. When the window stops drawing, the animation waits until the indicator is painted again.
+
 Only top-level agents can be pinned. Pinning or unpinning one moves its entire tree together; children added later follow their parent automatically.
 
 Agent shortcuts cycle through Pinned, then the status groups below, visiting parents before children in each tree. Collapsed items are included. The shortcuts use the latest catalog from each connected machine and visit agents in visible rooms as well as running background agents, skipping sessions that are closing. Background items open in Peek and request control after the preview attaches. If the current pane is not in the list, `↓` selects the first item and `↑` selects the last. Switching expands the destination section and any collapsed ancestors, and focuses the corresponding pane even within a split tab.
