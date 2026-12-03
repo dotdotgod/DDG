@@ -14,13 +14,13 @@ use ddg_agents_proto::frame::{
 };
 use ddg_agents_proto::host::{
     FEATURE_AGENT_RESUME_V1, FEATURE_AGENT_PRESETS_V1, FEATURE_DEFAULT_SIZE_FIT_V1, FEATURE_GIT_WORKTREES_V1,
-    FEATURE_PLUGINS_V1, FEATURE_ROOM_ICONS_V1, FEATURE_TAB_CREATE_NAME_V1,
+    FEATURE_PARENT_CLOSE_V1, FEATURE_PLUGINS_V1, FEATURE_ROOM_ICONS_V1, FEATURE_TAB_CREATE_NAME_V1,
     HostAgentPresetsDetectParams, HostHelloResult,
     MsgRecvParams, PluginActionRunParams, PluginBadgesGetParams, PluginInspectParams,
     PluginInspectResult, PluginListParams, PluginListResult, PluginOverlayCloseParams,
     PluginOverlayPromoteParams, PluginSubscribeParams, RelayAttachResult, RoomCreateParams,
     RoomRenameParams, RoomSetLayoutParams, TabAttachParams, TabAttachResult, TabClaimControlParams,
-    TabCloseParams, TabCreateParams, TabMarkSeenParams, TabMoveParams, TabMsgSendParams,
+    TabCloseParams, TabCloseWithChildrenParams, TabCreateParams, TabMarkSeenParams, TabMoveParams, TabMsgSendParams,
     TabReleaseControlParams, TabRenameParams, TabRestartParams, TabScreenParams, TabSplitParams,
     TabWriteParams, SessionBindAgentParams, SessionUnbindAgentParams, TabResumeParams,
     ResumeHooksStatusParams, ResumeHooksInstallParams, ResumeHooksUninstallParams,
@@ -514,6 +514,7 @@ async fn dispatch_rpc(
                     FEATURE_AGENT_PRESETS_V1.into(),
                     FEATURE_AGENT_RESUME_V1.into(),
                     FEATURE_GIT_WORKTREES_V1.into(),
+                    FEATURE_PARENT_CLOSE_V1.into(),
                     FEATURE_TAB_CREATE_NAME_V1.into(),
                     FEATURE_PLUGINS_V1.into(),
                     FEATURE_ROOM_ICONS_V1.into(),
@@ -683,6 +684,21 @@ async fn dispatch_rpc(
                 .map(|r| json!(r)),
             Err(e) => Err(e),
         },
+        "host.tab_close_with_children" => {
+            if req.params.get("session_token").is_some()
+                || session.token_seen.load(Ordering::Acquire)
+                || session.relay_seen.load(Ordering::Acquire)
+                || session.closed.load(Ordering::Acquire)
+                || is_plugin_peer(host, session)
+            {
+                Err(RpcError::permission_denied("tab_close_with_children requires an operator connection"))
+            } else {
+                match parse_params::<TabCloseWithChildrenParams>(req.params) {
+                    Ok(params) => host.tab_close_with_children(params).await.map(|result| json!(result)),
+                    Err(error) => Err(error),
+                }
+            }
+        }
         "host.tab_restart" => match parse_params::<TabRestartParams>(req.params) {
             Ok(p) => host
                 .tab_restart_with_visibility(p, false)
@@ -1451,6 +1467,63 @@ async fn tab_rename_dispatch_is_operator_only() {
     let response = send("host.tab_rename", json!({"tab_id": tab_id, "name": "forbidden"})).await.0;
     assert_eq!(response.error.unwrap().data.kind, ErrorKind::PermissionDenied);
     assert_eq!(f.host.lookup_tab_any(&tab_id).unwrap().name.as_deref(), Some("alias"));
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn parent_close_dispatch_requires_an_operator_even_on_cache_hit() {
+    use crate::host_service::tests::{Fixture, fixture_catalog};
+    use ddg_agents_proto::plugin::PluginTabOrigin;
+
+    let mut catalog = fixture_catalog();
+    let tab_id = catalog.rooms[0].tabs[0].id.clone();
+    catalog.rooms[1].tabs[0].plugin_origin = Some(PluginTabOrigin::ReverseRpc {
+        plugin_name: "test".into(),
+        source_digest: "a".repeat(64),
+    });
+    let mut f = Fixture::new(catalog).await;
+    let args = json!({"host_id": "test", "parent": {"tab_id": tab_id, "run_generation": 1}, "request_id": "close"});
+    let operator = Arc::new(ClientSession::new(1, mpsc::unbounded_channel().0));
+    let host = f.host.clone();
+    let request = Request::new(1, "host.tab_close_with_children", args.clone());
+    let close =
+        tokio::spawn(async move { dispatch_rpc(&host, &operator, Ok(request), true).await.0 });
+    let kill = f.expect("pty.kill").await;
+    assert_eq!(kill.params["pty_id"], 10);
+    f.reply(kill, json!({})).await;
+    assert_eq!(
+        close.await.unwrap().result.unwrap(),
+        json!({"removed_room": true, "children": []})
+    );
+
+    for mode in ["token parameter", "token seen", "relay", "closed", "plugin"] {
+        let mut session = ClientSession::new(2, mpsc::unbounded_channel().0);
+        let mut params = args.clone();
+        match mode {
+            "token parameter" => params["session_token"] = Value::Null,
+            "token seen" => session.token_seen.store(true, Ordering::Release),
+            "relay" => session.relay_seen.store(true, Ordering::Release),
+            "closed" => session.closed.store(true, Ordering::Release),
+            "plugin" => {
+                session.peer = Some(ipc::PeerCred {
+                    uid: 0,
+                    pid: Some(111),
+                })
+            }
+            _ => unreachable!(),
+        }
+        let error = dispatch_rpc(
+            &f.host,
+            &Arc::new(session),
+            Ok(Request::new(2, "host.tab_close_with_children", params)),
+            true,
+        )
+        .await
+        .0
+        .error
+        .unwrap();
+        assert_eq!(error.data.kind, ErrorKind::PermissionDenied, "{mode}");
+    }
 }
 
 #[cfg(all(test, unix))]

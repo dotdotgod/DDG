@@ -150,6 +150,7 @@ async fn relay_rejects_operator_only_methods() {
     let relay = tokio::spawn(wire.run(f.host.clone(), 1, go));
     ready.send(()).unwrap();
     for method in ["host.agent_presets_detect", "host.room_update", "host.room_icon_get",
+        "host.tab_close_with_children",
         "host.session_bind_agent", "host.session_unbind_agent", "host.tab_resume",
         "host.tab_set_resume_excluded", "host.recovery_snapshot", "host.recovery_start",
         "host.recovery_cancel", "host.resume_policy_get", "host.resume_policy_set"] {
@@ -316,6 +317,542 @@ fn running_tab(id: &str, pty_id: u32, parent: Option<String>) -> TabRecord {
         title: String::new(),
         executor: ExecutorSpec::DefaultShell,
     }
+}
+
+const SECOND: &str = "ses_00000000000000000000000003";
+const GRANDCHILD: &str = "ses_00000000000000000000000004";
+const UNRELATED: &str = "ses_00000000000000000000000005";
+const VISIBLE_CHILD: &str = "ses_00000000000000000000000006";
+const REMOTE: &str = "ses_00000000000000000000000007";
+const OVERLAY: &str = "ses_00000000000000000000000008";
+const PROMOTED: &str = "ses_00000000000000000000000009";
+const NEW_CHILD: &str = "ses_00000000000000000000000010";
+const DEPARTED: &str = "ses_00000000000000000000000011";
+const FAILED: &str = "ses_00000000000000000000000012";
+const OTHER: &str = "ses_00000000000000000000000013";
+const GRANDPARENT: &str = "ses_00000000000000000000000014";
+
+fn approved(tab_id: &str) -> CloseTargetRef {
+    CloseTargetRef {
+        tab_id: tab_id.into(),
+        run_generation: 1,
+    }
+}
+
+fn close_batch(children: &[&str]) -> TabCloseWithChildrenParams {
+    TabCloseWithChildrenParams {
+        host_id: "test".into(),
+        request_id: "approved-batch".into(),
+        parent: approved(PARENT),
+        children: children.iter().map(|id| approved(id)).collect(),
+    }
+}
+
+fn start_batch(
+    f: &Fixture,
+    params: TabCloseWithChildrenParams,
+) -> tokio::task::JoinHandle<Result<TabCloseWithChildrenResult, RpcError>> {
+    let host = f.host.clone();
+    tokio::spawn(async move { host.tab_close_with_children(params).await })
+}
+
+fn promote(id: &str) -> TabMoveParams {
+    TabMoveParams {
+        tab_id: id.into(),
+        target: SessionMoveTarget::NewRoom { name: None },
+    }
+}
+
+fn restart_params(id: &str) -> TabRestartParams {
+    TabRestartParams {
+        tab_id: id.into(),
+        cols: 80,
+        rows: 24,
+        default_size: false,
+    }
+}
+
+fn natural_exit(id: &str, pty_id: u32) -> PtyEvent {
+    PtyEvent::Exited {
+        pty_id,
+        session_id: id.into(),
+        run_generation: 1,
+        exit_code: Some(7),
+        signal: None,
+    }
+}
+
+#[tokio::test]
+async fn parent_close_validation_does_not_consume_id_or_reserve() {
+    let mut f = Fixture::new(fixture_catalog()).await;
+    let valid = close_batch(&[CHILD]);
+    let invalid = [
+        (
+            TabCloseWithChildrenParams {
+                request_id: "  ".into(),
+                ..valid.clone()
+            },
+            ErrorKind::InvalidParams,
+        ),
+        (
+            TabCloseWithChildrenParams {
+                request_id: "é".repeat(129),
+                ..valid.clone()
+            },
+            ErrorKind::InvalidParams,
+        ),
+        (
+            TabCloseWithChildrenParams {
+                host_id: "wrong".into(),
+                ..valid.clone()
+            },
+            ErrorKind::Conflict,
+        ),
+        (
+            TabCloseWithChildrenParams {
+                parent: CloseTargetRef {
+                    run_generation: 0,
+                    ..valid.parent.clone()
+                },
+                ..valid.clone()
+            },
+            ErrorKind::InvalidParams,
+        ),
+        (
+            TabCloseWithChildrenParams {
+                children: vec![approved(CHILD); MAX_CLOSE_CHILDREN + 1],
+                ..valid.clone()
+            },
+            ErrorKind::InvalidParams,
+        ),
+        (
+            TabCloseWithChildrenParams {
+                children: vec![CloseTargetRef {
+                    run_generation: 0,
+                    ..approved(CHILD)
+                }],
+                ..valid.clone()
+            },
+            ErrorKind::InvalidParams,
+        ),
+        (close_batch(&[PARENT]), ErrorKind::InvalidParams),
+        (close_batch(&[CHILD, CHILD]), ErrorKind::InvalidParams),
+    ];
+    for (params, kind) in invalid {
+        assert_eq!(
+            f.host
+                .tab_close_with_children(params)
+                .await
+                .unwrap_err()
+                .data
+                .kind,
+            kind
+        );
+    }
+    {
+        let st = f.host.lock();
+        assert!(st.ops.close_batch_requests.is_empty());
+        assert!(st.ops.in_flight_closes.is_empty());
+    }
+    let parent_only = close_batch(&[]);
+    let task = start_batch(&f, parent_only);
+    let parent = f.expect("pty.kill").await;
+    assert_eq!(parent.params["pty_id"], 10);
+    f.reply(parent, json!({})).await;
+    assert_eq!(
+        task.await.unwrap().unwrap(),
+        TabCloseWithChildrenResult {
+            removed_room: true,
+            children: vec![]
+        }
+    );
+    assert!(f.host.lookup_tab_any(CHILD).is_ok());
+}
+
+#[tokio::test]
+async fn parent_close_targets_frozen_direct_hidden_runs_and_replays_exact_body() {
+    let mut catalog = fixture_catalog();
+    let mut remote = running_tab(REMOTE, 16, Some(PARENT.into()));
+    remote.parent_host_id = Some("other-host".into());
+    let mut overlay = running_tab(OVERLAY, 17, Some(PARENT.into()));
+    overlay.plugin_origin = Some(PluginTabOrigin::ActionTui {
+        plugin_name: "test".into(),
+        action_id: "action".into(),
+        mode: PluginTuiMode::Overlay,
+        source_digest: "a".repeat(64),
+        scope_room_id: None,
+        scope_tab_id: None,
+    });
+    catalog.rooms[0]
+        .tabs
+        .push(running_tab(VISIBLE_CHILD, 15, Some(PARENT.into())));
+    catalog.rooms[1].tabs.extend([
+        running_tab(SECOND, 12, Some(PARENT.into())),
+        running_tab(GRANDCHILD, 13, Some(CHILD.into())),
+        running_tab(UNRELATED, 14, None),
+        remote,
+        overlay,
+        running_tab(PROMOTED, 18, Some(PARENT.into())),
+    ]);
+    let mut f = Fixture::new(catalog).await;
+    let params = close_batch(&[
+        SECOND,
+        GRANDCHILD,
+        UNRELATED,
+        VISIBLE_CHILD,
+        REMOTE,
+        OVERLAY,
+        PROMOTED,
+        CHILD,
+    ]);
+    f.host.tab_move(promote(PROMOTED)).unwrap();
+    f.host.lock().catalog.rooms[1]
+        .tabs
+        .push(running_tab(NEW_CHILD, 19, Some(PARENT.into())));
+    let task = start_batch(&f, params.clone());
+    let parent = f.expect("pty.kill").await;
+    assert_eq!(parent.params["pty_id"], 10);
+    assert_eq!(
+        f.host
+            .tab_close_with_children(params.clone())
+            .await
+            .unwrap_err()
+            .message,
+        "idempotent request is already in flight"
+    );
+    let mut reordered = params.clone();
+    reordered.children.swap(0, 1);
+    assert_eq!(
+        f.host
+            .tab_close_with_children(reordered.clone())
+            .await
+            .unwrap_err()
+            .message,
+        "request_id already used with different parameters"
+    );
+    for id in [PARENT, CHILD, SECOND] {
+        assert_eq!(
+            f.host.tab_move(promote(id)).unwrap_err().message,
+            "session lifecycle operation in flight"
+        );
+        assert_eq!(
+            f.host
+                .tab_restart_with_visibility(restart_params(id), false)
+                .await
+                .unwrap_err()
+                .message,
+            "session lifecycle operation in flight"
+        );
+    }
+    f.reply(parent, json!({})).await;
+    for id in [12, 11] {
+        let child = f.expect("pty.kill").await;
+        assert_eq!(child.params["pty_id"], id);
+        f.reply(child, json!({})).await;
+    }
+    let result = task.await.unwrap().unwrap();
+    use ChildCloseSkipReason::*;
+    assert_eq!(
+        result
+            .children
+            .iter()
+            .map(|c| c.skip_reason)
+            .collect::<Vec<_>>(),
+        [
+            None,
+            Some(NotEligible),
+            Some(NotEligible),
+            Some(Promoted),
+            Some(NotEligible),
+            Some(NotEligible),
+            Some(Promoted),
+            None
+        ]
+    );
+    assert_eq!(result.children[0].status, ChildCloseStatus::Ended);
+    assert_eq!(result.children[7].status, ChildCloseStatus::Ended);
+    assert_eq!(
+        f.host.tab_close_with_children(params).await.unwrap(),
+        result
+    );
+    assert_eq!(
+        f.host
+            .tab_close_with_children(reordered)
+            .await
+            .unwrap_err()
+            .message,
+        "request_id already used with different parameters"
+    );
+    for id in [
+        GRANDCHILD,
+        UNRELATED,
+        VISIBLE_CHILD,
+        REMOTE,
+        OVERLAY,
+        PROMOTED,
+        NEW_CHILD,
+    ] {
+        assert!(f.host.lookup_tab_any(id).is_ok(), "{id}");
+    }
+    for id in [PARENT, CHILD, SECOND] {
+        assert!(f.host.lookup_tab_any(id).is_err(), "{id}");
+    }
+}
+
+#[tokio::test]
+async fn parent_close_skips_an_earlier_restart_and_natural_exit() {
+    let mut catalog = fixture_catalog();
+    catalog.rooms[1]
+        .tabs
+        .push(running_tab(DEPARTED, 12, Some(PARENT.into())));
+    let mut f = Fixture::new(catalog).await;
+    let params = close_batch(&[CHILD, DEPARTED]);
+    let host = f.host.clone();
+    let restart = tokio::spawn(async move {
+        host.tab_restart_with_visibility(restart_params(CHILD), false)
+            .await
+    });
+    let kill = f.expect("pty.kill").await;
+    assert_eq!(kill.params["pty_id"], 11);
+    f.reply(kill, json!({})).await;
+    let spawn = f.expect("pty.spawn").await;
+    f.reply(spawn, json!({"pty_id": 13, "pid": 113})).await;
+    assert_eq!(restart.await.unwrap().unwrap().tab.run_generation, 2);
+    let host = f.host.clone();
+    let term = host.term().unwrap();
+    let exit = tokio::spawn(async move {
+        let note = Notification::new("pty.event", json!({"event": natural_exit(DEPARTED, 12)}));
+        host.handle_pty_event_line(&term, &serde_json::to_vec(&note).unwrap())
+            .await;
+    });
+    let notice = f.expect("session.send").await;
+    f.reply(notice, json!({})).await;
+    exit.await.unwrap();
+    let task = start_batch(&f, params);
+    let parent = f.expect("pty.kill").await;
+    assert_eq!(parent.params["pty_id"], 10);
+    f.reply(parent, json!({})).await;
+    let outcomes = task.await.unwrap().unwrap().children;
+    assert_eq!(
+        outcomes
+            .iter()
+            .map(|c| (c.status, c.skip_reason))
+            .collect::<Vec<_>>(),
+        [
+            (
+                ChildCloseStatus::Skipped,
+                Some(ChildCloseSkipReason::GenerationChanged)
+            ),
+            (
+                ChildCloseStatus::Skipped,
+                Some(ChildCloseSkipReason::AlreadyEnded)
+            ),
+        ]
+    );
+    assert_eq!(f.host.lookup_tab_any(CHILD).unwrap().run_generation, 2);
+}
+
+#[tokio::test]
+async fn parent_close_does_not_touch_children_if_parent_restarted_or_exited() {
+    let mut f = Fixture::new(fixture_catalog()).await;
+    let params = close_batch(&[CHILD]);
+    let host = f.host.clone();
+    let restart = tokio::spawn(async move {
+        host.tab_restart_with_visibility(restart_params(PARENT), false)
+            .await
+    });
+    let kill = f.expect("pty.kill").await;
+    assert_eq!(kill.params["pty_id"], 10);
+    assert_eq!(
+        f.host
+            .tab_close_with_children(params.clone())
+            .await
+            .unwrap_err()
+            .message,
+        "session lifecycle operation in flight"
+    );
+    f.reply(kill, json!({})).await;
+    let spawn = f.expect("pty.spawn").await;
+    f.reply(spawn, json!({"pty_id": 13, "pid": 113})).await;
+    assert_eq!(restart.await.unwrap().unwrap().tab.run_generation, 2);
+    let err = f
+        .host
+        .tab_close_with_children(params.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(err.data.code.as_deref(), Some("generation_mismatch"));
+    let mut event = natural_exit(PARENT, 13);
+    if let PtyEvent::Exited { run_generation, .. } = &mut event {
+        *run_generation = 2;
+    }
+    f.event(event).await;
+    let mut current = params;
+    current.parent.run_generation = 2;
+    assert_eq!(
+        f.host
+            .tab_close_with_children(current)
+            .await
+            .unwrap_err()
+            .message,
+        "parent session is no longer running"
+    );
+    assert!(f.host.lookup_tab_any(CHILD).is_ok());
+    assert!(f.host.lock().ops.close_batch_requests.is_empty());
+    assert!(f.host.lock().ops.in_flight_closes.is_empty());
+}
+
+#[tokio::test]
+async fn parent_close_hidden_parent_and_partial_child_failure_continue_in_order() {
+    let mut catalog = fixture_catalog();
+    let parent = catalog.rooms[0].tabs.pop().unwrap();
+    catalog.rooms[1]
+        .tabs
+        .extend([parent, running_tab(FAILED, 12, Some(PARENT.into()))]);
+    let mut f = Fixture::new(catalog).await;
+    let task = start_batch(&f, close_batch(&[FAILED, CHILD]));
+    let parent = f.expect("pty.kill").await;
+    assert_eq!(parent.params["pty_id"], 10);
+    f.reply(parent, json!({})).await;
+    let failed = f.expect("pty.kill").await;
+    assert_eq!(failed.params["pty_id"], 12);
+    let token = f.host.lock().tokens.issue(FAILED, 1).unwrap();
+    f.event(natural_exit(FAILED, 12)).await;
+    f.respond(Response::err(failed.id, internal("kill refused")))
+        .await;
+    let child = f.expect("pty.kill").await;
+    assert_eq!(child.params["pty_id"], 11);
+    f.reply(child, json!({})).await;
+    assert_eq!(
+        json!(task.await.unwrap().unwrap()),
+        json!({"removed_room": false, "children": [
+            {"tab_id": FAILED, "run_generation": 1, "status": "failed", "error": "kill refused"},
+            {"tab_id": CHILD, "run_generation": 1, "status": "ended"},
+        ]})
+    );
+    assert!(f.host.lookup_tab_any(FAILED).is_err());
+    assert!(f.host.lock().tokens.verify(&token).is_err());
+    assert!(f.host.lock().ops.deferred_exits.is_empty());
+}
+
+#[tokio::test]
+async fn parent_close_deferred_child_exit_survives_parent_success_failure_or_cancellation() {
+    for action in ["success", "failure", "cancel"] {
+        let mut catalog = fixture_catalog();
+        catalog.rooms[1]
+            .tabs
+            .push(running_tab(OTHER, 12, Some(PARENT.into())));
+        let mut f = Fixture::new(catalog).await;
+        let token = f.host.lock().tokens.issue(CHILD, 1).unwrap();
+        let params = close_batch(&[CHILD, OTHER]);
+        let task = start_batch(&f, params.clone());
+        let parent = f.expect("pty.kill").await;
+        assert_eq!(parent.params["pty_id"], 10);
+        f.event(natural_exit(CHILD, 11)).await;
+        assert!(f.host.lookup_tab_any(CHILD).is_ok());
+        match action {
+            "success" => {
+                f.reply(parent, json!({})).await;
+                let other = f.expect("pty.kill").await;
+                assert_eq!(other.params["pty_id"], 12);
+                f.reply(other, json!({})).await;
+                let result = task.await.unwrap().unwrap();
+                assert_eq!(result.children[0].status, ChildCloseStatus::Skipped);
+                assert_eq!(
+                    result.children[0].skip_reason,
+                    Some(ChildCloseSkipReason::AlreadyEnded)
+                );
+                assert_eq!(result.children[1].status, ChildCloseStatus::Ended);
+            }
+            "failure" | "cancel" => {
+                let task = if action == "cancel" {
+                    task.abort();
+                    assert!(task.await.unwrap_err().is_cancelled());
+                    None
+                } else {
+                    f.respond(Response::err(parent.id, internal("parent kill refused")))
+                        .await;
+                    Some(task)
+                };
+                let notice = f.expect("session.send").await;
+                assert_eq!(notice.params["to_session_id"], PARENT);
+                assert_eq!(
+                    f.host.tab_move(promote(CHILD)).unwrap_err().message,
+                    "session lifecycle operation in flight"
+                );
+                f.reply(notice, json!({})).await;
+                if let Some(task) = task {
+                    assert_eq!(
+                        task.await.unwrap().unwrap_err().message,
+                        "parent kill refused"
+                    );
+                } else {
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        while f.host.lock().ops.in_flight_closes.contains(CHILD) {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                }
+                assert!(
+                    f.host
+                        .tab_close_with_children(params)
+                        .await
+                        .unwrap_err()
+                        .message
+                        .starts_with("previous request outcome uncertain: ")
+                );
+                f.host.tab_move(promote(OTHER)).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert!(f.host.lookup_tab_any(CHILD).is_err());
+        assert!(f.host.lock().tokens.verify(&token).is_err());
+        let st = f.host.lock();
+        assert!(st.ops.in_flight_closes.is_empty());
+        assert!(st.ops.deferred_exits.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn parent_close_does_not_send_a_saved_pty_id_to_replacement_core() {
+    let mut catalog = fixture_catalog();
+    let mut parent = catalog.rooms[0].tabs.pop().unwrap();
+    parent.parent_session_id = Some(GRANDPARENT.into());
+    catalog.rooms[1].tabs.push(parent);
+    catalog.rooms[0]
+        .tabs
+        .push(running_tab(GRANDPARENT, 12, None));
+    let mut f = Fixture::new(catalog).await;
+    let mut replacement = Fixture::new(fixture_catalog()).await;
+    let task = start_batch(&f, close_batch(&[CHILD]));
+    let parent = f.expect("pty.kill").await;
+    assert_eq!(parent.params["pty_id"], 10);
+    f.reply(parent, json!({})).await;
+    // Disconnect during the parent's exit notice, after kill and before child I/O.
+    let notice = f.expect("session.send").await;
+    assert_eq!(notice.params["to_session_id"], GRANDPARENT);
+    let old_term = f.host.term().unwrap();
+    let new_term = replacement.host.term().unwrap();
+    {
+        let mut st = f.host.lock();
+        old_term.close();
+        st.term = new_term;
+    }
+    let result = task.await.unwrap().unwrap();
+    assert_eq!(result.children[0].status, ChildCloseStatus::Failed);
+    assert_eq!(
+        result.children[0].error.as_deref(),
+        Some("terminal connection closed")
+    );
+    assert!(f.host.lookup_tab_any(PARENT).is_err());
+    let mut byte = [0];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), replacement.peer.read(&mut byte))
+            .await
+            .is_err()
+    );
+    assert!(f.host.lookup_tab_any(CHILD).is_ok());
 }
 
 fn tab_create(key: &str) -> TabCreateParams {

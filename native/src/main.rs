@@ -35,7 +35,8 @@ use agent_list::{
 use agent_modal::{AgentSettingsModal, PresetDetectionState};
 use ddg_agents_proto::frame::MAX_PENDING;
 use ddg_agents_proto::host::{
-    AttachedRepoRecord, Catalog, ExecutorSpec, MAX_TABS_PER_ROOM, PaneNode, ResetNotice, RoomIconMeta, RoomId,
+    AttachedRepoRecord, Catalog, ChildCloseSkipReason, ChildCloseStatus, CloseTargetRef, ExecutorSpec,
+    FEATURE_PARENT_CLOSE_V1, MAX_TABS_PER_ROOM, PaneNode, ResetNotice, RoomIconMeta, RoomId,
     RoomKind, RoomLayout, RoomRecord, RoomVisibility, SessionMoveTarget, SplitAxis, TabActivity,
     TabCreateParams, TabId, TabRecord, TabRuntimeState, TabSplitParams, WorktreeScope,
 };
@@ -1149,7 +1150,12 @@ impl RenameModalState {
     }
 }
 
-struct PeekEndState {
+struct CloseChildCandidate {
+    target: CloseTargetRef,
+    title: String,
+}
+
+struct ParentCloseState {
     host: String,
     identity: String,
     conn_id: u64,
@@ -1158,13 +1164,45 @@ struct PeekEndState {
     run_generation: u64,
     title: String,
     host_label: String,
+    children: Vec<CloseChildCandidate>,
+    include_children: bool,
     keep_focus: FocusHandle,
+    checkbox_focus: FocusHandle,
     end_focus: FocusHandle,
     request: Option<String>,
     error: Option<String>,
+    uncertain: bool,
+    connection_invalidated: bool,
 }
 
-impl PeekEndState {
+type PeekEndState = ParentCloseState;
+
+impl ParentCloseState {
+    fn confirm_label(&self, current: bool) -> String {
+        if self.request.is_some() {
+            "Ending…".into()
+        } else if self.children.is_empty() {
+            if current && self.error.is_some() { "Retry end session" } else { "End session" }.into()
+        } else if !self.include_children {
+            "End parent only".into()
+        } else if self.children.len() == 1 {
+            "End parent and 1 session".into()
+        } else {
+            format!("End parent and {} sessions", self.children.len())
+        }
+    }
+
+    fn display_children(&self) -> String {
+        self.children.iter().map(|child| {
+            format!("{} …{}", child.title, close_short_id(&child.target.tab_id))
+        }).collect::<Vec<_>>().join(" · ")
+    }
+
+    fn contains_focus(&self, window: &Window) -> bool {
+        [&self.keep_focus, &self.checkbox_focus, &self.end_focus].iter()
+            .any(|focus| focus.is_focused(window))
+    }
+
     fn matches(&self, peek: &PeekState) -> bool {
         self.host == peek.host
             && self.room == peek.room
@@ -1173,8 +1211,13 @@ impl PeekEndState {
     }
 }
 
+fn close_short_id(id: &str) -> &str {
+    id.get(id.len().saturating_sub(6)..).unwrap_or(id)
+}
+
 enum ActiveOverlay {
     PeekEnd(Box<PeekEndState>),
+    ParentClose(Box<ParentCloseState>),
     MachineModal(Box<MachineModal>),
     RenameModal(RenameModalState),
     Worktree(Box<WorktreeModal>),
@@ -1460,6 +1503,13 @@ type TestInputSink = Box<dyn Fn(&str, u32, &[u8])>;
 #[derive(Debug, PartialEq, Eq)]
 enum TestTabRequest {
     Close(String, TabId),
+    CloseWithChildren {
+        host: String,
+        identity: String,
+        parent: CloseTargetRef,
+        children: Vec<CloseTargetRef>,
+        peek: bool,
+    },
     Attach(String, RoomId, TabId),
     Detach(String, u32),
 }
@@ -2760,6 +2810,60 @@ impl Desktop {
             == Some((state.identity.as_str(), state.conn_id))
     }
 
+    fn direct_close_children(&self, host: &str, parent_id: &str) -> Vec<CloseChildCandidate> {
+        let Some(machine) = self.machine(host).filter(|m| m.has_live_catalog()) else {
+            return Vec::new();
+        };
+        let ConnectionState::Connected { host_id, features, .. } = &machine.conn_state else {
+            return Vec::new();
+        };
+        if !features.iter().any(|feature| feature == FEATURE_PARENT_CLOSE_V1) {
+            return Vec::new();
+        }
+        machine.background.iter().map(|(_, tab)| tab).filter(|tab| {
+            !tab.plugin_owned && !tab.closing && tab.is_running()
+                && tab.parent.as_ref().is_some_and(|(host, id)| {
+                    id == parent_id && host.as_deref().is_none_or(|host| host == host_id)
+                })
+        }).map(|tab| CloseChildCandidate {
+            target: CloseTargetRef { tab_id: tab.id.clone(), run_generation: tab.run_generation },
+            title: tab.display_title(48),
+        }).collect()
+    }
+
+    fn close_confirmation(&self) -> Option<(&ParentCloseState, bool, bool)> {
+        let (state, peek) = match &self.active_overlay {
+            Some(ActiveOverlay::PeekEnd(state)) => (state, true),
+            Some(ActiveOverlay::ParentClose(state)) => (state, false),
+            _ => return None,
+        };
+        let current = !state.connection_invalidated && if peek {
+            self.peek_end_is_current(state)
+        } else {
+            self.parent_close_is_current(state)
+        };
+        Some((state, peek, current))
+    }
+
+    fn close_confirmation_mut(&mut self) -> Option<&mut ParentCloseState> {
+        match &mut self.active_overlay {
+            Some(ActiveOverlay::PeekEnd(state) | ActiveOverlay::ParentClose(state)) => Some(state),
+            _ => None,
+        }
+    }
+
+    fn parent_close_is_current(&self, state: &ParentCloseState) -> bool {
+        self.machine(&state.host).is_some_and(|machine| {
+            machine.has_live_catalog()
+                && matches!(&machine.conn_state, ConnectionState::Connected { host_id, conn_id, .. }
+                    if *host_id == state.identity && *conn_id == state.conn_id)
+                && machine.rooms.iter().find(|room| room.id == state.room).is_some_and(|room| {
+                    room.tabs.iter().any(|tab| tab.id == state.tab_id
+                        && tab.run_generation == state.run_generation && tab.is_running() && !tab.closing)
+                })
+        })
+    }
+
     fn open_peek_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_overlay.is_some() {
             return;
@@ -2779,19 +2883,37 @@ impl Desktop {
             run_generation: peek.tab.run_generation,
             title: peek.tab.display_title(80),
             host_label: self.machine(&peek.host).unwrap().profile.label.clone(),
+            children: self.direct_close_children(&peek.host, &peek.tab.id),
+            include_children: false,
             keep_focus: cx.focus_handle(),
+            checkbox_focus: cx.focus_handle(),
             end_focus: cx.focus_handle(),
             request: None,
             error: None,
+            uncertain: false,
+            connection_invalidated: false,
         };
+        self.open_close_confirmation(state, true, window, cx);
+    }
+
+    fn open_close_confirmation(&mut self, state: ParentCloseState, peek: bool, window: &mut Window, cx: &App) {
         self.close_find(window);
         state.keep_focus.focus(window);
-        self.active_overlay = Some(ActiveOverlay::PeekEnd(Box::new(state)));
+        self.active_overlay = Some(if peek { ActiveOverlay::PeekEnd(Box::new(state)) }
+            else { ActiveOverlay::ParentClose(Box::new(state)) });
         self.sync_terminal_interaction(Some(window), cx);
     }
 
-    fn finish_peek_end(&mut self, end: bool, window: &mut Window) {
-        let Some(ActiveOverlay::PeekEnd(state)) = &self.active_overlay else {
+    fn toggle_close_children(&mut self) {
+        if self.close_confirmation().is_some_and(|(state, _, current)| {
+            current && !state.uncertain && state.request.is_none() && !state.children.is_empty()
+        }) && let Some(state) = self.close_confirmation_mut() {
+            state.include_children = !state.include_children;
+        }
+    }
+
+    fn finish_close_confirmation(&mut self, end: bool, window: &mut Window) {
+        let Some((state, peek, current)) = self.close_confirmation() else {
             return;
         };
         if state.request.is_some() {
@@ -2802,19 +2924,36 @@ impl Desktop {
             self.focus.focus(window);
             return;
         }
-        if !self.peek_end_is_current(state) {
+        if !current || state.uncertain {
             return;
         }
-        let request = self.bridge.close_tab(
-            &state.host,
-            state.tab_id.clone(),
-            Some((&state.identity, state.conn_id)),
-        );
-        #[cfg(test)]
-        if request.is_some() {
-            self.test_tab_requests.push(TestTabRequest::Close(state.host.clone(), state.tab_id.clone()));
-        }
-        if let Some(ActiveOverlay::PeekEnd(state)) = &mut self.active_overlay {
+        let request = if state.children.is_empty() {
+            let request = self.bridge.close_tab(&state.host, state.tab_id.clone(), Some((&state.identity, state.conn_id)));
+            #[cfg(test)]
+            if request.is_some() {
+                self.test_tab_requests.push(TestTabRequest::Close(state.host.clone(), state.tab_id.clone()));
+            }
+            request
+        } else {
+            let parent = CloseTargetRef { tab_id: state.tab_id.clone(), run_generation: state.run_generation };
+            let children: Vec<_> = if state.include_children {
+                state.children.iter().map(|child| child.target.clone()).collect()
+            } else {
+                Vec::new()
+            };
+            #[cfg(test)]
+            let submitted = TestTabRequest::CloseWithChildren {
+                host: state.host.clone(), identity: state.identity.clone(),
+                parent: parent.clone(), children: children.clone(), peek,
+            };
+            let request = self.bridge.close_tab_with_children(&state.host, &state.identity, state.conn_id, parent, children, peek);
+            #[cfg(test)]
+            if request.is_some() {
+                self.test_tab_requests.push(submitted);
+            }
+            request
+        };
+        if let Some(state) = self.close_confirmation_mut() {
             state.error = request.is_none().then(|| "Could not reach the host. Try again.".into());
             state.request = request;
         }
@@ -2974,13 +3113,41 @@ impl Desktop {
         if !self.is_active_connected() {
             return;
         }
+        if let (Some(machine), Some(room)) = (self.active_machine(), self.room())
+            && let Some(tab) = room.focused_tab()
+            && tab.is_running() && !tab.closing && !tab.plugin_owned
+            && let ConnectionState::Connected { host_id, conn_id, .. } = &machine.conn_state
+        {
+            let children = self.direct_close_children(&self.active_host_id, &tab.id);
+            if !children.is_empty() {
+                if self.active_overlay.is_some() {
+                    return;
+                }
+                let state = ParentCloseState {
+                    host: self.active_host_id.clone(), identity: host_id.clone(), conn_id: *conn_id,
+                    room: room.id.clone(), tab_id: tab.id.clone(), run_generation: tab.run_generation,
+                    title: tab.display_title(80), host_label: machine.profile.label.clone(),
+                    children, include_children: false, keep_focus: cx.focus_handle(),
+                    checkbox_focus: cx.focus_handle(), end_focus: cx.focus_handle(),
+                    request: None, error: None, uncertain: false, connection_invalidated: false,
+                };
+                self.open_close_confirmation(state, false, window, cx);
+                return;
+            }
+        }
         let hid = self.active_host_id.clone();
-        let Some(room) = self.room_mut() else {
-            return;
-        };
-        let Some(tab) = room.focused_tab_mut() else {
-            return;
-        };
+        let Some(tab_id) = self.project_focused_close() else { return; };
+        self.sync_terminal_interaction(Some(window), cx);
+        self.dismiss_unavailable_tab_rename();
+        #[cfg(test)]
+        self.test_tab_requests.push(TestTabRequest::Close(hid.clone(), tab_id.clone()));
+        let _ = self.bridge.close_tab(&hid, tab_id, None);
+    }
+
+    fn project_focused_close(&mut self) -> Option<TabId> {
+        let hid = self.active_host_id.clone();
+        let room = self.room_mut()?;
+        let tab = room.focused_tab_mut()?;
         tab.closing = true;
         tab.status = "Closing".into();
         // Any late attach response must be detached rather than installed.
@@ -3011,11 +3178,7 @@ impl Desktop {
         }
         self.agent_ui.invalidate();
         self.observe_plugin_view();
-        self.sync_terminal_interaction(Some(window), cx);
-        self.dismiss_unavailable_tab_rename();
-        #[cfg(test)]
-        self.test_tab_requests.push(TestTabRequest::Close(hid.clone(), tab_id.clone()));
-        let _ = self.bridge.close_tab(&hid, tab_id, None);
+        Some(tab_id)
     }
 
     fn canvas_bounds(&self) -> PaneRect {
@@ -3734,7 +3897,7 @@ impl Desktop {
         self.dismiss_unavailable_room_rename(cx);
         let ended = matches!(&self.active_overlay, Some(ActiveOverlay::PeekEnd(state))
             if state.host == host_id && state.identity == catalog.host_id
-                && (state.request.is_some() || state.error.is_some())
+                && state.children.is_empty() && (state.request.is_some() || state.error.is_some())
                 && self.peek.as_ref().is_some_and(|peek| state.matches(peek))
                 && !catalog.rooms.iter().flat_map(|room| &room.tabs).any(|tab| tab.id == state.tab_id));
         if ended {
@@ -3878,10 +4041,14 @@ impl Desktop {
                 }
                 self.dismiss_unavailable_room_rename(cx);
                 if (lost_conn || new_connection)
-                    && let Some(ActiveOverlay::PeekEnd(end)) = &mut self.active_overlay
-                    && end.host == host_id && end.request.take().is_some()
+                    && let Some(end) = self.close_confirmation_mut()
+                    && end.host == host_id
                 {
-                    end.error = Some("Connection changed before the host confirmed removal. Reconnect and reopen the confirmation to check the session.".into());
+                    end.connection_invalidated = true;
+                    if end.request.take().is_some() {
+                        end.uncertain = !end.children.is_empty();
+                        end.error = Some("Connection changed before the host confirmed removal. Reconnect and reopen the confirmation to check the session.".into());
+                    }
                 }
                 if lost_conn || new_connection {
                     self.peek_releasing.retain(|(host, _), _| host != host_id);
@@ -4199,6 +4366,52 @@ impl Desktop {
                     }
                 }
             }
+            BridgeEvent::TabCloseWithChildrenFinished { request_id, parent_tab_id, peek, result } => {
+                let Some((state, is_peek, _)) = self.close_confirmation() else { return; };
+                if peek != is_peek || state.host != host_id || state.tab_id != parent_tab_id
+                    || state.request.as_ref() != Some(&request_id)
+                {
+                    return;
+                }
+                match result {
+                    Ok(result) => {
+                        let still_focused = !peek && self.active_host_id == host_id
+                            && self.room().is_some_and(|room| room.id == state.room
+                                && room.focused_tab().is_some_and(|tab| tab.id == parent_tab_id
+                                    && tab.run_generation == state.run_generation));
+                        self.active_overlay = None;
+                        if peek {
+                            self.close_peek(false);
+                        } else if still_focused {
+                            self.project_focused_close();
+                            self.dismiss_unavailable_tab_rename();
+                        }
+                        let ended = result.children.iter().filter(|child| child.status == ChildCloseStatus::Ended).count();
+                        let failed = result.children.iter().filter(|child| child.status == ChildCloseStatus::Failed).count();
+                        let skipped = result.children.len() - ended - failed;
+                        if skipped + failed > 0 {
+                            let reasons = [
+                                (ChildCloseSkipReason::AlreadyEnded, "already ended"),
+                                (ChildCloseSkipReason::Promoted, "promoted"),
+                                (ChildCloseSkipReason::GenerationChanged, "generation changed"),
+                                (ChildCloseSkipReason::Busy, "busy"),
+                                (ChildCloseSkipReason::NotEligible, "not eligible"),
+                            ].into_iter().filter_map(|(reason, label)| {
+                                let count = result.children.iter().filter(|child| child.skip_reason == Some(reason)).count();
+                                (count > 0).then(|| format!("{count} {label}"))
+                            }).collect::<Vec<_>>().join(", ");
+                            let details = if reasons.is_empty() { String::new() } else { format!(" ({reasons})") };
+                            self.notice = Some(format!("Parent ended. Background sessions: {ended} ended, {skipped} skipped{details}, {failed} failed. Inspect remaining sessions in Peek to end them individually."));
+                        }
+                    }
+                    Err(error) => {
+                        let state = self.close_confirmation_mut().unwrap();
+                        state.request = None;
+                        state.error = Some(sanitize_display_text(&error.message, 240));
+                        state.uncertain = error.uncertain;
+                    }
+                }
+            }
             BridgeEvent::TabCloseFailed { tab_id, peek_request, message } => {
                 if let Some(request) = peek_request {
                     if let Some(ActiveOverlay::PeekEnd(state)) = &mut self.active_overlay
@@ -4331,8 +4544,8 @@ impl Desktop {
         let mut depth = 0;
         let mut stream_changed = false;
         let mut metadata_changed = false;
-        let peek_end_focused = matches!(&self.active_overlay, Some(ActiveOverlay::PeekEnd(state))
-            if state.keep_focus.is_focused(window) || state.end_focus.is_focused(window));
+        let close_confirmation_focused = self.close_confirmation()
+            .is_some_and(|(state, _, _)| state.contains_focus(window));
         let mut first = Some(first);
         loop {
             if perf_enabled() {
@@ -4397,7 +4610,7 @@ impl Desktop {
             p.data_bytes += bytes as u64;
             p.queue_depth_max = p.queue_depth_max.max(depth);
         });
-        if peek_end_focused && self.active_overlay.is_none() {
+        if close_confirmation_focused && self.active_overlay.is_none() {
             self.focus.focus(window);
             if self.peek.is_none() {
                 self.record_focus_control();
@@ -8186,7 +8399,12 @@ impl Desktop {
         match action {
             TabAction::NewRoom => self.new_room(window, cx),
             TabAction::Add => self.add_tab(),
-            TabAction::Close => self.close_focused_tab(window, cx),
+            TabAction::Close => {
+                self.close_focused_tab(window, cx);
+                if matches!(self.active_overlay, Some(ActiveOverlay::ParentClose(_))) {
+                    return; // Preserve the modal's Cancel focus.
+                }
+            }
             TabAction::Rename => return self.open_tab_rename(window, cx),
             TabAction::SplitHorizontal => self.split_focused(SplitAxis::Horizontal),
             TabAction::SplitVertical => self.split_focused(SplitAxis::Vertical),
@@ -9003,13 +9221,14 @@ impl Desktop {
         )
     }
 
-    fn peek_end_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let Some(ActiveOverlay::PeekEnd(state)) = &self.active_overlay else {
-            return None;
-        };
+    fn close_confirmation_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (state, _, current) = self.close_confirmation()?;
         let pending = state.request.is_some();
-        let current = self.peek_end_is_current(state);
-        let short_id = state.tab_id.get(state.tab_id.len().saturating_sub(6)..).unwrap_or(&state.tab_id);
+        let enabled = !pending && current && !state.uncertain;
+        let count = state.children.len();
+        let batch = count > 0;
+        let short_id = close_short_id(&state.tab_id);
+        let host_label = sanitize_display_text(&state.host_label, 80);
         let error = state.error.as_deref().or((!current && !pending).then_some(
             "The session or connection changed. Close this confirmation before trying again.",
         ));
@@ -9025,9 +9244,24 @@ impl Desktop {
                         (true, false) => 0xf2f2f2,
                     }))
                     .when(enabled, |b| b.hover(|b| b.bg(rgb(if end { 0x562e34 } else { 0x394354 }))))
-            }, move |this, window, _| this.finish_peek_end(end, window))
+            }, move |this, window, _| this.finish_close_confirmation(end, window))
             .debug_selector(move || id.into())
         };
+        let checkbox = batch.then(|| {
+            let mark = if state.include_children { "[✓]" } else { "[ ]" };
+            let label = if count == 1 { format!("{mark} Also end this background session") }
+                else { format!("{mark} Also end these {count} background sessions") };
+            Self::action_button_with_style(cx, "close-include-children", label, enabled, |button| {
+                button.track_focus(&state.checkbox_focus).border_1().border_color(rgba(0x00000000))
+                    .focus(|b| b.border_color(rgb(0x8db7ff)))
+                    .text_color(rgb(if enabled { 0xf2f2f2 } else { 0x9a9a9a }))
+            }, |this, window, _| {
+                if let Some((state, _, _)) = this.close_confirmation() {
+                    state.checkbox_focus.focus(window);
+                }
+                this.toggle_close_children();
+            }).debug_selector(|| "close-include-children".into())
+        });
         Some(deferred(
             div()
                 .absolute().top_0().left_0().size_full()
@@ -9040,24 +9274,38 @@ impl Desktop {
                         .overflow_y_scroll()
                         .p_3().rounded_md().border_1().border_color(rgb(0x505050)).bg(rgb(0x252525))
                         .flex().flex_col().gap_2()
-                        .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child("End session?"))
-                        .child(div().truncate().child(state.title.clone()))
-                        .child(div().flex().gap_1().text_xs().text_color(rgb(0xbcbcbc))
-                            .child(div().min_w_0().truncate().child(sanitize_display_text(&state.host_label, 80)))
-                            .child(div().flex_none().child(format!("· …{short_id}"))))
-                        .child(div().text_xs().text_color(rgb(0xbcbcbc)).child(
-                            if pending { "Waiting for the host to remove this session…" }
-                            else { "This stops the session and any work running in it." },
-                        ))
+                        .when(batch, |dialog| dialog
+                            .child(div().flex().gap_2().justify_between()
+                                .child(div().min_w_0().font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("End {} on {host_label}?", state.title)))
+                                .child(div().flex_none().text_xs().child(format!("…{short_id}"))))
+                            .child(div().text_xs().text_color(rgb(0xbcbcbc)).child(if count == 1 {
+                                format!("1 background session was started by {}.", state.title)
+                            } else {
+                                format!("{count} background sessions were started by {}.", state.title)
+                            }))
+                            .children(checkbox)
+                            .child(div().id("close-child-list").max_h(px(self.ui_scale.px(96.)))
+                                .overflow_y_scroll().text_xs().pl_2().text_color(rgb(0xbcbcbc))
+                                .debug_selector(|| "close-child-list".into()).child(state.display_children())))
+                        .when(!batch, |dialog| dialog
+                            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child("End session?"))
+                            .child(div().truncate().child(state.title.clone()))
+                            .child(div().flex().gap_1().text_xs().text_color(rgb(0xbcbcbc))
+                                .child(div().min_w_0().truncate().child(host_label))
+                                .child(div().flex_none().child(format!("· …{short_id}"))))
+                            .child(div().text_xs().text_color(rgb(0xbcbcbc)).child(
+                                if pending { "Waiting for the host to remove this session…" }
+                                else { "This stops the session and any work running in it." },
+                            )))
                         .children(error.map(|error| {
                             div().debug_selector(|| "peek-end-error".into())
                                 .text_xs().text_color(rgb(0xffadb5)).child(error.to_owned())
                         }))
                         .child(div().flex().flex_wrap().justify_end().gap_2()
-                            .child(button(cx, false, &state.keep_focus, !pending, "peek-keep-session", "Keep session"))
-                            .child(button(cx, true, &state.end_focus, !pending && current, "peek-confirm-end",
-                                if pending { "Ending…" } else if error.is_some() && current { "Retry end session" } else { "End session" },
-                            ))),
+                            .child(button(cx, false, &state.keep_focus, !pending, "peek-keep-session",
+                                if batch { "Cancel".to_owned() } else { "Keep session".to_owned() }))
+                            .child(button(cx, true, &state.end_focus, enabled, "peek-confirm-end", state.confirm_label(current)))),
                 ),
         ))
     }
@@ -9549,21 +9797,26 @@ impl Desktop {
             return;
         }
         self.input_owner_repeat.remove(&key.key);
-        if let Some(ActiveOverlay::PeekEnd(state)) = &self.active_overlay {
+        let close_current = self.close_confirmation().map(|(_, _, current)| current);
+        if let (Some(ActiveOverlay::PeekEnd(state) | ActiveOverlay::ParentClose(state)), Some(current)) =
+            (&self.active_overlay, close_current)
+        {
             self.input_owner_repeat.insert(key.key.clone());
             cx.stop_propagation();
             window.prevent_default();
             if !event.is_held && state.request.is_none() {
                 match key.key.as_str() {
-                    "escape" => self.finish_peek_end(false, window),
-                    "tab" if self.peek_end_is_current(state) => {
-                        if state.end_focus.is_focused(window) {
-                            state.keep_focus.focus(window);
-                        } else {
-                            state.end_focus.focus(window);
-                        }
+                    "escape" => self.finish_close_confirmation(false, window),
+                    "tab" if current && !state.uncertain => {
+                        let [keep, checkbox, end] = [&state.keep_focus, &state.checkbox_focus, &state.end_focus];
+                        let order: &[_] = if state.children.is_empty() { &[keep, end] } else { &[keep, checkbox, end] };
+                        let index = order.iter().position(|focus| focus.is_focused(window)).unwrap_or(0);
+                        let step = if key.modifiers.shift { order.len() - 1 } else { 1 };
+                        order[(index + step) % order.len()].focus(window);
                     }
-                    "enter" | "space" => self.finish_peek_end(state.end_focus.is_focused(window), window),
+                    "space" if state.checkbox_focus.is_focused(window) => self.toggle_close_children(),
+                    "enter" | "space" if state.end_focus.is_focused(window) => self.finish_close_confirmation(true, window),
+                    "enter" | "space" if state.keep_focus.is_focused(window) => self.finish_close_confirmation(false, window),
                     _ => {}
                 }
                 cx.notify();
@@ -11978,7 +12231,7 @@ impl Render for Desktop {
             .children(recovery)
             .children(self.worktree_modal_view(cx))
             .children(self.rename_modal(cx))
-            .children(self.peek_end_modal(cx))
+            .children(self.close_confirmation_modal(cx))
             .children(self.machine_modal_view(cx))
             .children(self.launcher_view(cx))
             .children(self.plugin_palette_view(cx))
@@ -12436,6 +12689,10 @@ mod tests {
         mod peek_end {
             use super::{connected_terminals, desktop, split_room_rec};
             use crate::tests::{room_rec, tab_rec};
+            use crate::{CloseTargetRef, FEATURE_PARENT_CLOSE_V1, TabRecord};
+            use crate::host_bridge::TabCloseWithChildrenError;
+            use ddg_agents_proto::host::{ChildCloseOutcome, ChildCloseSkipReason, ChildCloseStatus, TabCloseWithChildrenResult};
+            use ddg_agents_proto::plugin::{PluginTabOrigin, PluginTuiMode};
             use crate::{
                 ActiveOverlay, BridgeEvent, BridgeInbox, BridgeMessage, Catalog, ConnectionState,
                 Desktop, HostBridge, QueuedMessage, RoomKind, RoomVisibility, TestTabRequest,
@@ -12486,7 +12743,325 @@ mod tests {
             }
 
             fn closes(d: &Desktop) -> Vec<&TestTabRequest> {
-                d.test_tab_requests.iter().filter(|request| matches!(request, TestTabRequest::Close(..))).collect()
+                d.test_tab_requests.iter().filter(|request| matches!(request,
+                    TestTabRequest::Close(..) | TestTabRequest::CloseWithChildren { .. })).collect()
+            }
+
+            fn target(tab: &TabRecord) -> CloseTargetRef {
+                CloseTargetRef { tab_id: tab.id.clone(), run_generation: tab.run_generation }
+            }
+
+            fn child(id: u32, title: &str, parent: &str, host: Option<&str>) -> TabRecord {
+                let mut tab = tab_rec(id, true);
+                tab.run_generation = id.into();
+                tab.title = title.into();
+                tab.parent_session_id = Some(parent.into());
+                tab.parent_host_id = host.map(str::to_owned);
+                tab
+            }
+
+            fn batch_fixture(cx: &mut TestAppContext, peek: bool, capable: bool, children: bool)
+                -> (Entity<Desktop>, &mut VisualTestContext, Catalog, CloseTargetRef, Vec<CloseTargetRef>)
+            {
+                let (view, cx) = desktop(cx);
+                let mut parent = tab_rec(20, true);
+                parent.title = "build".into();
+                parent.run_generation = 17;
+                let tests = child(21, "tests", &parent.id, None);
+                let docs = child(22, "docs", &parent.id, Some("daemon-local"));
+                let mut overlay = child(25, "overlay", &parent.id, None);
+                overlay.plugin_origin = Some(PluginTabOrigin::ActionTui {
+                    plugin_name: "fixture".into(), source_digest: "fixture".into(), action_id: "edit".into(),
+                    mode: PluginTuiMode::Overlay, scope_room_id: None, scope_tab_id: None,
+                });
+                let mut hidden = room_rec(4, if children {
+                    vec![tests.clone(), docs.clone(), child(23, "grandchild", &tests.id, None),
+                        child(24, "remote", &parent.id, Some("remote")), overlay]
+                } else { vec![] });
+                hidden.id = HIDDEN.into();
+                hidden.kind = RoomKind::Background;
+                hidden.visibility = RoomVisibility::Hidden;
+                let mut visible = room_rec(1, vec![tab_rec(26, true)]);
+                if peek { hidden.tabs.push(parent.clone()); } else { visible.tabs.insert(0, parent.clone()); }
+                let mut catalog = Catalog::empty("daemon-local");
+                catalog.rooms = vec![visible, hidden, room_rec(6, vec![child(27, "promoted", &parent.id, None)])];
+                cx.update(|window, app| view.update(app, |d, cx| {
+                    d.machines[0].conn_state = ConnectionState::Connected {
+                        host_id: catalog.host_id.clone(), conn_id: 1,
+                        features: if capable { vec![FEATURE_PARENT_CLOSE_V1.into()] } else { vec![] },
+                    };
+                    d.apply_catalog("local", 1, 1, catalog.clone(), cx);
+                    if peek {
+                        assert!(d.open_background_peek("local", HIDDEN, &parent.id, window));
+                    } else {
+                        assert!(d.room_mut().unwrap().select_tab_by_id(&parent.id));
+                    }
+                    d.focus.focus(window);
+                    cx.notify();
+                }));
+                (view, cx, catalog, target(&parent), vec![target(&tests), target(&docs)])
+            }
+
+            fn batch_request(parent: CloseTargetRef, children: Vec<CloseTargetRef>, peek: bool) -> TestTabRequest {
+                TestTabRequest::CloseWithChildren { host: "local".into(), identity: "daemon-local".into(), parent, children, peek }
+            }
+
+            #[gpui::test]
+            fn parent_close_no_children_uses_one_legacy_close(cx: &mut TestAppContext) {
+                let (view, cx, _, parent, _) = batch_fixture(cx, false, true, false);
+                click(cx, "close-tab");
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    assert!(d.active_overlay.is_none());
+                    assert_eq!(closes(d), [&TestTabRequest::Close("local".into(), parent.tab_id)]);
+                });
+            }
+
+            #[gpui::test]
+            fn parent_close_old_host_uses_one_legacy_close(cx: &mut TestAppContext) {
+                let (view, cx, _, parent, _) = batch_fixture(cx, false, false, true);
+                click(cx, "close-tab");
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    assert!(d.active_overlay.is_none());
+                    assert_eq!(closes(d), [&TestTabRequest::Close("local".into(), parent.tab_id)]);
+                });
+            }
+
+            #[gpui::test]
+            fn parent_close_cancel_escape_and_unchecked_confirm(cx: &mut TestAppContext) {
+                let (view, cx, _, parent, _) = batch_fixture(cx, false, true, true);
+                click(cx, "close-tab");
+                frame(cx);
+                assert!(cx.debug_bounds("close-child-list").is_some());
+                cx.update(|window, app| {
+                    let d = view.read(app);
+                    let Some(ActiveOverlay::ParentClose(state)) = &d.active_overlay else { panic!() };
+                    assert!(state.keep_focus.is_focused(window));
+                    assert!(!state.include_children);
+                    assert_eq!(state.confirm_label(true), "End parent only");
+                    assert_eq!(state.display_children(), "tests …000021 · docs …000022");
+                    assert!(!d.room().unwrap().focused_tab().unwrap().closing);
+                });
+                click(cx, "peek-keep-session");
+                for key in ["escape", "enter"] {
+                    click(cx, "close-tab");
+                    cx.simulate_keystrokes(key);
+                    cx.update(|window, app| {
+                        let d = view.read(app);
+                        assert!(d.active_overlay.is_none() && d.focus.is_focused(window));
+                        assert!(closes(d).is_empty());
+                    });
+                }
+                click(cx, "close-tab");
+                cx.simulate_keystrokes("tab enter");
+                cx.update(|window, app| {
+                    let d = view.read(app);
+                    let (state, _, _) = d.close_confirmation().unwrap();
+                    assert!(state.checkbox_focus.is_focused(window) && !state.include_children);
+                    assert!(closes(d).is_empty());
+                });
+                click(cx, "peek-confirm-end");
+                cx.update(|_, app| assert_eq!(closes(view.read(app)), [&batch_request(parent, vec![], false)]));
+            }
+
+            #[gpui::test]
+            fn parent_close_shortcut_success_advances_focus_without_second_close(cx: &mut TestAppContext) {
+                let (view, cx, catalog, parent, _) = batch_fixture(cx, false, true, true);
+                cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-w" } else { "ctrl-w" });
+                cx.update(|window, app| {
+                    let (state, peek, current) = view.read(app).close_confirmation().unwrap();
+                    assert!(!peek && current && state.keep_focus.is_focused(window));
+                });
+                cx.simulate_keystrokes("shift-tab enter");
+                let expected = batch_request(parent.clone(), vec![], false);
+                let request_id = cx.update(|_, app| {
+                    let d = view.read(app);
+                    assert_eq!(closes(d), [&expected]);
+                    assert_eq!(d.room().unwrap().focused_tab_id(), Some(parent.tab_id.as_str()));
+                    d.close_confirmation().unwrap().0.request.clone().unwrap()
+                });
+                inject(&view, cx, &mut HostBridge::new(&[]).take_inbox(), BridgeEvent::TabCloseWithChildrenFinished {
+                    request_id, parent_tab_id: parent.tab_id, peek: false,
+                    result: Ok(TabCloseWithChildrenResult { removed_room: false, children: vec![] }),
+                });
+                cx.update(|window, app| {
+                    let d = view.read(app);
+                    assert!(d.active_overlay.is_none() && d.focus.is_focused(window));
+                    assert_eq!(d.room().unwrap().focused_tab_id(), Some(catalog.rooms[0].tabs[1].id.as_str()));
+                    assert_eq!(closes(d), [&expected]);
+                });
+            }
+
+            #[gpui::test]
+            fn parent_close_checked_snapshot_and_uncertain_failure(cx: &mut TestAppContext) {
+                let (view, cx, mut catalog, parent, children) = batch_fixture(cx, false, true, true);
+                click(cx, "close-tab");
+                cx.simulate_keystrokes("shift-tab");
+                cx.update(|window, app| assert!(view.read(app).close_confirmation().unwrap().0.end_focus.is_focused(window)));
+                cx.simulate_keystrokes("shift-tab space");
+                catalog.rooms[1].tabs.push(child(28, "late", &parent.tab_id, None));
+                let mut inbox = HostBridge::new(&[]).take_inbox();
+                inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { conn_id: 1, seq: 2, catalog });
+                cx.update(|_, app| {
+                    let (state, _, current) = view.read(app).close_confirmation().unwrap();
+                    assert!(state.include_children && current);
+                    assert_eq!(state.confirm_label(current), "End parent and 2 sessions");
+                    assert_eq!(state.display_children(), "tests …000021 · docs …000022");
+                });
+                cx.simulate_keystrokes("tab enter");
+                let expected = batch_request(parent.clone(), children, false);
+                let request_id = cx.update(|_, app| {
+                    let d = view.read(app);
+                    assert_eq!(closes(d), [&expected]);
+                    d.close_confirmation().unwrap().0.request.clone().unwrap()
+                });
+                for id in ["unrelated-request".into(), request_id.clone()] {
+                    inject(&view, cx, &mut inbox, BridgeEvent::TabCloseWithChildrenFinished {
+                        request_id: id.clone(), parent_tab_id: parent.tab_id.clone(), peek: false,
+                        result: Err(TabCloseWithChildrenError { message: "Lost response".into(), uncertain: true }),
+                    });
+                    cx.update(|_, app| {
+                        let (state, _, _) = view.read(app).close_confirmation().unwrap();
+                        assert_eq!(state.uncertain, id == request_id);
+                    });
+                }
+                click(cx, "close-include-children");
+                click(cx, "peek-confirm-end");
+                cx.simulate_keystrokes("enter");
+                assert!(cx.debug_bounds("peek-end-error").is_some());
+                cx.update(|_, app| {
+                    let d = view.read(app);
+                    let (state, _, _) = d.close_confirmation().unwrap();
+                    assert!(state.include_children && state.request.is_none());
+                    assert_eq!(state.error.as_deref(), Some("Lost response"));
+                    assert_eq!(state.display_children(), "tests …000021 · docs …000022");
+                    assert_eq!(closes(d), [&expected]);
+                });
+                cx.simulate_keystrokes("escape");
+                cx.update(|_, app| assert!(view.read(app).active_overlay.is_none()));
+            }
+
+            #[gpui::test]
+            fn parent_close_restart_exit_disconnect_and_connection_change_invalidate(cx: &mut TestAppContext) {
+                for cause in ["restart", "exit", "disconnect", "connection change"] {
+                    let (view, visual, mut catalog, parent, _) = batch_fixture(cx, false, true, true);
+                    click(visual, "close-tab");
+                    visual.simulate_keystrokes("tab space tab");
+                    let event = match cause {
+                        "restart" => {
+                            catalog.rooms[0].tabs[0].run_generation += 1;
+                            BridgeEvent::CatalogUpdated { conn_id: 1, seq: 2, catalog }
+                        }
+                        "exit" => BridgeEvent::SessionExited {
+                            session_id: parent.tab_id.clone(), room_id: catalog.rooms[0].id.clone(),
+                            run_generation: parent.run_generation, exit_code: Some(0),
+                        },
+                        "disconnect" => BridgeEvent::StateChanged(ConnectionState::Disconnected("fixture".into())),
+                        _ => BridgeEvent::StateChanged(ConnectionState::Connected {
+                            host_id: catalog.host_id.clone(), conn_id: 2, features: vec![FEATURE_PARENT_CLOSE_V1.into()],
+                        }),
+                    };
+                    inject(&view, visual, &mut HostBridge::new(&[]).take_inbox(), event);
+                    click(visual, "peek-confirm-end");
+                    visual.simulate_keystrokes("enter");
+                    assert!(visual.debug_bounds("peek-end-error").is_some(), "{cause}");
+                    visual.update(|_, app| {
+                        let d = view.read(app);
+                        assert!(!d.close_confirmation().unwrap().2, "{cause}");
+                        assert!(closes(d).is_empty(), "{cause}");
+                    });
+                    visual.simulate_keystrokes("escape");
+                }
+            }
+
+            #[gpui::test]
+            fn parent_close_pending_disconnect_ignores_late_results_for_both_modals(cx: &mut TestAppContext) {
+                for peek in [false, true] {
+                    let (view, visual, mut catalog, parent, children) = batch_fixture(cx, peek, true, true);
+                    click(visual, if peek { "peek-end" } else { "close-tab" });
+                    visual.simulate_keystrokes("tab space tab enter");
+                    let expected = batch_request(parent.clone(), children, peek);
+                    let request_id = visual.update(|_, app| {
+                        let d = view.read(app);
+                        assert_eq!(closes(d), [&expected]);
+                        d.close_confirmation().unwrap().0.request.clone().unwrap()
+                    });
+                    let mut inbox = HostBridge::new(&[]).take_inbox();
+                    inject(&view, visual, &mut inbox,
+                        BridgeEvent::StateChanged(ConnectionState::Disconnected("fixture".into())));
+                    inject(&view, visual, &mut inbox, BridgeEvent::StateChanged(ConnectionState::Connected {
+                        host_id: catalog.host_id.clone(), conn_id: 2, features: vec![FEATURE_PARENT_CLOSE_V1.into()],
+                    }));
+                    catalog.rooms[1].tabs.push(child(28, "late", &parent.tab_id, None));
+                    inject(&view, visual, &mut inbox, BridgeEvent::CatalogUpdated { conn_id: 2, seq: 2, catalog });
+                    for result in [
+                        Ok(TabCloseWithChildrenResult { removed_room: false, children: vec![] }),
+                        Err(TabCloseWithChildrenError { message: "stale rejection".into(), uncertain: false }),
+                    ] {
+                        inject(&view, visual, &mut inbox, BridgeEvent::TabCloseWithChildrenFinished {
+                            request_id: request_id.clone(), parent_tab_id: parent.tab_id.clone(), peek, result,
+                        });
+                        click(visual, "peek-confirm-end");
+                        visual.simulate_keystrokes("enter");
+                        visual.update(|_, app| {
+                            let d = view.read(app);
+                            let (state, is_peek, current) = d.close_confirmation().unwrap();
+                            assert_eq!(is_peek, peek);
+                            assert!(!current && state.uncertain && state.request.is_none());
+                            assert!(state.error.as_deref().unwrap().starts_with("Connection changed"));
+                            assert_eq!(state.display_children(), "tests …000021 · docs …000022");
+                            assert_eq!(closes(d), [&expected]);
+                        });
+                    }
+                    visual.simulate_keystrokes("escape");
+                    visual.update(|_, app| assert!(view.read(app).active_overlay.is_none()));
+                }
+            }
+
+            #[gpui::test]
+            fn parent_close_peek_opt_in_and_partial_notice_survive_catalog_removal(cx: &mut TestAppContext) {
+                let (view, cx, mut catalog, parent, children) = batch_fixture(cx, true, true, true);
+                click(cx, "peek-end");
+                cx.update(|window, app| {
+                    let d = view.read(app);
+                    let Some(ActiveOverlay::PeekEnd(state)) = &d.active_overlay else { panic!() };
+                    assert!(state.keep_focus.is_focused(window));
+                    assert!(!state.include_children);
+                    assert_eq!(state.confirm_label(true), "End parent only");
+                });
+                click(cx, "close-include-children");
+                click(cx, "peek-confirm-end");
+                let expected = batch_request(parent.clone(), children.clone(), true);
+                let request_id = cx.update(|_, app| {
+                    let d = view.read(app);
+                    assert_eq!(closes(d), [&expected]);
+                    d.close_confirmation().unwrap().0.request.clone().unwrap()
+                });
+                catalog.rooms[1].tabs.retain(|t| t.id != parent.tab_id);
+                let mut inbox = HostBridge::new(&[]).take_inbox();
+                inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { conn_id: 1, seq: 2, catalog });
+                inject(&view, cx, &mut inbox, BridgeEvent::TabCloseWithChildrenFinished {
+                    request_id, parent_tab_id: parent.tab_id, peek: true,
+                    result: Ok(TabCloseWithChildrenResult {
+                        removed_room: false,
+                        children: vec![ChildCloseOutcome {
+                            tab_id: children[0].tab_id.clone(), run_generation: children[0].run_generation,
+                            status: ChildCloseStatus::Skipped, skip_reason: Some(ChildCloseSkipReason::Promoted), error: None,
+                        }, ChildCloseOutcome {
+                            tab_id: children[1].tab_id.clone(), run_generation: children[1].run_generation,
+                            status: ChildCloseStatus::Failed, skip_reason: None, error: Some("fixture".into()),
+                        }],
+                    }),
+                });
+                frame(cx);
+                assert!(cx.debug_bounds("sidebar-notice").is_some());
+                cx.update(|window, app| {
+                    let d = view.read(app);
+                    assert!(d.active_overlay.is_none() && d.peek.is_none() && d.focus.is_focused(window));
+                    assert_eq!(d.notice.as_deref(), Some("Parent ended. Background sessions: 0 ended, 1 skipped (1 promoted), 1 failed. Inspect remaining sessions in Peek to end them individually."));
+                    assert_eq!(closes(d), [&expected]);
+                });
             }
 
             #[gpui::test]

@@ -21,6 +21,7 @@ pub const FEATURE_AGENT_RESUME_V1: &str = "agent_resume_v1";
 pub const FEATURE_GIT_WORKTREES_V1: &str = "git_worktrees_v1";
 pub const MAX_REPOS_PER_ROOM: usize = 16;
 pub const FEATURE_TAB_CREATE_NAME_V1: &str = "tab_create_name_v1";
+pub const FEATURE_PARENT_CLOSE_V1: &str = "parent_close_v1";
 pub const FEATURE_ROOM_ICONS_V1: &str = "room_icons_v1";
 pub const MAX_ROOM_ICON_BYTES: usize = 128 * 1024;
 pub const MAX_ROOM_ICON_DIM: u16 = 256;
@@ -29,6 +30,7 @@ pub const MAX_ROOM_ICON_B64_BYTES: usize = MAX_ROOM_ICON_BYTES.div_ceil(3) * 4;
 pub const CATALOG_SCHEMA_VERSION: u32 = 2;
 pub const MAX_TABS_PER_ROOM: usize = 16;
 pub const MAX_BACKGROUND_TABS: usize = 64;
+pub const MAX_CLOSE_CHILDREN: usize = MAX_BACKGROUND_TABS;
 pub const MAX_CATALOG_BYTES: usize = 2 << 20;
 pub const MIN_SPLIT_RATIO_BP: u16 = 1500;
 pub const MAX_SPLIT_RATIO_BP: u16 = 8500;
@@ -1141,6 +1143,58 @@ pub struct TabCloseParams {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TabCloseResult {
     pub removed_room: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CloseTargetRef {
+    pub tab_id: TabId,
+    #[schemars(range(min = 1))]
+    pub run_generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TabCloseWithChildrenParams {
+    pub host_id: String,
+    pub parent: CloseTargetRef,
+    #[serde(default)]
+    pub children: Vec<CloseTargetRef>,
+    pub request_id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildCloseStatus {
+    Ended,
+    Skipped,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildCloseSkipReason {
+    AlreadyEnded,
+    Promoted,
+    GenerationChanged,
+    Busy,
+    NotEligible,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ChildCloseOutcome {
+    pub tab_id: TabId,
+    #[schemars(range(min = 1))]
+    pub run_generation: u64,
+    pub status: ChildCloseStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<ChildCloseSkipReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TabCloseWithChildrenResult {
+    pub removed_room: bool,
+    pub children: Vec<ChildCloseOutcome>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

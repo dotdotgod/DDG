@@ -16,7 +16,8 @@ use ddg_agents_proto::host::{
     HostAgentPresetsDetectParams, HostAgentPresetsDetectResult, PresetDetectStatus,
 };
 use ddg_agents_proto::host::{
-    Catalog, CatalogSubscribeResult, ExecutorSpec, HostEvent as WireHostEvent, HostHelloResult,
+    Catalog, CatalogSubscribeResult, ExecutorSpec, FEATURE_PARENT_CLOSE_V1,
+    HostEvent as WireHostEvent, HostHelloResult,
     ListHostsParams, ListHostsResult, MsgRecvParams, MsgRecvResult, MsgSendParams, MsgSendResult,
     MsgSubscribeParams, MsgSubscribeResult, PluginActionRunParams, PluginActionRunResult,
     PluginBadgesGetParams, PluginBadgesGetResult, PluginOverlayCloseParams, PluginOverlayCloseResult,
@@ -28,7 +29,8 @@ use ddg_agents_proto::host::{
     SessionCreateResult, SessionListParams, SessionListResult, SessionMoveParams,
     SessionMoveResult, SessionMoveTarget, SessionRestartParams, SessionRestartResult,
     SessionScreenParams, SessionScreenResult, SessionWriteParams, SessionWriteResult, TabActivity,
-    TabAttachParams, TabAttachResult, TabCloseParams, TabCloseResult, TabCreateParams,
+    TabAttachParams, TabAttachResult, TabCloseParams, TabCloseResult, TabCloseWithChildrenParams,
+    TabCloseWithChildrenResult, TabCreateParams,
     TabCreateResult, TabId, TabMarkSeenParams, TabMarkSeenResult, TabMoveParams, TabMsgSendParams,
     TabRenameParams, TabRenameResult, TabRestartParams, TabRestartResult, TabScreenParams,
     TabSplitParams, TabSplitResult, TabWriteParams,
@@ -1692,6 +1694,22 @@ impl HostClient {
         .await
     }
 
+    pub async fn tab_close_with_children(
+        &self,
+        params: TabCloseWithChildrenParams,
+    ) -> Result<TabCloseWithChildrenResult, RpcError> {
+        let conn = self.require_connection()?;
+        if !conn.supports_feature(FEATURE_PARENT_CLOSE_V1) {
+            return Err(RpcError::with_code(
+                ErrorKind::Unavailable,
+                "host_update_required",
+                "host does not advertise parent_close_v1",
+                None,
+            ));
+        }
+        Self::call_typed_on(conn, "host.tab_close_with_children", json!(params)).await
+    }
+
     pub async fn tab_restart(
         &self,
         tab_id: TabId,
@@ -2473,6 +2491,39 @@ mod tests {
             0
         );
         assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn parent_close_requires_capability_and_sends_only_the_approved_targets() {
+        let request = json!({
+            "host_id": "peer",
+            "request_id": "close-1",
+            "parent": {"tab_id": "ses_parent", "run_generation": 2},
+            "children": [{"tab_id": "ses_child", "run_generation": 3}]
+        });
+        let params: TabCloseWithChildrenParams = serde_json::from_value(request.clone()).unwrap();
+        let (old, _events, mut peer) = mock_client();
+        let err = old.tab_close_with_children(params.clone()).await.unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::Unavailable);
+        assert_eq!(err.data.code.as_deref(), Some("host_update_required"));
+        let mut byte = [0];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), peer.read(&mut byte))
+                .await
+                .is_err()
+        );
+
+        let (client, _events, mut peer) =
+            mock_client_with_features(vec![FEATURE_PARENT_CLOSE_V1.into()]);
+        let response = json!({
+            "removed_room": true,
+            "children": [{"tab_id": "ses_child", "run_generation": 3, "status": "ended"}]
+        });
+        let (result, _) = tokio::join!(
+            client.tab_close_with_children(params),
+            rpc_reply(&mut peer, "host.tab_close_with_children", request, response.clone())
+        );
+        assert_eq!(serde_json::to_value(result.unwrap()).unwrap(), response);
     }
 
     const WORKTREE_TEST_ROOM: &str = "rm_00000000000000000000000001";
