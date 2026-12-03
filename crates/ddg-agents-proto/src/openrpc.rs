@@ -92,6 +92,7 @@ pub fn agents_host_openrpc() -> Value {
             method::<host::TabClaimControlParams, terminal::PtyClaimControlResult>("host.tab_claim_control", "Claim exclusive input/resize control over a tab's running PTY."),
             method::<host::TabReleaseControlParams, terminal::PtyReleaseControlResult>("host.tab_release_control", "Release exclusive input/resize control over a tab's running PTY."),
             method::<host::TabCloseParams, host::TabCloseResult>("host.tab_close", "Explicitly terminate a tab's PTY and remove the tab after reaping. Keep an empty standard room if it has a custom name or icon."),
+            method::<host::TabCloseWithChildrenParams, host::TabCloseWithChildrenResult>("host.tab_close_with_children", "Operator-only: close a parent run first, then only the eligible, explicitly selected direct background child runs. Requires parent_close_v1."),
             method::<host::TabRestartParams, host::TabRestartResult>("host.tab_restart", "Explicitly start a new PTY on an exited or post-reboot stopped tab."),
             method::<host::TabResumeParams, host::TabResumeResult>("host.tab_resume", "As the operator, reopen the verified existing conversation of a visible stopped tab as a fresh run. Requires agent_resume_v1."),
             method::<host::RecoverySnapshotParams, host::RecoverySnapshotResult>("host.recovery_snapshot", "Read the connected host's recovery candidates as the operator without starting anything. Requires agent_resume_v1."),

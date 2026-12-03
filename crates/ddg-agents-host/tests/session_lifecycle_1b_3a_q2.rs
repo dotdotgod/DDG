@@ -5,9 +5,9 @@ mod common;
 use common::{HostSandbox, code, control_note, executor};
 use ddg_agents_proto::frame::{Frame, FrameKind, decode_resize};
 use ddg_agents_proto::host::{
-    FEATURE_DEFAULT_SIZE_FIT_V1, RoomCreateResult, RoomVisibility, SessionCreateResult,
-    SessionMoveResult, SessionRestartResult, TabAttachResult, TabCreateResult, TabRestartResult,
-    TabSplitResult,
+    ChildCloseStatus, FEATURE_DEFAULT_SIZE_FIT_V1, FEATURE_PARENT_CLOSE_V1, HostHelloResult,
+    RoomCreateResult, RoomVisibility, SessionCreateResult, SessionMoveResult, SessionRestartResult,
+    TabAttachResult, TabCloseWithChildrenResult, TabCreateResult, TabRestartResult, TabSplitResult,
 };
 use ddg_agents_proto::id::encode_base64;
 use ddg_agents_proto::terminal::{ControlMode, SessionMessagePayload, SessionRecvResult};
@@ -407,6 +407,85 @@ fn restart_rotates_token_and_inbox_promotion_keeps_identity_and_hidden_exit_noti
             run_generation: 1,
             exit_code: Some(7),
         }
+    );
+}
+
+#[test]
+fn parent_close_advertises_and_ends_only_approved_runs() {
+    let mut sb = HostSandbox::new("parent-close");
+    sb.start_host();
+    let mut operator = sb.connect();
+    let hello: HostHelloResult = operator
+        .call(
+            "hello",
+            json!({"protocol_version": ddg_agents_proto::terminal::PROTOCOL_VERSION}),
+        )
+        .unwrap();
+    assert!(
+        hello
+            .features
+            .iter()
+            .any(|feature| feature == FEATURE_PARENT_CLOSE_V1)
+    );
+    let visible = operator.visible();
+    let parent = &visible.room.tabs[0];
+    let (parent_token, _) = sb.get_token(&parent.id);
+    let mut bridge = sb.connect();
+    let first = bridge.hidden(&parent_token, "exec cat").session;
+    let second = bridge.hidden(&parent_token, "exec cat").session;
+    let request = json!({
+        "host_id": hello.host_id, "request_id": "integration-parent-close",
+        "parent": {"tab_id": parent.id, "run_generation": parent.run_generation},
+        "children": [
+            {"tab_id": second.session_id, "run_generation": second.run_generation},
+            {"tab_id": first.session_id, "run_generation": first.run_generation},
+        ]
+    });
+    let (first_token, _) = sb.get_token(&first.session_id);
+    let grandchild = bridge.hidden(&first_token, "exec cat").session;
+    let late_child = bridge.hidden(&parent_token, "exec cat").session;
+
+    let denied = bridge
+        .call::<Value>("host.tab_close_with_children", request.clone())
+        .unwrap_err();
+    assert_eq!(code(denied), "permission_denied");
+    let result: TabCloseWithChildrenResult = operator
+        .call("host.tab_close_with_children", request.clone())
+        .unwrap();
+    assert!(result.removed_room);
+    assert_eq!(result.children.len(), 2);
+    for (outcome, expected) in result.children.iter().zip([&second, &first]) {
+        assert_eq!(outcome.tab_id, expected.session_id);
+        assert_eq!(outcome.run_generation, expected.run_generation);
+        assert_eq!(outcome.status, ChildCloseStatus::Ended);
+    }
+    assert_eq!(
+        operator
+            .call::<TabCloseWithChildrenResult>("host.tab_close_with_children", request)
+            .unwrap(),
+        result
+    );
+    let catalog = operator.catalog().catalog;
+    let contains = |id| {
+        catalog
+            .rooms
+            .iter()
+            .flat_map(|room| &room.tabs)
+            .any(|tab| tab.id == id)
+    };
+    for id in [&parent.id, &first.session_id, &second.session_id] {
+        assert!(!contains(id.as_str()), "{id}");
+    }
+    for id in [&grandchild.session_id, &late_child.session_id] {
+        assert!(contains(id.as_str()), "{id}");
+    }
+    assert_eq!(
+        code(
+            bridge
+                .call::<Value>("host.session_list", json!({"session_token": first_token}))
+                .unwrap_err()
+        ),
+        "token_revoked"
     );
 }
 
