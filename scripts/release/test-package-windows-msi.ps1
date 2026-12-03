@@ -156,6 +156,31 @@ function Assert-Installed([string]$Version, [string]$Stage, [string]$ExpectedPat
 
 Push-Location -LiteralPath $work
 try {
+    @'
+#define DDG_INSTALLER_VERSION_PREDICATE_ONLY
+#include "InstallerChecks.cpp"
+#include <cstdio>
+
+int main() {
+    const struct { unsigned major, build; bool supported; } cases[] = {
+        {6, 9600, false}, {10, 17134, false}, {10, 17762, false},
+        {10, 17763, true}, {10, 22000, true}, {11, 0, true},
+    };
+    for (const auto& test : cases) {
+        const auto supported = IsSupportedWindowsVersion(test.major, test.build);
+        std::printf("%u/%u: %s%s\n", test.major, test.build, supported ? "supported" : "unsupported",
+                    supported == test.supported ? "" : " (unexpected)");
+        if (supported != test.supported) return 1;
+    }
+    return 0;
+}
+'@ | Set-Content -LiteralPath "$work/os-version-predicate.cpp"
+    $predicateTest = Join-Path $work 'os-version-predicate.exe'
+    & $compiler /nologo /std:c++17 /W4 /WX /MT "/I$assets" "$work/os-version-predicate.cpp" "/Fe$predicateTest" | Out-Host
+    Assert ($LASTEXITCODE -eq 0) 'OS version predicate fixture compilation failed.'
+    & $predicateTest | Out-Host
+    Assert ($LASTEXITCODE -eq 0) 'OS version predicate boundary check failed.'
+
     $stages = foreach ($version in $versions) {
         $fixtureInput = Join-Path $work "input-$version"
         New-Item -ItemType Directory $fixtureInput | Out-Null
@@ -206,8 +231,20 @@ int main(int argc, char** argv) {
     } else { Write-Warning 'ICE checks skipped; this run is not full CI evidence.' }
     & $producer -Stage Verify -Version $versions[1] -InputDirectory $stages[1] -MsiPath $next -WixPath $WixPath -UnsignedDryRun
 
+    # Type 1 is a Binary-table DLL entry point with default immediate/checked execution.
+    $gate = @(Read-Msi $next 'SELECT `Type`, `Source`, `Target` FROM `CustomAction` WHERE `Action` = ''CheckOsVersion''' 3)
+    Assert ($gate.Count -eq 1 -and [int]$gate[0][0] -eq 1 -and
+        $gate[0][1] -ceq 'InstallerChecks' -and $gate[0][2] -ceq 'CheckOsVersion') 'Unexpected OS version custom action type or entry point.'
+    $uiSeq = @{}
+    foreach ($row in (Read-Msi $next 'SELECT `Action`, `Condition`, `Sequence` FROM `InstallUISequence`' 3)) { $uiSeq[$row[0]] = @($row[1], [int]$row[2]) }
     $seq = @{}
     foreach ($row in (Read-Msi $next 'SELECT `Action`, `Condition`, `Sequence` FROM `InstallExecuteSequence`' 3)) { $seq[$row[0]] = @($row[1], [int]$row[2]) }
+    Assert ($uiSeq.ContainsKey('CheckOsVersion') -and $uiSeq.ContainsKey('LaunchConditions') -and
+        $uiSeq.CheckOsVersion[0] -ceq 'NOT Installed' -and $uiSeq.CheckOsVersion[1] -gt 0 -and
+        $uiSeq.CheckOsVersion[1] -lt $uiSeq.LaunchConditions[1]) 'Expected an install-only UI OS gate before LaunchConditions.'
+    Assert ($seq.ContainsKey('CheckOsVersion') -and $seq.ContainsKey('CheckFiles') -and
+        $seq.CheckOsVersion[0] -ceq 'NOT Installed' -and $seq.CheckOsVersion[1] -gt 0 -and
+        $seq.CheckOsVersion[1] -lt $seq.CheckFiles[1]) 'Expected an install-only execute OS gate before CheckFiles.'
     Assert (($seq.CheckFiles[0] -eq '') -and ($seq.CostFinalize[1] -lt $seq.CheckFiles[1]) -and
         ($seq.CheckFiles[1] -lt $seq.InstallValidate[1]) -and ($seq.InstallInitialize[1] -lt $seq.RemoveExistingProducts[1]) -and
         ($seq.RemoveExistingProducts[1] -lt $seq.ProcessComponents[1])) 'Unexpected preflight/upgrade scheduling.'

@@ -1,8 +1,19 @@
+#include <cstdint>
+
+namespace {
+constexpr bool IsSupportedWindowsVersion(std::uint32_t major, std::uint32_t build) {
+    return major > 10 || (major == 10 && build >= 17763); // Windows 10 1809 (ConPTY)
+}
+}
+
+// Compile the same predicate in the standalone installer fixture without Windows headers.
+#ifndef DDG_INSTALLER_VERSION_PREDICATE_ONLY
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <msiquery.h>
 #include <restartmanager.h>
 #include <algorithm>
+#include <cstring>
 #include <cwchar>
 #include <string>
 #include <vector>
@@ -69,6 +80,23 @@ bool InUse(const std::wstring& path) {
     RmEndSession(session);
     return status != ERROR_SUCCESS || needed != 0 || reasons != 0;
 }
+}
+
+extern "C" __declspec(dllexport) UINT WINAPI CheckOsVersion(MSIHANDLE session) {
+    using RtlGetVersionFn = LONG (WINAPI*)(OSVERSIONINFOW*);
+    const auto ntdll = GetModuleHandleW(L"ntdll.dll");
+    const auto address = ntdll ? GetProcAddress(ntdll, "RtlGetVersion") : nullptr;
+    RtlGetVersionFn rtlGetVersion = nullptr;
+    // Copy the Win32 function pointer representation without MSVC's C4191 cast warning.
+    static_assert(sizeof(rtlGetVersion) == sizeof(address));
+    if (address) std::memcpy(&rtlGetVersion, &address, sizeof(rtlGetVersion));
+    OSVERSIONINFOW info{};
+    info.dwOSVersionInfoSize = static_cast<DWORD>(sizeof(info));
+    if (!rtlGetVersion || rtlGetVersion(&info) != 0 ||
+        !IsSupportedWindowsVersion(info.dwMajorVersion, info.dwBuildNumber)) {
+        return Fail(session, L"DDG requires Windows 10 version 1809 (build 17763) or later (64-bit).");
+    }
+    return ERROR_SUCCESS;
 }
 
 extern "C" __declspec(dllexport) UINT WINAPI CheckFiles(MSIHANDLE session) {
@@ -157,3 +185,4 @@ extern "C" __declspec(dllexport) UINT WINAPI SelectPath(MSIHANDLE session) {
         return Fail(session, L"Cannot preserve the existing user PATH entry.");
     return ERROR_SUCCESS;
 }
+#endif

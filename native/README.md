@@ -4,11 +4,13 @@ This guide covers running the GPUI app for development on macOS arm64 and buildi
 
 ## Install the macOS release
 
-Extract the release archive ending in `darwin-arm64.app.zip` for Apple Silicon or `darwin-x86_64.app.zip` for Intel, then move `DDG.app` to a writable Applications folder. The app declares a minimum macOS version of 11.0, but the Ghostty VT Intel slice declares 13.0. The minimum supported version on Intel is not guaranteed until it has been tested on physical hardware.
+Extract the release archive ending in `darwin-arm64.app.zip` for Apple Silicon or `darwin-x86_64.app.zip` for Intel, then move `DDG.app` to a writable Applications folder. The current build pipeline targets macOS 11.0 for both the app and source-built Ghostty VT on Apple Silicon and Intel. This build target does not establish physical-hardware compatibility on macOS 11–12 or change the requirements of older downloads.
 
 When you run `ddg machine add --install`, `ddg machine install`, or the GUI machine installer from Apple Silicon to an Intel Mac, only the two daemons from the same release version are transferred over SSH. Before transfer, DDG checks the checksum, app signature, Team ID, Gatekeeper assessment, and architecture. Offline installation still requires a cached copy of the same version that passes verification. An unpublished version or unsigned development binaries cannot bypass these checks.
 
 ## Verification environment
+
+Use the latest stable Rust. The verification snapshot below was recorded on 2026-11-26 and does not set a minimum supported Rust version. CI does not run a separate MSRV job.
 
 - macOS 26.6.2 arm64, Rust 1.100.0, Xcode 27.0 and Metal Toolchain, GPUI 0.2.2 (Apache-2.0), Ghostty VT 1.0.1 (MIT)
 - Linux container verification: Docker 29.9.3 (linux/arm64), static `libghostty-vt 1.0.1` built with Zig 0.17.1, Debian Bookworm slim with `tini` and non-root `openssh-server`
@@ -16,13 +18,17 @@ When you run `ddg machine add --install`, `ddg machine install`, or the GUI mach
 
 ## Set up Ghostty VT 1.0.1 and run locally
 
-Download `ghostty-vt-1.0.1.xcframework.zip` from the [official installation guide](https://lib.ghostty.org/vt/installing.html) (official SHA-256: `c0f9631277f726154c8f521954d17cdc41aac4626fc0df8cf925a19ee58e829b`). Extract it, then run the following from the project root:
+From the repository root on macOS, build Ghostty VT for your Mac's architecture and keep the exports in the same shell as Cargo. Keep the output directory for subsequent builds or tests.
 
 ```sh
-export GHOSTTY_VT_LIB_DIR=/absolute/path/to/ghostty-vt.xcframework/macos-arm64_x86_64
-cargo build -p ddg-terminal-server -p ddg-agents-host
-cargo run -p ddg-agents-native
+vt_out=$(mktemp -d "${TMPDIR:-/tmp}/ddg-ghostty-vt.XXXXXXXX") &&
+  scripts/release/setup-macos.sh --out-dir "$vt_out" &&
+  export GHOSTTY_VT_LIB_DIR="$vt_out/lib" MACOSX_DEPLOYMENT_TARGET=11.0 &&
+  cargo +stable build -p ddg-terminal-server -p ddg-agents-host &&
+  cargo +stable run -p ddg-agents-native
 ```
+
+For local development on newer macOS, the [official prebuilt XCFramework](https://lib.ghostty.org/vt/installing.html) is an optional shortcut. Verify `ghostty-vt-1.0.1.xcframework.zip` against SHA-256 `c0f9631277f726154c8f521954d17cdc41aac4626fc0df8cf925a19ee58e829b`, extract it, and set `GHOSTTY_VT_LIB_DIR` to its `macos-arm64_x86_64` directory. The prebuilt archive contains objects targeting macOS 13.0; use the source build above for macOS 11.0 release validation.
 
 When launched, `ddg-native` automatically connects to `ddg-host` for the default profile in `~/.config/ddg/hosts.json` (the local machine if not configured). If the local host is not running, it starts `ddg-host serve` and `ddg-terminal-server core` in detached sessions (`setsid`).
 

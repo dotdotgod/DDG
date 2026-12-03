@@ -59,6 +59,8 @@ plist="$app/Contents/Info.plist"
 bin_dir="$app/Contents/MacOS"
 [[ ! -L $app/Contents && ! -L $bin_dir && -f $plist && ! -L $plist ]] || fail 'Invalid app bundle structure'
 plutil -lint "$plist" >&2
+[[ $(plutil -extract LSMinimumSystemVersion raw "$plist") == 11.0 ]] || fail 'Expected LSMinimumSystemVersion 11.0'
+printf 'LSMinimumSystemVersion: 11.0\n' >&2
 [[ $(plutil -extract CFBundleExecutable raw "$plist") == ddg-native ]] || fail 'Invalid CFBundleExecutable'
 [[ $(plutil -extract DDGReleaseVersion raw "$plist") == "$version" ]] || fail "DDGReleaseVersion does not match $version"
 binaries=(ddg ddg-host ddg-terminal-server ddg-native)
@@ -66,6 +68,18 @@ for bin in "${binaries[@]}"; do
     candidate="$bin_dir/$bin"
     [[ -f $candidate && -x $candidate && ! -L $candidate ]] || fail "$bin: expected a regular executable"
     [[ $(lipo -archs "$candidate") == "$expected_arch" && $(file -b "$candidate") == "Mach-O 64-bit executable $expected_arch"* ]] || fail "$bin: expected thin $expected_arch Mach-O"
+    build=$(vtool -show-build "$candidate")
+    if ! awk '
+        $1 == "cmd" { active = $2 == "LC_BUILD_VERSION"; if (active) builds++ }
+        active && $1 == "platform" && NF == 2 && $2 == "MACOS" { platforms++ }
+        active && $1 == "minos" { versions++; exact += NF == 2 && $2 == "11.0" }
+        END { exit !(builds == 1 && platforms == 1 && versions == 1 && exact == 1) }
+    ' <<< "$build"; then
+        echo "$bin: expected macOS LC_BUILD_VERSION minos 11.0" >&2
+        printf '%s\n' "$build" >&2
+        exit 1
+    fi
+    printf '%s: macOS minos 11.0\n' "$bin" >&2
     deps=$(otool -L "$candidate")
     if grep -Eq '^[[:space:]].*/(opt/homebrew|usr/local)/' <<< "$deps"; then
         fail "$bin: runner-local dylib dependency"

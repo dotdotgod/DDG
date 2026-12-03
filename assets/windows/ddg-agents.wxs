@@ -20,9 +20,14 @@
     <ui:WixUI Id="WixUI_Minimal" />
 
     <Binary Id="InstallerChecks" SourceFile="$(var.Work)\InstallerChecks.dll" />
+    <CustomAction Id="CheckOsVersion" BinaryRef="InstallerChecks" DllEntry="CheckOsVersion" Execute="immediate" Return="check" />
     <CustomAction Id="CheckFiles" BinaryRef="InstallerChecks" DllEntry="CheckFiles" Execute="immediate" Return="check" />
     <CustomAction Id="SelectPath" BinaryRef="InstallerChecks" DllEntry="SelectPath" Execute="immediate" Return="check" />
+    <InstallUISequence>
+      <Custom Action="CheckOsVersion" Before="LaunchConditions" Condition="NOT Installed" />
+    </InstallUISequence>
     <InstallExecuteSequence>
+      <Custom Action="CheckOsVersion" Before="CheckFiles" Condition="NOT Installed" />
       <Custom Action="CheckFiles" After="CostFinalize" />
       <Custom Action="SelectPath" After="CheckFiles" Condition="NOT Installed" />
     </InstallExecuteSequence>
