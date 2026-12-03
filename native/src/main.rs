@@ -184,6 +184,51 @@ const DISPLAY_TEXT_LIMIT: usize = 128;
 const REMOTE_INSTALL_ACTION: &str = "Install Remotely and Connect";
 const REMOTE_INSTALL_MISSING: &str = "ddg-host is not installed on the remote machine";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FocusTargetKind { Normal, BackgroundPeek, PluginOverlay }
+
+struct FocusControlIntent {
+    seq: u64,
+    host_id: String,
+    tab_id: TabId,
+    run_generation: u64,
+    kind: FocusTargetKind,
+    conn_id: Option<u64>,
+    consumed: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TabControl {
+    conn_id: Option<u64>,
+    epoch: u64,
+    unowned_after_epoch: Option<u64>,
+    observed: Option<ControlMode>,
+    pending: Option<ScopedClaim>,
+}
+
+impl TabControl {
+    fn record_epoch(&mut self, epoch: u64) {
+        self.epoch = self.epoch.max(epoch);
+        if self.unowned_after_epoch.is_some_and(|floor| epoch > floor) {
+            self.unowned_after_epoch = None;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScopedClaim {
+    request: u64,
+    conn_id: u64,
+    pty_id: u32,
+    run_generation: u64,
+    channel: u32,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TERMINAL_CHILD_COUNTS: std::cell::RefCell<HashMap<&'static str, usize>> = Default::default();
+}
+
 struct TabView {
     id: TabId,
     worktree_scope: Option<WorktreeScope>,
@@ -210,6 +255,9 @@ struct TabView {
     status: String,
     closing: bool,
     size: (u16, u16),
+    server_size: (u16, u16),
+    requested_size: Option<(u16, u16)>,
+    control: TabControl,
 }
 
 impl TabView {
@@ -250,6 +298,9 @@ impl TabView {
             status: Self::runtime_status(&rec.runtime),
             closing: false,
             size: default_size,
+            server_size: default_size,
+            requested_size: None,
+            control: TabControl::default(),
         }
     }
 
@@ -302,7 +353,90 @@ impl TabView {
             status: self.status.clone(),
             closing: false,
             size: self.size,
+            server_size: self.server_size,
+            requested_size: None,
+            control: TabControl::default(),
         }
+    }
+
+    fn pty_id(&self) -> Option<u32> {
+        match self.runtime {
+            TabRuntimeState::Running { pty_id, .. } => Some(pty_id),
+            _ => None,
+        }
+    }
+
+    fn set_control_mode(&mut self, mode: ControlMode) {
+        if self.mode != mode {
+            self.surface.scroll.reset();
+            self.requested_size = None;
+            if mode == ControlMode::Control {
+                self.surface.local_scroll_from_bottom = 0;
+            }
+            self.mode = mode;
+        }
+    }
+
+    fn observe_control(&mut self, conn_id: u64, pty_id: u32, mode: ControlMode, epoch: Option<u64>) -> bool {
+        if self.control.conn_id != Some(conn_id) || self.pty_id() != Some(pty_id)
+            || epoch.is_some_and(|epoch| epoch < self.control.epoch)
+        {
+            return false;
+        }
+        self.control.observed = Some(mode);
+        if let Some(epoch) = epoch {
+            self.control.record_epoch(epoch);
+        } else {
+            self.control.unowned_after_epoch = Some(self.control.epoch.max(self.control.unowned_after_epoch.unwrap_or(0)));
+        }
+        if mode == ControlMode::Readonly || epoch.is_none() {
+            self.set_control_mode(ControlMode::Readonly);
+            return true;
+        }
+        false
+    }
+
+    fn begin_control_claim(&mut self, request: u64, conn_id: u64) {
+        if let (Some(channel), Some(pty_id)) = (self.channel, self.pty_id()) {
+            self.control.pending = Some(ScopedClaim {
+                request, conn_id, pty_id, run_generation: self.run_generation, channel,
+            });
+        }
+    }
+
+    fn finish_control_claim(&mut self, request: u64, conn_id: u64, result: Result<u64, String>) -> Option<String> {
+        let pending = self.control.pending?;
+        if pending.request != request || pending.conn_id != conn_id || self.control.conn_id != Some(conn_id)
+            || self.channel != Some(pending.channel) || self.pty_id() != Some(pending.pty_id)
+            || self.run_generation != pending.run_generation || self.closing
+        {
+            return None;
+        }
+        self.control.pending = None;
+        match result {
+            Ok(epoch) if epoch != 0 && epoch >= self.control.epoch
+                && (epoch > self.control.epoch || self.control.observed != Some(ControlMode::Readonly))
+                && self.control.unowned_after_epoch.is_none_or(|floor| epoch > floor) => {
+                self.control.record_epoch(epoch);
+                self.control.observed = Some(ControlMode::Control);
+                self.set_control_mode(ControlMode::Control);
+                None
+            }
+            Ok(_) => None,
+            Err(error) => Some(error),
+        }
+    }
+
+    fn reconcile_size(&mut self, size: (u16, u16)) -> bool {
+        if self.size != size {
+            self.size = size;
+            if let Some(vt) = &mut self.vt {
+                vt.resize(size.0, size.1);
+            }
+        }
+        if self.requested_size.unwrap_or(self.server_size) == size { return false; }
+        self.requested_size = Some(size);
+        true
     }
 
     fn runtime_status(runtime: &TabRuntimeState) -> String {
@@ -326,6 +460,8 @@ impl TabView {
     fn begin_attach(&mut self) -> bool {
         if self.is_running() && self.channel.is_none() && !self.attaching && !self.closing {
             self.attaching = true;
+            self.mode = ControlMode::Readonly;
+            self.control = TabControl::default();
             self.status = "Connecting".into();
             true
         } else {
@@ -370,8 +506,8 @@ fn accept_tab_attach(tab: Option<&mut TabView>, handle: &TabStreamHandle) -> Opt
     tab.attaching = false;
     tab.attach_request = None;
     if tab.closing
-        || handle.run_generation < tab.run_generation
-        || (handle.run_generation == tab.run_generation && !tab.is_running())
+        || handle.run_generation != tab.run_generation
+        || !tab.is_running()
     {
         return Some(handle.channel);
     }
@@ -381,8 +517,14 @@ fn accept_tab_attach(tab: Option<&mut TabView>, handle: &TabStreamHandle) -> Opt
         .replace(handle.channel)
         .filter(|&ch| ch != handle.channel);
     tab.run_generation = handle.run_generation;
-    tab.mode = handle.mode;
+    let superseded = tab.control.epoch > handle.control_epoch
+        || tab.control.unowned_after_epoch.is_some_and(|floor| handle.control_epoch <= floor)
+        || (tab.control.epoch == handle.control_epoch && tab.control.observed == Some(ControlMode::Readonly));
+    tab.mode = if superseded { ControlMode::Readonly } else { handle.mode };
+    tab.control.record_epoch(handle.control_epoch);
     tab.size = (handle.cols, handle.rows);
+    tab.server_size = tab.size;
+    tab.requested_size = None;
     tab.status = "Running".into();
     tab.vt = Vt::new(handle.cols, handle.rows).ok();
     tab.surface = TerminalSurface::default();
@@ -1371,6 +1513,10 @@ struct Desktop {
     plugin_tui_overlay: Option<PluginTuiOverlay>,
     plugins: PluginUi,
     window_active: bool,
+    focus_seq: u64,
+    focus_control: Option<FocusControlIntent>,
+    startup_focus: bool,
+    peek_releasing: HashMap<(String, TabId), u64>,
     recovery: recovery_ui::RecoveryUi,
     terminal_input: Option<Entity<terminal_input::TerminalInput>>,
     find: Option<FindSession>,
@@ -1846,8 +1992,11 @@ impl Desktop {
         let ui_scale = UiScale::from_percent(prefs.ui_scale_pct);
         window.set_rem_size(px(ui_scale.rem_px()));
         cx.observe_window_activation(window, |this, window, cx| {
+            let was_active = this.window_active;
             this.window_active = window.is_window_active();
             if !this.window_active {
+                this.focus_control = None;
+                this.startup_focus = false;
                 this.pause_recovery();
                 this.spinner_task = None;
                 this.sidebar_split_drag = None;
@@ -1856,6 +2005,20 @@ impl Desktop {
                 this.terminal_input = None;
             } else {
                 this.refresh_os_permission();
+                if !was_active {
+                    let view = cx.weak_entity();
+                    let seq = this.focus_seq;
+                    window.on_next_frame(move |window, app| {
+                        let _ = view.update(app, |this, cx| {
+                            if this.focus_seq == seq && this.focus.is_focused(window) {
+                                this.record_focus_control();
+                                this.ensure_selected_attached();
+                                this.advance_focus_control();
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
             }
             this.mark_active_seen();
             notify(cx, "activation");
@@ -1884,6 +2047,10 @@ impl Desktop {
             plugin_tui_overlay: None,
             plugins: PluginUi::load(),
             window_active: window.is_window_active(),
+            focus_seq: 0,
+            focus_control: None,
+            startup_focus: window.is_window_active(),
+            peek_releasing: HashMap::new(),
             recovery: Default::default(),
             terminal_input: None,
             find: None,
@@ -2522,7 +2689,9 @@ impl Desktop {
                 },
                 &target.tab_id,
             );
+            self.record_focus_control();
             self.ensure_selected_attached();
+            self.advance_focus_control();
         }
         self.mark_active_seen();
     }
@@ -2539,17 +2708,31 @@ impl Desktop {
             self.detach_plugin_peek(peek);
             return;
         }
+        let Some(conn_id) = peek.tab.control.conn_id.or_else(|| self.connection_id(&peek.host)) else { return };
         let release = peek_release_allowed(promoted, peek.tab.is_running());
         let channel = peek.tab.channel;
-        let release = match peek.claim {
-            None => false,
-            Some(claim) => match claim.close(channel, release) {
-                Some(release) => release,
-                None => return,
-            },
+        let closed = peek.claim.as_ref().map_or(Some(false), |claim| claim.close(channel, release));
+        let request = match closed {
+            None => peek.tab.control.pending.map(|pending| pending.request),
+            Some(release) => self.bridge.close_peek(&peek.host, peek.tab.id.clone(), channel, release, conn_id).filter(|_| release),
         };
-        self.bridge
-            .close_peek(&peek.host, peek.tab.id, channel, release);
+        if let Some(request) = request {
+            self.peek_releasing.insert((peek.host, peek.tab.id), request);
+        }
+    }
+
+    fn dismiss_background_peek(&mut self, window: &mut Window) {
+        self.close_peek(false);
+        self.focus.focus(window);
+        self.record_focus_control();
+        self.ensure_selected_attached();
+        self.advance_focus_control();
+    }
+
+    fn claim_background_peek(&mut self, host: &str, id: &str, conn_id: u64) -> Option<u64> {
+        let (request, claim) = self.bridge.claim_peek(host, id.to_owned(), conn_id)?;
+        self.peek.as_mut()?.claim = Some(claim);
+        Some(request)
     }
 
     fn peek_end_connection(&self, peek: &PeekState) -> Option<(&str, u64)> {
@@ -2659,7 +2842,9 @@ impl Desktop {
                 },
                 &entry.tab,
             );
+            self.record_focus_control();
             self.ensure_selected_attached();
+            self.advance_focus_control();
         }
         self.mark_active_seen();
     }
@@ -2681,17 +2866,19 @@ impl Desktop {
         if !tab.begin_attach() {
             return false;
         }
+        tab.control.conn_id = self.connection_id(host);
         let viewport = window.viewport_size();
         (self.canvas, self.viewport_grid, self.viewport_measured) =
             self.viewport_layout(viewport, Some(host), self.show_update_banner());
         tab.attach_request = Some(self.bridge.attach_tab(
             host,
+            tab.control.conn_id,
             room.to_owned(),
             tab.id.clone(),
             tab.run_generation,
             self.viewport_grid,
             false,
-            self.viewport_measured,
+            self.viewport_measured && self.window_active && !self.is_releasing(host, tab_id),
         ));
         self.peek = Some(PeekState {
             host: host.to_owned(),
@@ -2700,6 +2887,7 @@ impl Desktop {
             claim: None,
         });
         self.observe_plugin_view();
+        self.record_focus_control();
         true
     }
 
@@ -2969,6 +3157,71 @@ impl Desktop {
         }
     }
 
+    fn connection_id(&self, host: &str) -> Option<u64> {
+        match &self.machine(host)?.conn_state {
+            ConnectionState::Connected { conn_id, .. } => Some(*conn_id),
+            _ => None,
+        }
+    }
+
+    fn focus_kind(&self) -> FocusTargetKind {
+        if self.plugin_tui_overlay.is_some() { FocusTargetKind::PluginOverlay }
+        else if self.peek.is_some() { FocusTargetKind::BackgroundPeek }
+        else { FocusTargetKind::Normal }
+    }
+
+    fn record_focus_control(&mut self) {
+        self.startup_focus = false;
+        self.focus_seq += 1;
+        self.focus_control = None;
+        if !self.window_active || self.active_overlay.is_some() || self.recovery_review_has_input()
+            || self.find.is_some() || self.pending_paste.is_some() || self.pane_drag.is_some()
+            || self.sidebar_drag.is_some() || self.sidebar_split_drag.is_some() { return; }
+        if let Some((host, tab)) = self.active_terminal_target().filter(|(_, tab)| tab.is_running() && !tab.closing) {
+            self.focus_control = Some(FocusControlIntent {
+                seq: self.focus_seq, host_id: host.to_owned(), tab_id: tab.id.clone(),
+                run_generation: tab.run_generation, kind: self.focus_kind(),
+                conn_id: self.connection_id(host), consumed: false,
+            });
+        }
+    }
+
+    fn is_releasing(&self, host: &str, tab: &str) -> bool {
+        let key = (host.to_owned(), tab.to_owned());
+        self.peek_releasing.contains_key(&key) || self.plugins.releasing.contains_key(&key)
+    }
+
+    fn advance_focus_control(&mut self) {
+        if !self.terminal_has_keyboard() || self.pending_paste.is_some() { return; }
+        let Some(intent) = &self.focus_control else { return };
+        let Some((host, tab)) = self.active_terminal_target() else { return };
+        if intent.consumed || intent.seq != self.focus_seq || intent.kind != self.focus_kind()
+            || intent.host_id != host || intent.tab_id != tab.id || intent.run_generation != tab.run_generation
+            || self.is_releasing(host, &tab.id) || tab.channel.is_none() || tab.vt.is_none()
+            || tab.closing || !tab.is_running() || tab.control.pending.is_some() { return; }
+        let Some(conn_id) = self.connection_id(host) else { return };
+        if intent.conn_id != Some(conn_id) || tab.control.conn_id != Some(conn_id) { return; }
+        let (kind, host, id, mode) = (intent.kind, host.to_owned(), tab.id.clone(), tab.mode);
+        self.focus_control.as_mut().unwrap().consumed = true;
+        if mode == ControlMode::Control { return; }
+        let request = match kind {
+            FocusTargetKind::Normal => self.bridge.claim_control(&host, id.clone(), conn_id),
+            FocusTargetKind::BackgroundPeek => self.claim_background_peek(&host, &id, conn_id),
+            FocusTargetKind::PluginOverlay => self.claim_plugin_focus(&host, &id),
+        };
+        if let Some(request) = request && let Some(tab) = self.find_tab_mut(&host, &id) {
+            tab.begin_control_claim(request, conn_id);
+        }
+    }
+
+    fn terminal_channel_allowed(&self, host: &str, tab: &TabView) -> bool {
+        self.window_active && self.connection_id(host).is_some()
+            && (tab.control.conn_id == self.connection_id(host) || cfg!(test) && tab.control.conn_id.is_none())
+            && tab.is_running() && !tab.closing && tab.mode == ControlMode::Control
+            && !self.is_releasing(host, &tab.id)
+            && self.active_terminal_target().is_some_and(|(h, target)| h == host && std::ptr::eq(target, tab))
+    }
+
     fn ensure_selected_attached(&mut self) {
         self.observe_plugin_view();
         if self.plugin_tui_overlay.is_some() {
@@ -2981,14 +3234,17 @@ impl Desktop {
                 .any(|m| m.profile.id == peek.host && m.is_connected() && m.catalog_seq.is_some())
                 && peek.tab.begin_attach()
             {
+                peek.tab.control.conn_id = self.machines.iter().find(|m| m.profile.id == peek.host)
+                    .and_then(|m| match m.conn_state { ConnectionState::Connected { conn_id, .. } => Some(conn_id), _ => None });
                 peek.tab.attach_request = Some(self.bridge.attach_tab(
                     &peek.host,
+                    peek.tab.control.conn_id,
                     peek.room.clone(),
                     peek.tab.id.clone(),
                     peek.tab.run_generation,
                     self.viewport_grid,
                     false,
-                    self.viewport_measured,
+                    false,
                 ));
             }
             self.mark_active_seen();
@@ -3003,6 +3259,9 @@ impl Desktop {
         let (panes, _) = self.pane_geometry();
         let scale = self.ui_scale;
         let header_h = pane_header_height(scale, panes.len() > 1);
+        let conn_id = self.connection_id(&hid);
+        let focused = self.room().and_then(RoomView::focused_tab_id).map(str::to_owned);
+        let can_attach_control = self.terminal_has_keyboard();
         let Some(room) = self.room_mut() else {
             return;
         };
@@ -3012,6 +3271,7 @@ impl Desktop {
             if let Some(tab) = room.tabs.iter_mut().find(|tab| tab.id == id)
                 && tab.begin_attach()
             {
+                tab.control.conn_id = conn_id;
                 attach.push((
                     id,
                     tab.run_generation,
@@ -3022,13 +3282,19 @@ impl Desktop {
         for (tab_id, generation, size) in attach {
             #[cfg(test)]
             self.test_tab_requests.push(TestTabRequest::Attach(hid.clone(), room_id.clone(), tab_id.clone()));
+            let want_control = can_attach_control && focused.as_ref() == Some(&tab_id)
+                && (self.startup_focus || self.focus_control.as_ref().is_some_and(|intent| {
+                    !intent.consumed && intent.host_id == hid && intent.tab_id == tab_id
+                        && intent.run_generation == generation && intent.conn_id == conn_id
+                })) && !self.is_releasing(&hid, &tab_id);
             let request = self.bridge.attach_tab(
                 &hid,
+                conn_id,
                 room_id.clone(),
                 tab_id.clone(),
                 generation,
                 size,
-                true,
+                want_control,
                 false,
             );
             if let Some(tab) = self.find_tab_mut(&hid, &tab_id) {
@@ -3049,7 +3315,14 @@ impl Desktop {
 
     fn focus_pane(&mut self, tab_id: &str, window: &mut Window) -> bool {
         if self.peek.as_ref().is_some_and(|peek| peek.tab.id == tab_id) {
-            self.focus.focus(window);
+            self.invalidate_find_if_stale(window);
+            self.record_focus_control();
+            if window.is_window_active() || cfg!(test) { self.advance_focus_control(); }
+            if let Some(find) = &self.find {
+                find.focus.focus(window);
+            } else {
+                self.focus.focus(window);
+            }
             self.mark_active_seen();
             return true;
         }
@@ -3059,8 +3332,10 @@ impl Desktop {
         {
             return false;
         }
-        self.ensure_selected_attached();
         self.invalidate_find_if_stale(window);
+        self.record_focus_control();
+        self.ensure_selected_attached();
+        if window.is_window_active() || cfg!(test) { self.advance_focus_control(); }
         if let Some(find) = &self.find {
             find.focus.focus(window);
         } else {
@@ -3076,7 +3351,8 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.find.as_ref().is_some_and(|find| find.target.tab == tab_id)
+        if !self.window_active || !window.is_window_active()
+            || self.find.as_ref().is_some_and(|find| find.target.tab == tab_id)
             || self.file_drop_blocked()
             || !self.focus_pane(tab_id, window)
         {
@@ -3306,8 +3582,10 @@ impl Desktop {
             machine.collapsed = false;
         }
         self.schedule_room_icons();
-        self.ensure_selected_attached();
         self.focus.focus(window);
+        self.record_focus_control();
+        self.ensure_selected_attached();
+        self.advance_focus_control();
         true
     }
 
@@ -3561,6 +3839,12 @@ impl Desktop {
                     if let ConnectionState::Connected { host_id, .. } = &state {
                         if new_connection {
                             machine.catalog_seq = None;
+                            for tab in machine.rooms.iter_mut().flat_map(|room| &mut room.tabs) {
+                                tab.channel = None;
+                                tab.control = TabControl::default();
+                                tab.set_control_mode(ControlMode::Readonly);
+                                tab.reset_attach();
+                            }
                         }
                         machine.connected_host_id = Some(host_id.clone());
                     } else {
@@ -3599,17 +3883,26 @@ impl Desktop {
                 {
                     end.error = Some("Connection changed before the host confirmed removal. Reconnect and reopen the confirmation to check the session.".into());
                 }
-                if lost_conn {
-                    self.forget_room_icon_connection(host_id);
-                    self.dismiss_unavailable_tab_rename();
+                if lost_conn || new_connection {
+                    self.peek_releasing.retain(|(host, _), _| host != host_id);
+                    if self.focus_control.as_ref().is_some_and(|i| i.host_id == host_id && i.conn_id.is_some()) {
+                        self.focus_control = None;
+                    }
+                }
+                if lost_conn || new_connection {
                     if let Some(peek) = self.peek.as_mut().filter(|peek| peek.host == host_id) {
                         peek.tab.channel = None;
                         peek.tab.mode = ControlMode::Readonly;
                         peek.tab.activity = None;
                         peek.tab.pending_seen_seq = 0;
                         peek.tab.reset_attach();
+                        peek.tab.control = TabControl::default();
                         peek.claim = None;
                     }
+                }
+                if lost_conn || new_connection {
+                    self.forget_room_icon_connection(host_id);
+                    self.dismiss_unavailable_tab_rename();
                     if self
                         .pane_drag
                         .as_ref()
@@ -3743,9 +4036,7 @@ impl Desktop {
                 let tab = self
                     .find_tab_mut(host_id, &handle.tab_id)
                     .filter(|tab| tab.attach_request == Some(request));
-                let retry = tab
-                    .as_ref()
-                    .is_some_and(|tab| handle.run_generation < tab.run_generation);
+                let retry = tab.as_ref().is_some_and(|tab| handle.run_generation != tab.run_generation);
                 let mut early = Vec::new();
                 if let Some(tab) = tab {
                     if !retry && tab.early_bytes > MAX_PENDING {
@@ -3778,7 +4069,8 @@ impl Desktop {
                     self.bridge.detach_channel(host_id, handle.channel);
                 }
                 if retry {
-                    if self.tab_is_visible(host_id, &handle.tab_id) {
+                    if self.terminal_tab(host_id, &handle.tab_id).is_some_and(|tab| tab.run_generation > handle.run_generation)
+                        && self.tab_is_visible(host_id, &handle.tab_id) {
                         self.ensure_selected_attached();
                     }
                 } else {
@@ -3862,23 +4154,29 @@ impl Desktop {
                     tab.mode = ControlMode::Readonly;
                 }
             }
-            BridgeEvent::TabControlChanged { tab_id, mode } => {
-                if let Some(tab) = self.find_tab_mut(host_id, &tab_id) {
-                    if tab.mode != mode {
-                        tab.surface.scroll.reset();
-                        if mode == ControlMode::Control {
-                            tab.surface.local_scroll_from_bottom = 0;
-                        }
-                    }
-                    tab.mode = mode;
-                }
-                if mode == ControlMode::Readonly
-                    && let Some(peek) = &self.peek
-                    && peek.host == host_id
-                    && peek.tab.id == tab_id
-                    && let Some(claim) = &peek.claim
+            BridgeEvent::TabControlChanged { tab_id, mode, pty_id, conn_id, control_epoch } => {
+                if self.connection_id(host_id) != Some(conn_id) { return; }
+                if self.find_tab_mut(host_id, &tab_id)
+                    .is_some_and(|tab| tab.observe_control(conn_id, pty_id, mode, control_epoch))
                 {
-                    claim.relinquished();
+                    if let Some(peek) = &self.peek && peek.host == host_id && peek.tab.id == tab_id
+                        && let Some(claim) = &peek.claim { claim.relinquished(control_epoch.unwrap_or(peek.tab.control.epoch)); }
+                    self.cancel_terminal_mouse();
+                    self.pending_paste = None;
+                    self.terminal_input = None;
+                }
+            }
+            BridgeEvent::TabClaimFinished { request, tab_id, conn_id, control_epoch } => {
+                if self.connection_id(host_id) == Some(conn_id) {
+                    self.notice = self.find_tab_mut(host_id, &tab_id)
+                        .and_then(|tab| tab.finish_control_claim(request, conn_id, control_epoch))
+                        .or(self.notice.take());
+                }
+            }
+            BridgeEvent::PeekReleased { request, tab_id, conn_id } => {
+                let key = (host_id.to_owned(), tab_id);
+                if self.connection_id(host_id) == Some(conn_id) && self.peek_releasing.get(&key) == Some(&request) {
+                    self.peek_releasing.remove(&key);
                 }
             }
             BridgeEvent::TabStream { .. } => unreachable!("stream frames are dispatched by drain"),
@@ -3971,6 +4269,8 @@ impl Desktop {
                 }
             }
             TabFrame::Resize(cols, rows) => {
+                tab.server_size = (cols, rows);
+                if tab.requested_size == Some((cols, rows)) { tab.requested_size = None; }
                 if tab.size == (cols, rows) {
                     return false;
                 }
@@ -4085,6 +4385,10 @@ impl Desktop {
                 break;
             }
         }
+        if self.startup_focus && self.active_terminal_target().is_some_and(|(host, _)| self.connection_id(host).is_some()) && self.focus.is_focused(window) {
+            self.record_focus_control();
+        }
+        if self.focus.is_focused(window) { self.advance_focus_control(); }
         self.finish_recovery_close(window, cx);
         perf(|p| {
             p.drains += 1;
@@ -4095,6 +4399,10 @@ impl Desktop {
         });
         if peek_end_focused && self.active_overlay.is_none() {
             self.focus.focus(window);
+            if self.peek.is_none() {
+                self.record_focus_control();
+                self.advance_focus_control();
+            }
         }
         if stream_changed || metadata_changed {
             notify(
@@ -5377,6 +5685,10 @@ impl Desktop {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.leave_worktree_keyboard();
                 this.select_sidebar_scope(&key_click, None, window, cx);
+                if this.focus.is_focused(window) {
+                    this.record_focus_control();
+                    this.advance_focus_control();
+                }
                 cx.notify();
             }))
     }
@@ -7892,10 +8204,14 @@ impl Desktop {
                 }
             }
         }
-        self.ensure_selected_attached();
         if !had_find {
             self.focus.focus(window);
         }
+        if !had_find && matches!(action, TabAction::FocusDir(_) | TabAction::Previous | TabAction::Next | TabAction::Number(_)) {
+            self.record_focus_control();
+        }
+        self.ensure_selected_attached();
+        self.advance_focus_control();
     }
 
     fn tab_bar_button(
@@ -8477,6 +8793,7 @@ impl Desktop {
                         cx.new(|_| AgentTooltip(name.to_string(), scale.px(280.))).into()
                     })
                     .children(tab_status.map(|badge| div().flex_none().debug_selector(|| "tab-built-in-status".into()).child(badge)))
+                    .children(tab.filter(|_| active && room.visible_tab_ids().len() == 1).and_then(Self::normal_control_status).map(|status| div().text_xs().child(status)))
                     .children(tab.and_then(|tab| self.plugin_badge_slot(&self.active_host_id, &room.id, &tab.id)))
                     .when(active, |el| {
                         el.child(self.tab_bar_button(
@@ -8506,8 +8823,10 @@ impl Desktop {
                             room.select_group(index);
                             let selected = room.focused_tab_id().unwrap_or(&primary).to_owned();
                             this.try_lazy_resume(&selected, window);
-                            this.ensure_selected_attached();
                             this.focus.focus(window);
+                            this.record_focus_control();
+                            this.ensure_selected_attached();
+                            this.advance_focus_control();
                             cx.notify();
                         }
                     }))
@@ -8546,9 +8865,28 @@ impl Desktop {
             .or((pct != UI_SCALE_DEFAULT).then_some(pct))
     }
 
-    fn take_control_label() -> Div {
-        const LABEL: &str = "Take Control";
-        div().debug_selector(|| LABEL.into()).child(LABEL)
+    fn normal_control_status(tab: &TabView) -> Option<&'static str> {
+        (tab.is_running() && tab.channel.is_some() && tab.mode == ControlMode::Readonly).then_some(
+            if tab.control.pending.is_some() { "Taking control…" } else { "Read-only" },
+        )
+    }
+
+    #[cfg(test)]
+    fn track_terminal_children(container: Div, surface: &'static str) -> Div {
+        container.on_children_prepainted(move |children, _, _| {
+            TERMINAL_CHILD_COUNTS.with_borrow_mut(|counts| counts.insert(surface, children.len()));
+        })
+    }
+
+    fn terminal_action_label(label: &'static str) -> Div {
+        div().debug_selector(|| format!("terminal-action-text:{label}")).child(label)
+    }
+
+    #[cfg(test)]
+    fn assert_terminal_actions(cx: &mut gpui::VisualTestContext, expected: &'static str) {
+        assert!(cx.debug_bounds(expected).is_some());
+        assert!(cx.debug_bounds("terminal-action-text:Take Control").is_none());
+        assert!(cx.debug_bounds("terminal-action-text:Release Control").is_none());
     }
 
     fn peek_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -8560,12 +8898,13 @@ impl Desktop {
         let connected = machine.is_some_and(MachineView::is_connected);
         let running = peek.tab.is_running();
         let control = peek.tab.mode == ControlMode::Control;
-        let busy = peek.claim.as_ref().is_some_and(|c| !c.is_finished());
+        let busy = peek.tab.control.pending.is_some();
         let title = peek.tab.display_title(80);
         let label = match (running, connected, control) {
             (false, _, _) => peek.tab.status.clone(),
             (_, false, _) => "Disconnected".into(),
-            (_, _, true) => "Temporary control · Esc: Terminal".into(),
+            (_, _, true) => if cfg!(target_os = "macos") { "Control · Esc: Terminal · ⌘W: Close" } else { "Control · Esc: Terminal · Ctrl+W: Close" }.into(),
+            _ if busy => "Taking control…".into(),
             _ => "Read-only · Esc: Close preview".into(),
         };
         let current_room = self
@@ -8603,31 +8942,6 @@ impl Desktop {
             );
         let mut actions = div().flex().items_center().gap_1();
         if running && connected {
-            if peek.tab.channel.is_some() && !control && !busy {
-                actions = actions.child(Self::action_button(
-                    cx,
-                    "peek-claim",
-                    Self::take_control_label(),
-                    |this, _, _| {
-                        if let Some(peek) = &mut this.peek {
-                            peek.claim = this.bridge.claim_peek(&peek.host, peek.tab.id.clone());
-                        }
-                    },
-                ));
-            }
-            if control && peek.claim.is_some() {
-                actions = actions.child(Self::action_button(
-                    cx,
-                    "peek-release",
-                    "Release Control",
-                    |this, _, _| {
-                        if let Some(peek) = &this.peek {
-                            this.bridge
-                                .close_peek(&peek.host, peek.tab.id.clone(), None, true);
-                        }
-                    },
-                ));
-            }
             if let Some(room_id) = current_room {
                 let move_button = Self::action_button(
                     cx,
@@ -8664,14 +8978,15 @@ impl Desktop {
             actions = actions.child(promote_button.debug_selector(|| "peek-promote".into()));
         }
         top = top
-            .child(Self::action_button(cx, "peek-close", "Close preview", |this, _, _| {
-                this.close_peek(false);
-                this.ensure_selected_attached();
+            .child(Self::action_button(cx, "peek-close", Self::terminal_action_label("Close preview"), |this, window, _| {
+                this.dismiss_background_peek(window);
             }).flex_none().debug_selector(|| "peek-close".into()))
             .when(self.peek_end_connection(peek).is_some(), |top| {
                 top.child(Self::action_button(cx, "peek-end", "End session…", Self::open_peek_end)
                     .flex_none().debug_selector(|| "peek-end".into()))
             });
+        #[cfg(test)]
+        let (top, actions) = (Self::track_terminal_children(top, "peek-header"), Self::track_terminal_children(actions, "peek-actions"));
         Some(
             div()
                 .flex()
@@ -8902,6 +9217,7 @@ impl Desktop {
                                     scale.px(12.),
                                 ))
                                 .child(div().flex_1().min_w_0().truncate().child(tab.display_title(100)))
+                                .children(Self::normal_control_status(tab).map(|status| div().child(status)))
                                 .children(tab.activity.as_ref().and_then(|a| {
                                     a.agent_status.as_ref().map(|s| {
                                         self.tab_status_badge(s.state, a.activity_seq > a.seen_seq)
@@ -8928,12 +9244,13 @@ impl Desktop {
             let find_open = self.find.as_ref().is_some_and(|find| find.target.tab == tab_id && find.target.host == host_id);
             let search = self.find.as_ref().filter(|_| find_open).and_then(|find| find.highlights.clone());
             let badge_offset = px(if find_open { self.find_bar_height() } else { 0. });
-            let resize_allowed = self.plugin_terminal_input_allowed();
+            let resize_allowed = is_focused && self.terminal_key_context()
+                && self.terminal_tab(&host_id, &tab_id).is_some_and(|tab| self.terminal_channel_allowed(&host_id, tab));
             let Some(tab) = self.find_tab_mut(&host_id, &tab_id) else {
                 continue;
             };
             let running = tab.is_running();
-            let readonly = running && tab.channel.is_some() && tab.mode == ControlMode::Readonly;
+            let readonly = tab.mode != ControlMode::Control || tab.channel.is_none();
             let stopped = !running && !tab.closing;
             let status = tab.status.clone();
             let mut resize = None;
@@ -8943,13 +9260,9 @@ impl Desktop {
                 && !tab.closing
                 && tab.mode == ControlMode::Control
                 && let Some(ch) = tab.channel
-                && tab.size != size
+                && tab.reconcile_size(size)
             {
-                tab.size = size;
-                if let Some(vt) = &mut tab.vt {
-                    vt.resize(size.0, size.1);
-                }
-                resize = Some(ch);
+                resize = Some((ch, tab.control.conn_id));
             }
             let surface = &mut tab.surface;
             let frame = tab
@@ -8983,11 +9296,11 @@ impl Desktop {
             if search_pending {
                 self.schedule_find_step(window, cx);
             }
-            if let Some(ch) = resize {
+            if let Some((ch, conn_id)) = resize {
                 if let Some(connection) = self.plugin_overlay_connection(&host_id, ch) {
                     self.bridge.plugin_call(&host_id, connection, PluginCall::Resize(ch, size.0, size.1));
                 } else {
-                    self.bridge.send_resize(&host_id, ch, size.0, size.1);
+                    self.bridge.send_resize(&host_id, conn_id, ch, size.0, size.1);
                 }
             }
 
@@ -9025,8 +9338,8 @@ impl Desktop {
                     cx.notify();
                 }))
                 .children(header)
-                .child(
-                    div()
+                .child({
+                    let content = div()
                         .absolute()
                         .top(px(header_h))
                         .bottom_0()
@@ -9035,63 +9348,19 @@ impl Desktop {
                         .flex()
                         .flex_col()
                         .overflow_hidden()
-                        .children((!peek && connected && (stopped || readonly)).then(|| {
-                            div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_1()
-                                .px_1()
-                                .py_0p5()
-                                .bg(rgb(if readonly { 0x2d2415 } else { 0x222832 }))
-                                .font_family(".SystemUIFont")
-                                .text_xs()
-                                .line_height(px(scale.px(14.)))
-                                .child(div().min_w_0().truncate().child(if readonly {
-                                    "Read-only".into()
-                                } else {
-                                    status
-                                }))
-                                .child(
-                                    div()
-                                        .id(stable_elem_id(
-                                            if readonly { "claim-control" } else { "restart" },
-                                            &[&host_id, &tab_id],
-                                        ))
-                                        .flex_none()
-                                        .px_1()
-                                        .rounded_sm()
-                                        .cursor_pointer()
-                                        .whitespace_nowrap()
-                                        .when(readonly, Self::warning_action)
-                                        .when(!readonly, |button| {
-                                            button.text_color(rgb(0xf2f2f2))
-                                                .hover(|s| s.bg(rgb(0x505b6b)))
-                                        })
-                                        .when(readonly, |button| {
-                                            button.child(Self::take_control_label())
-                                        })
-                                        .when(!readonly, |button| button.child("Start New Session"))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            if readonly {
-                                                this.bridge.claim_control(
-                                                    &button_host,
-                                                    button_id.clone(),
-                                                    true,
-                                                );
-                                            } else {
-                                                this.bridge.restart_tab(
-                                                    &button_host,
-                                                    button_id.clone(),
-                                                    size.0,
-                                                    size.1,
-                                                );
-                                            }
-                                            this.focus_pane(&button_id, window);
-                                            cx.notify();
-                                        })),
-                                )
+                        .children((!peek && connected && stopped).then(|| {
+                            div().flex_none().flex().items_center().justify_between().gap_1().px_1().py_0p5()
+                                .bg(rgb(0x222832)).font_family(".SystemUIFont").text_xs().line_height(px(scale.px(14.)))
+                                .child(div().min_w_0().truncate().child(status))
+                                .child(div().id(stable_elem_id("restart", &[&host_id, &tab_id]))
+                                    .flex_none().px_1().rounded_sm().cursor_pointer().whitespace_nowrap()
+                                    .text_color(rgb(0xf2f2f2)).hover(|s| s.bg(rgb(0x505b6b)))
+                                    .child(Self::terminal_action_label("Start New Session"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.bridge.restart_tab(&button_host, button_id.clone(), size.0, size.1);
+                                        this.focus_pane(&button_id, window);
+                                        cx.notify();
+                                    })))
                         }))
                         .children((!peek && connected).then(|| self.tab_recovery_banner(&host_id, &tab_id, cx)).flatten())
                         .child(
@@ -9102,8 +9371,11 @@ impl Desktop {
                                 .overflow_hidden()
                                 .child(body)
                                 .children(find_bar),
-                        ),
-                );
+                        );
+                    #[cfg(test)]
+                    let content = if !peek && is_focused { Self::track_terminal_children(content, "normal-body") } else { content };
+                    content
+                });
             terminal = terminal.child(pane);
         }
         terminal
@@ -9253,7 +9525,13 @@ impl Desktop {
             self.plugin_palette_key(event, window, cx);
             return;
         }
+        let before = self.active_terminal_target().map(|(host, tab)| (host.to_owned(), tab.id.clone()));
         if self.worktree_key(event, window, cx) {
+            if self.active_terminal_target().is_some_and(|(host, tab)| before.as_ref().is_none_or(|(h, id)| h != host || id != &tab.id))
+                && self.focus.is_focused(window) {
+                self.record_focus_control();
+                self.advance_focus_control();
+            }
             return;
         }
         if matches!(self.active_overlay, Some(ActiveOverlay::TabAddMenu(_))) {
@@ -9522,8 +9800,7 @@ impl Desktop {
         if self.plugin_tui_overlay.is_none() && let Some(peek) = &self.peek
             && peek_close_key(&key.key, primary && !m.shift && !m.alt, peek.tab.mode)
         {
-            self.close_peek(false);
-            self.ensure_selected_attached();
+            self.dismiss_background_peek(window);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -10310,6 +10587,16 @@ impl Desktop {
         use terminal_interaction::{
             GestureModes, PointerRoute, pointer_route, return_to_bottom,
         };
+        if event.first_mouse {
+            self.terminal_mouse = None;
+            self.terminal_autoscroll = None;
+            if event.button == MouseButton::Left && self.active_overlay.is_none() && self.tab_is_visible(host, tab_id) {
+                self.focus_pane(tab_id, window);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
         if self.pane_drag.is_some()
             || self.sidebar_drag.is_some()
             || self.sidebar_split_drag.is_some()
@@ -10611,6 +10898,9 @@ impl Desktop {
     }
 
     fn send_terminal_bytes(&self, host: &str, channel: u32, bytes: &[u8]) -> bool {
+        let Some((target_host, tab)) = self.active_terminal_target() else { return false };
+        if target_host != host || tab.channel != Some(channel) || !self.terminal_has_keyboard()
+            || !self.terminal_channel_allowed(host, tab) { return false; }
         #[cfg(test)]
         if let Some(sink) = &self.test_input_sink {
             sink(host, channel, bytes);
@@ -10620,7 +10910,7 @@ impl Desktop {
             self.plugin_terminal_input_allowed()
                 && self.bridge.plugin_call(host, connection, PluginCall::Input(channel, bytes.to_vec())).is_some()
         } else {
-            self.bridge.send_input(host, channel, bytes)
+            self.bridge.send_input(host, tab.control.conn_id, channel, bytes)
         }
     }
 
@@ -10630,7 +10920,8 @@ impl Desktop {
         bytes: &[u8],
         cx: &mut Context<Self>,
     ) -> bool {
-        let (host, tab_id, _, channel) = target;
+        let (host, tab_id, run, channel) = target;
+        if self.control_target() != Some((host, tab_id, *run, *channel)) { return false; }
         if self.find.is_some() || bytes.is_empty() || !self.send_terminal_bytes(host, *channel, bytes) {
             return false;
         }
@@ -10764,6 +11055,7 @@ impl Desktop {
             }
         }
         let Some(target) = self.input_target(window) else {
+            self.input_owner_repeat.insert(key.key.clone());
             return;
         };
         let mac = cfg!(target_os = "macos");
@@ -11103,7 +11395,6 @@ impl Desktop {
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.observe_plugin_view();
-        self.restore_pending_plugin_focus(window);
         self.maybe_auto_link(window);
         let recovery = self.recovery_view(window, cx);
         let link_offer = self.recovery_link_offer(window, cx);
@@ -14381,7 +14672,7 @@ mod tests {
                     d.bridge.test_attach_requests = Some(Default::default());
                     click(d, target(HOST, 5), window, cx);
                     assert!(matches!(d.bridge.test_attach_requests.as_ref().unwrap().borrow().as_slice(),
-                        [TestTerminalRequest::Attach(host, tab, _, false, true)] if host == HOST && *tab == tab_id(5)));
+                        [TestTerminalRequest::Attach(host, tab, _, false, _)] if host == HOST && *tab == tab_id(5)));
                     let peek = d.peek.as_ref().expect("hidden target opens Peek");
                     assert_eq!((peek.room.as_str(), peek.tab.mode, peek.claim.is_none()), (HIDDEN_ROOM, ControlMode::Readonly, true));
                     assert!(d.machine(HOST).unwrap().background.iter().any(|(_, t)| t.id == tab_id(5)));
@@ -16552,11 +16843,22 @@ mod tests {
                     });
                 };
                 step_peek(cx, "down", 90);
+                cx.update(|_, app| view.update(app, |d, _| {
+                    d.bridge.test_terminal_requests.as_ref().unwrap().take();
+                    let tab = d.room_mut().unwrap().focused_tab_mut().unwrap();
+                    tab.mode = ControlMode::Readonly;
+                    tab.control.conn_id = Some(1);
+                }));
                 step_peek(cx, "down", 91);
+                cx.update(|_, app| {
+                    use crate::host_bridge::TestTerminalRequest::Claim;
+                    assert!(!view.read(app).bridge.test_terminal_requests.as_ref().unwrap().take()
+                        .iter().any(|request| matches!(request, Claim(..))));
+                });
                 cx.update(|_, app| view.update(app, |d, _| {
                     let peek = d.peek.as_mut().unwrap();
                     peek.tab.channel = Some(91);
-                    peek.claim = d.bridge.claim_peek(&peek.host, peek.tab.id.clone());
+                    peek.claim = d.bridge.claim_peek(&peek.host, peek.tab.id.clone(), 1).map(|(_, claim)| claim);
                     peek.tab.mode = ControlMode::Control;
                 }));
                 assert!(nav(cx, "down"));
@@ -18930,7 +19232,8 @@ mod tests {
                     );
                 };
                 assert_ne!(before, grid);
-                assert_attach(cx, grid, true);
+                let active = cx.update(|_, app| view.read(app).window_active);
+                assert_attach(cx, grid, active);
 
                 cx.update(|_, app| {
                     view.update(app, |d, cx| {
@@ -18981,7 +19284,7 @@ mod tests {
                         d.viewport_grid
                     })
                 });
-                assert_attach(cx, resized_grid, true);
+                assert_attach(cx, resized_grid, false);
 
                 cx.simulate_resize(size(px(200.), px(1.)));
                 cx.run_until_parked();
@@ -19097,11 +19400,8 @@ mod tests {
                 let grid = cx.update(|_, app| view.read(app).terminal_font_grid());
                 let badge =
                     terminal_canvas::scroll_badge_bounds(bounds, viewport.history(), grid).unwrap();
-                let claim = cx.debug_bounds("Take Control").unwrap();
-                assert!(
-                    badge.top() >= claim.bottom(),
-                    "readonly banner must not cover the badge"
-                );
+                assert!(cx.debug_bounds("Take Control").is_none());
+                assert!(badge.top() >= bounds.top());
                 cx.simulate_click(badge.center(), Modifiers::none());
                 assert_eq!(state(cx), (0, "R44".into(), "R67".into()));
                 frame(cx, &view, &id, data("\r\nR68"));
@@ -19115,7 +19415,225 @@ mod tests {
             }
 
             #[gpui::test]
-            fn readonly_alt_scroll_selection_and_take_control(cx: &mut TestAppContext) {
+            fn readonly_viewport_click_closes_only_stale_find(cx: &mut TestAppContext) {
+                let (view, cx, a) = fixture(cx);
+                let b = cx.update(|window, app| view.update(app, |d, cx| {
+                    let b = d.pane_geometry().0.into_iter().find(|(id, _)| *id != a).unwrap().0;
+                    attach(d, &b);
+                    let tab = d.find_tab_mut("local", &b).unwrap();
+                    tab.channel = Some(CH + 1);
+                    tab.control.conn_id = Some(1);
+                    d.find_tab_mut("local", &a).unwrap().control.conn_id = Some(1);
+                    assert!(d.open_find(window, cx));
+                    cx.notify();
+                    b
+                }));
+                let (a_selector, b_selector) = (format!("terminal-body-{a}"), format!("terminal-body-{b}"));
+                let a_bounds = cx.debug_bounds(a_selector.leak()).unwrap();
+                cx.simulate_click(a_bounds.center(), Modifiers::none());
+                assert!(cx.update(|_, app| view.read(app).find.is_some()));
+                assert!(requests(cx, &view).is_empty());
+                let b_bounds = cx.debug_bounds(b_selector.leak()).unwrap();
+                cx.simulate_click(b_bounds.center(), Modifiers::none());
+                assert!(cx.update(|_, app| view.read(app).find.is_none()));
+                assert_eq!(requests(cx, &view), [TestTerminalRequest::Claim("local".into(), b, true)]);
+            }
+
+            #[gpui::test]
+            fn readonly_viewport_split_attach_and_blur_are_passive(cx: &mut TestAppContext) {
+                let (view, cx, id) = fixture(cx);
+                cx.update(|window, app| view.update(app, |d, cx| {
+                    d.window_active = true;
+                    d.bridge.test_attach_requests = Some(Default::default());
+                    let ids: Vec<_> = d.pane_geometry().0.into_iter().map(|(id, _)| id).collect();
+                    assert_eq!(ids.len(), 2);
+                    for pane in &ids {
+                        let tab = d.find_tab_mut("local", pane).unwrap();
+                        tab.channel = None;
+                        tab.reset_attach();
+                    }
+                    d.record_focus_control();
+                    d.ensure_selected_attached();
+                    let attached = d.bridge.test_attach_requests.as_ref().unwrap().take();
+                    assert_eq!(attached.len(), 2);
+                    for request in attached {
+                        assert!(matches!(request, TestTerminalRequest::Attach(_, pane, _, want, false) if want == (pane == id)));
+                    }
+                    let first = gpui::MouseDownEvent { first_mouse: true, button: MouseButton::Left, ..Default::default() };
+                    d.terminal_mouse_down("local", &id, &first, window, cx);
+                    assert!(d.terminal_mouse.is_none());
+                    d.window_active = false;
+                    d.focus_control = None;
+                    let tab = d.find_tab_mut("local", &id).unwrap();
+                    tab.channel = Some(CH);
+                    tab.mode = ControlMode::Control;
+                    assert!(!d.send_terminal_bytes("local", CH, b"x"));
+                    d.render_terminal_panes(window, cx);
+                    assert!(d.bridge.test_terminal_requests.as_ref().unwrap().borrow().is_empty());
+                }));
+            }
+
+            #[gpui::test]
+            fn peek_click_reclaims_once_and_preserves_rendered_actions(cx: &mut TestAppContext) {
+                let (view, cx, id) = fixture(cx);
+                assert_eq!(crate::TERMINAL_CHILD_COUNTS.with_borrow(|c| c["normal-body"]), 1);
+                cx.update(|_, app| view.update(app, |d, cx| {
+                    let tab = d.find_tab_mut("local", &id).unwrap();
+                    tab.runtime = crate::TabRuntimeState::StoppedAfterReboot;
+                    cx.notify();
+                }));
+                Desktop::assert_terminal_actions(cx, "terminal-action-text:Start New Session");
+                assert_eq!(crate::TERMINAL_CHILD_COUNTS.with_borrow(|c| c["normal-body"]), 2);
+                cx.update(|_, app| view.update(app, |d, cx| {
+                    let mut tab = crate::TabView::from_record(&crate::tests::tab_rec(2, true), (80, 24));
+                    tab.id = id.clone();
+                    d.peek = Some(PeekState { host: "local".into(), room: "background".into(), tab, claim: None });
+                    attach(d, &id);
+                    let tab = &mut d.peek.as_mut().unwrap().tab;
+                    tab.control.conn_id = Some(1);
+                    tab.set_control_mode(ControlMode::Control);
+                    let mut inbox = HostBridge::new(&[]).take_inbox();
+                    d.handle_host_event("local", None, BridgeEvent::TabControlChanged {
+                        tab_id: id.clone(), pty_id: d.peek.as_ref().unwrap().tab.pty_id().unwrap(),
+                        conn_id: 1, mode: ControlMode::Readonly, control_epoch: Some(3),
+                    }, &mut inbox, cx);
+                    cx.notify();
+                }));
+                Desktop::assert_terminal_actions(cx, "terminal-action-text:Close preview");
+                assert_eq!(crate::TERMINAL_CHILD_COUNTS.with_borrow(|c| (c["peek-header"], c["peek-actions"])), (5, 2));
+                assert!(requests(cx, &view).is_empty());
+                let body = cx.debug_bounds(LEFT_BODY).unwrap();
+                cx.simulate_click(body.center(), Modifiers::none());
+                cx.run_until_parked();
+                assert_eq!(requests(cx, &view), [TestTerminalRequest::Claim("local".into(), id.clone(), true)]);
+                cx.update(|_, app| view.update(app, |d, cx| {
+                    let pending = d.peek.as_ref().unwrap().tab.control.pending.unwrap();
+                    let mut inbox = HostBridge::new(&[]).take_inbox();
+                    d.handle_host_event("local", None, BridgeEvent::TabClaimFinished {
+                        request: pending.request, tab_id: id, conn_id: 1, control_epoch: Ok(4),
+                    }, &mut inbox, cx);
+                    assert_eq!(d.peek.as_ref().unwrap().tab.mode, ControlMode::Control);
+                    cx.notify();
+                }));
+                Desktop::assert_terminal_actions(cx, "terminal-action-text:Close preview");
+                assert_eq!(crate::TERMINAL_CHILD_COUNTS.with_borrow(|c| (c["peek-header"], c["peek-actions"])), (5, 2));
+            }
+
+            #[gpui::test]
+            fn peek_reopen_waits_for_old_release(cx: &mut TestAppContext) {
+                let (view, cx, id) = fixture(cx);
+                cx.update(|window, app| view.update(app, |d, cx| {
+                    let mut inbox = HostBridge::new(&[]).take_inbox();
+                    let mut hidden = d.room().unwrap().focused_tab().unwrap().metadata_copy();
+                    hidden.id = crate::tests::tab_rec(42, true).id;
+                    let hidden_id = hidden.id.clone();
+                    d.machines[0].background.push(("background".into(), hidden));
+                    d.bridge.test_attach_requests = Some(Default::default());
+                    let open = |d: &mut Desktop, inbox: &mut crate::host_bridge::BridgeInbox, cx: &mut gpui::Context<Desktop>| {
+                        assert!(d.open_background_peek("local", "background", &hidden_id, window));
+                        let tab = &d.peek.as_ref().unwrap().tab;
+                        d.handle_host_event("local", None, BridgeEvent::TabAttached {
+                            request: tab.attach_request.unwrap(),
+                            handle: TabStreamHandle { tab_id: tab.id.clone(), channel: CH + 1,
+                                mode: ControlMode::Readonly, control_epoch: 0, cols: 80, rows: 24,
+                                run_generation: tab.run_generation },
+                        }, inbox, cx);
+                        d.advance_focus_control();
+                    };
+                    open(d, &mut inbox, cx);
+                    let req = d.peek.as_ref().unwrap().tab.control.pending.unwrap();
+                    d.handle_host_event("local", None, BridgeEvent::TabClaimFinished {
+                        request: req.request, tab_id: hidden_id.clone(), conn_id: 1, control_epoch: Ok(5),
+                    }, &mut inbox, cx);
+                    d.close_peek(false);
+                    let release = d.peek_releasing[&("local".into(), hidden_id.clone())];
+                    open(d, &mut inbox, cx);
+                    assert!(d.control_target().is_none());
+                    assert!(!d.send_terminal_bytes("local", CH + 1, b"x"));
+                    assert!(d.peek.as_ref().unwrap().tab.control.pending.is_none());
+                    d.handle_host_event("local", None, BridgeEvent::PeekReleased {
+                        request: release, tab_id: hidden_id.clone(), conn_id: 1,
+                    }, &mut inbox, cx);
+                    d.advance_focus_control();
+                    d.advance_focus_control();
+                    let requests = d.bridge.test_terminal_requests.as_ref().unwrap().take();
+                    assert_eq!(requests, [
+                        TestTerminalRequest::Claim("local".into(), hidden_id.clone(), true),
+                        TestTerminalRequest::Release("local".into(), hidden_id.clone()),
+                        TestTerminalRequest::Claim("local".into(), hidden_id, true),
+                    ]);
+                    assert!(d.terminal_tab("local", &id).is_some());
+                }));
+            }
+
+            #[test]
+            fn readonly_viewport_unowned_epoch_floor() {
+                for (floor, expected) in [(3, ControlMode::Control), (4, ControlMode::Readonly)] {
+                    for attach in [false, true] {
+                        let mut tab = crate::TabView::from_record(&crate::tests::tab_rec(1, true), (80, 24));
+                        tab.control.conn_id = Some(1);
+                        tab.channel = Some(CH);
+                        tab.begin_control_claim(9, 1);
+                        let pty = tab.pty_id().unwrap();
+                        let mode = if floor == 3 { ControlMode::Readonly } else { ControlMode::Control };
+                        tab.observe_control(1, pty, mode, Some(floor));
+                        tab.observe_control(1, pty, ControlMode::Readonly, None);
+                        if attach {
+                            let handle = TabStreamHandle { tab_id: tab.id.clone(), run_generation: tab.run_generation,
+                                channel: CH, mode: ControlMode::Control, control_epoch: 4, cols: 80, rows: 24 };
+                            assert!(accept_tab_attach(Some(&mut tab), &handle).is_none());
+                        } else {
+                            tab.finish_control_claim(9, 1, Ok(4));
+                        }
+                        assert_eq!(tab.mode, expected);
+                    }
+                }
+            }
+
+            #[test]
+            fn readonly_viewport_claim_scope_and_epoch_ordering() {
+                let fixture = || {
+                    let mut tab = crate::TabView::from_record(&crate::tests::tab_rec(1, true), (80, 24));
+                    tab.channel = Some(CH);
+                    tab.control.conn_id = Some(1);
+                    tab.begin_control_claim(9, 1);
+                    tab
+                };
+                for demotion in [Some(6), None] {
+                    let mut tab = fixture();
+                    let pty = tab.pty_id().unwrap();
+                    tab.observe_control(1, pty, ControlMode::Control, Some(5));
+                    assert_eq!(tab.mode, ControlMode::Readonly);
+                    tab.observe_control(1, pty, ControlMode::Readonly, demotion);
+                    tab.finish_control_claim(9, 1, Ok(5));
+                    assert_eq!(tab.mode, ControlMode::Readonly);
+                }
+                let mut tab = fixture();
+                let pty = tab.pty_id().unwrap();
+                assert!(!tab.observe_control(2, pty, ControlMode::Readonly, Some(6)));
+                assert!(!tab.observe_control(1, pty + 1, ControlMode::Readonly, Some(6)));
+                tab.finish_control_claim(8, 1, Ok(5));
+                tab.finish_control_claim(9, 2, Ok(5));
+                assert_eq!(tab.mode, ControlMode::Readonly);
+                tab.finish_control_claim(9, 1, Ok(5));
+                assert_eq!(tab.mode, ControlMode::Control);
+                assert!(!tab.reconcile_size((80, 24)));
+                assert!(tab.reconcile_size((100, 30)));
+                assert!(!tab.reconcile_size((100, 30)));
+                assert_eq!(tab.server_size, (80, 24));
+                tab.observe_control(1, pty, ControlMode::Control, Some(5));
+                tab.observe_control(1, pty, ControlMode::Readonly, None);
+                assert_eq!(tab.mode, ControlMode::Readonly);
+                for replace_channel in [false, true] {
+                    let mut tab = fixture();
+                    if replace_channel { tab.channel = Some(CH + 1); } else { tab.run_generation += 1; }
+                    tab.finish_control_claim(9, 1, Ok(5));
+                    assert_eq!(tab.mode, ControlMode::Readonly);
+                }
+            }
+
+            #[gpui::test]
+            fn readonly_alt_scroll_selection_and_focus_control(cx: &mut TestAppContext) {
                 let (view, cx, id) = fixture(cx);
                 for peek in [false, true] {
                     if peek {
@@ -19186,7 +19704,12 @@ mod tests {
                         "readonly gestures must not emit DATA or RESIZE"
                     );
 
-                    super::click_settings_control(cx, "Take Control");
+                    cx.update(|_, app| view.update(app, |d, _| {
+                        let conn = d.connection_id("local");
+                        d.find_tab_mut("local", &id).unwrap().control.conn_id = conn;
+                        d.record_focus_control();
+                        d.advance_focus_control();
+                    }));
                     assert_eq!(
                         requests(cx, &view),
                         [TestTerminalRequest::Claim("local".into(), id.clone(), true)]
@@ -19195,12 +19718,13 @@ mod tests {
                     cx.update(|_, app| {
                         view.update(app, |d, cx| {
                             let mut inbox = HostBridge::new(&[]).take_inbox();
+                            let pending = d.terminal_tab("local", &id).unwrap().control.pending.unwrap();
                             d.handle_host_event(
                                 "local",
                                 None,
-                                BridgeEvent::TabControlChanged {
-                                    tab_id: id.clone(),
-                                    mode: ControlMode::Control,
+                                BridgeEvent::TabClaimFinished {
+                                    request: pending.request, tab_id: id.clone(), conn_id: pending.conn_id,
+                                    control_epoch: Ok(5),
                                 },
                                 &mut inbox,
                                 cx,
@@ -19404,7 +19928,7 @@ mod tests {
         }
 
         #[gpui::test]
-        fn file_drop_forwards_escaped_paths_to_an_inactive_window(cx: &mut TestAppContext) {
+        fn file_drop_discards_paths_in_an_inactive_window(cx: &mut TestAppContext) {
             use super::super::{ControlMode, PathBuf};
 
             let (view, cx) = desktop(cx);
@@ -19429,11 +19953,8 @@ mod tests {
                         cx,
                     );
 
-                    assert_eq!(d.room().unwrap().focused_tab_id(), Some(left.as_str()));
-                    assert_eq!(
-                        *sent.borrow(),
-                        [br"/tmp/Screen\ Shot\ \(1\).png /tmp/it\'s\ \$here.png".as_slice()]
-                    );
+                    assert_eq!(d.room().unwrap().focused_tab_id(), Some(right.as_str()));
+                    assert!(sent.borrow().is_empty());
                     assert!(!d.window_active);
                     assert!(d.focus.is_focused(window));
                     assert!(d.control_target().is_none());

@@ -160,8 +160,18 @@ pub enum BridgeEvent {
     },
     TabControlChanged {
         tab_id: TabId,
+        pty_id: u32,
+        conn_id: u64,
         mode: ControlMode,
+        control_epoch: Option<u64>,
     },
+    TabClaimFinished {
+        request: u64,
+        tab_id: TabId,
+        conn_id: u64,
+        control_epoch: Result<u64, String>,
+    },
+    PeekReleased { request: u64, tab_id: TabId, conn_id: u64 },
     TabAttached {
         request: u64,
         handle: TabStreamHandle,
@@ -468,6 +478,10 @@ impl ClientState {
     }
 }
 
+fn on_connection(client: &HostClient, conn_id: u64) -> bool {
+    matches!(client.state(), ConnectionState::Connected { conn_id: current, .. } if current == conn_id)
+}
+
 #[derive(Default)]
 pub struct PeekClaim(Mutex<PeekClaimState>);
 
@@ -476,6 +490,7 @@ struct PeekClaimState {
     acquired: bool,
     finished: bool,
     closed: Option<(Option<u32>, bool)>,
+    revoked: Option<u64>,
 }
 
 impl PeekClaim {
@@ -493,7 +508,7 @@ impl PeekClaim {
     #[cfg(test)]
     pub(crate) fn test_acquired() -> Arc<Self> {
         Arc::new(Self(Mutex::new(PeekClaimState {
-            acquired: true, finished: true, closed: None,
+            acquired: true, finished: true, closed: None, revoked: None,
         })))
     }
 
@@ -502,12 +517,17 @@ impl PeekClaim {
         self.0.lock().unwrap().closed
     }
 
-    pub fn is_finished(&self) -> bool {
-        self.0.lock().unwrap().finished
+    pub fn relinquished(&self, revoked_epoch: u64) {
+        let mut state = self.0.lock().unwrap();
+        state.acquired = false;
+        state.revoked = Some(revoked_epoch.max(state.revoked.unwrap_or(0)));
     }
 
-    pub fn relinquished(&self) {
-        self.0.lock().unwrap().acquired = false;
+    pub(crate) fn finish(&self, epoch: Option<u64>) -> (Option<(Option<u32>, bool)>, bool) {
+        let mut state = self.0.lock().unwrap();
+        state.finished = true;
+        state.acquired = epoch.is_some_and(|epoch| state.revoked.is_none_or(|revoked| epoch > revoked));
+        (state.closed, state.acquired)
     }
 }
 
@@ -898,9 +918,14 @@ impl HostBridge {
         let refresh = plugin_refresh.clone();
         let forward = rt.spawn(async move {
             let mut plugins: Option<PluginSubscriptionTask> = None;
+            let mut event_conn = None;
             while let Some(ev) = ev_rx.recv().await {
                 let mapped = match ev {
                     HostEvent::StateChanged(state) => {
+                        event_conn = match &state {
+                            ConnectionState::Connected { conn_id, .. } => Some(*conn_id),
+                            _ => None,
+                        };
                         drop(plugins.take());
                         if !matches!(state, ConnectionState::Connected { .. }) {
                             invalidate_preset_flight(&epoch, &flight);
@@ -1013,8 +1038,12 @@ impl HostBridge {
                     HostEvent::CatalogChanged { seq, catalog } => {
                         BridgeEvent::CatalogUpdated { seq, catalog }
                     }
-                    HostEvent::TabControlChanged { tab_id, mode, .. } => {
-                        BridgeEvent::TabControlChanged { tab_id, mode }
+                    HostEvent::TabControlChanged { tab_id, mode, pty_id, control_epoch } => {
+                        let Some(conn_id) = event_conn else { continue };
+                        BridgeEvent::TabControlChanged {
+                            tab_id, pty_id, conn_id, mode,
+                            control_epoch: (control_epoch != 0).then_some(control_epoch),
+                        }
                     }
                     HostEvent::ExternalInput {
                         session_id,
@@ -1352,18 +1381,13 @@ impl HostBridge {
                 PluginCall::Attach { tab, grid: (cols, rows) } =>
                     client.tab_attach_with_fit(tab, false, cols, rows, 2000, false).await.map(PluginReply::Attached),
                 PluginCall::Claim { tab, claim } => {
-                    let result = client.tab_claim_control(tab.clone(), false).await;
+                    let result = client.tab_claim_control(tab.clone(), true).await;
                     if !live() {
                         return;
                     }
-                    let closed = {
-                        let mut state = claim.0.lock().unwrap();
-                        state.finished = true;
-                        state.acquired = result.is_ok();
-                        state.closed
-                    };
+                    let (closed, acquired) = claim.finish(result.as_ref().ok().map(|reply| reply.control_epoch));
                     if let Some((channel, release)) = closed {
-                        if release && result.is_ok() {
+                        if release && acquired {
                             let _ = client.tab_release_control(tab).await;
                         }
                         if let Some(channel) = channel && live() {
@@ -1371,7 +1395,7 @@ impl HostBridge {
                         }
                         Ok(PluginReply::Detached)
                     } else {
-                        result.map(|_| PluginReply::Claimed)
+                        result.map(|reply| PluginReply::Claimed(reply.control_epoch))
                     }
                 }
                 PluginCall::Detach { tab, channel, release } => {
@@ -1837,78 +1861,60 @@ impl HostBridge {
         });
     }
 
-    pub fn claim_peek(&self, host: &str, tab_id: TabId) -> Option<Arc<PeekClaim>> {
+    pub fn claim_peek(&self, host: &str, tab_id: TabId, conn_id: u64) -> Option<(u64, Arc<PeekClaim>)> {
+        let request = self.req_seq.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
         if let Some(requests) = &self.test_terminal_requests {
-            requests.borrow_mut().push(TestTerminalRequest::Claim(
-                host.into(),
-                tab_id,
-                true,
-            ));
-            return Some(Arc::new(PeekClaim(Mutex::new(PeekClaimState {
-                acquired: true,
-                finished: true,
-                closed: None,
-            }))));
+            requests.borrow_mut().push(TestTerminalRequest::Claim(host.into(), tab_id, true));
+            return Some((request, PeekClaim::test_acquired()));
         }
         let client = self.client(host)?;
         let generation = self.generation(host);
         let host = host.to_owned();
         let tx = self.tx.clone();
-        let ConnectionState::Connected { conn_id, .. } = client.state() else {
-            return None;
-        };
         let claim = Arc::new(PeekClaim::default());
         let task = claim.clone();
         self.rt.spawn(async move {
-            let acquired = client.tab_claim_control(tab_id.clone(), true).await.is_ok();
-            if !matches!(client.state(), ConnectionState::Connected { conn_id: current, .. } if current == conn_id) { return; }
-            let closed = {
-                let mut state = task.0.lock().unwrap();
-                state.finished = true;
-                state.acquired = acquired;
-                state.closed
-            };
-            if let Some((channel, release)) = closed {
+            if !on_connection(&client, conn_id) { return; }
+            let control_epoch = client.tab_claim_control(tab_id.clone(), true).await
+                .map(|reply| reply.control_epoch).map_err(|error| error.message);
+            if !on_connection(&client, conn_id) { return; }
+            let (closed, acquired) = task.finish(control_epoch.as_ref().ok().copied());
+            let event = if let Some((channel, release)) = closed {
                 if acquired && release {
-                    let _ = client.tab_release_control(tab_id).await;
+                    let _ = client.tab_release_control(tab_id.clone()).await;
                 }
+                if !on_connection(&client, conn_id) { return; }
                 if let Some(channel) = channel { client.detach_channel(channel); }
-            } else if acquired {
-                let _ = tx.send(BridgeMessage::Host(host, generation,
-                    BridgeEvent::TabControlChanged { tab_id, mode: ControlMode::Control }));
+                BridgeEvent::PeekReleased { request, tab_id, conn_id }
             } else {
-                let _ = tx.send(BridgeMessage::Error("Failed to take control in Peek".into()));
-            }
+                BridgeEvent::TabClaimFinished { request, tab_id, conn_id, control_epoch }
+            };
+            let _ = tx.send(BridgeMessage::Host(host, generation, event));
         });
-        Some(claim)
+        Some((request, claim))
     }
 
-    pub fn close_peek(&self, host: &str, tab_id: TabId, channel: Option<u32>, release: bool) {
+    pub fn close_peek(&self, host: &str, tab_id: TabId, channel: Option<u32>, release: bool, conn_id: u64) -> Option<u64> {
+        let request = self.req_seq.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
         if let Some(requests) = &self.test_terminal_requests {
-            if release {
-                requests
-                    .borrow_mut()
-                    .push(TestTerminalRequest::Release(host.into(), tab_id));
-            }
-            return;
+            if release { requests.borrow_mut().push(TestTerminalRequest::Release(host.into(), tab_id)); }
+            return Some(request);
         }
-        let Some(client) = self.client(host) else {
-            return;
-        };
-        let ConnectionState::Connected { conn_id, .. } = client.state() else {
-            return;
-        };
+        let client = self.client(host)?;
+        let generation = self.generation(host);
+        let host = host.to_owned();
+        let tx = self.tx.clone();
         self.rt.spawn(async move {
-            if !matches!(client.state(), ConnectionState::Connected { conn_id: current, .. } if current == conn_id) { return; }
-            if release {
-                let _ = client.tab_release_control(tab_id).await;
-            }
-            if let Some(channel) = channel
-                && matches!(client.state(), ConnectionState::Connected { conn_id: current, .. } if current == conn_id)
-            { client.detach_channel(channel); }
+            if !on_connection(&client, conn_id) { return; }
+            if release { let _ = client.tab_release_control(tab_id.clone()).await; }
+            if !on_connection(&client, conn_id) { return; }
+            if let Some(channel) = channel { client.detach_channel(channel); }
+            let _ = tx.send(BridgeMessage::Host(host, generation,
+                BridgeEvent::PeekReleased { request, tab_id, conn_id }));
         });
+        Some(request)
     }
 
     pub fn move_tab(&self, host: &str, tab: TabId, target: SessionMoveTarget) {
@@ -2223,6 +2229,7 @@ impl HostBridge {
     pub fn attach_tab(
         &self,
         host_id: &str,
+        conn_id: Option<u64>,
         room_id: RoomId,
         tab_id: TabId,
         run_generation: u64,
@@ -2248,7 +2255,7 @@ impl HostBridge {
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let result = match client {
-                Some(client) => client
+                Some(ref client) if conn_id.is_some_and(|id| on_connection(client, id)) => client
                     .tab_attach_with_fit(
                         tab_id.clone(),
                         want_control,
@@ -2259,8 +2266,9 @@ impl HostBridge {
                     )
                     .await
                     .map_err(|e| format!("Failed to attach tab: {}", e.message)),
-                None => Err("No machine connection.".into()),
+                _ => Err("No machine connection.".into()),
             };
+            if client.as_ref().is_some_and(|client| !conn_id.is_some_and(|id| on_connection(client, id))) { return; }
             let event = match result {
                 Ok(handle) => BridgeEvent::TabAttached { request, handle },
                 Err(message) => BridgeEvent::TabAttachFailed {
@@ -2282,42 +2290,27 @@ impl HostBridge {
         }
     }
 
-    pub fn claim_control(&self, host_id: &str, tab_id: TabId, force: bool) {
+    pub fn claim_control(&self, host_id: &str, tab_id: TabId, conn_id: u64) -> Option<u64> {
+        let request = self.req_seq.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
         if let Some(requests) = &self.test_terminal_requests {
-            requests.borrow_mut().push(TestTerminalRequest::Claim(
-                host_id.into(),
-                tab_id,
-                force,
-            ));
-            return;
+            requests.borrow_mut().push(TestTerminalRequest::Claim(host_id.into(), tab_id, true));
+            return Some(request);
         }
-        let Some(client) = self.client(host_id) else {
-            return;
-        };
+        let client = self.client(host_id)?;
         let generation = self.generation(host_id);
         let host_id = host_id.to_owned();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            match client.tab_claim_control(tab_id.clone(), force).await {
-                Ok(_) => {
-                    let _ = tx.send(BridgeMessage::Host(
-                        host_id,
-                        generation,
-                        BridgeEvent::TabControlChanged {
-                            tab_id,
-                            mode: ControlMode::Control,
-                        },
-                    ));
-                }
-                Err(e) => {
-                    let _ = tx.send(BridgeMessage::Error(format!(
-                        "Failed to take control: {}",
-                        e.message
-                    )));
-                }
+            if !on_connection(&client, conn_id) { return; }
+            let control_epoch = client.tab_claim_control(tab_id.clone(), true).await
+                .map(|reply| reply.control_epoch).map_err(|error| error.message);
+            if on_connection(&client, conn_id) {
+                let _ = tx.send(BridgeMessage::Host(host_id, generation,
+                    BridgeEvent::TabClaimFinished { request, tab_id, conn_id, control_epoch }));
             }
         });
+        Some(request)
     }
 
     pub fn close_tab(
@@ -2378,7 +2371,7 @@ impl HostBridge {
         });
     }
 
-    pub fn send_input(&self, host_id: &str, channel: u32, bytes: &[u8]) -> bool {
+    pub fn send_input(&self, host_id: &str, conn_id: Option<u64>, channel: u32, bytes: &[u8]) -> bool {
         #[cfg(test)]
         if let Some(requests) = &self.test_terminal_requests {
             requests.borrow_mut().push(TestTerminalRequest::Data(
@@ -2388,11 +2381,15 @@ impl HostBridge {
             ));
             return true;
         }
-        self.client(host_id)
-            .is_some_and(|client| client.send_input(channel, bytes))
+        let (Some(client), Some(conn_id)) = (self.client(host_id), conn_id) else { return false };
+        let bytes = bytes.to_vec();
+        self.rt.spawn(async move {
+            if on_connection(&client, conn_id) { client.send_input(channel, &bytes); }
+        });
+        true
     }
 
-    pub fn send_resize(&self, host_id: &str, channel: u32, cols: u16, rows: u16) {
+    pub fn send_resize(&self, host_id: &str, conn_id: Option<u64>, channel: u32, cols: u16, rows: u16) {
         #[cfg(test)]
         if let Some(requests) = &self.test_terminal_requests {
             requests.borrow_mut().push(TestTerminalRequest::Resize(
@@ -2403,8 +2400,10 @@ impl HostBridge {
             ));
             return;
         }
-        if let Some(client) = self.client(host_id) {
-            let _ = client.send_resize(channel, cols, rows);
+        if let (Some(client), Some(conn_id)) = (self.client(host_id), conn_id) {
+            self.rt.spawn(async move {
+                if on_connection(&client, conn_id) { client.send_resize(channel, cols, rows); }
+            });
         }
     }
 }
@@ -2497,6 +2496,19 @@ fn oversized_data_is_bounded_without_reordering_resize_or_close() {
 
 #[cfg(test)]
 #[test]
+fn peek_cleanup_respects_revoked_epoch_floor() {
+    for (floor, owns) in [(3, true), (4, false)] {
+        let claim = PeekClaim::default();
+        claim.relinquished(floor);
+        claim.relinquished(2);
+        assert_eq!(claim.close(Some(7), true), None);
+        assert_eq!(claim.finish(Some(4)), (Some((Some(7), true)), owns));
+        assert_eq!(claim.close(Some(7), true), Some(owns));
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn peek_layout_and_shortcuts_release_only_its_own_claim() {
     for (acquired, eligible, release) in [
         (false, true, false),
@@ -2507,6 +2519,7 @@ fn peek_layout_and_shortcuts_release_only_its_own_claim() {
             acquired,
             finished: true,
             closed: None,
+            revoked: None,
         }));
         assert_eq!(claim.close(Some(7), eligible), Some(release));
     }
@@ -2617,12 +2630,16 @@ async fn ut08_managed_bridge_refresh_reuses_subscription_and_old_connection_cann
         bridge.plugin_call("local", current, PluginCall::Claim { tab: "overlay".into(), claim: lease.clone() }).unwrap();
         let req = request(&mut peer).await;
         assert_eq!(req.method, "host.tab_claim_control");
+        assert_eq!(req.params["force"], true);
         assert_eq!(lease.close(None, true), None);
         let payload = serde_json::to_vec(&Response::ok(req.id, json!({"control_epoch": 1}))).unwrap();
         peer.get_mut().write_all(&Frame::data(CONTROL_CHANNEL, payload).encode().unwrap()).await.unwrap();
         let req = request(&mut peer).await;
         assert_eq!(req.method, "host.tab_release_control");
         assert_eq!(req.params["tab_id"], "overlay");
+        let payload = serde_json::to_vec(&Response::ok(req.id, json!({"released": true}))).unwrap();
+        peer.get_mut().write_all(&Frame::data(CONTROL_CHANNEL, payload).encode().unwrap()).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(50), request(&mut peer)).await.is_err());
     }).await.expect("isolated bridge fixture timed out");
 }
 
