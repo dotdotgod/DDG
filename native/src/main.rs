@@ -12,6 +12,7 @@ mod machine_modal;
 mod modal_input;
 mod room_icon;
 mod room_icon_ui;
+mod room_list_cache;
 mod notifications;
 mod platform_ime;
 mod platform_notify;
@@ -71,6 +72,7 @@ use layout::{
 use machine_modal::{MachineModal, MachineTab, ModalField, TestState};
 use modal_input::ModalTextInput;
 use room_icon_ui::{RoomEdit, RoomIcons, release_preview, room_badge};
+use room_list_cache::{CachedRoomEntry, RoomListCacheStore};
 use notifications::{
     InAppNotifications, NotificationEffect, NotificationTab, NotificationTarget, NotificationTracker,
     catalog_is_newer, route_notification, status_label, toast_duration,
@@ -802,6 +804,8 @@ struct MachineView {
     remote_update: RemoteMachineUpdateState,
     connected_host_id: Option<String>,
     catalog_seq: Option<u64>,
+    cached_host_id: Option<String>,
+    cached_rooms: Vec<CachedRoomEntry>,
     rooms: Vec<RoomView>,
     background: Vec<(RoomId, TabView)>,
     update_confirm: bool,
@@ -820,6 +824,8 @@ impl MachineView {
             remote_update: RemoteMachineUpdateState::default(),
             connected_host_id: None,
             catalog_seq: None,
+            cached_host_id: None,
+            cached_rooms: Vec::new(),
             rooms: Vec::new(),
             background: Vec::new(),
             update_confirm: false,
@@ -854,8 +860,37 @@ impl MachineView {
             if !features.iter().any(|feature| feature == "agent_activity_v1"))
     }
 
-    fn is_security_blocked(&self) -> bool {
-        matches!(self.conn_state, ConnectionState::HostKeyMismatch(_))
+    fn has_live_catalog(&self) -> bool {
+        self.is_connected() && self.catalog_seq.is_some()
+    }
+
+    fn accepts_catalog(&self, conn_id: u64, seq: u64, catalog: &Catalog) -> bool {
+        matches!(&self.conn_state, ConnectionState::Connected { host_id, conn_id: active, .. }
+            if *active == conn_id && *host_id == catalog.host_id)
+            && catalog_is_newer(self.catalog_seq, seq)
+    }
+
+    fn show_cached_room_list(&self) -> bool {
+        !self.has_live_catalog() && matches!(self.conn_state,
+            ConnectionState::Connecting | ConnectionState::Reconnecting { .. }
+                | ConnectionState::Disconnected(_) | ConnectionState::Connected { .. })
+    }
+
+    fn sync_cached_rooms(&mut self, cache: &RoomListCacheStore) {
+        let ConnectionState::Connected { host_id, .. } = &self.conn_state else { return };
+        if !self.has_live_catalog() { return }
+        let rooms: Vec<_> = self.rooms.iter().filter(|room| room.standard).take(room_list_cache::MAX_ROOMS)
+            .map(|room| CachedRoomEntry::new(room.id.clone(), room.name.as_deref().unwrap_or(&room.auto_name)))
+            .collect();
+        if rooms.is_empty() {
+            self.cached_rooms.clear();
+            self.cached_host_id = None;
+            cache.remove(&self.profile.id);
+        } else if self.cached_rooms != rooms || self.cached_host_id.as_ref() != Some(host_id) {
+            self.cached_rooms = rooms;
+            self.cached_host_id = Some(host_id.clone());
+            cache.upsert(&self.profile, host_id.clone(), self.cached_rooms.clone());
+        }
     }
 
     fn status_dot_color(&self) -> u32 {
@@ -1602,6 +1637,8 @@ struct Desktop {
     icon: Arc<Image>,
     default_host_id: String,
     machines: Vec<MachineView>,
+    room_list_cache: RoomListCacheStore,
+    hosts_path: Option<PathBuf>,
     active_host_id: String,
     active_room_id: Option<RoomId>,
     pending_select: Option<(RoomKey, TabId)>,
@@ -1987,9 +2024,10 @@ impl Desktop {
             .as_deref()
             .map(UiPrefs::load_or_default)
             .unwrap_or_default();
+        let namespace = room_list_cache::config_namespace(hosts_path.as_deref());
         let bridge = HostBridge::new(&hosts.hosts);
         bridge.start_config_watcher(
-            hosts_path,
+            hosts_path.clone(),
             hosts.clone(),
             ui_prefs_path.clone(),
             prefs.clone(),
@@ -2002,7 +2040,7 @@ impl Desktop {
             Some(Err(err)) => (AgentsConfig::default(), Some(err)),
             None => (AgentsConfig::default(), None),
         };
-        Self::from_state(
+        let mut desktop = Self::from_state(
             hosts,
             assets,
             (ui_prefs_path, prefs),
@@ -2010,7 +2048,25 @@ impl Desktop {
             bridge,
             window,
             cx,
-        )
+        );
+        desktop.hosts_path = hosts_path;
+        desktop.load_room_list_cache(
+            ddg_agents_os::paths::state_dir().ok().map(|p| p.join("native/room-list-cache.json")),
+            namespace,
+        );
+        desktop
+    }
+
+    fn load_room_list_cache(&mut self, cache_path: Option<PathBuf>, config_namespace: String) {
+        let profiles: Vec<_> = self.machines.iter().map(|m| m.profile.clone()).collect();
+        let (store, mut cached) = RoomListCacheStore::open(cache_path, config_namespace, &profiles);
+        self.room_list_cache = store;
+        for machine in &mut self.machines {
+            if let Some((host_id, rooms)) = cached.remove(&machine.profile.id) {
+                machine.cached_host_id = Some(host_id);
+                machine.cached_rooms = rooms;
+            }
+        }
     }
 
     fn from_state(
@@ -2151,6 +2207,8 @@ impl Desktop {
             font_grid: font_grid(window, ui_scale),
             default_host_id: hosts.default_host_id,
             machines: hosts.hosts.into_iter().map(MachineView::new).collect(),
+            room_list_cache: RoomListCacheStore::default(),
+            hosts_path: None,
             active_host_id,
             active_room_id: None,
             pending_select: None,
@@ -2399,12 +2457,14 @@ impl Desktop {
             }
         });
         for id in changes.removed {
+            self.room_list_cache.remove(&id);
             self.forget_room_icon_connection(&id);
             self.plugins.invalidate_host(&id);
             self.notification_tracker.forget_host(&id);
             self.bridge.remove_machine(&id);
         }
         for profile in changes.reconnect {
+            self.room_list_cache.remove(&profile.id);
             self.forget_room_icon_connection(&profile.id);
             self.plugins.invalidate_host(&profile.id);
             self.notification_tracker.suspend_host(&profile.id);
@@ -2418,6 +2478,12 @@ impl Desktop {
             self.ensure_selected_attached();
         }
         true
+    }
+
+    fn sync_cached_rooms_for(&mut self, host_id: &str) {
+        if let Some(machine) = self.machines.iter_mut().find(|m| m.profile.id == host_id) {
+            machine.sync_cached_rooms(&self.room_list_cache);
+        }
     }
 
     fn show_machine_sections(&self) -> bool {
@@ -2490,6 +2556,9 @@ impl Desktop {
         if let Some(peek) = &self.peek {
             return Some((&peek.host, &peek.tab));
         }
+        if !self.is_active_connected() {
+            return None;
+        }
         Some((&self.active_host_id, self.room()?.focused_tab()?))
     }
 
@@ -2509,7 +2578,7 @@ impl Desktop {
         let Some(seq) = tab.unseen_sequence() else {
             return;
         };
-        if !self.machine(host).is_some_and(MachineView::is_connected) {
+        if !self.machine(host).is_some_and(MachineView::has_live_catalog) {
             return;
         }
         let (host, id, run) = (host.to_owned(), tab.id.clone(), tab.run_generation);
@@ -3002,6 +3071,7 @@ impl Desktop {
     ) -> bool {
         let Some(mut tab) = self
             .machine(host)
+            .filter(|m| m.has_live_catalog())
             .and_then(|m| m.background.iter().find(|(_, tab)| tab.id == tab_id))
             .map(|(_, tab)| tab.metadata_copy())
         else {
@@ -3036,14 +3106,14 @@ impl Desktop {
     }
 
     fn is_active_connected(&self) -> bool {
-        self.active_machine().is_some_and(MachineView::is_connected)
+        self.active_machine().is_some_and(MachineView::has_live_catalog)
     }
 
     fn new_room_on(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(m) = self.machine_mut(host_id) else {
             return;
         };
-        if !m.is_connected() {
+        if !m.has_live_catalog() {
             return;
         }
         m.collapsed = false;
@@ -3383,7 +3453,7 @@ impl Desktop {
     }
 
     fn terminal_channel_allowed(&self, host: &str, tab: &TabView) -> bool {
-        self.window_active && self.connection_id(host).is_some()
+        self.window_active && self.machine(host).is_some_and(MachineView::has_live_catalog)
             && (tab.control.conn_id == self.connection_id(host) || cfg!(test) && tab.control.conn_id.is_none())
             && tab.is_running() && !tab.closing && tab.mode == ControlMode::Control
             && !self.is_releasing(host, &tab.id)
@@ -3763,7 +3833,7 @@ impl Desktop {
     }
 
     fn select_room_and_tab(&mut self, key: &RoomKey, tab_id: &str) -> bool {
-        let Some(machine) = self.machine_mut(&key.host_id) else {
+        let Some(machine) = self.machine_mut(&key.host_id).filter(|m| m.has_live_catalog()) else {
             return false;
         };
         let Some(room) = machine.rooms.iter_mut().find(|r| r.id == key.room_id) else {
@@ -3782,24 +3852,14 @@ impl Desktop {
         true
     }
 
-    fn apply_catalog(&mut self, host_id: &str, seq: u64, mut catalog: Catalog, cx: &mut Context<Self>) {
+    fn apply_catalog(&mut self, host_id: &str, conn_id: u64, seq: u64, mut catalog: Catalog, cx: &mut Context<Self>) {
+        if !self.machine(host_id).is_some_and(|m| m.accepts_catalog(conn_id, seq, &catalog)) {
+            return;
+        }
         let hold_empty_view = self.hold_empty_view_for_plugin(host_id, &catalog);
-        let Some(machine) = self.machines.iter_mut().find(|m| m.profile.id == host_id) else {
-            return;
-        };
-        if !catalog_is_newer(machine.catalog_seq, seq) {
-            return;
-        }
-        if let ConnectionState::Connected {
-            host_id: identity, ..
-        } = &machine.conn_state
-            && catalog.host_id == *identity
-        {
-            self.notification_tracker
-                .reconcile_catalog(host_id, identity, &catalog);
-        } else {
-            self.notification_tracker.suspend_host(host_id);
-        }
+        let machine = self.machines.iter_mut().find(|m| m.profile.id == host_id).unwrap();
+        let first_catalog = machine.catalog_seq.is_none();
+        self.notification_tracker.reconcile_catalog(host_id, &catalog.host_id, &catalog);
         machine.catalog_seq = Some(seq);
         let newer_acks: HashMap<_, _> = machine.rooms.iter().filter(|room| room.icon_ack_seq > seq)
             .map(|room| (room.id.clone(), (room.name.clone(), room.auto_name.clone(), room.icon.clone(), room.icon_ack_seq)))
@@ -3882,6 +3942,7 @@ impl Desktop {
                 room.icon_ack_seq = *ack_seq;
             }
         }
+        machine.sync_cached_rooms(&self.room_list_cache);
         if hold_empty_view {
             self.active_room_id = None;
         }
@@ -3921,7 +3982,12 @@ impl Desktop {
         self.dismiss_unavailable_tab_rename();
         self.schedule_room_icons();
         self.resolve_plugin_tab();
-        self.refresh_recovery_snapshot(host_id);
+        if first_catalog {
+            let state = self.machine(host_id).unwrap().conn_state.clone();
+            self.recovery_connection_changed(host_id, &state);
+        } else {
+            self.refresh_recovery_snapshot(host_id);
+        }
         self.ensure_selected_attached();
     }
 
@@ -3969,7 +4035,9 @@ impl Desktop {
                 self.plugin_event(host_id, connection, req_id, reply, generation, inbox);
             }
             BridgeEvent::StateChanged(state) => {
-                self.recovery_connection_changed(host_id, &state);
+                if !matches!(state, ConnectionState::Connected { .. }) {
+                    self.recovery_connection_changed(host_id, &state);
+                }
                 self.plugins.invalidate_host(host_id);
                 self.agent_ui.invalidate();
                 let lost_conn = !matches!(state, ConnectionState::Connected { .. });
@@ -4003,15 +4071,37 @@ impl Desktop {
                 } else if lost_conn || new_connection {
                     self.notification_tracker.suspend_host(host_id);
                 }
+                let evict = matches!(state, ConnectionState::HostKeyMismatch(_))
+                    || matches!(&state, ConnectionState::Connected { host_id: identity, .. }
+                        if self.machine(host_id).is_some_and(|m|
+                            m.cached_host_id.as_ref().is_some_and(|old| old != identity)
+                            || m.connected_host_id.as_ref().is_some_and(|old| old != identity)));
+                if evict {
+                    self.room_list_cache.remove(host_id);
+                    if self.active_host_id == host_id { self.active_room_id = None; }
+                }
                 if let Some(machine) = self.machine_mut(host_id) {
+                    if evict {
+                        machine.cached_rooms.clear();
+                        machine.cached_host_id = None;
+                        machine.rooms.clear();
+                        machine.background.clear();
+                        machine.reset_notice = None;
+                    }
                     if let ConnectionState::Connected { host_id, .. } = &state {
                         if new_connection {
                             machine.catalog_seq = None;
-                            for tab in machine.rooms.iter_mut().flat_map(|room| &mut room.tabs) {
-                                tab.channel = None;
-                                tab.control = TabControl::default();
-                                tab.set_control_mode(ControlMode::Readonly);
-                                tab.reset_attach();
+                            machine.background.clear();
+                            for room in &mut machine.rooms {
+                                room.icon_ack_seq = 0;
+                                for tab in &mut room.tabs {
+                                    tab.channel = None;
+                                    tab.activity = None;
+                                    tab.pending_seen_seq = 0;
+                                    tab.control = TabControl::default();
+                                    tab.set_control_mode(ControlMode::Readonly);
+                                    tab.reset_attach();
+                                }
                             }
                         }
                         machine.connected_host_id = Some(host_id.clone());
@@ -4097,7 +4187,8 @@ impl Desktop {
                         self.external_input_indicator = None;
                         self.external_input_expiry = None;
                     }
-                } else {
+                }
+                if !lost_conn {
                     if host_id == self.active_host_id {
                         self.notice = None;
                     }
@@ -4111,29 +4202,13 @@ impl Desktop {
                     self.request_preset_detection(host_id.to_owned());
                 }
             }
-            BridgeEvent::CatalogSubscribed {
-                seq,
-                catalog,
-                reset_notice,
-                activities,
-            } => {
-                if let Some(machine) = self.machine_mut(host_id) {
-                    machine.update_reset_notice(reset_notice);
-                }
-                if let Some(machine) = self.machines.iter().find(|m| m.profile.id == host_id)
-                    && let ConnectionState::Connected {
-                        host_id: identity, ..
-                    } = &machine.conn_state
-                    && catalog.host_id == *identity
-                {
-                    self.notification_tracker.seed_subscription(
-                        host_id,
-                        identity,
-                        &catalog,
-                        &activities,
-                    );
-                }
-                self.apply_catalog(host_id, seq, catalog, cx);
+            BridgeEvent::CatalogSubscribed { conn_id, seq, catalog, reset_notice, activities } => {
+                let Some(machine) = self.machine_mut(host_id).filter(|m| m.accepts_catalog(conn_id, seq, &catalog)) else {
+                    return;
+                };
+                machine.update_reset_notice(reset_notice);
+                self.notification_tracker.seed_subscription(host_id, &catalog.host_id, &catalog, &activities);
+                self.apply_catalog(host_id, conn_id, seq, catalog, cx);
                 for activity in activities {
                     self.apply_activity(host_id, activity);
                 }
@@ -4184,8 +4259,8 @@ impl Desktop {
                     self.mark_active_seen();
                 }
             }
-            BridgeEvent::CatalogUpdated { seq, catalog } => {
-                self.apply_catalog(host_id, seq, catalog, cx)
+            BridgeEvent::CatalogUpdated { conn_id, seq, catalog } => {
+                self.apply_catalog(host_id, conn_id, seq, catalog, cx)
             }
             BridgeEvent::SelectRoomAndTab { room_id, tab_id } => {
                 let key = RoomKey {
@@ -5095,7 +5170,7 @@ impl Desktop {
                 Some(id) => self
                     .machines
                     .iter()
-                    .find(|m| m.is_connected() && m.connected_host_id.as_ref() == Some(id))?
+                    .find(|m| m.has_live_catalog() && m.connected_host_id.as_ref() == Some(id))?
                     .profile
                     .id
                     .as_str(),
@@ -5104,7 +5179,7 @@ impl Desktop {
         };
         let mut catalog = HashMap::new();
         let mut entries = Vec::new();
-        for machine in self.machines.iter().filter(|m| m.is_connected()) {
+        for machine in self.machines.iter().filter(|m| m.has_live_catalog()) {
             let host = &machine.profile.id;
             let rows = machine
                 .rooms
@@ -5914,6 +5989,35 @@ impl Desktop {
             }))
     }
 
+    fn sidebar_rooms(&self, m: &MachineView, indented: bool, compact: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if m.has_live_catalog() {
+            return m.rooms.iter().filter(|room| room.is_selectable())
+                .map(|room| self.render_room_tree(m, room, indented, compact, cx)).collect();
+        }
+        if !m.show_cached_room_list() { return Vec::new(); }
+        let hid = &m.profile.id;
+        let status = match m.conn_state {
+            ConnectionState::Connected { .. } => "Syncing rooms…",
+            ConnectionState::Connecting => "Connecting…",
+            ConnectionState::Reconnecting { .. } => "Reconnecting…",
+            _ => "Offline",
+        };
+        let inset = px(self.ui_scale.px(if indented { 17. } else { 5. }));
+        let mut items = vec![div().debug_selector(|| format!("cached-rooms-status:{hid}"))
+            .pl(inset).pr_1().py_0p5().text_xs().truncate().flex_none().text_color(rgb(0x8a8a8a))
+            .child(if m.cached_rooms.is_empty() { status.to_owned() } else { format!("{status} · Cached") })
+            .into_any_element()];
+        items.extend(m.cached_rooms.iter().map(|entry| {
+            div().debug_selector(|| format!("cached-room-row:{hid}:{}", entry.room_id))
+                .pl(inset).pr_1().py_0p5().flex_none().flex().items_center().gap_2()
+                .text_color(rgb(0x8a8a8a))
+                .child(room_badge(self.ui_scale, &entry.room_id, &entry.display_label, None, false))
+                .child(div().flex_1().min_w_0().truncate().child(entry.display_label.clone()))
+                .into_any_element()
+        }));
+        items
+    }
+
     fn room_sidebar(&self, sidebar: f32, grow: f32, cx: &mut Context<Self>) -> Div {
         let scale = self.ui_scale;
         let compact = sidebar <= scale.px(SIDEBAR_COMPACT_MAX);
@@ -5943,13 +6047,7 @@ impl Desktop {
         };
 
         let items = if !grouped {
-            let mut items = Vec::new();
-            if let Some(m) = self.machines.first() {
-                for room in m.rooms.iter().filter(|room| room.is_selectable()) {
-                    items.push(self.render_room_tree(m, room, false, compact, cx));
-                }
-            }
-            items
+            self.machines.first().map(|m| self.sidebar_rooms(m, false, compact, cx)).unwrap_or_default()
         } else {
             let mut sections = Vec::new();
             for m in &self.machines {
@@ -5965,7 +6063,7 @@ impl Desktop {
                     Icon::ChevronDown
                 };
                 let label = sanitize_display_text(&m.profile.label, DISPLAY_TEXT_LIMIT);
-                let is_active_empty = m.rooms.is_empty() && self.active_host_id == hid;
+                let is_active_empty = (!m.has_live_catalog() || m.rooms.is_empty()) && self.active_host_id == hid;
                 let is_remote = !matches!(m.profile.transport, HostTransport::Local { .. });
                 let is_hovered = self.hovered_machine.as_deref() == Some(hid.as_str());
                 let edit = is_remote.then(|| {
@@ -6025,10 +6123,10 @@ impl Desktop {
                                 .gap_1()
                                 .flex_none()
                                 .children(edit)
-                                .children(self.aggregate_badge(
+                                .when(m.has_live_catalog(), |el| el.children(self.aggregate_badge(
                                     m.rooms.iter().flat_map(|room| &room.tabs).filter(|tab| tab.is_selectable()),
                                     true,
-                                ))
+                                )))
                                 .child(
                                     icon_box(control_size)
                                         .id(stable_elem_id("machine-add", &[&hid]))
@@ -6070,7 +6168,7 @@ impl Desktop {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(machine) = this.machine_mut(&hid_toggle) {
                                 machine.collapsed = !machine.collapsed;
-                                if machine.rooms.is_empty() {
+                                if !machine.has_live_catalog() || machine.rooms.is_empty() {
                                     this.active_host_id.clone_from(&hid_toggle);
                                     this.active_room_id = None;
                                     this.observe_plugin_view();
@@ -6083,10 +6181,8 @@ impl Desktop {
                         }));
 
                 sections.push(section_header.into_any_element());
-                if !m.collapsed && !m.is_security_blocked() {
-                    for room in m.rooms.iter().filter(|room| room.is_selectable()) {
-                        sections.push(self.render_room_tree(m, room, true, compact, cx));
-                    }
+                if !m.collapsed {
+                    sections.extend(self.sidebar_rooms(m, true, compact, cx));
                 }
             }
             sections
@@ -6110,7 +6206,12 @@ impl Desktop {
             default_host_id: self.default_host_id.clone(),
             hosts: self.machines.iter().map(|m| m.profile.clone()).collect(),
         };
-        match HostsConfig::default_path().and_then(|p| cfg.save(&p)) {
+        let Some(path) = &self.hosts_path else {
+            #[cfg(not(test))]
+            { self.notice = Some("Failed to locate hosts.json.".into()); }
+            return false;
+        };
+        match cfg.save(path) {
             Ok(()) => true,
             Err(e) => {
                 self.notice = Some(format!("Failed to save hosts.json: {e}"));
@@ -6249,15 +6350,21 @@ impl Desktop {
         machine.installing_progress = None;
         match result {
             Ok(remote_host_id) => {
-                machine
-                    .profile
-                    .expected_host_id
-                    .get_or_insert(remote_host_id);
-                let profile = machine.profile.clone();
+                let added_pin = machine.profile.expected_host_id.is_none();
+                machine.profile.expected_host_id.get_or_insert(remote_host_id);
+                if added_pin {
+                    machine.cached_rooms.clear();
+                    machine.cached_host_id = None;
+                    machine.rooms.clear();
+                    machine.background.clear();
+                    self.room_list_cache.remove(host_id);
+                }
                 if self.save_hosts_config() {
-                    if let Some(machine) = self.machine_mut(host_id) {
-                        machine.conn_state = ConnectionState::Connecting;
-                    }
+                    let machine = self.machine_mut(host_id).unwrap();
+                    machine.conn_state = ConnectionState::Connecting;
+                    machine.catalog_seq = None;
+                    let profile = machine.profile.clone();
+                    self.agent_ui.invalidate();
                     self.bridge.add_or_update_machine(profile);
                 }
             }
@@ -6315,24 +6422,19 @@ impl Desktop {
                 return;
             }
         };
-        if let Some(existing) = self
-            .machines
-            .iter_mut()
-            .find(|m| m.profile.id == profile.id)
-        {
-            self.agent_ui.invalidate();
-            existing.profile = profile.clone();
-            existing.conn_state = ConnectionState::Connecting;
-            existing.connected_host_id = None;
-            existing.catalog_seq = None;
-            existing.reset_notice = None;
-            existing.rooms.clear();
+        let mut config = HostsConfig {
+            schema_version: ddg_agents_transport::profile::HOSTS_SCHEMA_VERSION,
+            default_host_id: self.default_host_id.clone(),
+            hosts: self.machines.iter().map(|m| m.profile.clone()).collect(),
+        };
+        if let Some(existing) = config.hosts.iter_mut().find(|m| m.id == profile.id) {
+            *existing = profile;
         } else {
-            self.machines.push(MachineView::new(profile.clone()));
+            config.hosts.push(profile);
         }
         self.dismiss_machine_modal(cx);
+        self.apply_hosts_config(config, cx);
         self.save_hosts_config();
-        self.bridge.add_or_update_machine(profile);
         cx.stop_propagation();
     }
 
@@ -6351,6 +6453,7 @@ impl Desktop {
             return;
         }
         self.agent_ui.invalidate();
+        self.room_list_cache.remove(&host_id);
         self.machines.retain(|m| m.profile.id != host_id);
         self.bridge.remove_machine(&host_id);
         self.dismiss_machine_modal(cx);
@@ -7112,7 +7215,7 @@ impl Desktop {
         if self.agent_error.is_some() {
             return;
         }
-        let Some(machine) = self.machine(host).filter(|m| m.is_connected()) else {
+        let Some(machine) = self.machine(host).filter(|m| m.has_live_catalog()) else {
             self.notice = Some("Select a connected target machine".into());
             return;
         };
@@ -8159,6 +8262,13 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let host = match &target {
+            RenameTarget::Room(key) => &key.host_id,
+            RenameTarget::Tab(key) => &key.host_id,
+        };
+        if !self.machine(host).is_some_and(MachineView::has_live_catalog) {
+            return;
+        }
         self.dismiss_rename(false, cx);
         let desktop = cx.weak_entity();
         self.rename_input = Some(cx.new(|_| ModalTextInput::new(desktop, &draft)));
@@ -8220,7 +8330,7 @@ impl Desktop {
         let Some(ActiveOverlay::RenameModal(state)) = &self.active_overlay else { return; };
         let RenameTarget::Tab(key) = &state.target else { return; };
         if key.host_id != self.active_host_id || !self.machine(&key.host_id).is_some_and(|machine| {
-            machine.is_connected() && machine.rooms.iter().any(|room| {
+            machine.has_live_catalog() && machine.rooms.iter().any(|room| {
                 room.id == key.room_id && room.tabs.iter().any(|tab| tab.id == key.tab_id && !tab.closing)
             })
         }) {
@@ -8397,7 +8507,7 @@ impl Desktop {
     }
 
     fn run_tab_action(&mut self, action: TabAction, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pane_drag.is_some() {
+        if !self.is_active_connected() || self.pane_drag.is_some() {
             return;
         }
         let had_find = self.find.is_some();
@@ -8478,15 +8588,7 @@ impl Desktop {
 
     fn show_tab_controls_for(&self, peeking: bool) -> bool {
         !peeking
-            && self.active_machine().is_none_or(|m| {
-                !matches!(
-                    m.conn_state,
-                    ConnectionState::HostKeyMismatch(_)
-                        | ConnectionState::AuthRequired(_)
-                        | ConnectionState::HostNotInstalled(_)
-                        | ConnectionState::ProtocolIncompatible { .. }
-                )
-            })
+            && self.is_active_connected()
             && self.has_selectable_active_room()
     }
 
@@ -10156,7 +10258,7 @@ impl Desktop {
             return None;
         }
         let (host, tab) = self.active_terminal_target()?;
-        if tab.closing || tab.vt.is_none() || !self.machine(host)?.is_connected() {
+        if tab.closing || tab.vt.is_none() || !self.machine(host)?.has_live_catalog() {
             return None;
         }
         Some(FindTarget {
@@ -11656,9 +11758,12 @@ impl Desktop {
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.observe_plugin_view();
-        self.maybe_auto_link(window);
-        let recovery = self.recovery_view(window, cx);
-        let link_offer = self.recovery_link_offer(window, cx);
+        let live_catalog = self.is_active_connected();
+        if live_catalog {
+            self.maybe_auto_link(window);
+        }
+        let recovery = live_catalog.then(|| self.recovery_view(window, cx)).flatten();
+        let link_offer = live_catalog.then(|| self.recovery_link_offer(window, cx)).flatten();
         perf(|p| p.desktop_renders += 1);
         self.sync_worktree_context();
         self.sync_worktree_inventory();
@@ -11737,9 +11842,19 @@ impl Render for Desktop {
         if !show_tabs {
             self.tab_add_anchor.set(None);
         }
-        let show_closing = !peeking && blocked_msg.is_none() && self.is_closing_last_room();
-        let show_empty = !peeking && blocked_msg.is_none() && self.is_active_connected()
-            && !show_tabs && !show_closing;
+        let room_pane_live = !peeking && blocked_msg.is_none() && self.is_active_connected();
+        let show_closing = room_pane_live && self.is_closing_last_room();
+        let show_empty = room_pane_live && !show_tabs && !show_closing;
+        let offline_message = (!peeking && blocked_msg.is_none()).then(|| {
+            let m = self.active_machine().filter(|m| !m.has_live_catalog())?;
+            let label = sanitize_display_text(&m.profile.label, DISPLAY_TEXT_LIMIT);
+            Some(match m.conn_state {
+                ConnectionState::Connected { .. } => format!("Syncing rooms from {label}…"),
+                ConnectionState::Connecting => format!("Connecting to {label}…"),
+                ConnectionState::Reconnecting { .. } => format!("Reconnecting to {label}…"),
+                _ => format!("{label} is offline."),
+            })
+        }).flatten();
 
         let reset_banner = self
             .reset_banner_machine(peeking)
@@ -11848,7 +11963,7 @@ impl Render for Desktop {
                 })
         });
         let empty_scope = show_tabs && self.room().is_some_and(|room| room.focused_tab_id().is_none());
-        let terminal = (peeking || blocked_msg.is_none() && !show_empty && !show_closing && !empty_scope)
+        let terminal = (peeking || room_pane_live && !show_empty && !show_closing && !empty_scope)
             .then(|| self.render_terminal_panes(window, cx));
 
         div()
@@ -12177,6 +12292,11 @@ impl Render for Desktop {
                                 ),
                         )
                     })
+                    .when_some(offline_message, |pane, message| {
+                        pane.child(div().debug_selector(|| "offline-machine-placeholder".into())
+                            .flex_1().flex().items_center().justify_center().text_color(rgb(0xa0a0a0))
+                            .child(message))
+                    })
                     .when(show_closing, |pane| {
                         pane.child(
                             div()
@@ -12320,7 +12440,9 @@ fn main() {
                             .unwrap_or(true)
                     });
                     let applying = this.update.applying_guard.clone();
-                    cx.on_app_quit(move |desktop, _| {
+                    cx.on_app_quit(move |desktop, cx| {
+                        let flushed = desktop.room_list_cache.flush();
+                        let executor = cx.background_executor().clone();
                         if !desktop.update.quitting_for_update_restart {
                             // GPUI only polls shutdown futures for 100 ms. Wait before returning one.
                             let deadline = Instant::now() + Duration::from_secs(5);
@@ -12330,7 +12452,13 @@ fn main() {
                                 std::thread::sleep(Duration::from_millis(25));
                             }
                         }
-                        std::future::ready(())
+                        async move {
+                            if let Some(flushed) = flushed {
+                                executor.spawn(async move {
+                                    let _ = flushed.recv_timeout(Duration::from_millis(90));
+                                }).await;
+                            }
+                        }
                     })
                     .detach();
                     this
@@ -12686,12 +12814,242 @@ mod tests {
                     );
                     room.select_tab_by_id(&record.tabs[1].id);
                     desktop.active_room_id = Some(room.id.clone());
+                    desktop.machines[0].conn_state = crate::ConnectionState::Connected {
+                        host_id: "local".into(), conn_id: 1, features: vec!["agent_activity_v1".into()],
+                    };
+                    desktop.machines[0].catalog_seq = Some(0);
                     desktop.machines[0].rooms.push(room);
                     desktop
                 });
                 super::super::DesktopWindow::new(desktop, cx)
             });
             (cx.update(|_, cx| root.read(cx).desktop.clone()), cx)
+        }
+
+        mod room_list_cache_tests {
+            use super::desktop;
+            use crate::{ActiveOverlay, BridgeEvent, BridgeMessage, Catalog, ConnectionState, Desktop, HostBridge, HostProfile, HostTransport, HostsConfig, MachineModal, MachineView, QueuedMessage, RoomKind, RoomVisibility, room_list_cache::RoomListCacheStore};
+            use crate::tests::{room_rec, tab_rec};
+            use gpui::{Context, Modifiers, TestAppContext};
+            use std::{path::Path, time::Duration};
+
+            const NS: &str = "isolated fixture";
+            fn flush(cache: &RoomListCacheStore) {
+                cache.flush().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            fn connected(host: &str, conn_id: u64) -> ConnectionState {
+                ConnectionState::Connected { host_id: host.into(), conn_id, features: vec!["agent_activity_v1".into()] }
+            }
+            fn send(d: &mut Desktop, cx: &mut Context<Desktop>, host: &str, event: BridgeEvent) {
+                d.handle_host_event(host, None, event, &mut HostBridge::new(&[]).take_inbox(), cx);
+                cx.notify();
+            }
+            fn catalog(host: &str, ids: &[u32]) -> Catalog {
+                let mut catalog = Catalog::empty(host);
+                catalog.rooms = ids.iter().map(|&id| room_rec(id, vec![tab_rec(id, true)])).collect();
+                catalog
+            }
+            fn remote() -> HostProfile {
+                HostProfile { id: "remote".into(), label: "Remote".into(), expected_host_id: None,
+                    transport: HostTransport::Local { sock_path: Some("/nonexistent/ddg-test.sock".into()) } }
+            }
+            fn on_disk(path: &Path, profiles: &[HostProfile], id: &str) -> Vec<String> {
+                let (store, mut cache) = RoomListCacheStore::open(Some(path.to_owned()), NS.into(), profiles);
+                flush(&store);
+                cache.remove(id).map(|(_, rows)| rows.into_iter().map(|r| r.display_label).collect()).unwrap_or_default()
+            }
+
+            #[gpui::test]
+            fn cold_warm_refresh_and_security_block_in_both_sidebar_layouts(cx: &mut TestAppContext) {
+                let temp = tempfile::tempdir().unwrap();
+                let path = temp.path().join("native/room-list-cache.json");
+                let local = HostProfile::local_default();
+                let (seed, _) = RoomListCacheStore::open(Some(path.clone()), NS.into(), std::slice::from_ref(&local));
+                let old = catalog("daemon-a", &[10, 9]);
+                seed.upsert(&local, "daemon-a".into(), old.rooms.iter().map(|r|
+                    crate::CachedRoomEntry::new(r.id.clone(), &r.auto_name)).collect());
+                flush(&seed);
+                let (view, cx) = desktop(cx);
+                const ROW: &str = "cached-room-row:local:rm_00000000000000000000000010";
+                const SECOND_ROW: &str = "cached-room-row:local:rm_00000000000000000000000009";
+                cx.update(|_, app| view.update(app, |d, cx| {
+                    d.machines = vec![MachineView::new(local.clone())];
+                    d.active_room_id = None;
+                    d.load_room_list_cache(Some(path.clone()), NS.into());
+                    let m = &d.machines[0];
+                    assert!(m.rooms.is_empty() && m.catalog_seq.is_none());
+                    assert_eq!(m.cached_rooms.iter().map(|r| &r.room_id).collect::<Vec<_>>(), old.rooms.iter().map(|r| &r.id).collect::<Vec<_>>());
+                    cx.notify();
+                }));
+                let frame = |cx: &mut gpui::VisualTestContext| cx.update(|window, app| {
+                    window.refresh();
+                    window.draw(app).clear();
+                });
+                let check_list_only = |cx: &mut gpui::VisualTestContext| {
+                    frame(cx);
+                    let first = cx.debug_bounds(ROW).expect("first cached row");
+                    assert!(first.top() < cx.debug_bounds(SECOND_ROW).unwrap().top());
+                    assert!(cx.debug_bounds("cached-rooms-status:local").is_some());
+                    assert!(cx.debug_bounds("offline-machine-placeholder").is_some());
+                    cx.update(|_, app| {
+                        let d = view.read(app);
+                        assert!(!d.is_active_connected() && !d.show_tab_controls() && d.peek.is_none());
+                    });
+                    cx.simulate_click(first.center(), Modifiers::none());
+                };
+                check_list_only(cx);
+                cx.update(|_, app| view.update(app, |d, cx| {
+                    assert_eq!(d.active_room_id, None);
+                    d.machines.push(MachineView::new(remote()));
+                    d.apply_catalog("local", 1, 99, old.clone(), cx);
+                    assert!(d.machines[0].rooms.is_empty(), "connecting is not live");
+                    cx.notify();
+                }));
+                cx.run_until_parked();
+                check_list_only(cx);
+                cx.update(|_, app| view.update(app, |d, cx| {
+                    send(d, cx, "local", BridgeEvent::StateChanged(connected("daemon-a", 1)));
+                    d.apply_catalog("local", 1, 99, old.clone(), cx);
+                    send(d, cx, "remote", BridgeEvent::StateChanged(connected("daemon-b", 2)));
+                    d.apply_catalog("remote", 2, 8, catalog("daemon-b", &[20]), cx);
+                    assert!(d.show_tab_controls());
+                    send(d, cx, "local", BridgeEvent::StateChanged(ConnectionState::Reconnecting { attempt: 1, reason: "fixture".into() }));
+                    assert!(!d.show_tab_controls());
+                }));
+                cx.run_until_parked();
+                check_list_only(cx);
+                cx.update(|window, app| view.update(app, |d, cx| {
+                    send(d, cx, "local", BridgeEvent::StateChanged(connected("daemon-a", 3)));
+                    let mut inbox = HostBridge::new(&[]).take_inbox();
+                    d.drain(QueuedMessage { message: BridgeMessage::Host("local".into(), Some(123),
+                        BridgeEvent::CatalogUpdated { conn_id: 3, seq: 500, catalog: old.clone() }), queued_at: None }, &mut inbox, window, cx);
+                    d.apply_catalog("local", 1, 100, old.clone(), cx);
+                    d.apply_catalog("local", 3, 100, catalog("wrong", &[30]), cx);
+                    assert!(!d.machines[0].has_live_catalog());
+                    assert!(d.build_agent_rows().iter().all(|r| r.entry.host != "local"));
+                    assert!(d.switch_room(crate::RoomNavDir::Next, window, cx));
+                    assert_eq!(d.active_host_id, "remote");
+                    assert!(d.show_tab_controls());
+                    d.active_host_id = "local".into();
+                    d.active_room_id = None;
+                    cx.notify();
+                }));
+                cx.run_until_parked();
+                check_list_only(cx);
+                cx.update(|_, app| view.update(app, |d, cx| {
+                    let mut fresh = catalog("daemon-a", &[9, 11]);
+                    fresh.rooms[0].name = Some("Renamed".into());
+                    send(d, cx, "local", BridgeEvent::CatalogSubscribed { conn_id: 3, seq: 1, catalog: fresh, reset_notice: None, activities: vec![] });
+                    d.apply_catalog("local", 3, 1, old.clone(), cx);
+                    assert_eq!(d.machines[0].catalog_seq, Some(1));
+                    flush(&d.room_list_cache);
+                    let profiles = [local.clone(), remote()];
+                    assert_eq!(on_disk(&path, &profiles, "local"), ["Renamed", "룸 11"]);
+                    let mut hidden = catalog("daemon-a", &[30, 31]);
+                    hidden.rooms[0].visibility = RoomVisibility::Hidden;
+                    hidden.rooms[1].kind = RoomKind::Background;
+                    d.apply_catalog("local", 3, 2, hidden, cx);
+                    flush(&d.room_list_cache);
+                    assert!(d.machines[0].cached_rooms.is_empty());
+                    assert!(on_disk(&path, &profiles, "local").is_empty());
+                    d.apply_catalog("local", 3, 3, old.clone(), cx);
+                    for state in [ConnectionState::AuthRequired("auth".into()), ConnectionState::HostNotInstalled("missing".into()),
+                        ConnectionState::ProtocolIncompatible { remote_version: None, local_protocol: 2, remote_protocol: 1, message: "protocol".into() }] {
+                        send(d, cx, "local", BridgeEvent::StateChanged(state));
+                        assert!(!d.machines[0].show_cached_room_list());
+                        assert_eq!(d.machines[0].cached_rooms.len(), 2);
+                    }
+                    send(d, cx, "local", BridgeEvent::StateChanged(ConnectionState::HostKeyMismatch("blocked".into())));
+                    assert!(d.machines[0].cached_rooms.is_empty() && d.machines[0].rooms.is_empty());
+                    flush(&d.room_list_cache);
+                    assert!(on_disk(&path, &profiles, "local").is_empty());
+                }));
+                cx.update(|_, app| view.update(app, |d, cx| {
+                    assert!(d.sidebar_rooms(&d.machines[0], true, false, cx).is_empty());
+                    d.machines.truncate(1);
+                    assert!(d.sidebar_rooms(&d.machines[0], false, false, cx).is_empty());
+                }));
+            }
+
+            #[gpui::test]
+            fn confirmed_room_rename_refreshes_projection_before_catalog(cx: &mut TestAppContext) {
+                use crate::host_bridge::{RoomRpcReply, RoomRpcTarget, TestRoomIcons};
+                let temp = tempfile::tempdir().unwrap();
+                let path = temp.path().join("cache.json");
+                let (view, cx) = desktop(cx);
+                cx.update(|_, app| view.update(app, |d, cx| {
+                    let local = d.machines[0].profile.clone();
+                    d.load_room_list_cache(Some(path.clone()), NS.into());
+                    let mut original = catalog("local", &[1]);
+                    d.apply_catalog("local", 1, 1, original.clone(), cx);
+                    let connection = TestRoomIcons::connection("local", 0, false);
+                    let mut icons = TestRoomIcons::default();
+                    icons.connections.insert("local".into(), connection.clone());
+                    d.bridge.test_room_icons = Some(icons);
+                    flush(&d.room_list_cache);
+                    assert_eq!(on_disk(&path, std::slice::from_ref(&local), "local"), ["룸 1"]);
+                    let mut record = original.rooms.remove(0);
+                    record.name = Some("Confirmed rename".into());
+                    d.apply_room_rpc(RoomRpcTarget { profile: "local".into(), connection }, RoomRpcReply::Update {
+                        room_id: record.id.clone(), instance_id: 1, req_id: 1,
+                        result: Ok(Box::new((record, Some(2)))), uploaded: None, base_seq: Some(1),
+                    }, cx);
+                    assert_eq!(d.machines[0].catalog_seq, Some(1));
+                    flush(&d.room_list_cache);
+                    assert_eq!(on_disk(&path, &[local], "local"), ["Confirmed rename"]);
+                }));
+            }
+
+            #[gpui::test]
+            fn reload_retarget_delete_and_new_host_do_not_resurrect_rows(cx: &mut TestAppContext) {
+                let temp = tempfile::tempdir().unwrap();
+                let path = temp.path().join("cache.json");
+                let (view, cx) = desktop(cx);
+                cx.update(|window, app| view.update(app, |d, cx| {
+                    d.hosts_path = Some(temp.path().join("hosts.json"));
+                    let mut r = remote();
+                    r.transport = HostTransport::Ssh { target: "test.invalid".into(), port: None, known_hosts_file: None, identity_file: None };
+                    let local = d.machines[0].profile.clone();
+                    d.machines.push(MachineView::new(r.clone()));
+                    d.load_room_list_cache(Some(path.clone()), NS.into());
+                    let seed = |d: &mut Desktop, cx: &mut Context<Desktop>, id| {
+                        send(d, cx, "remote", BridgeEvent::StateChanged(connected("daemon-r", id)));
+                        d.apply_catalog("remote", id, 1, catalog("daemon-r", &[22]), cx);
+                    };
+                    let cfg = |hosts| HostsConfig { hosts, ..HostsConfig::default() };
+                    seed(d, cx, 2);
+                    let mut edit = MachineModal::from_profile(&r);
+                    edit.label = "Modal renamed".into();
+                    d.active_overlay = Some(ActiveOverlay::MachineModal(Box::new(edit)));
+                    d.save_machine_modal(cx);
+                    assert_eq!(d.machine("remote").unwrap().cached_rooms.len(), 1);
+                    r.label = "Reload renamed".into();
+                    d.apply_hosts_config(cfg(vec![r.clone(), local.clone()]), cx);
+                    assert_eq!(d.machines[0].cached_rooms.len(), 1);
+                    flush(&d.room_list_cache);
+                    assert_eq!(on_disk(&path, &[local.clone(), r.clone()], "remote"), ["룸 22"]);
+                    send(d, cx, "remote", BridgeEvent::StateChanged(connected("replacement", 3)));
+                    assert!(d.machines[0].cached_rooms.is_empty());
+                    flush(&d.room_list_cache);
+                    assert!(on_disk(&path, &[local.clone(), r.clone()], "remote").is_empty());
+                    seed(d, cx, 4);
+                    r.expected_host_id = Some("daemon-r".into());
+                    d.apply_hosts_config(cfg(vec![local.clone(), r.clone()]), cx);
+                    assert!(d.machine("remote").unwrap().cached_rooms.is_empty());
+                    seed(d, cx, 5);
+                    d.open_edit_machine("remote", window);
+                    d.remove_editing_machine(cx);
+                    assert!(d.machine("remote").is_none());
+                    flush(&d.room_list_cache);
+                    assert!(on_disk(&path, &[local.clone(), r.clone()], "remote").is_empty());
+                    d.apply_hosts_config(cfg(vec![local.clone(), r.clone()]), cx);
+                    assert!(d.machine("remote").unwrap().cached_rooms.is_empty());
+                    seed(d, cx, 6);
+                    d.apply_hosts_config(cfg(vec![local.clone()]), cx);
+                    flush(&d.room_list_cache);
+                    assert!(on_disk(&path, &[local, r], "remote").is_empty());
+                }));
+            }
         }
 
         mod peek_end {
@@ -12719,7 +13077,7 @@ mod tests {
                 catalog.rooms = vec![split_room_rec(), hidden];
                 cx.update(|window, app| view.update(app, |d, cx| {
                     connected_terminals(d);
-                    d.apply_catalog("local", 1, catalog.clone(), cx);
+                    d.apply_catalog("local", 1, 1, catalog.clone(), cx);
                     assert!(d.open_background_peek("local", HIDDEN, &catalog.rooms[1].tabs[0].id, window));
                     d.focus.focus(window);
                     cx.notify();
@@ -13109,7 +13467,7 @@ mod tests {
                 let promoted = catalog.rooms[1].tabs.remove(0);
                 catalog.rooms.push(room_rec(6, vec![promoted]));
                 let mut inbox = HostBridge::new(&[]).take_inbox();
-                inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { seq: 2, catalog });
+                inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { conn_id: 1, seq: 2, catalog });
                 cx.update(|window, app| {
                     let d = view.read(app);
                     assert!(d.peek.is_none() && d.active_overlay.is_none() && d.focus.is_focused(window));
@@ -13150,10 +13508,10 @@ mod tests {
                 inject(&view, cx, &mut inbox, failed(first));
                 assert_eq!(request(cx, 2), second);
                 let survivor = catalog.rooms[1].tabs.pop().unwrap();
-                inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { seq: 2, catalog: catalog.clone() });
+                inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { conn_id: 1, seq: 2, catalog: catalog.clone() });
                 assert_eq!(request(cx, 2), second);
                 catalog.rooms[1].tabs = vec![survivor.clone()];
-                inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { seq: 3, catalog });
+                inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { conn_id: 1, seq: 3, catalog });
                 cx.update(|window, app| {
                     let d = view.read(app);
                     assert!(d.peek.is_none() && d.active_overlay.is_none() && d.focus.is_focused(window));
@@ -13180,10 +13538,10 @@ mod tests {
                 inject(&view, cx, &mut inbox, BridgeEvent::StateChanged(ConnectionState::Connected {
                     host_id: "local".into(), conn_id: 2, features: vec![],
                 }));
-                inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { seq: 2, catalog: catalog.clone() });
+                inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { conn_id: 2, seq: 2, catalog: catalog.clone() });
                 click(cx, "peek-end");
                 catalog.rooms[1].tabs[0].run_generation += 1;
-                inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { seq: 3, catalog });
+                inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { conn_id: 2, seq: 3, catalog });
                 click(cx, "peek-confirm-end");
                 frame(cx);
                 assert!(cx.debug_bounds("peek-end-error").is_some());
@@ -14263,7 +14621,7 @@ mod tests {
             cx.update(|_, app| view.read(app).bridge.enqueue_test(BridgeMessage::Host(
                 "local".into(),
                 None,
-                BridgeEvent::CatalogUpdated { seq: 1, catalog },
+                BridgeEvent::CatalogUpdated { conn_id: 1, seq: 1, catalog },
             )));
             flush(cx);
             assert_state(cx, Some("First draft"));
@@ -14280,7 +14638,7 @@ mod tests {
             room.tabs[1].name = Some("From catalog".into());
             catalog.rooms.push(room);
             let catalog_event = |seq, catalog| BridgeMessage::Host(
-                "local".into(), None, BridgeEvent::CatalogUpdated { seq, catalog },
+                "local".into(), None, BridgeEvent::CatalogUpdated { conn_id: 1, seq, catalog },
             );
             let flush = |cx: &mut VisualTestContext| {
                 cx.run_until_parked();
@@ -14845,6 +15203,7 @@ mod tests {
                 conn_id: 1,
                 features: vec![],
             };
+            d.machines[0].catalog_seq.get_or_insert(0);
             for (i, tab) in d.room_mut().unwrap().tabs.iter_mut().enumerate() {
                 tab.channel = Some(10 + i as u32);
                 tab.mode = ControlMode::Readonly;
@@ -14984,6 +15343,7 @@ mod tests {
                     cx,
                     host,
                     BridgeEvent::CatalogSubscribed {
+                        conn_id: 1,
                         seq: 2,
                         catalog,
                         reset_notice: None,
@@ -15077,6 +15437,7 @@ mod tests {
                             cx,
                             HOST,
                             BridgeEvent::CatalogUpdated {
+                                conn_id: 1,
                                 seq: 1,
                                 catalog: Catalog::empty(identity(HOST)),
                             },
@@ -15152,6 +15513,7 @@ mod tests {
                             cx,
                             OTHER,
                             BridgeEvent::CatalogUpdated {
+                                conn_id: 2,
                                 seq: 1,
                                 catalog: catalog(OTHER, vec![room_rec(9, vec![tab_rec(1, true)])]),
                             },
@@ -15223,6 +15585,7 @@ mod tests {
                             cx,
                             HOST,
                             BridgeEvent::CatalogUpdated {
+                                conn_id: 1,
                                 seq: 3,
                                 catalog: Catalog::empty(identity(HOST)),
                             },
@@ -15304,7 +15667,7 @@ mod tests {
                     let mut promoted = local_catalog();
                     let background = promoted.rooms.pop().unwrap();
                     promoted.rooms[1].tabs.extend(background.tabs.into_iter().filter(|t| t.id == tab_id(5)));
-                    send(d, cx, HOST, BridgeEvent::CatalogUpdated { seq: 3, catalog: promoted });
+                    send(d, cx, HOST, BridgeEvent::CatalogUpdated { conn_id: 1, seq: 3, catalog: promoted });
                     click(d, target(HOST, 5), window, cx);
                     assert!(d.active_overlay.is_none() && d.peek.is_none());
                     assert_eq!(d.room().unwrap().focused_tab().unwrap().id, tab_id(5));
@@ -15516,6 +15879,7 @@ mod tests {
                     conn_id: 1,
                     features: vec![],
                 };
+                remote.catalog_seq = Some(0);
                 let record = room_rec(9, vec![tab_rec(92, true)]);
                 remote.rooms.push(RoomView::from_record(
                     &record,
@@ -15664,7 +16028,7 @@ mod tests {
                         let right = record.tabs[2].id.clone();
                         let mut catalog = crate::Catalog::empty("local");
                         catalog.rooms.push(record);
-                        d.apply_catalog("local", 1, catalog, cx);
+                        d.apply_catalog("local", 1, 1, catalog, cx);
                         d.viewport_grid = (80, 24);
                         for id in [left, right] {
                             assert!(d.room_mut().unwrap().select_tab_by_id(&id));
@@ -15783,8 +16147,8 @@ mod tests {
                 });
                 cx.run_until_parked();
 
-                for reason in ["tab-add-hint:Full (16/16)", "tab-add-hint:Offline"] {
-                    assert!(cx.debug_bounds(reason).is_some());
+                {
+                    assert!(cx.debug_bounds("tab-add-hint:Full (16/16)").is_some());
                     cx.update(|_, app| {
                         let Some(ActiveOverlay::TabAddMenu(menu)) = &view.read(app).active_overlay else { panic!() };
                         assert!(menu.presented_rows.iter().all(|row| row.digit.is_none()));
@@ -15848,16 +16212,19 @@ mod tests {
                             primary(cx, "shift-p");
                         }
                     }
-                    if reason.ends_with("16/16)") {
-                        cx.update(|_, app| {
-                            view.update(app, |d, cx| {
-                                d.machines[0].conn_state =
-                                    ConnectionState::Disconnected("test".into());
-                                cx.notify();
-                            })
-                        });
-                        click(cx, "add");
-                    }
+                    cx.update(|_, app| {
+                        view.update(app, |d, cx| {
+                            d.machines[0].conn_state = ConnectionState::Disconnected("test".into());
+                            cx.notify();
+                        })
+                    });
+                    cx.update(|window, app| {
+                        window.refresh();
+                        window.draw(app).clear();
+                    });
+                    assert_closed(cx, &view);
+                    cx.update(|_, app| assert!(!view.read(app).show_tab_controls()));
+                    assert!(cx.debug_bounds("offline-machine-placeholder").is_some());
                 }
             }
 
@@ -15933,10 +16300,7 @@ mod tests {
                                     d.machines[0].conn_state =
                                         ConnectionState::Disconnected("test".into());
                                     d.key(&event("1", false), window, cx);
-                                    assert!(matches!(
-                                        d.active_overlay,
-                                        Some(ActiveOverlay::TabAddMenu(_))
-                                    ));
+                                    assert!(d.active_overlay.is_none());
                                 }
                                 "host" => {
                                     d.active_host_id = "remote".into();
@@ -16324,7 +16688,7 @@ mod tests {
             fn catalog(seq: u64, rooms: Vec<RoomRecord>) -> BridgeEvent {
                 let mut catalog = Catalog::empty("local");
                 catalog.rooms = rooms;
-                BridgeEvent::CatalogUpdated { seq, catalog }
+                BridgeEvent::CatalogUpdated { conn_id: 1, seq, catalog }
             }
 
             fn failed(tab_id: &str) -> BridgeEvent {
@@ -16596,7 +16960,9 @@ mod tests {
                     };
                     inject(d, cx, &mut inbox, BridgeEvent::StateChanged(offline));
                     inject(d, cx, &mut inbox, BridgeEvent::StateChanged(reconnected));
-                    inject(d, cx, &mut inbox, catalog(1, vec![sibling, retained.clone()]));
+                    let mut snapshot = Catalog::empty("local");
+                    snapshot.rooms = vec![sibling, retained.clone()];
+                    inject(d, cx, &mut inbox, BridgeEvent::CatalogUpdated { conn_id: 2, seq: 1, catalog: snapshot });
                     assert_eq!(d.active_room_id.as_ref(), Some(&retained.id));
                     assert!(d.room().unwrap().focused_tab_id().is_none());
                     assert!(!d.can_split());
@@ -17348,7 +17714,7 @@ mod tests {
                         profile.id = host.into();
                         let mut machine = MachineView::new(profile);
                         machine.conn_state = connected(host);
-                        machine.catalog_seq = (host == "offline").then_some(1);
+                        machine.catalog_seq = Some(1);
                         let mut room = fixture_room(3, 0, 50);
                         let id = agent(&mut room.tabs[0], AgentState::Blocked);
                         d.ui_prefs.pinned_agents.push(format!("{host}:{id}"));
@@ -17368,6 +17734,7 @@ mod tests {
                     d.agent_ui.invalidate();
                     let cached = d.agent_rows();
                     assert_eq!(cached.len(), 10);
+                    d.machines[2].catalog_seq = None;
                     // Ensure the walk rechecks targets even if the row cache still contains them.
                     d.machines[0].rooms.pop();
                     d.machines[0].rooms[0].tabs[3].closing = true;
@@ -17682,6 +18049,7 @@ mod tests {
                             "remote",
                             None,
                             BridgeEvent::CatalogSubscribed {
+                                conn_id: 1,
                                 seq: 1,
                                 catalog,
                                 reset_notice: None,
@@ -17952,7 +18320,7 @@ mod tests {
                         source.name = name.map(str::to_owned);
                         catalog.rooms =
                             vec![source.clone(), destination.clone(), background.clone()];
-                        d.apply_catalog("local", i as u64 + 1, catalog.clone(), cx);
+                        d.apply_catalog("local", 1, i as u64 + 1, catalog.clone(), cx);
                         // The nearest visible ancestor need not be selectable or emitted.
                         d.machines[0].rooms[0].tabs[0].closing = true;
                         let rows = d.agent_rows();
@@ -17996,7 +18364,7 @@ mod tests {
                     // Promotion keeps the same tab and parent keys but uses the new physical room.
                     catalog.rooms[2].tabs.retain(|t| t.id != child.id);
                     catalog.rooms[1].tabs.push(child.clone());
-                    d.apply_catalog("local", 5, catalog.clone(), cx);
+                    d.apply_catalog("local", 1, 5, catalog.clone(), cx);
                     let rows = d.agent_rows();
                     let promoted = &rows.iter().find(|r| r.entry.tab == child.id).unwrap().entry;
                     assert_eq!(promoted.key, format!("local:{}", child.id));
@@ -18034,7 +18402,7 @@ mod tests {
                     });
                     catalog.rooms[1].tabs.extend([grandchild.clone(), status_only.clone()]);
                     catalog.rooms[2].tabs.clear();
-                    d.apply_catalog("local", 6, catalog, cx);
+                    d.apply_catalog("local", 1, 6, catalog, cx);
                     let rows = d.agent_rows();
                     assert!(!rows.iter().any(|r| r.entry.tab == grandchild.id));
                     let moved = &rows.iter().find(|r| r.entry.tab == status_only.id).unwrap().entry;
@@ -18115,6 +18483,7 @@ mod tests {
                     ));
                     d.machines.push(remote);
                     check(d, false); // Stale catalog/identity on a disconnected machine.
+                    d.machines[1].catalog_seq = Some(0);
                     d.machines[1].conn_state = ConnectionState::Connected {
                         host_id: "remote-identity".into(),
                         conn_id: 2,
@@ -18262,7 +18631,7 @@ mod tests {
                     source.tabs[0].name = Some(raw.clone());
                     background.tabs[0].name = Some(raw);
                     catalog.rooms = vec![source.clone(), background.clone()];
-                    d.apply_catalog("local", i as u64 + 1, catalog.clone(), cx);
+                    d.apply_catalog("local", 1, i as u64 + 1, catalog.clone(), cx);
 
                     let machine = d.active_machine().unwrap();
                     let visible = &machine.rooms[0].tabs[0];
@@ -18389,6 +18758,7 @@ mod tests {
                     let mut profile = HostProfile::local_default();
                     profile.id = "remote".into();
                     let mut remote = MachineView::new(profile);
+                    remote.catalog_seq = Some(0);
                     remote.conn_state = ConnectionState::Connected {
                         host_id: "remote".into(),
                         conn_id: 2,

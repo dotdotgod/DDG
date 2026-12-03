@@ -3,7 +3,10 @@
 //! dropping while disconnected (never queues keystrokes across reconnects).
 
 use crate::AGENT_ACTIVITY_V1;
-use crate::dial::{DialError, DialErrorKind, DialPolicy, FramedTransport, dial, dial_with_policy};
+use crate::dial::{
+    DialError, DialErrorKind, DialPolicy, FramedTransport, dial, dial_with_policy,
+    sanitize_dial_error,
+};
 use crate::presets::BUILTIN_AGENT_PRESETS;
 use crate::profile::HostProfile;
 use ddg_agents_proto::frame::{
@@ -522,17 +525,50 @@ impl HostClient {
             while !c.closed.load(Ordering::Relaxed) {
                 match dial(&pinned_profile, &client_id).await {
                     Ok(transport) => {
-                        attempt = 0;
-                        backoff = Duration::from_millis(250);
+                        if c.closed.load(Ordering::Relaxed) {
+                            break;
+                        }
                         // Pin host_id after first successful handshake so reconnects
                         // detect unexpected host swaps!
                         if pinned_profile.expected_host_id.is_none() {
                             pinned_profile.expected_host_id = Some(transport.hello.host_id.clone());
                         }
-                        let done_rx = c.install_transport(transport);
-                        // The connection reader publishes initial and live catalog events in wire order.
-                        let _ = c.catalog_subscribe().await;
-                        let reason = done_rx.await.unwrap_or_else(|_| "disconnected".into());
+                        let mut done_rx = c.install_transport(transport);
+                        let subscribe = async {
+                            let mut delays = [250, 500].into_iter();
+                            while !c.closed.load(Ordering::Relaxed) {
+                                // The reader publishes the initial catalog in wire order.
+                                match c.catalog_subscribe().await {
+                                    Ok(_) => return Ok(()),
+                                    Err(err) => match delays.next() {
+                                        Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+                                        None => return Err(err),
+                                    },
+                                }
+                            }
+                            Ok(())
+                        };
+                        let reason = tokio::select! {
+                            biased;
+                            reason = &mut done_rx => reason.unwrap_or_else(|_| "disconnected".into()),
+                            result = subscribe => {
+                                match result {
+                                    Ok(()) => {
+                                        if c.closed.load(Ordering::Relaxed) {
+                                            c.clear_active();
+                                        }
+                                        attempt = 0;
+                                        backoff = Duration::from_millis(250);
+                                        done_rx.await.unwrap_or_else(|_| "disconnected".into())
+                                    }
+                                    Err(err) => {
+                                        c.clear_active();
+                                        let _ = done_rx.await;
+                                        format!("catalog subscribe failed: {}", sanitize_dial_error(&err.message))
+                                    }
+                                }
+                            }
+                        };
                         c.clear_active();
                         if c.closed.load(Ordering::Relaxed) {
                             c.set_state(ConnectionState::Disconnected("closed".into()));
@@ -764,7 +800,6 @@ impl HostClient {
         });
 
         tokio::spawn(async move {
-            let _guard = guard;
             let read_frames = async {
                 let mut header = [0u8; HEADER_LEN];
                 loop {
@@ -969,13 +1004,21 @@ impl HostClient {
                 }
             };
             let reason = tokio::select! {
-                reason = read_frames => reason,
-                _ = shutdown.notified() => "closed by client".into(),
-                _ = &mut writer_task => "stream writer closed".into(),
+                reason = read_frames => Some(reason),
+                _ = shutdown.notified() => Some("closed by client".into()),
+                _ = &mut writer_task => None,
             };
             pending.lock().unwrap_or_else(|p| p.into_inner()).clear();
             channels.lock().unwrap_or_else(|p| p.into_inner()).clear();
-            writer_task.abort();
+            let reason = if let Some(reason) = reason {
+                writer_task.abort();
+                let _ = writer_task.await;
+                reason
+            } else {
+                "stream writer closed".into()
+            };
+            drop(reader);
+            drop(guard);
             let _ = done_tx.send(reason);
         });
 
@@ -2000,6 +2043,123 @@ mod tests {
         std::fs::remove_dir(dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn managed_catalog_subscribe_retries_then_closes_and_redials() {
+        use ddg_agents_os::ipc::LocalListener;
+        use tokio::io::AsyncBufReadExt;
+        use tokio::time::{Instant, timeout};
+
+        let dir = std::env::temp_dir().join(format!("ddg-sub-{}", std::process::id()));
+        ddg_agents_os::fs::ensure_private_dir(&dir).unwrap();
+        let socket = dir.join("host.sock");
+        let listener = LocalListener::bind(&socket).unwrap().into_tokio().unwrap();
+        let profile = HostProfile {
+            transport: crate::HostTransport::Local {
+                sock_path: Some(socket.to_str().unwrap().into()),
+            },
+            ..HostProfile::local_default()
+        };
+        let (client, mut events) = HostClient::start_managed(profile, "test");
+        let accept = async |conn_id| {
+            let (stream, _) = timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .expect("managed client did not dial")
+                .unwrap();
+            let mut peer = BufReader::new(stream);
+            let mut line = String::new();
+            assert_ne!(peer.read_line(&mut line).await.unwrap(), 0);
+            assert_eq!(
+                serde_json::from_str::<Request>(&line).unwrap().method,
+                "hello"
+            );
+            let hello = Response::ok(
+                json!(1),
+                json!({
+                    "protocol_version": ddg_agents_proto::terminal::PROTOCOL_VERSION,
+                    "host_id": "peer", "boot_generation": 1, "conn_id": conn_id,
+                }),
+            );
+            peer.write_all(format!("{}\n", serde_json::to_string(&hello).unwrap()).as_bytes())
+                .await
+                .unwrap();
+            peer
+        };
+
+        let mut first = accept(1).await;
+        assert!(matches!(
+            event(&mut events).await,
+            HostEvent::StateChanged(ConnectionState::Connected { conn_id: 1, .. })
+        ));
+        assert!(matches!(
+            event(&mut events).await,
+            HostEvent::VersionInfo { .. }
+        ));
+        let mut replied_at = Instant::now();
+        for (id, delay) in [(2, 0), (3, 250), (4, 500)] {
+            let frame = read_frame(&mut first).await;
+            assert!(replied_at.elapsed() >= Duration::from_millis(delay));
+            assert_eq!(
+                (frame.channel, frame.kind),
+                (CONTROL_CHANNEL, FrameKind::Data)
+            );
+            let request: Request = serde_json::from_slice(&frame.payload).unwrap();
+            assert_eq!(request.method, "host.catalog_subscribe");
+            assert_eq!(request.id, json!(id));
+            let response = Response::err(
+                request.id,
+                RpcError::new(ErrorKind::Internal, "catalog\u{202e} unavailable\n", None),
+            );
+            replied_at = Instant::now();
+            first
+                .write_all(
+                    &Frame::data(CONTROL_CHANNEL, serde_json::to_vec(&response).unwrap())
+                        .encode()
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+
+        assert!(matches!(
+            event(&mut events).await,
+            HostEvent::StateChanged(ConnectionState::Reconnecting { attempt: 1, reason })
+                if reason == "catalog subscribe failed: catalog unavailable"
+        ));
+        assert!(!client.is_connected());
+        // The peer stays open: EOF must come from the client, not the fixture.
+        assert_eq!(
+            timeout(Duration::from_secs(2), first.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+
+        let mut second = accept(2).await;
+        assert!(matches!(
+            event(&mut events).await,
+            HostEvent::StateChanged(ConnectionState::Connected { conn_id: 2, .. })
+        ));
+        assert!(matches!(
+            event(&mut events).await,
+            HostEvent::VersionInfo { .. }
+        ));
+        rpc_reply(
+            &mut second,
+            "host.catalog_subscribe",
+            json!({}),
+            json!({"catalog": Catalog::empty("peer"), "seq": 1, "channel": 5}),
+        )
+        .await;
+        assert!(matches!(
+            event(&mut events).await,
+            HostEvent::CatalogSubscribed { seq: 1, .. }
+        ));
+        client.close();
+        drop(listener);
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     fn mock_client() -> (
         Arc<HostClient>,
         mpsc::UnboundedReceiver<HostEvent>,
@@ -2089,7 +2249,7 @@ mod tests {
         peer
     }
 
-    async fn read_frame(peer: &mut DuplexStream) -> Frame {
+    async fn read_frame(peer: &mut (impl tokio::io::AsyncRead + Unpin)) -> Frame {
         tokio::time::timeout(Duration::from_secs(2), async {
             let mut header = [0; HEADER_LEN];
             peer.read_exact(&mut header).await.unwrap();
@@ -2106,7 +2266,12 @@ mod tests {
         .expect("frame timed out")
     }
 
-    async fn rpc_reply(peer: &mut DuplexStream, method: &str, params: Value, result: Value) {
+    async fn rpc_reply(
+        peer: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+        method: &str,
+        params: Value,
+        result: Value,
+    ) {
         let frame = read_frame(peer).await;
         assert_eq!(
             (frame.channel, frame.kind),

@@ -207,9 +207,9 @@ impl Desktop {
     pub(crate) fn room_connection(&self, profile: &str) -> Option<RoomConnection> {
         let machine = self.machine(profile)?;
         let connection = self.bridge.room_connection(profile)?;
-        (machine.is_connected()
-            && machine.catalog_seq.is_some()
-            && machine.connected_host_id.as_deref() == Some(connection.host_id()))
+        (machine.has_live_catalog() && matches!(&machine.conn_state,
+            super::ConnectionState::Connected { host_id, conn_id, .. }
+                if host_id == connection.host_id() && *conn_id == connection.conn_id()))
         .then_some(connection)
     }
 
@@ -461,6 +461,7 @@ impl Desktop {
                             // On a cache hit, dismissal releases the duplicate preview. If the
                             // modal already closed, that release was already scheduled.
                         }
+                        self.sync_cached_rooms_for(&target.profile);
                         if matches {
                             self.dismiss_rename(false, cx);
                         }

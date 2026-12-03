@@ -142,12 +142,14 @@ pub enum BridgeEvent {
     },
     VersionInfo(crate::update_controller::VersionInfo),
     CatalogSubscribed {
+        conn_id: u64,
         seq: u64,
         catalog: Catalog,
         reset_notice: Option<ResetNotice>,
         activities: Vec<TabActivity>,
     },
     CatalogUpdated {
+        conn_id: u64,
         seq: u64,
         catalog: Catalog,
     },
@@ -385,6 +387,10 @@ impl RoomConnection {
         &self.identity.host_id
     }
 
+    pub fn conn_id(&self) -> u64 {
+        self.identity.conn_id
+    }
+
     fn is_live(&self, client: &HostClient, epoch: &AtomicU64, generation: u64) -> bool {
         self.generation == generation
             && PresetConnection::capture(client, epoch).as_ref() == Some(&self.identity)
@@ -587,7 +593,7 @@ impl BridgeSender {
         let _ = self.send(BridgeMessage::Host(
             target.profile,
             Some(target.connection.generation),
-            BridgeEvent::CatalogUpdated { seq, catalog },
+            BridgeEvent::CatalogUpdated { conn_id: target.connection.conn_id(), seq, catalog },
         ));
         if let Some(channel) = channel {
             detach(channel);
@@ -1013,12 +1019,10 @@ impl HostBridge {
                         catalog,
                         reset_notice,
                         activities,
-                    } => BridgeEvent::CatalogSubscribed {
-                        seq,
-                        catalog,
-                        reset_notice,
-                        activities,
-                    },
+                    } => {
+                        let Some(conn_id) = event_conn else { continue };
+                        BridgeEvent::CatalogSubscribed { conn_id, seq, catalog, reset_notice, activities }
+                    }
                     HostEvent::TabActivityChanged {
                         tab_id,
                         run_generation,
@@ -1047,7 +1051,8 @@ impl HostBridge {
                         completed: false,
                     },
                     HostEvent::CatalogChanged { seq, catalog } => {
-                        BridgeEvent::CatalogUpdated { seq, catalog }
+                        let Some(conn_id) = event_conn else { continue };
+                        BridgeEvent::CatalogUpdated { conn_id, seq, catalog }
                     }
                     HostEvent::TabControlChanged { tab_id, mode, pty_id, control_epoch } => {
                         let Some(conn_id) = event_conn else { continue };
@@ -1137,7 +1142,7 @@ impl HostBridge {
                         *latest.lock().unwrap() = None;
                     }
                     BridgeEvent::CatalogSubscribed { seq, catalog, .. }
-                    | BridgeEvent::CatalogUpdated { seq, catalog } => {
+                    | BridgeEvent::CatalogUpdated { seq, catalog, .. } => {
                         *latest.lock().unwrap() = Some((*seq, catalog.clone()));
                     }
                     _ => {}
@@ -2811,10 +2816,10 @@ fn room_catalog_refresh_delivers_snapshot_before_detach_and_without_channel() {
         };
         let generation = target.connection.generation;
         let assert_snapshot = |message| {
-            let BridgeMessage::Host(profile, Some(current), BridgeEvent::CatalogUpdated { seq, catalog }) = message else {
+            let BridgeMessage::Host(profile, Some(current), BridgeEvent::CatalogUpdated { conn_id, seq, catalog }) = message else {
                 panic!("expected catalog snapshot");
             };
-            assert_eq!((profile.as_str(), current, seq), ("local", generation, 42));
+            assert_eq!((profile.as_str(), current, conn_id, seq), ("local", generation, 1, 42));
             assert_eq!(catalog.rooms[0].name.as_deref(), Some("Committed during missing reply"));
         };
         let mut detached = None;

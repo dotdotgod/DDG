@@ -166,14 +166,14 @@ fn repo_error(code: RepoWorktreesErrorCode) -> &'static str {
 
 impl Desktop {
     fn worktree_room(&self, key: &RoomKey) -> Option<&RoomView> {
-        self.machine(&key.host_id)?
+        self.machine(&key.host_id).filter(|m| m.has_live_catalog())?
             .rooms
             .iter()
             .find(|room| room.id == key.room_id)
     }
 
     fn worktree_status(&self, host: &str) -> Option<&'static str> {
-        if !self.machine(host).is_some_and(MachineView::is_connected)
+        if !self.machine(host).is_some_and(MachineView::has_live_catalog)
             || self.bridge.worktree_connection(host).is_none()
         {
             Some("offline")
@@ -190,7 +190,7 @@ impl Desktop {
     }
 
     pub(super) fn sync_worktree_context(&mut self) {
-        let context = self.room().map(|room| {
+        let context = self.room().filter(|_| self.is_active_connected()).map(|room| {
             (
                 RoomKey {
                     host_id: self.active_host_id.clone(),
@@ -244,6 +244,7 @@ impl Desktop {
     }
 
     fn ticket(&mut self, key: RoomKey) -> Option<WorktreeTicket> {
+        self.worktree_room(&key)?;
         let connection = self.bridge.worktree_connection(&key.host_id)?;
         self.worktrees.seq += 1;
         Some(WorktreeTicket {
@@ -347,7 +348,7 @@ impl Desktop {
     ) -> bool {
         if !self
             .machine(&ticket.key.host_id)
-            .is_some_and(MachineView::is_connected)
+            .is_some_and(MachineView::has_live_catalog)
             || self
                 .bridge
                 .worktree_connection(&ticket.key.host_id)

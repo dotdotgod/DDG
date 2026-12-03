@@ -394,6 +394,7 @@ fn old_daemon_waits_for_rename_ack_and_old_events_cannot_retarget(cx: &mut TestA
             b.name = Some("newer catalog".into());
             d.apply_catalog(
                 "local",
+                1,
                 3,
                 Catalog {
                     rooms: vec![a, b.clone()],
@@ -603,6 +604,7 @@ fn name_and_clear_save_independently_and_failure_preserves_both(cx: &mut TestApp
             // An intervening catalog older than the Save ack must not reinstate the icon.
             d.apply_catalog(
                 "local",
+                1,
                 2,
                 Catalog {
                     rooms: vec![a, b.clone()],
@@ -749,6 +751,7 @@ fn shared_hash_fetch_retries_survivor_and_does_not_cross_daemons(cx: &mut TestAp
             );
             d.apply_catalog(
                 "local",
+                1,
                 2,
                 Catalog {
                     rooms: vec![b.clone()],
