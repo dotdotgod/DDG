@@ -59,7 +59,7 @@ fn catalog(d: &mut Desktop, record: &RoomRecord, cx: &mut gpui::Context<Desktop>
     let mut catalog = Catalog::empty("local");
     catalog.rooms.push(record.clone());
     let seq = d.machines[0].catalog_seq.unwrap_or(0) + 1;
-    d.apply_catalog("local", seq, catalog, cx);
+    d.apply_catalog("local", 1, seq, catalog, cx);
 }
 
 fn request(d: &Desktop) -> (WorktreeTicket, WorktreeCommand) {
@@ -383,7 +383,8 @@ fn inventory_rejects_late_replies_and_distinguishes_errors_from_empty(cx: &mut T
             cx.notify();
         })
     });
-    assert!(cx.debug_bounds("worktree-status:offline").is_some());
+    assert!(cx.debug_bounds("worktree-status:offline").is_none());
+    assert!(cx.debug_bounds("offline-machine-placeholder").is_some());
 }
 
 #[gpui::test]
