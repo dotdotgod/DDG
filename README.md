@@ -8,15 +8,24 @@ Commandless terminals use a login shell on macOS and Linux (including remote hos
 
 On Unix, a fresh Holder makes one bounded login-shell probe for the `PATH` used by agent preset detection and session commands. Restart the Holder to pick up login-profile changes; reconnecting to it does not refresh that snapshot. `ddg-host` caches its own lookup path for strict reboot Resume. Local Docker discovery, connections, and buildx try inherited `PATH` first, then a cached login `PATH` on a miss (for example, when launched from Finder). None of these lookups change the process-wide `PATH`. Set `DDG_DISABLE_LOGIN_PATH_IMPORT=1` in the relevant process's startup environment to skip the probe without disabling interactive login shells.
 
+## Desktop app requirements
+
+| Platform | Architecture | OS floor | Graphics and runtime |
+|---|---|---|---|
+| macOS | Apple Silicon and Intel | macOS 11.0+ | Metal-capable GPU |
+| Windows | x64 | Windows 10 version 1809 (build 17763) or later | Direct3D 11 (feature level 10_1 or higher), DirectComposition, ConPTY |
+
+These are build and API floors. Physical-hardware testing on macOS 11–12 (Apple Silicon and Intel) and Windows 10 1809 x64 is still pending.
+
 ## macOS installation
 
-Choose `ddg-agents-<version>-darwin-arm64.app.zip` for Apple Silicon or `ddg-agents-<version>-darwin-x86_64.app.zip` for Intel Macs. Extract the archive, move `DDG.app` to a writable Applications folder (such as `~/Applications`), and launch it. The minimum macOS version for Intel has not yet been tested on physical hardware: the app declares 11.0, and the Ghostty VT Intel slice requires 13.0.
+Choose `ddg-agents-<version>-darwin-arm64.app.zip` for Apple Silicon or `ddg-agents-<version>-darwin-x86_64.app.zip` for Intel Macs. Extract the archive, move `DDG.app` to a writable Applications folder (such as `~/Applications`), and launch it. The current build pipeline targets macOS 11.0 for both architectures, including the source-built Ghostty VT library, and checks the packaged binaries and app metadata. This does not change the requirements of previously published downloads.
 
 When installing over SSH from Apple Silicon onto an Intel Mac without DDG, both the CLI and GUI download and verify the same release as the client. When offline, they reverify the cached copy of that same version and never fall back to unsigned binaries.
 
 ## Windows MSI installation
 
-The Windows x64 installer, `ddg-agents-<version>-windows-x86_64.msi`, installs per user. Before installing, run `Get-AuthenticodeSignature -LiteralPath '.\ddg-agents-<version>-windows-x86_64.msi'` in PowerShell. Check that `Status` is `Valid`, that the signer certificate matches the independently verified DDG publisher, and that a timestamp certificate is present. Do not establish trust in the publisher from the release file itself.
+The Windows x64 installer, `ddg-agents-<version>-windows-x86_64.msi`, installs per user. The MSI blocks Windows versions below the OS floor on fresh installs and major upgrades, including silent installs. This check does not apply to repair or uninstall. On Windows 10 version 1809, install KB5005625 or a newer cumulative update and keep trusted root certificates current so Windows can verify Azure Code Signing signatures. Before installing, run `Get-AuthenticodeSignature -LiteralPath '.\ddg-agents-<version>-windows-x86_64.msi'` in PowerShell. Check that `Status` is `Valid`, that the signer certificate matches the independently verified DDG publisher, and that a timestamp certificate is present. Do not establish trust in the publisher from the release file itself.
 
 Run the verified MSI or install it with `msiexec /i <file.msi>`. It installs four executables and a notices file in `%LOCALAPPDATA%\Programs\DDG` without administrator privileges, adds the install directory to the user's `PATH`, and creates a Start menu shortcut. Check the updated `PATH` in a new shell. Before upgrading, repairing, or uninstalling, drain sessions and close the GUI, CLI, host, and terminal server (core and holder). If an executable is locked, the installer fails rather than closing processes automatically or scheduling a reboot. Check the exit code even for unattended installations (`/qn`). To uninstall, use Installed apps in Windows Settings or run `msiexec /x <file.msi>`. Uninstalling removes only what the MSI added and preserves user settings, state, and pre-existing `PATH` entries. Do not use `ddg update apply` or `ddg update rollback` for an MSI installation.
 
@@ -98,7 +107,7 @@ Install or upgrade the verified `ddg-agents_<version>_<arch>.deb` (`amd64` or `a
 <details>
 <summary>Offline Bookworm test for the installer script</summary>
 
-Set `FIXTURES_DIR` to the absolute path to real Linux T1 binary fixtures. Each of the `0.1.0`, `0.1.1`, and `0.1.1-beta.1` subdirectories must contain `ddg`, `ddg-host`, `ddg-terminal-server`, and `THIRD_PARTY_NOTICES.txt`. The binaries must match the container's native architecture (arm64 or amd64). This test has only been run on arm64.
+Set `FIXTURES_DIR` to the absolute path to real Linux T1 binary fixtures. Each of the `0.1.0`, `0.1.1`, and `0.1.1-beta.1` subdirectories must contain `ddg`, `ddg-host`, `ddg-terminal-server`, and `THIRD_PARTY_NOTICES.txt`. The binaries must match the container's native architecture (arm64 or amd64). The original manual lifecycle test ran on arm64; CI runs the offline installer lifecycle on amd64.
 
 Set `BOOKWORM_IMAGE` to a locally available Bookworm image reference, such as `rust:1-bookworm` or the same image pinned by registry digest for reproducibility. The image must contain `sh`, Python 3, OpenSSL 3, `ca-certificates`, and the `dpkg` tools. Use the temporary CA, key, and HTTPS server only within a disposable container with no external network access. Run test installations and upgrades as a non-root user.
 

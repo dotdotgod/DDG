@@ -79,7 +79,8 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - run: scripts/release/setup-macos.sh --target-arch "${{ matrix.arch }}"
+      - name: Build and verify macOS 11.0 Ghostty VT
+        run: scripts/release/setup-macos.sh --target-arch "${{ matrix.arch }}" --out-dir "$RUNNER_TEMP/ghostty-vt"
       - run: rustup update stable --no-self-update
       - run: rustup target add "${{ matrix.target }}" --toolchain stable
       - run: cargo +stable build --locked --release --bins --target "${{ matrix.target }}"

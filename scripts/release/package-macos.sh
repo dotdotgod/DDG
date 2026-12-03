@@ -44,6 +44,18 @@ for bin in "${binaries[@]}"; do
     [[ $(lipo -archs "$candidate") == "$expected_arch" && $(file -b "$candidate") == "Mach-O 64-bit executable $expected_arch"* ]] || {
         echo "$bin: expected thin $expected_arch Mach-O" >&2; exit 1
     }
+    build=$(vtool -show-build "$candidate")
+    if ! awk '
+        $1 == "cmd" { active = $2 == "LC_BUILD_VERSION"; if (active) builds++ }
+        active && $1 == "platform" && NF == 2 && $2 == "MACOS" { platforms++ }
+        active && $1 == "minos" { versions++; exact += NF == 2 && $2 == "11.0" }
+        END { exit !(builds == 1 && platforms == 1 && versions == 1 && exact == 1) }
+    ' <<< "$build"; then
+        echo "$bin: expected macOS LC_BUILD_VERSION minos 11.0" >&2
+        printf '%s\n' "$build" >&2
+        exit 1
+    fi
+    printf '%s: macOS minos 11.0\n' "$bin" >&2
     deps=$(otool -L "$candidate")
     # Skip otool's first line (the inspected file's own path).
     if grep -Eq '^[[:space:]].*/(opt/homebrew|usr/local)/' <<< "$deps"; then
@@ -57,6 +69,10 @@ sed -e "s/@BUNDLE_ID@/$bundle_id/g" -e "s/@VERSION@/$bundle_version/g" "$plist" 
 # The numeric bundle versions discard prerelease suffixes; seal the exact release in the signature.
 plutil -insert DDGReleaseVersion -string "$version" "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
+[[ $(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist") == 11.0 ]] || {
+    echo 'Expected LSMinimumSystemVersion 11.0' >&2; exit 1
+}
+printf 'LSMinimumSystemVersion: 11.0\n' >&2
 
 sips -s format png "$root/assets/macos/AppIcon.svg" --out "$staging/AppIcon.png" >/dev/null
 for size in 16 32 128 256 512; do

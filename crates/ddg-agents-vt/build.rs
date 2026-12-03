@@ -21,6 +21,10 @@ fn main() {
             println!("cargo:rustc-link-lib=ntdll");
         }
     } else {
+        if std::env::var_os("CARGO_CFG_UNIX").is_some() {
+            let archive = std::path::Path::new(&dir).join("libghostty-vt.a");
+            println!("cargo:rerun-if-changed={}", archive.display());
+        }
         println!("cargo:rustc-link-lib=static=ghostty-vt");
     }
 }
