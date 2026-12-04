@@ -4,7 +4,7 @@ mod common;
 
 use common::{HostClient, HostSandbox, code, eventually, executor, git, git_repo};
 use ddg_agents_proto::host::{
-    FEATURE_GIT_WORKTREES_V1, PaneNode, RepoWorktreesErrorCode, RepoWorktreesStatus, RoomLayout,
+    PaneNode, RepoWorktreesErrorCode, RepoWorktreesStatus, RoomLayout,
     RoomRecord, TabAttachResult, TabCloseResult, TabRuntimeState, TabSplitResult, WorktreeInfo,
 };
 use ddg_agents_proto::terminal::ControlMode;
@@ -15,15 +15,15 @@ fn value(host: &mut HostClient, method: &str, params: Value) -> Value {
     host.call(method, params).unwrap()
 }
 
-fn attach(host: &mut HostClient, room: &str, path: &Path) -> String {
-    value(
-        host,
-        "host.room_attach_repo",
-        json!({"room_id":room,"path":path}),
-    )["repo"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned()
+fn create_room(host: &mut HostClient, path: &Path) -> RoomRecord {
+    host.call::<ddg_agents_proto::host::RoomCreateResult>(
+        "host.room_create",
+        json!({"cols":80,"rows":24,"space_cwd":path,"executor":executor("exec cat")}),
+    ).unwrap().room
+}
+
+fn auto_repo(host: &mut HostClient, room_id: &str) -> String {
+    eventually(|| room(host, room_id).repos.first().map(|repo| repo.id.clone()))
 }
 
 fn inventory(status: &Value) -> Vec<WorktreeInfo> {
@@ -56,12 +56,6 @@ fn operator_inventory_remove_and_reclassify_preserve_layout_and_lease() {
     let mut sb = HostSandbox::new("worktree");
     sb.start_host();
     let mut host = sb.connect();
-    assert!(
-        host.hello["features"]
-            .as_array()
-            .unwrap()
-            .contains(&json!(FEATURE_GIT_WORKTREES_V1))
-    );
     let root = sb.root.canonicalize().unwrap();
     let api = root.join("api");
     let web = root.join("web");
@@ -78,19 +72,20 @@ fn operator_inventory_remove_and_reclassify_preserve_layout_and_lease() {
         &["worktree", "add", "--detach", "--", text(&stale), "HEAD"],
     );
     fs::rename(&stale, root.join("externally-moved")).unwrap();
-    let first = host.visible().room;
-    let second = host.visible().room;
+    let first = create_room(&mut host, &ext);
+    let second = create_room(&mut host, &api);
+    let web_room = create_room(&mut host, &web);
     let (r1, r2) = (first.id.as_str(), second.id.as_str());
-    let aid = attach(&mut host, r1, &ext);
-    let wid = attach(&mut host, r1, &web);
+    let aid = auto_repo(&mut host, r1);
+    let wid = auto_repo(&mut host, &web_room.id);
     assert_ne!(aid, wid);
-    assert_eq!(attach(&mut host, r1, &api), aid);
-    assert_eq!(attach(&mut host, r2, &api), aid);
-    assert_eq!(room(&mut host, r1).repos.len(), 2);
+    assert_eq!(auto_repo(&mut host, r2), aid);
+    assert_eq!(room(&mut host, r1).repos.len(), 1);
     assert_eq!(room(&mut host, r1).repos[0].label, "api");
     let list = value(&mut host, "host.worktree_list", json!({"room_id":r1}));
+    let web_list = value(&mut host, "host.worktree_list", json!({"room_id":web_room.id}));
     let api_items = inventory(&list["repos"][0]["status"]);
-    let web_items = inventory(&list["repos"][1]["status"]);
+    let web_items = inventory(&web_list["repos"][0]["status"]);
     for (items, main) in [(&api_items, &api), (&web_items, &web)] {
         assert!(items[0].is_main);
         assert_eq!(items[0].path, text(main));
@@ -338,10 +333,10 @@ fn only_successful_inventory_reconciles_after_external_removal_or_partial_save()
             &["worktree", "add", "--detach", "--", text(path), "HEAD"],
         );
     }
-    let r1 = host.visible().room.id;
-    let r2 = host.visible().room.id;
-    let id = attach(&mut host, &r1, &repo);
-    attach(&mut host, &r2, &repo);
+    let r1 = create_room(&mut host, &repo).id;
+    let r2 = create_room(&mut host, &repo).id;
+    let id = auto_repo(&mut host, &r1);
+    assert_eq!(auto_repo(&mut host, &r2), id);
     for room in [&r1, &r2] {
         for path in [&ext, &partial] {
             value(
@@ -412,7 +407,7 @@ fn only_successful_inventory_reconciles_after_external_removal_or_partial_save()
 }
 
 #[test]
-fn detach_and_tab_lifetime_never_remove_git_worktrees() {
+fn replacing_first_tab_and_closing_scoped_tabs_never_remove_git_worktrees() {
     let mut sb = HostSandbox::new("worktree-lifetime");
     sb.start_host();
     let mut host = sb.connect();
@@ -421,10 +416,9 @@ fn detach_and_tab_lifetime_never_remove_git_worktrees() {
     let other = root.join("other");
     git_repo(&repo);
     git_repo(&other);
-    let visible = host.visible().room;
+    let visible = create_room(&mut host, &repo);
     let r = &visible.id;
-    let a = attach(&mut host, r, &repo);
-    let b = attach(&mut host, r, &other);
+    let a = auto_repo(&mut host, r);
     let c = value(
         &mut host,
         "host.tab_create",
@@ -451,27 +445,23 @@ fn detach_and_tab_lifetime_never_remove_git_worktrees() {
             .unwrap()
     };
     assert!(!close(&mut host, c).removed_room);
-    let d = value(
-        &mut host,
-        "host.tab_create",
-        scoped(r, &a, &repo, "exec cat"),
-    );
-    let detached = value(
-        &mut host,
-        "host.room_detach_repo",
-        json!({"room_id":r,"repo_id":a}),
-    );
-    assert_eq!(detached["reclassified_tabs"], json!([d["tab"]["id"]]));
-    assert!(room(&mut host, r).tabs[1].worktree_scope.is_none());
-    assert_eq!(json!(room(&mut host, r).tabs[1].pty_id), d["tab"]["pty_id"]);
-    assert!(!close(&mut host, d["tab"]["id"].as_str().unwrap()).removed_room);
-    let final_tab = value(
-        &mut host,
-        "host.tab_create",
-        scoped(r, &b, &other, "exec cat"),
-    );
+    let next = value(&mut host, "host.tab_create", json!({"room_id":r,"space_cwd":other,
+        "executor":executor("exec cat"),"cols":80,"rows":24}));
+    let linked = root.join("linked");
+    git(&repo, &["worktree", "add", "--detach", "--", text(&linked), "HEAD"]);
+    let d = value(&mut host, "host.tab_create", scoped(r, &a, &linked, "exec cat"));
     assert!(!close(&mut host, &visible.tabs[0].id).removed_room);
-    assert!(close(&mut host, final_tab["tab"]["id"].as_str().unwrap()).removed_room);
+    let current = eventually(|| {
+        let current = room(&mut host, r);
+        (current.repos.len() == 1 && current.repos[0].label == "other").then_some(current)
+    });
+    assert_eq!(current.tabs[0].id, next["tab"]["id"]);
+    assert!(current.tabs[1].worktree_scope.is_none());
+    assert_eq!(json!(current.tabs[1].pty_id), d["tab"]["pty_id"]);
+    assert_eq!(current.tabs[1].space_cwd.as_deref(), Some(text(&linked)));
+    assert!(!close(&mut host, d["tab"]["id"].as_str().unwrap()).removed_room);
+    assert!(close(&mut host, next["tab"]["id"].as_str().unwrap()).removed_room);
+    assert!(linked.join(".git").exists());
     assert!(
         !host
             .catalog()

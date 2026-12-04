@@ -36,8 +36,6 @@ Commands:
   room edit <room_id> [--name <name>] [--icon <file> | --clear-icon]
   room rename <room_id> (<name> | --clear)
   room close <room_id> [--yes]                       --yes required for multiple tabs
-  repo attach <room_id> <path> [--label <name>]
-  repo detach <room_id> <repo_id>
   worktree ls <room_id> [--repo <repo_id>]
   worktree add <room_id> <repo_id> <path>
                (--branch <name> | --new-branch <name> [--from <ref>] | --detach <ref>)
@@ -120,8 +118,6 @@ pub enum Action {
     RoomEdit,
     RoomRename,
     RoomClose,
-    RepoAttach,
-    RepoDetach,
     WorktreeLs,
     WorktreeAdd,
     WorktreeRm,
@@ -330,14 +326,6 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
                 },
                 rest,
             ),
-            ["repo", sub, rest @ ..] => (
-                match *sub {
-                    "attach" => RepoAttach,
-                    "detach" => RepoDetach,
-                    _ => return Err(Error::usage("unknown repo command; see ddg --help")),
-                },
-                rest,
-            ),
             ["worktree", sub, rest @ ..] => (
                 match *sub {
                     "ls" => WorktreeLs,
@@ -473,8 +461,6 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
         RoomEdit => (&["name", "icon"], &["clear-icon"], 1, 1),
         RoomRename => (&[], &["clear"], 1, 2),
         RoomClose => (&[], &["yes"], 1, 1),
-        RepoAttach => (&["label"], &[], 2, 2),
-        RepoDetach => (&[], &[], 2, 2),
         WorktreeLs => (&["repo"], &[], 1, 1),
         WorktreeAdd => (&["branch", "new-branch", "from", "detach"], &[], 3, 3),
         WorktreeRm => (&[], &["force", "force-locked"], 3, 3),
@@ -757,7 +743,6 @@ mod tests {
             "worktree add room repo /path --detach HEAD --branch main",
             "worktree rm room repo /path --force --force-locked",
             "worktree ls room -H all",
-            "repo attach room /path -H all",
             "session create --room room --repo repo",
             "session create --room room --worktree /path",
             "session create --repo repo --worktree /path",
@@ -773,8 +758,6 @@ mod tests {
             assert_eq!(parse(&raw).unwrap_err().code, "invalid_params", "{command}");
         }
         for command in [
-            "repo attach room /path --label project -H local --json",
-            "repo detach room repo",
             "worktree ls room --repo repo",
             "worktree add room repo /path --new-branch dev --from main",
             "session create -H remote --room room --repo repo --worktree /path --cwd /cwd -- cmd",

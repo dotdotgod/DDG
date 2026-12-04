@@ -18,7 +18,6 @@ pub use resume::*;
 
 pub const FEATURE_AGENT_PRESETS_V1: &str = "agent_presets_v1";
 pub const FEATURE_AGENT_RESUME_V1: &str = "agent_resume_v1";
-pub const FEATURE_GIT_WORKTREES_V1: &str = "git_worktrees_v1";
 pub const MAX_REPOS_PER_ROOM: usize = 16;
 pub const FEATURE_TAB_CREATE_NAME_V1: &str = "tab_create_name_v1";
 pub const FEATURE_PARENT_CLOSE_V1: &str = "parent_close_v1";
@@ -737,16 +736,6 @@ macro_rules! worktree_params {
     };
 }
 
-worktree_params!(RoomAttachRepoParams, SessionRoomAttachRepoParams {
-    pub path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-});
-
-worktree_params!(RoomDetachRepoParams, SessionRoomDetachRepoParams {
-    pub repo_id: String,
-});
-
 worktree_params!(WorktreeListParams, SessionWorktreeListParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_id: Option<String>,
@@ -790,18 +779,6 @@ pub enum WorktreeBranchMode {
     Detached {
         target: String,
     },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct RoomAttachRepoResult {
-    pub repo: AttachedRepoRecord,
-    pub room: RoomRecord,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct RoomDetachRepoResult {
-    pub room: RoomRecord,
-    pub reclassified_tabs: Vec<TabId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -952,7 +929,7 @@ pub struct RoomSetLayoutResult {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TabCreateParams {
-    /// Registered worktree in the specified visible room (requires git_worktrees_v1).
+    /// Registered worktree in the specified visible room.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_scope: Option<WorktreeScope>,
     /// Inherit CWD from this tab in the target visible room.

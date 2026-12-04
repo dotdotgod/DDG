@@ -66,14 +66,14 @@ use host_bridge::{
 };
 use icons::{AppAssets, Icon, icon};
 use tab_drag::{TabDrag, TabDragPreview, TabDragState};
-use worktrees::{WorktreeCommand, WorktreeModal, WorktreeState, WorktreeTicket};
+use worktrees::{WorktreeCommand, WorktreeModal, WorktreeState};
 use layout::{
     DividerHit, NavDir, PANE_DIVIDER, PaneRect, SplitPath, compute_layout, navigate_direction,
     pane_grid, ratio_at, ratio_bp_from_cursor, set_ratio_at,
 };
 use machine_modal::{MachineModal, MachineTab, ModalField, TestState};
 use modal_input::ModalTextInput;
-use room_icon_ui::{RoomEdit, RoomEditField, RoomIcons, release_preview, room_badge};
+use room_icon_ui::{RoomEdit, RoomIcons, release_preview, room_badge};
 use room_list_cache::{CachedRoomEntry, RoomListCacheStore};
 use notifications::{
     InAppNotifications, NotificationEffect, NotificationTab, NotificationTarget, NotificationTracker,
@@ -3039,9 +3039,6 @@ impl Desktop {
                 (cols, rows),
             ));
             if scoped {
-                if scope.is_some() && !self.bridge.supports_git_worktrees(&hid) {
-                    return;
-                }
                 self.start_scoped_tab(WorktreeCommand::Tab(TabCreateParams {
                     space_cwd: scope.as_ref().map(|scope| scope.worktree_path.clone()),
                     source_tab_id: source_tab_id.filter(|_| scope.is_none()),
@@ -8212,7 +8209,6 @@ impl Desktop {
                 .and_then(|r| r.name.clone());
             state.room_edit = Some(Box::new(RoomEdit::new(
                 self.next_rename_modal_id, initial, self.room_connection(&key.host_id),
-                cx.new(|_| ModalTextInput::worktree_field(desktop)),
             )));
         }
         self.active_overlay = Some(ActiveOverlay::RenameModal(state));
@@ -8254,9 +8250,6 @@ impl Desktop {
                 self.notice = Some(message.into());
             }
             if let Some(edit) = state.room_edit {
-                if let Some(ticket) = edit.repo_pending {
-                    self.note_room_repo_dismissed(ticket, target_lost);
-                }
                 release_preview(edit.draft, cx);
             }
             self.rename_input = None;
@@ -8289,7 +8282,7 @@ impl Desktop {
         let Some(ActiveOverlay::RenameModal(state)) = &self.active_overlay else { return };
         if save {
             let Some(input) = self.rename_input.as_ref().map(|input| input.read(cx)) else { return };
-            if state.saving || self.rename_has_marked(state, cx) {
+            if state.saving || self.rename_has_marked(cx) {
                 return;
             }
             let name = input.value().trim();
@@ -8324,22 +8317,13 @@ impl Desktop {
         cx.notify();
     }
 
-    fn rename_has_marked(&self, state: &RenameModalState, cx: &App) -> bool {
+    fn rename_has_marked(&self, cx: &App) -> bool {
         self.rename_input.as_ref().is_some_and(|input| input.read(cx).has_marked())
-            || state.room_edit.as_ref().is_some_and(|edit| edit.repo_input.read(cx).has_marked())
     }
 
-    fn rename_editable_input<'a>(&'a self, state: &'a RenameModalState) -> Option<&'a Entity<ModalTextInput>> {
-        if state.saving {
+    fn rename_editable_input(&self, state: &RenameModalState) -> Option<&Entity<ModalTextInput>> {
+        if state.saving || state.room_edit.as_ref().is_some_and(|edit| edit.delete_locked()) {
             return None;
-        }
-        if let (RenameTarget::Room(key), Some(edit)) = (&state.target, &state.room_edit) {
-            if edit.delete_locked() || edit.repo_busy() {
-                return None;
-            }
-            if edit.field == RoomEditField::RepoPath {
-                return self.room_repo_editable(state, key).then_some(&edit.repo_input);
-            }
         }
         self.rename_input.as_ref()
     }
@@ -8349,63 +8333,18 @@ impl Desktop {
             if self.rename_editable_input(state).is_some_and(|input| input.entity_id() == id))
     }
 
-    fn focus_room_edit_field(&mut self, instance: u64, field: RoomEditField, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ActiveOverlay::RenameModal(state)) = &self.active_overlay else { return };
-        let (RenameTarget::Room(key), Some(edit)) = (&state.target, &state.room_edit) else { return };
-        if edit.instance_id != instance || state.saving || edit.delete_locked() || edit.repo_busy()
-            || (field == RoomEditField::RepoPath && !self.room_repo_editable(state, key))
-            || self.rename_has_marked(state, cx)
-        {
-            return;
-        }
-        let Some(ActiveOverlay::RenameModal(state)) = &mut self.active_overlay else { return };
-        state.room_edit.as_mut().unwrap().field = field;
-        self.focus.focus(window);
-        cx.notify();
-    }
-
-    fn normalize_room_edit_field(&mut self, cx: &mut Context<Self>) {
-        if matches!(&self.active_overlay, Some(ActiveOverlay::RenameModal(state))
-            if matches!((&state.target, &state.room_edit), (RenameTarget::Room(key), Some(edit))
-                if edit.field == RoomEditField::RepoPath && self.room_repo_status(edit, key).is_some()))
-            && let Some(ActiveOverlay::RenameModal(state)) = &mut self.active_overlay
-        {
-            let edit = state.room_edit.as_mut().unwrap();
-            edit.field = RoomEditField::Name;
-            edit.repo_input.update(cx, |input, _| input.marked.clear());
-        }
-    }
-
-    fn rename_field_view(
-        &self,
-        input: &Entity<ModalTextInput>,
-        field: RoomEditField,
-        room_field: Option<(u64, RoomEditField, bool)>,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let id = match field {
-            RoomEditField::Name => "rename-name-input",
-            RoomEditField::RepoPath => "room-repo-path-input",
-        };
-        let active = room_field.is_none_or(|(_, current, editable)| current == field && editable);
-        let border = if room_field.is_none() { 0x808080 } else if active { 0x80a8ff } else { 0x505050 };
+    fn rename_field_view(&self, input: &Entity<ModalTextInput>, active: bool, cx: &App) -> Stateful<Div> {
         let draft = input.read(cx);
         let input = input.clone();
         let focus = self.focus.clone();
-        div().id(id).debug_selector(move || id.into())
-            .relative().px_1().py_1().rounded_sm().border_1().border_color(rgb(border))
+        div().id("rename-name-input").debug_selector(|| "rename-name-input".into())
+            .relative().px_1().py_1().rounded_sm().border_1().border_color(rgb(0x808080))
             .bg(rgb(0x191919)).overflow_hidden().whitespace_nowrap()
             .child(div().flex().child(draft.value().to_owned())
                 .child(div().underline().child(draft.marked.clone())).when(active, |d| d.child("▏")))
             .when(active, |d| d.child(canvas(|_, _, _| (), move |bounds, _, window, cx| {
                 window.handle_input(&focus, ElementInputHandler::new(bounds, input), cx);
             }).absolute().size_full().top_0().left_0()))
-            .when_some(room_field.filter(|(_, _, editable)| *editable), |d, (instance, _, _)| {
-                d.on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.focus_room_edit_field(instance, field, window, cx);
-                }))
-            })
     }
 
     fn rename_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -8435,16 +8374,9 @@ impl Desktop {
         let saving = state.saving;
         let room_edit = state.room_edit.is_some();
         let (delete_prompt, delete_action) = self.room_delete_controls(state, cx);
-        let name_field = state.room_edit.as_ref().map(|edit| {
-            (edit.instance_id, edit.field, !saving && !edit.delete_locked() && !edit.repo_busy())
-        });
-        let save_enabled = !saving && !state.room_edit.as_ref().is_some_and(|edit| {
-            edit.picking || edit.delete_locked() || edit.repo_busy() || self.rename_has_marked(state, cx)
-        });
-        let repo_controls = match &state.target {
-            RenameTarget::Room(key) => self.room_repo_controls(state, key, cx),
-            RenameTarget::Tab(_) => None,
-        };
+        let save_enabled = self.rename_editable_input(state).is_some()
+            && !state.room_edit.as_ref().is_some_and(|edit| edit.picking)
+            && !self.rename_has_marked(cx);
         let input_id = input.entity_id();
         let icon_controls = match &state.target {
             RenameTarget::Room(key) => self.room_icon_controls(state, key, &text, cx),
@@ -8466,7 +8398,7 @@ impl Desktop {
                     div()
                         .id("rename-modal-panel")
                         .debug_selector(|| "rename-modal-panel".into())
-                        .w(px(self.ui_scale.px(if room_edit { 380. } else { 306. })))
+                        .w(px(self.ui_scale.px(if room_edit { 340. } else { 306. })))
                         .max_w_full()
                         .max_h_full()
                         .min_h_0()
@@ -8488,8 +8420,7 @@ impl Desktop {
                         )
                         .children(icon_controls)
                         .when(room_edit, |d| d.child(div().text_xs().child("Name")))
-                        .child(self.rename_field_view(&input, RoomEditField::Name, name_field, cx))
-                        .children(repo_controls)
+                        .child(self.rename_field_view(&input, self.rename_editable_input(state).is_some(), cx))
                         .children(helper.map(|helper| div().text_xs().text_color(rgb(0xbcbcbc)).child(helper)))
                         .children(delete_prompt)
                         .children(state.error.as_ref().map(|error| {
@@ -10002,7 +9933,7 @@ impl Desktop {
             && let Some(ActiveOverlay::RenameModal(state)) = &self.active_overlay
         {
             let input = self.rename_editable_input(state).cloned();
-            let room_picking = state.room_edit.as_ref().is_some_and(|edit| edit.picking || edit.repo_picking);
+            let room_picking = state.room_edit.as_ref().is_some_and(|edit| edit.picking);
             if state.room_edit.as_ref().is_some_and(|edit| edit.delete_locked()) {
                 if key.key == "escape" && !event.is_held {
                     self.finish_rename(false, window, cx);
@@ -10011,28 +9942,15 @@ impl Desktop {
                 cx.stop_propagation();
                 return;
             }
-            if self.rename_has_marked(state, cx)
+            if self.rename_has_marked(cx)
                 && !(room_picking && key.key == "escape")
             {
                 return;
             }
             match key.key.as_str() {
                 "escape" if !event.is_held => self.finish_rename(false, window, cx),
-                "tab" if !event.is_held && !m.control && !m.alt && !m.platform => {
-                    if let (RenameTarget::Room(key), Some(edit)) = (&state.target, &state.room_edit)
-                        && self.room_repo_editable(state, key)
-                    {
-                        let next = if edit.field == RoomEditField::Name { RoomEditField::RepoPath } else { RoomEditField::Name };
-                        self.focus_room_edit_field(edit.instance_id, next, window, cx);
-                    }
-                    window.prevent_default();
-                }
                 "enter" if !event.is_held && input.is_some() && !room_picking => {
-                    if let Some(edit) = &state.room_edit && edit.field == RoomEditField::RepoPath {
-                        self.submit_room_repo_attach(edit.instance_id, cx);
-                    } else {
-                        self.finish_rename(true, window, cx);
-                    }
+                    self.finish_rename(true, window, cx);
                 }
                 "backspace" if input.is_some() => {
                     if let Some(input) = input {
@@ -11759,9 +11677,7 @@ impl Render for Desktop {
         } else if self.tab_drag.as_ref().is_some_and(|drag| !self.tab_drag_is_current(drag)) {
             self.cancel_tab_drag(window, cx);
         }
-        self.reconcile_room_repo_connections(cx);
         self.sync_worktree_inventory();
-        self.normalize_room_edit_field(cx);
         self.sync_terminal_interaction(Some(window), cx);
         self.spinner_slots.borrow_mut().clear();
         self.sync_spinner(cx);
@@ -16432,7 +16348,6 @@ mod tests {
                             d.room_mut().unwrap().ensure_selectable_focus();
                             d.bridge.test_worktrees = Some(crate::host_bridge::TestWorktrees {
                                 generation: 1,
-                                supported: len != 1, // also exercise an older host
                                 ..Default::default()
                             });
                             cx.notify();
@@ -16443,7 +16358,6 @@ mod tests {
                     let controls = bounds(cx, "tab-bar-controls");
                     let add = bounds(cx, "add");
                     assert!(cx.debug_bounds("attach-repo").is_none());
-                    assert!(cx.debug_bounds("worktree-status:host_update_required").is_none());
                     assert!(controls.right() <= add.left());
                     let inset = bar.right() - add.right();
                     let rem = UiScale::default().rem_px();

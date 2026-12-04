@@ -840,7 +840,6 @@ type TestLayoutRequest = (String, RoomId, Option<u64>, RoomLayout);
 #[derive(Default)]
 pub(crate) struct TestWorktrees {
     pub generation: u64,
-    pub supported: bool,
     pub requests: std::cell::RefCell<Vec<(WorktreeTicket, WorktreeCommand)>>,
     pub layouts: std::cell::RefCell<Vec<TestLayoutRequest>>,
 }
@@ -1285,14 +1284,6 @@ impl HostBridge {
         Some(WorktreeConnection(state.generation, state.preset_connection()?))
     }
 
-    pub fn supports_git_worktrees(&self, machine: &str) -> bool {
-        #[cfg(test)]
-        if let Some(test) = &self.test_worktrees {
-            return test.supported;
-        }
-        self.clients.get(machine).is_some_and(|state| state.client.supports_git_worktrees())
-    }
-
     pub fn request_worktree(&self, ticket: WorktreeTicket, mut command: WorktreeCommand) {
         #[cfg(test)]
         if let Some(test) = &self.test_worktrees {
@@ -1328,8 +1319,6 @@ impl HostBridge {
             }
             let result = match command {
                 WorktreeCommand::List(params) => client.worktree_list(params).await.map(WorktreeReply::List),
-                WorktreeCommand::Attach(params) => client.room_attach_repo(params).await.map(|_| WorktreeReply::Attached),
-                WorktreeCommand::Detach(params) => client.room_detach_repo(params).await.map(|_| WorktreeReply::Detached),
                 WorktreeCommand::Create(params) => client.worktree_create(params).await.map(WorktreeReply::Created),
                 WorktreeCommand::Remove(params) => client.worktree_remove(params).await.map(WorktreeReply::Removed),
                 WorktreeCommand::Tab(params) => client.tab_create_with_agent(params).await.map(|r| WorktreeReply::Tab(r.tab.id)),

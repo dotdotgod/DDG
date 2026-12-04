@@ -42,8 +42,7 @@ For operator scripts, migrate the old room-naming command `ddg run pi --new-room
 
 Use the bridge's injected credentials. These commands require a visible standard room on the current host; do not use `--host` to relay them or retry failures through the operator CLI. Use absolute paths on this host and the repository ID returned by attach/list, not a branch or folder name.
 
-- `repo attach --room <room_id> [--label <label>] <path>`: link a Git repository by its common directory. A linked worktree can also identify its repository. Repeating the attach keeps the existing reference.
-- `repo detach --room <room_id> --repo <repo_id>`: unlink from this room. Disk files and running sessions stay intact; affected tabs become general room tabs.
+A visible room automatically follows the Git repository of its first tab, including after host startup. Use `worktree ls` to discover its `repo_id`.
 - `worktree ls --room <room_id> [--repo <repo_id>]`: list live Git registrations, including worktrees created outside DDG. Each repository has a `status.kind` of `ok` or `error`; an error is not an empty inventory.
 - `worktree add --room <room_id> --repo <repo_id> <path> (--branch <existing> | --new-branch <name> [--start-point <ref>] | --detach <ref>)`: create a worktree.
 - `session create --room <room_id> --repo <repo_id> --worktree <registered_path> [--cwd <dir>] [-- <cmd...>]`: start a scoped session. The worktree path is the default working directory.

@@ -1,4 +1,5 @@
 use super::*;
+use crate::git_worktrees as git;
 
 mod room_icons_tests;
 mod resume_tests;
@@ -214,9 +215,17 @@ fn auto_scope(repo: &AttachedRepoRecord, dir: &Path) -> WorktreeScope {
     WorktreeScope { repo_id: repo.id.clone(), worktree_path: dir.canonicalize().unwrap().display().to_string() }
 }
 
-async fn auto_manual(f: &Fixture, room: &str, dir: &Path, label: &str) -> AttachedRepoRecord {
-    let result = f.host.worktree_rpc("host.room_attach_repo", json!({"room_id":room,"path":dir,"label":label})).await.unwrap();
-    serde_json::from_value(result["repo"].clone()).unwrap()
+async fn legacy_repo(dir: &Path, label: &str) -> AttachedRepoRecord {
+    let git::AutoProbeOutcome::Repo(mut repo) = git::probe_auto_attach(dir.to_str().unwrap()).await else {
+        panic!("fixture is not a Git repository: {dir:?}");
+    };
+    repo.label = label.into();
+    repo
+}
+
+fn seed_legacy_repo(host: &HostService, room_id: &str, repo: AttachedRepoRecord) {
+    let mut st = host.lock();
+    st.catalog.rooms.iter_mut().find(|room| room.id == room_id).unwrap().repos.push(repo);
 }
 
 #[tokio::test]
@@ -280,7 +289,8 @@ async fn auto_repo_manual_label_and_matching_scopes_survive_same_repo_and_unific
     fs::create_dir(&sub).unwrap();
     let plain = f.root.clone();
     let room = auto_create(&mut f, &a, 70).await;
-    let retained = auto_manual(&f, &room.id, &a, "Custom label").await;
+    let retained = legacy_repo(&a, "Custom label").await;
+    seed_legacy_repo(&f.host, &room.id, retained.clone());
     f.host.watch_auto_repos();
     auto_idle(&f.host).await;
     let next = auto_add(&mut f, Some(&room.id), &sub, 71, None).await;
@@ -293,7 +303,8 @@ async fn auto_repo_manual_label_and_matching_scopes_survive_same_repo_and_unific
     assert_eq!(auto_room(&f.host, &room.id).repos, [retained.clone()]);
     assert_eq!(f.host.lookup_tab_any(&scoped.id).unwrap().worktree_scope, Some(keep_scope.clone()));
 
-    let removed = auto_manual(&f, &room.id, &b, "Manual second").await;
+    let removed = legacy_repo(&b, "Legacy second").await;
+    seed_legacy_repo(&f.host, &room.id, removed.clone());
     let drop_scope = auto_scope(&removed, &b);
     let other = auto_add(&mut f, Some(&room.id), &b, 73, Some(drop_scope)).await;
     auto_add(&mut f, Some(&room.id), &plain, 74, None).await;
@@ -492,35 +503,112 @@ async fn auto_repo_detach_while_restart_spawns_cannot_restore_scope() {
 }
 
 #[tokio::test]
-async fn auto_repo_daemon_restart_seeds_without_reconciling_persisted_rooms() {
+async fn auto_repo_reconciles_persisted_rooms_on_cold_start() {
+    assert_startup_auto_repos(None).await;
+}
+
+#[tokio::test]
+async fn auto_repo_reconciles_persisted_rooms_on_token_handoff() {
+    assert_startup_auto_repos(Some(TokenStore::default())).await;
+}
+
+async fn assert_startup_auto_repos(restored: Option<TokenStore>) {
+    // Use Fixture only to construct persisted records. The worker under test
+    // belongs to a fresh service started via the real startup path.
     let mut f = Fixture::new(Catalog::empty("test")).await;
     let a = auto_repo(&f, "a");
     let b = auto_repo(&f, "b");
-    let room = auto_create(&mut f, &a, 70).await;
-    let manual = auto_manual(&f, &room.id, &b, "Persisted manual choice").await;
-    let scoped = auto_add(&mut f, Some(&room.id), &b, 71, Some(auto_scope(&manual, &b))).await;
+    let matching = legacy_repo(&a, "Keep custom ID and label").await;
+    let old = legacy_repo(&b, "Previously selected").await;
+    let mut replace = auto_create(&mut f, &b, 70).await;
+    replace.tabs[0].last_cwd = Some(a.to_str().unwrap().into());
+    let scope = auto_scope(&old, &b);
+    seed_legacy_repo(&f.host, &replace.id, old.clone());
+    let scoped = auto_add(&mut f, Some(&replace.id), &b, 71, Some(scope.clone())).await;
+    replace.tabs.push(scoped.clone());
+    replace.layout = Some(RoomLayout::default_for_tabs(&replace.tabs));
+    replace.repos = vec![old.clone()];
+
+    let mut same = auto_create(&mut f, &a, 72).await;
+    let mut matching = matching;
+    matching.id = "repo_0000000000000aaa".into();
+    same.tabs[0].worktree_scope = Some(auto_scope(&matching, &a));
+    same.repos = vec![matching.clone()];
+
+    let mut unify = auto_create(&mut f, &a, 73).await;
+    unify.repos = vec![matching.clone(), old.clone()];
+    for index in 0..14 {
+        unify.repos.push(AttachedRepoRecord {
+            id: format!("repo_{index:016x}"), label: format!("Legacy {index}"),
+            common_dir: f.root.join(format!("legacy-{index}/.git")).display().to_string(),
+        });
+    }
+    unify.tabs[0].worktree_scope = Some(auto_scope(&matching, &a));
+    let plain_path = f.root.clone();
+    let mut plain = auto_create(&mut f, &plain_path, 74).await;
+    plain.repos = vec![old.clone()];
+    let mut empty = auto_create(&mut f, &a, 75).await;
+    empty.tabs.clear();
+    empty.layout = None;
+    empty.repos = vec![old.clone()];
+    let mut missing = auto_create(&mut f, &a, 76).await;
+    missing.tabs[0].last_cwd = Some(f.root.join("missing").display().to_string());
+    missing.repos = vec![old.clone()];
+    let not_a_directory = f.root.join("file");
+    fs::write(&not_a_directory, "not a directory").unwrap();
+    let mut transient = auto_create(&mut f, &a, 77).await;
+    transient.tabs[0].last_cwd = Some(not_a_directory.display().to_string());
+    transient.repos = vec![old.clone()];
+    let mut no_cwd = auto_create(&mut f, &a, 78).await;
+    no_cwd.tabs[0].space_cwd = None;
+    no_cwd.tabs[0].last_cwd = None;
+    no_cwd.repos = vec![old.clone()];
+
     let paths = f.host.paths.clone();
+    let mut catalog = Catalog::empty("test");
+    catalog.rooms = vec![replace.clone(), same.clone(), unify.clone(), plain.clone(), empty.clone(),
+        missing.clone(), transient.clone(), no_cwd.clone()];
+    save_catalog(&paths.catalog_file, &catalog, None).unwrap();
     fs::remove_file(&paths.terminal_sock).unwrap();
     let listener = UnixListener::bind(&paths.terminal_sock).unwrap();
+    let cold = restored.is_none();
     let (host, _listener) = tokio::join!(
-        HostService::start(paths, Relay::default(), Some(TokenStore::default())),
+        HostService::start(paths.clone(), Relay::default(), restored),
         async {
+            if cold {
+                let _probe = listener.accept().await.unwrap();
+            }
             f.peer = terminal_hello(&listener).await;
             let sub = f.expect("pty.subscribe").await;
             f.reply(sub, json!({"seq":0,"channel":1,"ptys":[]})).await;
-            // Keep the mock peer alive through the assertions.
             listener
         },
     );
     let host = host.unwrap();
     auto_idle(&host).await;
-    assert_eq!(host.lock().seq, 0);
-    host.room_rename(RoomRenameParams { room_id: room.id.clone(), name: Some("Renamed".into()) }).unwrap();
-    auto_idle(&host).await;
-    let current = auto_room(&host, &room.id);
-    assert_eq!(current.repos, [manual]);
-    assert_eq!(current.tabs[1].worktree_scope, scoped.worktree_scope);
-    assert_eq!(host.lock().seq, 1);
+    let current = auto_room(&host, &replace.id);
+    assert_eq!(current.repos.len(), 1);
+    assert_eq!(current.repos[0].common_dir, matching.common_dir);
+    assert_ne!(current.repos[0].id, old.id);
+    assert_eq!(current.tabs[1].id, scoped.id);
+    assert_eq!(current.tabs[1].worktree_scope, None);
+    assert_eq!(current.tabs[1].space_cwd, scoped.space_cwd);
+    assert_eq!(current.layout, replace.layout);
+    for room in [&same, &unify] {
+        let current = auto_room(&host, &room.id);
+        assert_eq!(current.repos, [matching.clone()]);
+        assert_eq!(current.tabs[0].worktree_scope, room.tabs[0].worktree_scope);
+    }
+    for room in [&empty, &plain] {
+        assert!(auto_room(&host, &room.id).repos.is_empty());
+    }
+    for room in [&missing, &transient, &no_cwd] {
+        assert_eq!(auto_room(&host, &room.id).repos, [old.clone()]);
+    }
+    let st = host.lock();
+    assert_eq!(st.seq, 4, "only replace, unify, empty, and non-Git commit");
+    assert_eq!(load_catalog(&paths.catalog_file, "test").unwrap().0, st.catalog);
+    drop(st);
     host.stop.notify_waiters();
 }
 
@@ -655,8 +743,6 @@ async fn worktree_bridge_rejects_a_valid_plugin_origin_pty_token() {
     let mut p = json!({"room_id": VISIBLE, "session_token": plugin});
     assert_eq!(f.host.authenticate_local(&p).unwrap().session_id, CHILD);
     for method in [
-        "host.session_room_attach_repo",
-        "host.session_room_detach_repo",
         "host.session_worktree_list",
         "host.session_worktree_create",
         "host.session_worktree_remove",
@@ -823,10 +909,8 @@ async fn room_delete_closes_scoped_roots_and_descendants_without_touching_worktr
     let move_in = f.host.tab_move(TabMoveParams { tab_id: UNRELATED.into(), target: SessionMoveTarget::ExistingRoom { room_id: VISIBLE.into() } });
     let create = f.host.tab_create(parse(json!({"room_id": VISIBLE, "cols": 80, "rows": 24})).unwrap()).await;
     let split = f.host.tab_split(parse(json!({"anchor_tab_id": PARENT, "axis": "horizontal", "cols": 80, "rows": 24})).unwrap()).await;
-    let attach = f.host.worktree_rpc("host.room_attach_repo", json!({"room_id": VISIBLE, "path": worktree})).await;
-    let detach = f.host.worktree_rpc("host.room_detach_repo", json!({"room_id": VISIBLE, "repo_id": "repo_0000000000000001"})).await;
     for message in [rename.unwrap_err().message, layout.unwrap_err().message, move_in.unwrap_err().message,
-        create.unwrap_err().message, split.unwrap_err().message, attach.unwrap_err().message, detach.unwrap_err().message,
+        create.unwrap_err().message, split.unwrap_err().message,
         f.host.plan_room_update(VISIBLE).err().unwrap().message,
         f.host.finish_room_update(staged_update, || Ok(())).unwrap_err().message]
     {

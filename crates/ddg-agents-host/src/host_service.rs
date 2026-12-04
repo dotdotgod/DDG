@@ -592,6 +592,7 @@ impl HostService {
             service.flush_startup_catalog()?;
         }
         service.watch_terminal(term, ch, rx);
+        service.enqueue_startup_auto_repos(&mut service.lock());
         service.watch_auto_repos();
         Ok(service)
     }
@@ -776,7 +777,7 @@ impl HostService {
     }
 
     fn commit(&self, st: &mut HostState, mut catalog: Catalog) -> Result<(), RpcError> {
-        // Restart and resume can publish a cloned tab after detach or inventory cleanup.
+        // Restart and resume can publish a cloned tab after repo reconciliation or inventory cleanup.
         // The worktree scope belongs to the current catalog, not to the new PTY run.
         for id in &st.ops.in_flight_restarts {
             if let (Ok((_, current)), Ok((r, t))) =

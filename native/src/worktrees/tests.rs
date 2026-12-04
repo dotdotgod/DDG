@@ -1,7 +1,7 @@
 use super::{
-    ActiveOverlay, AttachedRepoRecord, Catalog, ConnectionState, Desktop, HostTransport,
+    ActiveOverlay, AttachedRepoRecord, Catalog, ConnectionState, Desktop,
     MachineView, NavDir, PaneNode, RepoWorktreesErrorCode, RepoWorktreesResult,
-    RepoWorktreesStatus, RoomAttachRepoParams, RoomDetachRepoParams, RoomKey, RoomLayout,
+    RepoWorktreesStatus, RoomKey, RoomLayout,
     RoomRecord, RpcError, SplitAxis, TabCreateParams, WorktreeBranchMode, WorktreeCommand,
     WorktreeCreateParams, WorktreeCreateResult, WorktreeInfo, WorktreeListParams,
     WorktreeListResult, WorktreeRemoveParams, WorktreeRemoveResult, WorktreeReply, WorktreeScope,
@@ -90,7 +90,6 @@ fn mock(d: &mut Desktop) {
     connected_terminals(d);
     d.bridge.test_worktrees = Some(TestWorktrees {
         generation: 1,
-        supported: true,
         ..Default::default()
     });
 }
@@ -418,17 +417,6 @@ fn inventory_rejects_late_replies_and_distinguishes_errors_from_empty(cx: &mut T
     assert!(cx.debug_bounds("worktree-status:No worktrees.").is_some());
     cx.update(|_, app| {
         view.update(app, |d, cx| {
-            d.bridge.test_worktrees.as_mut().unwrap().supported = false;
-            cx.notify();
-        })
-    });
-    assert!(
-        cx.debug_bounds("worktree-status:host_update_required")
-            .is_some()
-    );
-    assert!(cx.debug_bounds("worktree-status:No worktrees.").is_none());
-    cx.update(|_, app| {
-        view.update(app, |d, cx| {
             d.machines[0].conn_state = ConnectionState::Disconnected("test".into());
             cx.notify();
         })
@@ -441,37 +429,7 @@ fn inventory_rejects_late_replies_and_distinguishes_errors_from_empty(cx: &mut T
 fn actual_forms_use_typed_actions_and_force_requires_explicit_confirmation(
     cx: &mut TestAppContext,
 ) {
-    const WINDOWS_REPO: &str = r"C:\projects\linked é";
     let (view, cx) = desktop(cx);
-    cx.update(|_, app| {
-        view.update(app, |d, cx| {
-            mock(d);
-            let mut icons = crate::host_bridge::TestRoomIcons::default();
-            icons.connections.insert("local".into(), crate::host_bridge::TestRoomIcons::connection("local", 1, true));
-            d.bridge.test_room_icons = Some(icons);
-            d.machines[0].profile.transport = HostTransport::Ssh {
-                target: "mock.example".into(),
-                port: None,
-                known_hosts_file: None,
-                identity_file: None,
-            };
-            cx.notify();
-        })
-    });
-    cx.update(|window, app| view.update(app, |d, cx| {
-        let key = RoomKey { host_id: "local".into(), room_id: d.room().unwrap().id.clone() };
-        d.open_rename(crate::RenameTarget::Room(key), String::new(), window, cx);
-    }));
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("room-repo-choose").is_none());
-    click(cx, "room-repo-path-input");
-    cx.update(|window, app| {
-        use gpui::EntityInputHandler as _;
-        let Some(ActiveOverlay::RenameModal(state)) = &view.read(app).active_overlay else { panic!() };
-        let input = state.room_edit.as_ref().unwrap().repo_input.clone();
-        input.update(app, |input, cx| input.replace_text_in_range(None, WINDOWS_REPO, window, cx));
-    });
-    click(cx, "room-repo-attach");
     let mut record = split_room_rec();
     record.repos = vec![repo(0)];
     let mut a = tab_rec(4, true);
@@ -479,21 +437,10 @@ fn actual_forms_use_typed_actions_and_force_requires_explicit_confirmation(
     record.tabs.push(a.clone());
     record.layout.as_mut().unwrap().append_tab(a.id.clone());
     cx.update(|_, app| view.update(app, |d, cx| {
-        let (ticket, command) = request(d);
-        assert!(matches!(command, WorktreeCommand::Attach(RoomAttachRepoParams { path, .. }) if path == WINDOWS_REPO));
+        mock(d);
         catalog(d, &record, cx);
-        d.worktrees.expanded_rooms.insert(ticket.key.clone());
-        d.sync_worktree_inventory();
-        assert!(d.bridge.test_worktrees.as_ref().unwrap().requests.borrow().is_empty());
-        d.worktrees.expanded_rooms.remove(&ticket.key);
-        assert!(d.apply_worktree_reply(ticket, Ok(WorktreeReply::Attached), cx));
-        let Some(ActiveOverlay::RenameModal(state)) = &d.active_overlay else { panic!() };
-        let edit = state.room_edit.as_ref().unwrap();
-        assert_eq!(edit.repo_input.read(cx).value(), "");
-        assert_eq!(edit.repo_notice.as_deref(), Some("Repository attached."));
         cx.notify();
     }));
-    click(cx, "rename-cancel");
     click(cx, "room-worktrees-chevron");
     cx.update(|_, app| {
         view.update(app, |d, cx| {
@@ -578,15 +525,7 @@ fn actual_forms_use_typed_actions_and_force_requires_explicit_confirmation(
         assert_eq!(d.room().unwrap().focused_tab_id(), Some(a.id.as_str()));
         cx.notify();
     }));
-    click(cx, "detach-repo");
-    click(cx, "submit-worktree");
-    cx.update(|_, app| view.update(app, |d, cx| {
-        let (ticket, cancel_refresh) = request(d);
-        assert!(matches!(cancel_refresh, WorktreeCommand::List(_)));
-        assert!(matches!(request(d).1, WorktreeCommand::Detach(RoomDetachRepoParams { repo_id, .. }) if repo_id == repo(0).id));
-        assert!(!d.apply_worktree_reply(ticket, Err(RpcError::new(ErrorKind::Unavailable, "late error", None)), cx));
-        cx.notify();
-    }));
+    assert!(cx.debug_bounds("detach-repo").is_none());
 }
 
 #[gpui::test]
@@ -758,8 +697,9 @@ fn tab_drag_rejects_ineligible_and_stale_drops_without_mutation(cx: &mut TestApp
             tab.worktree_scope = sc.clone();
             tab.closing = false;
         }
-        d.bridge.test_worktrees.as_mut().unwrap().supported = false;
+        let wt = d.bridge.test_worktrees.take();
         assert!(!d.insert_tab_group(&crate::TabDrag { scope: sc, ..drag }, 2));
+        d.bridge.test_worktrees = wt;
         assert_unchanged(d);
     }));
 }

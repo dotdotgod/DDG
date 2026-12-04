@@ -35,13 +35,6 @@ pub(crate) enum RoomIconDraft {
     Replace(PreparedRoomIcon),
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub(super) enum RoomEditField {
-    #[default]
-    Name,
-    RepoPath,
-}
-
 pub(crate) struct RoomEdit {
     pub instance_id: u64,
     pub initial_name: Option<String>,
@@ -52,13 +45,6 @@ pub(crate) struct RoomEdit {
     pub confirm_delete: Option<Vec<TabId>>,
     pub deleting: bool,
     pub pending_delete_req_id: Option<u64>,
-    pub field: RoomEditField,
-    pub repo_input: Entity<ModalTextInput>,
-    pub repo_picking: bool,
-    pub repo_pick_seq: u64,
-    pub repo_pending: Option<WorktreeTicket>,
-    pub repo_error: Option<String>,
-    pub repo_notice: Option<String>,
 }
 
 impl RoomEdit {
@@ -66,7 +52,6 @@ impl RoomEdit {
         instance_id: u64,
         initial_name: Option<String>,
         connection: Option<RoomConnection>,
-        repo_input: Entity<ModalTextInput>,
     ) -> Self {
         Self {
             instance_id,
@@ -78,13 +63,6 @@ impl RoomEdit {
             confirm_delete: None,
             deleting: false,
             pending_delete_req_id: None,
-            field: RoomEditField::default(),
-            repo_input,
-            repo_picking: false,
-            repo_pick_seq: 0,
-            repo_pending: None,
-            repo_error: None,
-            repo_notice: None,
         }
     }
 
@@ -94,10 +72,6 @@ impl RoomEdit {
 
     pub(crate) fn delete_locked(&self) -> bool {
         self.deleting || self.confirm_delete.is_some()
-    }
-
-    pub(super) fn repo_busy(&self) -> bool {
-        self.repo_picking || self.repo_pending.is_some()
     }
 
     fn supported(&self) -> bool {
@@ -550,7 +524,6 @@ impl Desktop {
 
     pub(crate) fn dismiss_unavailable_room_rename(&mut self, cx: &mut Context<Self>) {
         self.reconcile_room_delete_connections();
-        self.reconcile_room_repo_connections(cx);
         let Some(ActiveOverlay::RenameModal(state)) = &self.active_overlay else {
             return;
         };
@@ -576,7 +549,7 @@ impl Desktop {
 
     fn room_delete_enabled(&self, state: &RenameModalState, key: &RoomKey) -> bool {
         state.room_edit.as_ref().is_some_and(|edit| {
-            !edit.picking && !edit.repo_busy() && !edit.deleting
+            !edit.picking && !edit.deleting
                 && (!state.saving || edit.confirm_delete.is_some())
                 && edit.delete_supported() && self.room_connection(&key.host_id) == edit.connection
                 && self.room_icon_room(key).is_some()
@@ -603,7 +576,7 @@ impl Desktop {
         let (RenameTarget::Room(key), Some(edit)) = (&state.target, &state.room_edit) else { return };
         if edit.instance_id != instance || edit.confirm_delete.is_some() != confirm
             || !self.room_delete_enabled(state, key)
-            || self.rename_has_marked(state, cx)
+            || self.rename_has_marked(cx)
         {
             return;
         }
@@ -772,8 +745,8 @@ impl Desktop {
         let Some(edit) = &state.room_edit else {
             return false;
         };
-        if state.saving || edit.picking || edit.delete_locked() || edit.repo_busy()
-            || self.rename_has_marked(state, cx)
+        if state.saving || edit.picking || edit.delete_locked()
+            || self.rename_has_marked(cx)
         {
             return true;
         }
@@ -930,157 +903,10 @@ impl Desktop {
         )
     }
 
-    pub(super) fn room_repo_status(&self, edit: &RoomEdit, key: &RoomKey) -> Option<&'static str> {
-        if edit.connection.is_none() || self.room_connection(&key.host_id) != edit.connection {
-            Some("offline")
-        } else {
-            self.worktree_status(&key.host_id)
-        }
-    }
-
-    pub(super) fn room_repo_editable(&self, state: &RenameModalState, key: &RoomKey) -> bool {
-        state.room_edit.as_ref().is_some_and(|edit| {
-            !state.saving && !edit.picking && !edit.delete_locked() && !edit.repo_busy()
-                && self.room_repo_status(edit, key).is_none() && self.room_icon_room(key).is_some()
-        })
-    }
-
-    fn room_repo_local(&self, key: &RoomKey) -> bool {
-        self.machine(&key.host_id).is_some_and(|host| matches!(host.profile.transport, HostTransport::Local { .. }))
-    }
-
-    pub(super) fn room_repo_controls(
-        &self,
-        state: &RenameModalState,
-        key: &RoomKey,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Stateful<Div>> {
-        let edit = state.room_edit.as_ref()?;
-        let room = self.room_icon_room(key)?;
-        let instance = edit.instance_id;
-        let status = self.room_repo_status(edit, key);
-        let editable = self.room_repo_editable(state, key);
-        let enabled = editable && !self.rename_has_marked(state, cx);
-        let button = |id: &'static str, label| {
-            Self::primary_action(div().id(id).debug_selector(move || id.into())
-                .px_1p5().py_0p5().rounded_sm(), enabled).child(label)
-        };
-        Some(div().id("room-edit-repositories").debug_selector(|| "room-edit-repositories".into())
-            .flex_none().min_w_0().flex().flex_col().gap_1()
-            .border_t_1().border_color(rgb(0x3a3a3a)).pt_2()
-            .child("Repositories")
-            .child(div().text_xs().text_color(rgb(0xbcbcbc)).child("Link a Git repository without changing its files. Changing the first tab can replace or clear the attached repositories. Attaching applies immediately; Cancel does not undo it."))
-            .when(room.repos.is_empty(), |d| d.child(div().text_xs().child("No repositories attached.")))
-            .children(room.repos.iter().map(|repo| {
-                div().debug_selector(|| format!("room-edit-repo:{}", repo.id))
-                    .min_w_0().flex().gap_2().text_xs()
-                    .child(div().min_w_0().truncate().child(sanitize_display_text(&repo.label, 40)))
-                    .child(div().flex_1().min_w_0().truncate().text_color(rgb(0xbcbcbc))
-                        .child(sanitize_display_text(&repo.common_dir, 120)))
-            }))
-            .when_some(status, |d, status| d.child(Self::worktree_badge(status)).child(div().text_xs().child(
-                if status == "offline" { "Connect to this room’s host to attach a repository." }
-                else { "Update this host daemon to attach repositories." }
-            )))
-            .when(status.is_none(), |d| d.child(div().text_xs().child("Repository absolute path"))
-                .child(self.rename_field_view(&edit.repo_input, RoomEditField::RepoPath,
-                    Some((instance, edit.field, editable)), cx))
-                .child(div().flex().flex_wrap().gap_1()
-                    .when(self.room_repo_local(key), |buttons| buttons.child(
-                        button("room-repo-choose", if edit.repo_picking { "Choosing folder…" } else { "Choose Folder…" })
-                            .when(enabled, |b| b.on_click(cx.listener(move |this, _, window, cx| {
-                                this.choose_room_repo_folder(instance, window, cx);
-                            })))
-                    ))
-                    .child(button("room-repo-attach", if edit.repo_pending.is_some() { "Attaching…" } else { "Attach Repo" })
-                        .when(enabled, |b| b.on_click(cx.listener(move |this, _, _, cx| {
-                            this.submit_room_repo_attach(instance, cx);
-                        }))))))
-            .children(edit.repo_error.as_ref().map(|error| div().id("room-repo-error")
-                .debug_selector(|| "room-repo-error".into()).text_color(rgb(0xe5a074)).child(error.clone())))
-            .children(edit.repo_notice.as_ref().map(|notice| div().id("room-repo-notice")
-                .debug_selector(|| "room-repo-notice".into()).text_color(rgb(0xe5c07b)).child(notice.clone()))))
-    }
-
-    fn choose_room_repo_folder(&mut self, instance: u64, window: &Window, cx: &mut Context<Self>) {
-        let Some(ActiveOverlay::RenameModal(state)) = &self.active_overlay else { return };
-        let (RenameTarget::Room(key), Some(edit)) = (&state.target, &state.room_edit) else { return };
-        if edit.instance_id != instance || !self.room_repo_editable(state, key)
-            || !self.room_repo_local(key) || self.rename_has_marked(state, cx)
-        {
-            return;
-        }
-        let key = key.clone();
-        let Some(connection) = self.bridge.worktree_connection(&key.host_id) else { return };
-        let Some(ActiveOverlay::RenameModal(state)) = &mut self.active_overlay else { return };
-        let edit = state.room_edit.as_mut().unwrap();
-        edit.repo_picking = true;
-        edit.repo_pick_seq += 1;
-        let seq = edit.repo_pick_seq;
-        cx.notify();
-        #[cfg(test)]
-        let test = self.bridge.test_worktrees.is_some().then(|| {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            self.worktrees.repo_picker = Some(tx);
-            rx
-        });
-        #[cfg(not(test))]
-        let test: Option<tokio::sync::oneshot::Receiver<Option<PathBuf>>> = None;
-        let picked = test.is_none().then(|| cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Attach Git Repository".into()),
-        }));
-        cx.spawn_in(window, async move |desktop, cx| {
-            let result = if let Some(test) = test {
-                test.await.map_err(|_| "Could not open the folder picker.".to_owned())
-            } else {
-                match picked.unwrap().await {
-                    Ok(Ok(paths)) => Ok(paths.and_then(|paths| paths.into_iter().next())),
-                    Ok(Err(error)) => Err(error.to_string()),
-                    Err(_) => Err("Could not open the folder picker.".into()),
-                }
-            };
-            let _ = cx.update(|window, app| desktop.update(app, |this, cx| {
-                let Some(ActiveOverlay::RenameModal(state)) = &this.active_overlay else { return };
-                let Some(edit) = state.room_edit.as_ref() else { return };
-                if !matches!(&state.target, RenameTarget::Room(target) if *target == key)
-                    || edit.instance_id != instance || edit.repo_pick_seq != seq || !edit.repo_picking
-                {
-                    return;
-                }
-                let live = !state.saving && !edit.picking && !edit.delete_locked() && edit.repo_pending.is_none()
-                    && this.room_repo_status(edit, &key).is_none() && this.room_icon_room(&key).is_some()
-                    && this.room_repo_local(&key)
-                    && this.bridge.worktree_connection(&key.host_id).as_ref() == Some(&connection);
-                let Some(ActiveOverlay::RenameModal(state)) = &mut this.active_overlay else { return };
-                let edit = state.room_edit.as_mut().unwrap();
-                edit.repo_picking = false;
-                if live {
-                    this.focus.focus(window);
-                    match result {
-                        Ok(Some(path)) => match path.to_str() {
-                            Some(path) => {
-                                edit.repo_input.update(cx, |input, _| input.set_worktree_value(path));
-                                edit.field = RoomEditField::RepoPath;
-                                edit.repo_error = None;
-                            }
-                            None => edit.repo_error = Some("The selected path is not valid UTF-8.".into()),
-                        },
-                        Ok(None) => {}
-                        Err(error) => edit.repo_error = Some(error),
-                    }
-                }
-                cx.notify();
-            }));
-        }).detach();
-    }
-
     fn room_icon_editable(&self, state: &RenameModalState, key: &RoomKey, instance: u64, cx: &App) -> bool {
         state.room_edit.as_ref().is_some_and(|edit| {
             edit.instance_id == instance && edit.supported() && !edit.picking && !state.saving
-                && !edit.delete_locked() && !edit.repo_busy() && !self.rename_has_marked(state, cx)
+                && !edit.delete_locked() && !self.rename_has_marked(cx)
                 && self.room_connection(&key.host_id) == edit.connection && self.room_icon_room(key).is_some()
         })
     }
@@ -1102,7 +928,7 @@ impl Desktop {
         matches!(&self.active_overlay, Some(ActiveOverlay::RenameModal(state))
             if matches!(&state.target, RenameTarget::Room(key) if self.room_icon_room(key).is_some()
                 && state.room_edit.as_ref().is_some_and(|edit| edit.instance_id == instance && edit.picking && edit.pick_seq == seq
-                    && !state.saving && !edit.delete_locked() && !edit.repo_busy()
+                    && !state.saving && !edit.delete_locked()
                     && self.room_connection(&key.host_id) == edit.connection)))
     }
 

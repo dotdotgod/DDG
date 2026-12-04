@@ -228,13 +228,6 @@ fn path_text(path: &Path) -> GitResult<String> {
         .ok_or_else(|| failed("Git path is not UTF-8"))
 }
 
-pub(super) async fn attach(
-    path: &str,
-    label: Option<&str>,
-) -> Result<AttachedRepoRecord, RpcError> {
-    resolve_repo(absolute(path)?, label).await.map_err(|err| err.failure.into())
-}
-
 pub(super) enum AutoProbeOutcome {
     Repo(AttachedRepoRecord),
     NotGitRepo,
@@ -246,7 +239,7 @@ pub(super) async fn probe_auto_attach(path: &str) -> AutoProbeOutcome {
         Ok(path) => path,
         Err(err) => return AutoProbeOutcome::TransientError(Code::GitCommandFailed, err.message),
     };
-    match resolve_repo(path, None).await {
+    match resolve_repo(path).await {
         Ok(repo) => AutoProbeOutcome::Repo(repo),
         Err(ResolveError { confirmed_non_git: true, .. }) => AutoProbeOutcome::NotGitRepo,
         Err(ResolveError { failure: Failure(code, msg), .. }) => {
@@ -266,7 +259,7 @@ impl From<Failure> for ResolveError {
     }
 }
 
-async fn resolve_repo(path: &Path, label: Option<&str>) -> Result<AttachedRepoRecord, ResolveError> {
+async fn resolve_repo(path: &Path) -> Result<AttachedRepoRecord, ResolveError> {
     directory(path)?;
     let output = run(
         path,
@@ -293,10 +286,7 @@ async fn resolve_repo(path: &Path, label: Option<&str>) -> Result<AttachedRepoRe
         .file_name()
         .and_then(OsStr::to_str)
         .unwrap_or("Git repository");
-    let label = label
-        .map(|v| sanitize_display_text(v, 80))
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| sanitize_display_text(default, 80));
+    let label = sanitize_display_text(default, 80);
     let digest = format!("{:x}", Sha256::digest(common_dir.as_bytes()));
     Ok(AttachedRepoRecord {
         id: format!("repo_{}", &digest[..16]),

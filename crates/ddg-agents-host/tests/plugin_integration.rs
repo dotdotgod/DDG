@@ -139,13 +139,17 @@ fn plugin_backend_direct_peer_cannot_use_worktree_routes() {
     let mut sb = HostSandbox::new("worktree-peer");
     start_action_fixture(&mut sb);
     let mut ui = sb.connect();
-    let room = ui.visible().room;
     let repo = sb.space.join("repo");
     common::git_repo(&repo);
-    let attached: Value = ui.call("host.room_attach_repo", json!({"room_id":room.id,"path":repo})).unwrap();
+    let created: ddg_agents_proto::host::RoomCreateResult = ui.call("host.room_create", json!({
+        "cols":80,"rows":24,"space_cwd":repo,"executor":common::executor("exec cat"),
+    })).unwrap();
+    let room = created.room;
+    let repo_id = common::eventually(|| ui.catalog().catalog.rooms.into_iter()
+        .find(|r| r.id == room.id).unwrap().repos.into_iter().next().map(|repo| repo.id));
     let query = json!({"room_id":room.id});
     let scoped = json!({"room_id":room.id,"cols":80,"rows":24,
-        "worktree_scope":{"repo_id":attached["repo"]["id"],"worktree_path":repo}});
+        "worktree_scope":{"repo_id":repo_id,"worktree_path":repo}});
     let methods = json!([
         ["host.worktree_list", query],
         ["host.tab_create", scoped],
