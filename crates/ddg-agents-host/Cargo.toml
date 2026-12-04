@@ -9,6 +9,7 @@ name = "ddg-host"
 path = "src/main.rs"
 
 [dependencies]
+ddg-attachment-validate = { path = "../ddg-attachment-validate" }
 ddg-agents-os = { path = "../ddg-agents-os" }
 ddg-agents-update = { path = "../ddg-agents-update", default-features = false, features = ["archive"] }
 base64 = "0.22"
@@ -29,3 +30,4 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 tokio = { workspace = true, features = ["fs"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

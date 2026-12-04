@@ -1,6 +1,8 @@
 use super::*;
 use crate::git_worktrees as git;
 
+#[path = "attachment_tests.rs"]
+mod attachment_tests;
 mod room_icons_tests;
 mod resume_tests;
 use ddg_agents_proto::frame::{HEADER_LEN, decode_header};
@@ -11,7 +13,7 @@ use tokio::net::{UnixListener, UnixStream};
 
 pub(super) const VISIBLE: &str = "rm_00000000000000000000000001";
 pub(super) const BACKGROUND: &str = "rm_bg_test";
-pub(super) const PARENT: &str = "ses_00000000000000000000000001";
+pub(crate) const PARENT: &str = "ses_00000000000000000000000001";
 pub(super) const CHILD: &str = "ses_00000000000000000000000002";
 
 pub(crate) struct Fixture {
@@ -52,6 +54,7 @@ impl Fixture {
             recovery_batch: Arc::new(Semaphore::new(1)),
             audit: Mutex::new(open_audit(&audit_path).unwrap()),
             host_id: "test".into(),
+            attachments: Default::default(),
             paths,
             plugins: PluginHost::empty(),
             relay: Relay::default(),
@@ -84,6 +87,7 @@ impl Fixture {
             icon_writes: Arc::new(Semaphore::new(2)),
             icon_blob_stage: Arc::new(tokio::sync::Mutex::new(())),
         });
+        host.attachments.initialize(&host.paths.state_dir);
         HostService::restore_activities(&mut host.lock(), &[]);
         Self { host, peer, root }
     }
@@ -622,6 +626,8 @@ async fn relay_rejects_operator_only_methods() {
     ready.send(()).unwrap();
     for method in ["host.agent_presets_detect", "host.room_update", "host.room_icon_get",
         "host.tab_close_with_children", "host.tab_close_cascade",
+        "host.attachment_stage_begin", "host.attachment_stage_chunk",
+        "host.attachment_stage_commit", "host.attachment_stage_abort",
         "host.session_bind_agent", "host.session_unbind_agent", "host.tab_resume",
         "host.tab_set_resume_excluded", "host.recovery_snapshot", "host.recovery_start",
         "host.recovery_cancel", "host.resume_policy_get", "host.resume_policy_set"] {

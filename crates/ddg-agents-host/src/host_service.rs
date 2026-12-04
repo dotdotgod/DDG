@@ -61,6 +61,7 @@ struct Operations {
     plugin: PluginState,
     in_flight_creates: HashMap<String, usize>,
     in_flight_restarts: HashSet<String>,
+    in_flight_attachment_commits: usize,
     resuming: HashMap<TabId, (String, String)>,
     in_flight_closes: HashSet<String>,
     spawning: HashMap<(String, u64), watch::Sender<()>>,
@@ -381,6 +382,10 @@ struct HostState {
     term: Arc<TermConn>,
 }
 
+#[path = "attachments.rs"]
+pub(crate) mod attachments;
+pub(crate) mod attachment_lifecycle;
+
 pub struct HostService {
     pub paths: Paths,
     pub host_id: String,
@@ -397,6 +402,7 @@ pub struct HostService {
     auto_repo_idle: Notify,
     pub reload_gate: Arc<RwLock<()>>,
     worktrees: tokio::sync::Mutex<()>,
+    pub(crate) attachments: attachments::Attachments,
     pub icon_ops: Arc<Semaphore>,
     pub icon_writes: Arc<Semaphore>,
     pub icon_blob_stage: Arc<tokio::sync::Mutex<()>>,
@@ -551,6 +557,7 @@ impl HostService {
 
         let service = Arc::new(Self {
             paths,
+            attachments: Default::default(),
             host_id,
             plugins: PluginHost::empty(),
             relay,
@@ -678,6 +685,7 @@ impl HostService {
                             }
                         }
                         st.term = next.clone();
+                        host.attachments.lease_changed.notify_one();
                         term = next;
                         ch = channel;
                         rx = frames;
@@ -693,6 +701,12 @@ impl HostService {
 
     fn lock(&self) -> MutexGuard<'_, HostState> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn fixture_enable_attachments(&self) {
+        Arc::get_mut(&mut self.lock().term).expect("fixture owns link").hello.features
+            .push(ddg_agents_proto::terminal::FEATURE_LEASE_FENCE_V1.into());
     }
 
     #[cfg(all(test, unix))]
@@ -1037,17 +1051,20 @@ impl HostService {
             if let Ok::<PtyListResult, _>(live) = term.call("pty.list", json!({})).await {
                 let mut st = self.lock();
                 // A listing taken during mutations could predate their catalog commits.
-                if st.seq == seq
+                if std::ptr::eq(st.term.as_ref(), term)
+                    && st.term.is_alive()
+                    && st.seq == seq
                     && st.ops.spawning.is_empty()
                     && st.ops.in_flight_restarts.is_empty()
                     && st.ops.in_flight_closes.is_empty()
+                    && st.ops.in_flight_attachment_commits == 0
                 {
                     self.reconcile(&mut st, &live.ptys);
                 }
             }
             return;
         }
-        if note.method != "pty.event" {
+        if note.method != "pty.event" || !std::ptr::eq(self.lock().term.as_ref(), term) {
             return;
         }
         let Ok(event) = serde_json::from_value::<PtyEvent>(note.params["event"].clone()) else {
@@ -1197,6 +1214,16 @@ impl HostService {
                 self.publish_observed_if_changed(&mut st, changed);
             }
             PtyEvent::ControlChanged { controller, .. } => {
+                if let Some(controller) = controller {
+                    // A newer epoch is conclusive even if this notice arrived late.
+                    if let Some(store) = self.attachments.lock().as_mut() {
+                        store.invalidate_epoch(term, session_id, generation, pty_id, controller.epoch);
+                    }
+                } else {
+                    // A release has no epoch; query the current lease rather than
+                    // invalidating an upload opened since a delayed notice.
+                    self.attachments.lease_changed.notify_one();
+                }
                 st.clients.retain(|client| {
                     let mode = if controller.is_some_and(|c| Some(c.conn_id) == client.term_conn_id)
                     {
@@ -1344,7 +1371,11 @@ impl HostService {
             },
             &tab.id,
         );
-        saved.and(private_saved).map(|()| TabCloseResult { removed_room })
+        let saved = saved.and(private_saved);
+        if !close || saved.is_ok() {
+            self.reap_attachments(&st, term, tab);
+        }
+        saved.map(|()| TabCloseResult { removed_room })
     }
 
     fn begin_request<T: DeserializeOwned>(
@@ -2749,6 +2780,7 @@ impl HostService {
             catalog.rooms[r].tabs[t] = tab.clone();
             let room = catalog.rooms[r].clone();
             self.commit(&mut st, catalog)?;
+            self.reap_attachments(&st, &term, &old);
             st.activities.insert(tab.id.clone(), blank_activity(&tab));
             Self::activity_changed(&mut st, &room.id, id);
             Ok((room, tab.clone()))

@@ -52,7 +52,7 @@ impl Desktop {
     ) -> Option<Entity<TerminalInput>> {
         let Some(target) = self
             .input_target(window)
-            .filter(|_| self.pending_paste.is_none())
+            .filter(|_| self.pending_paste.is_none() && self.pending_attachment.is_none())
         else {
             self.terminal_input = None;
             return None;

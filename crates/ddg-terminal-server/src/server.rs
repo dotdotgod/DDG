@@ -9,11 +9,11 @@ use ddg_agents_proto::frame::{
 };
 use ddg_agents_proto::rpc::{ErrorKind, Request, Response, RpcError};
 use ddg_agents_proto::terminal::{
-    FEATURE_DEFAULT_SIZE_FIT_V1, FEATURE_NO_SESSION_BRIDGE_V1, HelloParams, HelloResult,
-    PROTOCOL_VERSION, PingResult, PtyAttachParams, PtyClaimControlParams, PtyKillParams,
-    PtyListResult, PtyProbeBinsParams, PtyReleaseControlParams, PtySpawnParams,
-    SessionInboxSubscribeParams, SessionReadScreenParams, SessionRecvParams, SessionSendParams,
-    SessionWriteInputParams,
+    FEATURE_DEFAULT_SIZE_FIT_V1, FEATURE_LEASE_FENCE_V1, FEATURE_NO_SESSION_BRIDGE_V1, HelloParams,
+    HelloResult, PROTOCOL_VERSION, PingResult, PtyAttachParams, PtyClaimControlParams,
+    PtyKillParams, PtyLeaseFenceAcquireParams, PtyLeaseFenceCommitAndReleaseParams, PtyListResult,
+    PtyProbeBinsParams, PtyReleaseControlParams, PtySpawnParams, SessionInboxSubscribeParams,
+    SessionReadScreenParams, SessionRecvParams, SessionSendParams, SessionWriteInputParams,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -196,14 +196,16 @@ async fn admin_request(core: &Core, mut stream: AsyncStream) -> bool {
 async fn handle_connection(core: Arc<Core>, stream: AsyncStream) -> io::Result<()> {
     let (read_half, mut write_half) = ipc::split(stream);
     let mut reader = BufReader::new(read_half);
-    let conn = Arc::new(Conn::new(core.next_conn_id()));
+    let conn = Arc::new(Conn::new(core.next_scoped_id()?));
     let mut line = String::new();
 
     // Phase 1: Plain NDJSON JSON-RPC 2.0 until `hello { framed: true }`.
-    loop {
+    let handshake = loop {
         line.clear();
-        if reader.read_line(&mut line).await? == 0 {
-            return Ok(());
+        match reader.read_line(&mut line).await {
+            Ok(0) => break Some(Ok(())),
+            Err(err) => break Some(Err(err)),
+            Ok(_) => {}
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -212,13 +214,19 @@ async fn handle_connection(core: Arc<Core>, stream: AsyncStream) -> io::Result<(
         let (resp, upgrade, resume_ch) =
             dispatch_json(&core, &conn, trimmed.as_bytes(), false).await;
         let out = format!("{}\n", serde_json::to_string(&resp).expect("serializable"));
-        write_half.write_all(out.as_bytes()).await?;
+        if let Err(err) = write_half.write_all(out.as_bytes()).await {
+            break Some(Err(err));
+        }
         if let Some(ch) = resume_ch {
             conn.with_outbox(|o| o.resume(ch));
         }
         if upgrade {
-            break;
+            break None;
         }
+    };
+    if let Some(result) = handshake {
+        core.disconnect_conn(&conn);
+        return result;
     }
 
     // Phase 2: 9-byte binary framed multiplexing.
@@ -243,9 +251,8 @@ async fn handle_connection(core: Arc<Core>, stream: AsyncStream) -> io::Result<(
         _ = conn.overflowed.notified() => Ok(()),
     };
 
-    conn.gone.store(true, Ordering::SeqCst);
-    conn.disconnected.notify_waiters();
     core.disconnect_conn(&conn);
+    conn.disconnected.notify_waiters();
     writer_task.abort();
     read_result
 }
@@ -325,7 +332,12 @@ async fn dispatch_json(
         }
     };
     let id = req.id.clone();
-    if core.stopping.load(Ordering::Acquire) {
+    if core.stopping.load(Ordering::Acquire)
+        && !matches!(
+            req.method.as_str(),
+            "pty.lease_fence_acquire" | "pty.lease_fence_commit_and_release"
+        )
+    {
         return (
             Response::err(
                 id,
@@ -353,6 +365,7 @@ async fn dispatch_json(
                     "single_control_v1".into(),
                     "agent_activity_v1".into(),
                     FEATURE_DEFAULT_SIZE_FIT_V1.into(),
+                    FEATURE_LEASE_FENCE_V1.into(),
                 ];
                 if core.supports_no_session_bridge() {
                     features.push(FEATURE_NO_SESSION_BRIDGE_V1.into());
@@ -437,6 +450,14 @@ async fn dispatch_json(
             Ok(p) => core.release_control(conn, p).map(|r| json!(r)),
             Err(e) => Err(e),
         },
+        "pty.lease_fence_acquire" => parse_params::<PtyLeaseFenceAcquireParams>(req.params)
+            .and_then(|p| core.lease_fence_acquire(conn, p))
+            .map(|r| json!(r)),
+        "pty.lease_fence_commit_and_release" => {
+            parse_params::<PtyLeaseFenceCommitAndReleaseParams>(req.params)
+                .and_then(|p| core.lease_fence_commit_and_release(conn, p))
+                .map(|r| json!(r))
+        }
         "pty.kill" => match parse_params::<PtyKillParams>(req.params) {
             Ok(p) => core.kill_pty(p).await.map(|r| json!(r)),
             Err(e) => Err(e),
@@ -489,4 +510,214 @@ async fn dispatch_json(
         Err(err) => Response::err(id, err),
     };
     (resp, upgrade, resume_ch)
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn lease_fence_unframed_eof_revokes_control_and_fence() {
+    use crate::core::tests::{SESSION, core, freeze_fence_clock, spawn};
+    use ddg_agents_proto::terminal::PtyLeaseFenceAcquireResult;
+
+    let (core, holder) = core();
+    let pty_id = spawn(&core, &holder, 7, false).await;
+    freeze_fence_clock(&core);
+    let core = Arc::new(core);
+    let (client, socket) = AsyncStream::pair().unwrap();
+    let handler = tokio::spawn(handle_connection(core.clone(), socket));
+    let mut client = BufReader::new(client);
+
+    async fn call(client: &mut BufReader<AsyncStream>, method: &str, params: Value) -> Value {
+        let request = format!(
+            "{}\n",
+            serde_json::to_string(&Request::new(1, method, params)).unwrap()
+        );
+        client
+            .get_mut()
+            .write_all(request.as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        assert_ne!(client.read_line(&mut line).await.unwrap(), 0);
+        serde_json::from_str::<Response>(&line)
+            .unwrap()
+            .result
+            .unwrap()
+    }
+
+    let hello = call(
+        &mut client,
+        "hello",
+        json!({"protocol_version": PROTOCOL_VERSION, "framed": false}),
+    )
+    .await;
+    let claim = call(&mut client, "pty.claim_control", json!({"pty_id": pty_id})).await;
+    let fence: PtyLeaseFenceAcquireResult = serde_json::from_value(
+        call(
+            &mut client,
+            "pty.lease_fence_acquire",
+            json!({
+                "pty_id": pty_id, "session_id": SESSION, "run_generation": 7,
+                "conn_id": hello["conn_id"], "expect_epoch": claim["control_epoch"], "ttl_ms": 500
+            }),
+        )
+        .await,
+    )
+    .unwrap();
+    drop(client);
+    // The handler completing is the disconnect barrier; the fence clock never advances.
+    handler.await.unwrap().unwrap();
+    assert!(core.list_ptys()[0].controller.is_none());
+    let reconnected = Arc::new(Conn::new(core.next_scoped_id().unwrap()));
+    core.claim_control(
+        &reconnected,
+        PtyClaimControlParams {
+            pty_id,
+            force: false,
+        },
+    )
+    .unwrap();
+    let denied = core
+        .lease_fence_commit_and_release(
+            &reconnected,
+            PtyLeaseFenceCommitAndReleaseParams {
+                fence_id: fence.fence_id,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(denied.data.kind, ErrorKind::PermissionDenied);
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn lease_fence_rpc_orders_direct_and_host_handover() {
+    use crate::core::tests::{SESSION, core, spawn};
+    use ddg_agents_proto::terminal::{ControlMode, PtyAttachResult, PtyLeaseFenceAcquireResult};
+
+    let (core, holder) = core();
+    let pty_id = spawn(&core, &holder, 7, false).await;
+    let controller = Arc::new(Conn::new(core.next_scoped_id().unwrap()));
+    let direct = Arc::new(Conn::new(core.next_scoped_id().unwrap()));
+    let host = Arc::new(Conn::new(core.next_scoped_id().unwrap()));
+    crate::core::tests::freeze_fence_clock(&core);
+
+    async fn rpc(
+        core: &Arc<Core>,
+        conn: &Arc<Conn>,
+        framed: bool,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let req = serde_json::to_vec(&Request::new(1, method, params)).unwrap();
+        let (res, _, _) = dispatch_json(core, conn, &req, framed).await;
+        match res.error {
+            Some(err) => Err(err),
+            None => Ok(res.result.unwrap()),
+        }
+    }
+
+    let core = Arc::new(core);
+    let hello: HelloResult = serde_json::from_value(
+        rpc(
+            &core,
+            &controller,
+            false,
+            "hello",
+            json!({
+                "protocol_version": PROTOCOL_VERSION, "framed": true
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(hello.features.iter().any(|f| f == FEATURE_LEASE_FENCE_V1));
+    let attach = json!({"pty_id": pty_id, "want_control": true, "cols": 80, "rows": 24});
+    let attached: PtyAttachResult = serde_json::from_value(
+        rpc(&core, &controller, true, "pty.attach", attach.clone())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(attached.mode, ControlMode::Control);
+    let mut epoch = attached.control_epoch;
+    let claim = json!({"pty_id": pty_id, "force": true});
+
+    // RPC replies are barriers. Exercise the same authority with the direct
+    // (attach then force) and host-forwarded (framed force) call sequences.
+    let observer: PtyAttachResult = serde_json::from_value(
+        rpc(&core, &direct, true, "pty.attach", attach)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(observer.mode, ControlMode::Readonly);
+    for contender in [direct, host] {
+        let acquire = json!({"pty_id": pty_id, "session_id": SESSION, "run_generation": 7,
+            "conn_id": hello.conn_id, "expect_epoch": epoch, "ttl_ms": 500});
+        let method = "pty.lease_fence_acquire";
+        assert_eq!(
+            rpc(&core, &contender, true, method, acquire.clone())
+                .await
+                .unwrap_err()
+                .data
+                .kind,
+            ErrorKind::PermissionDenied
+        );
+        let fence: PtyLeaseFenceAcquireResult = serde_json::from_value(
+            rpc(&core, &controller, true, method, acquire.clone())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fence.boot_generation, hello.boot_generation);
+        assert_eq!(
+            rpc(&core, &contender, true, "pty.claim_control", claim.clone())
+                .await
+                .unwrap_err()
+                .data
+                .kind,
+            ErrorKind::ControlDenied
+        );
+        assert_eq!(
+            rpc(
+                &core,
+                &controller,
+                true,
+                "pty.lease_fence_commit_and_release",
+                json!({"fence_id": fence.fence_id})
+            )
+            .await
+            .unwrap(),
+            json!({"committed": true})
+        );
+        assert_eq!(
+            rpc(&core, &contender, true, "pty.claim_control", claim.clone())
+                .await
+                .unwrap()["control_epoch"],
+            epoch + 1
+        );
+        assert_eq!(
+            rpc(&core, &controller, true, method, acquire.clone())
+                .await
+                .unwrap_err()
+                .data
+                .kind,
+            ErrorKind::PermissionDenied
+        );
+        epoch += 2;
+        assert_eq!(
+            rpc(&core, &controller, true, "pty.claim_control", claim.clone())
+                .await
+                .unwrap()["control_epoch"],
+            epoch
+        );
+        assert_eq!(
+            rpc(&core, &controller, true, method, acquire)
+                .await
+                .unwrap_err()
+                .data
+                .kind,
+            ErrorKind::PermissionDenied
+        );
+    }
 }
