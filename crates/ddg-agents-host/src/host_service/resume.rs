@@ -177,7 +177,7 @@ impl HostService {
         Ok(SessionUnbindAgentResult { unbound: matched })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) async fn tab_resume(
         &self, p: TabResumeParams, operator: impl Fn() -> bool + Sync,
     ) -> Result<TabResumeResult, RpcError> {

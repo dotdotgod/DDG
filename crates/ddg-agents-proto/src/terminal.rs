@@ -578,7 +578,7 @@ mod tests {
             let info: PtyInfo = serde_json::from_value(info).unwrap();
             assert_eq!(spawn.default_size, flag.unwrap_or_default());
             assert_eq!(info.awaiting_initial_fit, flag.unwrap_or_default());
-            let expected = (flag == Some(true)).then(|| json!(true));
+            let expected = (flag == Some(true)).then_some(json!(true));
             assert_eq!(json!(spawn).get("default_size"), expected.as_ref());
             assert_eq!(json!(info).get("awaiting_initial_fit"), expected.as_ref());
         }

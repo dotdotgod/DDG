@@ -184,7 +184,7 @@ impl Stage {
         self.dir.join("package")
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn simulate_crash(self) -> PathBuf {
         self.staging.active_stages.lock().unwrap().remove(&self.id);
         self.dir.clone()
@@ -744,7 +744,7 @@ pub(crate) fn approve_integration_snapshot(state: &Path, source: &Path) -> PathB
     approve_test_snapshot(state, identity["server_id"].as_str().unwrap(), source)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn approve_test_snapshot(state: &Path, host_id: &str, source: &Path) -> PathBuf {
     let store = Store::open(state.join("plugins"), source, host_id.into()).unwrap();
     let stage = store.stage().unwrap();

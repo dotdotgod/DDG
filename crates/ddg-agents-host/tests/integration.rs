@@ -45,7 +45,7 @@ fn plugin_redaction_and_hub_boundary_host_pid() {
 
 #[test]
 fn two_clients_share_rooms_control_isolation_and_reboot_restore() {
-    let mut sb = HostSandbox::new("shared");
+    let mut sb = HostSandbox::new("shared: initial boot");
     sb.start_core();
     sb.start_host();
 
@@ -148,7 +148,9 @@ fn two_clients_share_rooms_control_isolation_and_reboot_restore() {
     drop(c2);
 
     // Simulate host reboot: stop both host and terminal-server/holder, then restart!
+    sb.set_phase("shared: reboot shutdown");
     sb.stop_host_and_terminal();
+    sb.set_phase("shared: reboot startup");
     sb.start_core();
     sb.start_host();
 
@@ -196,6 +198,7 @@ fn two_clients_share_rooms_control_isolation_and_reboot_restore() {
     retained.tabs.clear();
 
     drop(c3);
+    sb.set_phase("shared: retained room host restart");
     sb.stop_host();
     sb.start_host();
     let mut c4 = sb.bridge();

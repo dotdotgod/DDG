@@ -14,13 +14,15 @@ use ddg_agents_proto::frame::{
 };
 use ddg_agents_proto::host::{
     FEATURE_AGENT_RESUME_V1, FEATURE_AGENT_PRESETS_V1, FEATURE_DEFAULT_SIZE_FIT_V1, FEATURE_GIT_WORKTREES_V1,
-    FEATURE_PARENT_CLOSE_V1, FEATURE_PLUGINS_V1, FEATURE_ROOM_ICONS_V1, FEATURE_TAB_CREATE_NAME_V1,
+    FEATURE_PARENT_CLOSE_CASCADE_V1, FEATURE_PARENT_CLOSE_V1, FEATURE_PLUGINS_V1, FEATURE_ROOM_DELETE_V1, RoomDeleteParams,
+    FEATURE_ROOM_ICONS_V1, FEATURE_TAB_CREATE_NAME_V1,
     HostAgentPresetsDetectParams, HostHelloResult,
     MsgRecvParams, PluginActionRunParams, PluginBadgesGetParams, PluginInspectParams,
     PluginInspectResult, PluginListParams, PluginListResult, PluginOverlayCloseParams,
     PluginOverlayPromoteParams, PluginSubscribeParams, RelayAttachResult, RoomCreateParams,
     RoomRenameParams, RoomSetLayoutParams, TabAttachParams, TabAttachResult, TabClaimControlParams,
-    TabCloseParams, TabCloseWithChildrenParams, TabCreateParams, TabMarkSeenParams, TabMoveParams, TabMsgSendParams,
+    TabCloseCascadeParams, TabCloseParams, TabCloseWithChildrenParams, TabCreateParams,
+    TabMarkSeenParams, TabMoveParams, TabMsgSendParams,
     TabReleaseControlParams, TabRenameParams, TabRestartParams, TabScreenParams, TabSplitParams,
     TabWriteParams, SessionBindAgentParams, SessionUnbindAgentParams, TabResumeParams,
     ResumeHooksStatusParams, ResumeHooksInstallParams, ResumeHooksUninstallParams,
@@ -515,6 +517,8 @@ async fn dispatch_rpc(
                     FEATURE_AGENT_RESUME_V1.into(),
                     FEATURE_GIT_WORKTREES_V1.into(),
                     FEATURE_PARENT_CLOSE_V1.into(),
+                    FEATURE_PARENT_CLOSE_CASCADE_V1.into(),
+                    FEATURE_ROOM_DELETE_V1.into(),
                     FEATURE_TAB_CREATE_NAME_V1.into(),
                     FEATURE_PLUGINS_V1.into(),
                     FEATURE_ROOM_ICONS_V1.into(),
@@ -684,14 +688,26 @@ async fn dispatch_rpc(
                 .map(|r| json!(r)),
             Err(e) => Err(e),
         },
-        "host.tab_close_with_children" => {
+        "host.tab_close_with_children" | "host.tab_close_cascade" | "host.room_delete" => {
             if req.params.get("session_token").is_some()
                 || session.token_seen.load(Ordering::Acquire)
                 || session.relay_seen.load(Ordering::Acquire)
                 || session.closed.load(Ordering::Acquire)
                 || is_plugin_peer(host, session)
             {
-                Err(RpcError::permission_denied("tab_close_with_children requires an operator connection"))
+                Err(RpcError::permission_denied(format!(
+                    "{} requires an operator connection", req.method.trim_start_matches("host.")
+                )))
+            } else if req.method == "host.room_delete" {
+                match parse_params::<RoomDeleteParams>(req.params) {
+                    Ok(params) => host.room_delete(params).await.map(|result| json!(result)),
+                    Err(error) => Err(error),
+                }
+            } else if req.method == "host.tab_close_cascade" {
+                match parse_params::<TabCloseCascadeParams>(req.params) {
+                    Ok(params) => host.tab_close_cascade(params).await.map(|result| json!(result)),
+                    Err(error) => Err(error),
+                }
             } else {
                 match parse_params::<TabCloseWithChildrenParams>(req.params) {
                     Ok(params) => host.tab_close_with_children(params).await.map(|result| json!(result)),
@@ -1472,6 +1488,13 @@ async fn tab_rename_dispatch_is_operator_only() {
 #[cfg(all(test, unix))]
 #[tokio::test]
 async fn parent_close_dispatch_requires_an_operator_even_on_cache_hit() {
+    for (method, field) in [("host.tab_close_with_children", "children"), ("host.tab_close_cascade", "descendants"), ("host.room_delete", "descendants")] {
+        check_close_dispatch_requires_operator(method, field).await;
+    }
+}
+
+#[cfg(all(test, unix))]
+async fn check_close_dispatch_requires_operator(method: &'static str, field: &str) {
     use crate::host_service::tests::{Fixture, fixture_catalog};
     use ddg_agents_proto::plugin::PluginTabOrigin;
 
@@ -1481,11 +1504,16 @@ async fn parent_close_dispatch_requires_an_operator_even_on_cache_hit() {
         plugin_name: "test".into(),
         source_digest: "a".repeat(64),
     });
+    let room_id = catalog.rooms[0].id.clone();
     let mut f = Fixture::new(catalog).await;
-    let args = json!({"host_id": "test", "parent": {"tab_id": tab_id, "run_generation": 1}, "request_id": "close"});
+    let args = if method == "host.room_delete" {
+        json!({"host_id": "test", "room_id": room_id, "expected_tab_ids": [tab_id], "request_id": "close"})
+    } else {
+        json!({"host_id": "test", "parent": {"tab_id": tab_id, "run_generation": 1}, "request_id": "close"})
+    };
     let operator = Arc::new(ClientSession::new(1, mpsc::unbounded_channel().0));
     let host = f.host.clone();
-    let request = Request::new(1, "host.tab_close_with_children", args.clone());
+    let request = Request::new(1, method, args.clone());
     let close =
         tokio::spawn(async move { dispatch_rpc(&host, &operator, Ok(request), true).await.0 });
     let kill = f.expect("pty.kill").await;
@@ -1493,7 +1521,11 @@ async fn parent_close_dispatch_requires_an_operator_even_on_cache_hit() {
     f.reply(kill, json!({})).await;
     assert_eq!(
         close.await.unwrap().result.unwrap(),
-        json!({"removed_room": true, "children": []})
+        if method == "host.room_delete" {
+            json!({"room_id": room_id, "deleted": true, "closed_tab_ids": [tab_id], "failed_tabs": [], "descendants": []})
+        } else {
+            json!({"removed_room": true, (field): []})
+        }
     );
 
     for mode in ["token parameter", "token seen", "relay", "closed", "plugin"] {
@@ -1515,7 +1547,7 @@ async fn parent_close_dispatch_requires_an_operator_even_on_cache_hit() {
         let error = dispatch_rpc(
             &f.host,
             &Arc::new(session),
-            Ok(Request::new(2, "host.tab_close_with_children", params)),
+            Ok(Request::new(2, method, params)),
             true,
         )
         .await

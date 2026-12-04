@@ -19,7 +19,8 @@ use ddg_agents_proto::host::{
     HostAgentPresetsDetectParams, HostAgentPresetsDetectResult, PresetDetectStatus,
 };
 use ddg_agents_proto::host::{
-    Catalog, CatalogSubscribeResult, ExecutorSpec, FEATURE_PARENT_CLOSE_V1,
+    Catalog, CatalogSubscribeResult, ExecutorSpec, FEATURE_PARENT_CLOSE_CASCADE_V1,
+    FEATURE_PARENT_CLOSE_V1, FEATURE_ROOM_DELETE_V1, RoomDeleteParams, RoomDeleteResult,
     HostEvent as WireHostEvent, HostHelloResult,
     ListHostsParams, ListHostsResult, MsgRecvParams, MsgRecvResult, MsgSendParams, MsgSendResult,
     MsgSubscribeParams, MsgSubscribeResult, PluginActionRunParams, PluginActionRunResult,
@@ -32,7 +33,8 @@ use ddg_agents_proto::host::{
     SessionCreateResult, SessionListParams, SessionListResult, SessionMoveParams,
     SessionMoveResult, SessionMoveTarget, SessionRestartParams, SessionRestartResult,
     SessionScreenParams, SessionScreenResult, SessionWriteParams, SessionWriteResult, TabActivity,
-    TabAttachParams, TabAttachResult, TabCloseParams, TabCloseResult, TabCloseWithChildrenParams,
+    TabAttachParams, TabAttachResult, TabCloseCascadeParams, TabCloseCascadeResult, TabCloseParams,
+    TabCloseResult, TabCloseWithChildrenParams,
     TabCloseWithChildrenResult, TabCreateParams,
     TabCreateResult, TabId, TabMarkSeenParams, TabMarkSeenResult, TabMoveParams, TabMsgSendParams,
     TabRenameParams, TabRenameResult, TabRestartParams, TabRestartResult, TabScreenParams,
@@ -73,6 +75,10 @@ pub use stream::{MessageStreamHandle, RelayStreamHandle, StreamError};
 use stream::{NdjsonStream, StreamIngress, send_close};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+// Up to 65 sequential PTY kills/reaps can exceed the default RPC timeout.
+const CASCADE_CLOSE_RPC_TIMEOUT: Duration = Duration::from_secs(120);
+/// Transport-local error code: a destructive RPC never made it into the writer queue.
+pub const CLOSE_REQUEST_NOT_SENT: &str = "close_request_not_sent";
 // A list can query up to 16 repositories at 5 seconds each on the host.
 const WORKTREE_RPC_TIMEOUT: Duration = Duration::from_secs(90);
 const PRESET_DETECT_TIMEOUT: Duration = Duration::from_secs(4);
@@ -372,7 +378,7 @@ fn send_credit(tx: &mpsc::UnboundedSender<Vec<u8>>, channel: u32, bytes: u32) ->
 
 enum PendingAttach {
     None,
-    CatalogSub(broadcast::Sender<CatalogChange>),
+    CatalogSub(broadcast::Sender<CatalogChange>, bool), // publish initial subscription event
     TabStream(TabId),
     Ndjson(StreamIngress),
     Plugin(watch::Sender<Option<Arc<PluginStreamEvent>>>),
@@ -1109,6 +1115,17 @@ impl HostClient {
         attach: PendingAttach,
         timeout: Duration,
     ) -> Result<(Arc<ActiveConn>, Value), RpcError> {
+        Self::call_on_tracked(conn, method, params, attach, timeout, || {}).await
+    }
+
+    async fn call_on_tracked(
+        conn: Arc<ActiveConn>,
+        method: &str,
+        params: Value,
+        attach: PendingAttach,
+        timeout: Duration,
+        on_enqueued: impl FnOnce(),
+    ) -> Result<(Arc<ActiveConn>, Value), RpcError> {
         let id = conn.next_id.fetch_add(1, Ordering::Relaxed);
         let req = Request::new(id, method, params);
         let bytes = serde_json::to_vec(&req)
@@ -1136,6 +1153,7 @@ impl HostClient {
                 None,
             ));
         }
+        on_enqueued();
         let resp = tokio::time::timeout(timeout, rx)
             .await
             .map_err(|_| {
@@ -1250,15 +1268,32 @@ impl HostClient {
     }
 
     pub async fn catalog_subscribe(&self) -> Result<CatalogSubscription, RpcError> {
+        Self::catalog_subscribe_on(self.require_connection()?, true).await
+    }
+
+    /// Read a fresh snapshot without leaving a second catalog stream attached.
+    pub async fn close_reconciliation_catalog(
+        &self,
+        host_id: &str,
+        conn_id: u64,
+    ) -> Result<CatalogSubscription, RpcError> {
+        let conn = self.close_connection(host_id, conn_id)?;
+        let snapshot = Self::catalog_subscribe_on(conn.clone(), false).await?;
+        if let Some(channel) = snapshot.channel {
+            conn.channels.lock().unwrap_or_else(|p| p.into_inner()).remove(&channel);
+            send_close(&conn.tx, channel);
+        }
+        if !self.connection().is_some_and(|active| Arc::ptr_eq(&active, &conn)) {
+            return Err(RpcError::new(ErrorKind::Unavailable, "host connection changed during catalog refresh", None));
+        }
+        Ok(snapshot)
+    }
+
+    async fn catalog_subscribe_on(conn: Arc<ActiveConn>, publish: bool) -> Result<CatalogSubscription, RpcError> {
         let (events, updates) = broadcast::channel(16);
-        let (_, value) = self
-            .call_internal(
-                "host.catalog_subscribe",
-                json!({}),
-                PendingAttach::CatalogSub(events),
-                RPC_TIMEOUT,
-            )
-            .await?;
+        let (_, value) = Self::call_on(
+            conn, "host.catalog_subscribe", json!({}), PendingAttach::CatalogSub(events, publish), RPC_TIMEOUT,
+        ).await?;
         let CatalogSubscribeResult {
             seq,
             catalog,
@@ -1737,6 +1772,107 @@ impl HostClient {
         .await
     }
 
+    pub fn supports_room_delete(&self) -> bool {
+        self.connection().is_some_and(|conn| conn.supports_feature(FEATURE_ROOM_DELETE_V1))
+    }
+
+    pub async fn room_delete_on_conn(
+        &self,
+        expected_conn_id: u64,
+        params: RoomDeleteParams,
+    ) -> Result<RoomDeleteResult, RpcError> {
+        self.room_delete_on_conn_with_timeout(expected_conn_id, params, CASCADE_CLOSE_RPC_TIMEOUT).await
+    }
+
+    async fn room_delete_on_conn_with_timeout(
+        &self,
+        expected_conn_id: u64,
+        params: RoomDeleteParams,
+        timeout: Duration,
+    ) -> Result<RoomDeleteResult, RpcError> {
+        let conn = self.close_connection(&params.host_id, expected_conn_id)?;
+        if !conn.supports_feature(FEATURE_ROOM_DELETE_V1) {
+            return Err(RpcError::with_code(
+                ErrorKind::Unavailable, "host_update_required",
+                "host does not advertise room_delete_v1", None,
+            ));
+        }
+        self.close_call_on(conn, "host.room_delete", json!(params), timeout).await
+    }
+
+    pub async fn tab_close_cascade_on_conn(
+        &self,
+        expected_conn_id: u64,
+        params: TabCloseCascadeParams,
+    ) -> Result<TabCloseCascadeResult, RpcError> {
+        self.tab_close_cascade_on_conn_with_timeout(expected_conn_id, params, CASCADE_CLOSE_RPC_TIMEOUT).await
+    }
+
+    async fn tab_close_cascade_on_conn_with_timeout(
+        &self,
+        expected_conn_id: u64,
+        params: TabCloseCascadeParams,
+        timeout: Duration,
+    ) -> Result<TabCloseCascadeResult, RpcError> {
+        let conn = self.close_connection(&params.host_id, expected_conn_id)?;
+        if !conn.supports_feature(FEATURE_PARENT_CLOSE_CASCADE_V1) {
+            return Err(RpcError::with_code(
+                ErrorKind::Unavailable, "host_update_required",
+                "host does not advertise parent_close_cascade_v1", None,
+            ));
+        }
+        self.close_call_on(conn, "host.tab_close_cascade", json!(params), timeout).await
+    }
+
+    /// The legacy wire request is unchanged, but Native must not send its
+    /// catalog-based fallback on a replacement connection.
+    pub async fn tab_close_on_conn(
+        &self,
+        host_id: &str,
+        conn_id: u64,
+        tab_id: TabId,
+        request_id: String,
+    ) -> Result<TabCloseResult, RpcError> {
+        let conn = self.close_connection(host_id, conn_id)?;
+        let params = TabCloseParams { tab_id, request_id: Some(request_id) };
+        self.close_call_on(conn, "host.tab_close", json!(params), RPC_TIMEOUT).await
+    }
+
+    fn close_connection(&self, host_id: &str, conn_id: u64) -> Result<Arc<ActiveConn>, RpcError> {
+        self.connection()
+            .filter(|conn| conn.hello.host_id == host_id && conn.hello.conn_id == conn_id)
+            .ok_or_else(|| RpcError::with_code(
+                ErrorKind::Unavailable, CLOSE_REQUEST_NOT_SENT,
+                "Connection changed before the session could be ended.", None,
+            ))
+    }
+
+    async fn close_call_on<T: DeserializeOwned>(
+        &self,
+        conn: Arc<ActiveConn>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<T, RpcError> {
+        let mut enqueued = false;
+        let reply = Self::call_on_tracked(
+            conn.clone(), method, params, PendingAttach::None, timeout, || enqueued = true,
+        ).await;
+        let reply = reply.map_err(|mut error| {
+            if !enqueued {
+                error.data.code = Some(CLOSE_REQUEST_NOT_SENT.into());
+            } else if matches!(error.data.code.as_deref(), Some(CLOSE_REQUEST_NOT_SENT | "host_update_required")) {
+                // A remote code is not evidence that the writer never queued the request.
+                error.data.code = None;
+            }
+            error
+        });
+        if enqueued && !self.connection().is_some_and(|active| Arc::ptr_eq(&active, &conn)) {
+            return Err(RpcError::new(ErrorKind::Unavailable, "host connection changed during close request", None));
+        }
+        decode_result(reply?.1)
+    }
+
     pub async fn tab_close_with_children(
         &self,
         params: TabCloseWithChildrenParams,
@@ -1862,7 +1998,7 @@ impl PendingAttach {
             .filter(|&id| id != CONTROL_CHANNEL);
         if channel.is_some_and(|ch| channels.contains_key(&ch))
             || (channel.is_none()
-                && !(matches!(self, Self::CatalogSub(_)) && result["channel"].is_null()))
+                && !(matches!(self, Self::CatalogSub(..)) && result["channel"].is_null()))
         {
             return Err(RpcError::new(
                 ErrorKind::Internal,
@@ -1873,21 +2009,13 @@ impl PendingAttach {
 
         let stream = match self {
             Self::None => return Ok(None),
-            Self::CatalogSub(updates) => {
-                let CatalogSubscribeResult {
-                    seq,
-                    catalog,
-                    reset_notice,
-                    activities,
-                    ..
-                } = CatalogSubscribeResult::deserialize(result)
-                    .map_err(|e| RpcError::new(ErrorKind::Internal, e.to_string(), None))?;
-                let _ = events.send(HostEvent::CatalogSubscribed {
-                    seq,
-                    catalog,
-                    reset_notice,
-                    activities,
-                });
+            Self::CatalogSub(updates, publish) => {
+                let CatalogSubscribeResult { seq, catalog, reset_notice, activities, .. } =
+                    CatalogSubscribeResult::deserialize(result)
+                        .map_err(|e| RpcError::new(ErrorKind::Internal, e.to_string(), None))?;
+                if publish {
+                    let _ = events.send(HostEvent::CatalogSubscribed { seq, catalog, reset_notice, activities });
+                }
                 ChannelKind::CatalogSub {
                     line: Vec::new(),
                     events: updates,
@@ -2222,6 +2350,10 @@ mod tests {
     }
 
     fn install_mock_connection(client: &Arc<HostClient>, features: Vec<String>) -> DuplexStream {
+        install_mock_connection_with_id(client, features, 1)
+    }
+
+    fn install_mock_connection_with_id(client: &Arc<HostClient>, features: Vec<String>, conn_id: u64) -> DuplexStream {
         let (client_io, peer) = duplex(32 * 1024);
         let (reader, writer) = split(client_io);
         let _done = client.install_transport(FramedTransport {
@@ -2233,7 +2365,7 @@ mod tests {
                     .clone()
                     .unwrap_or_else(|| "peer".into()),
                 boot_generation: 1,
-                conn_id: 1,
+                conn_id,
                 features,
                 app_version: Some("1.2.3".into()),
                 platform: Some("linux-x86_64".into()),
@@ -2656,6 +2788,136 @@ mod tests {
             0
         );
         assert!(events.try_recv().is_err());
+    }
+
+    fn room_delete_params() -> RoomDeleteParams {
+        RoomDeleteParams {
+            host_id: "peer".into(), room_id: "rm_fixture".into(),
+            expected_tab_ids: vec!["ses_fixture".into()], request_id: "delete-fixture".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn room_delete_rejects_unsupported_and_stale_before_enqueue() {
+        let (client, _, mut peer) = mock_client_with_features(vec![FEATURE_PARENT_CLOSE_CASCADE_V1.into()]);
+        assert!(!client.supports_room_delete());
+        for (id, code) in [(1, "host_update_required"), (2, CLOSE_REQUEST_NOT_SENT)] {
+            let err = client.room_delete_on_conn(id, room_delete_params()).await.unwrap_err();
+            assert_eq!(err.data.code.as_deref(), Some(code));
+        }
+        let (ping, _) = tokio::join!(client.call_raw("ping", json!({})), rpc_reply(&mut peer, "ping", json!({}), json!({})));
+        ping.unwrap();
+    }
+
+    #[tokio::test]
+    async fn room_delete_does_not_retry_after_timeout_or_disconnect() {
+        for disconnect in [false, true] {
+            let (client, _, mut peer) = mock_client_with_features(vec![FEATURE_ROOM_DELETE_V1.into()]);
+            assert!(client.supports_room_delete());
+            let conn = client.require_connection().unwrap();
+            let params = room_delete_params();
+            let timeout = if disconnect { Duration::from_secs(2) } else { Duration::from_millis(30) };
+            let mut call = Box::pin(client.room_delete_on_conn_with_timeout(1, params.clone(), timeout));
+            let frame = tokio::select! {
+                frame = read_frame(&mut peer) => frame,
+                result = &mut call => panic!("returned before enqueue: {result:?}"),
+            };
+            let request: Request = serde_json::from_slice(&frame.payload).unwrap();
+            assert_eq!(request.method, "host.room_delete");
+            assert_eq!(request.params, json!(params));
+            if disconnect {
+                drop(peer);
+                assert_ne!(call.await.unwrap_err().data.code.as_deref(), Some(CLOSE_REQUEST_NOT_SENT));
+                let mut replacement = install_mock_connection_with_id(&client, vec![FEATURE_ROOM_DELETE_V1.into()], 2);
+                let (ping, _) = tokio::join!(client.call_raw("ping", json!({})), rpc_reply(&mut replacement, "ping", json!({}), json!({})));
+                ping.unwrap();
+            } else {
+                assert!(call.await.unwrap_err().message.contains("timed out"));
+                let (ping, _) = tokio::join!(client.call_raw("ping", json!({})), rpc_reply(&mut peer, "ping", json!({}), json!({})));
+                ping.unwrap();
+            }
+            assert!(conn.pending.lock().unwrap().is_empty());
+        }
+    }
+
+    fn cascade_params() -> TabCloseCascadeParams {
+        TabCloseCascadeParams {
+            host_id: "peer".into(),
+            parent: ddg_agents_proto::host::CloseTargetRef { tab_id: "parent".into(), run_generation: 3 },
+            request_id: "cascade-fixture".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn cascade_requires_capability_and_pinned_connection() {
+        let (client, _, mut peer) = mock_client_with_features(vec![FEATURE_PARENT_CLOSE_V1.into()]);
+        let params = cascade_params();
+        let unsupported = client.tab_close_cascade_on_conn(1, params.clone()).await.unwrap_err();
+        assert_eq!(unsupported.data.code.as_deref(), Some("host_update_required"));
+        let mut wrong = params.clone();
+        wrong.host_id = "other".into();
+        for (conn_id, params) in [(1, wrong), (7, params)] {
+            let error = client.tab_close_cascade_on_conn(conn_id, params).await.unwrap_err();
+            assert_eq!(error.data.code.as_deref(), Some(CLOSE_REQUEST_NOT_SENT));
+        }
+        let (ping, _) = tokio::join!(client.call_raw("ping", json!({})), rpc_reply(&mut peer, "ping", json!({}), json!({})));
+        ping.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cascade_rejects_old_request_and_reply_on_same_host_replacement() {
+        let features = vec![FEATURE_PARENT_CLOSE_CASCADE_V1.into()];
+        let (client, _, mut peer) = mock_client_with_features(features.clone());
+        let old = client.require_connection().unwrap();
+        let params = cascade_params();
+        let mut close = Box::pin(client.tab_close_cascade_on_conn(1, params.clone()));
+        let frame = tokio::select! {
+            frame = read_frame(&mut peer) => frame,
+            result = &mut close => panic!("close returned before reply: {result:?}"),
+        };
+        let request: Request = serde_json::from_slice(&frame.payload).unwrap();
+        assert_eq!(request.method, "host.tab_close_cascade");
+        assert_eq!(request.params, json!(params));
+        let (reply, _) = old.pending.lock().unwrap().remove(&request.id.as_u64().unwrap()).unwrap();
+        reply.send(Response::ok(request.id, json!({"removed_room": true, "descendants": []}))).unwrap();
+        client.clear_active();
+        let mut replacement = install_mock_connection_with_id(&client, features, 2);
+        let stale_reply = close.await.unwrap_err();
+        assert!(stale_reply.message.contains("connection changed"));
+        assert_ne!(stale_reply.data.code.as_deref(), Some(CLOSE_REQUEST_NOT_SENT));
+        let stale_request = client.tab_close_cascade_on_conn(1, params).await.unwrap_err();
+        assert_eq!(stale_request.data.code.as_deref(), Some(CLOSE_REQUEST_NOT_SENT));
+        let (ping, _) = tokio::join!(client.call_raw("ping", json!({})), rpc_reply(&mut replacement, "ping", json!({}), json!({})));
+        ping.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cascade_closed_writer_is_known_unsent() {
+        let (client, _, peer) = mock_client_with_features(vec![FEATURE_PARENT_CLOSE_CASCADE_V1.into()]);
+        let conn = client.require_connection().unwrap();
+        drop(peer);
+        tokio::time::timeout(Duration::from_secs(2), conn.tx.closed()).await.unwrap();
+        let error = client.tab_close_cascade_on_conn(1, cascade_params()).await.unwrap_err();
+        assert_eq!(error.data.code.as_deref(), Some(CLOSE_REQUEST_NOT_SENT));
+        assert!(conn.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cascade_mock_timeout_after_enqueue_is_uncertain_and_cleans_pending() {
+        assert_eq!(CASCADE_CLOSE_RPC_TIMEOUT, Duration::from_secs(120));
+        let (client, _, mut peer) = mock_client_with_features(vec![FEATURE_PARENT_CLOSE_CASCADE_V1.into()]);
+        let params = cascade_params();
+        let (result, frame) = tokio::join!(
+            client.tab_close_cascade_on_conn_with_timeout(1, params.clone(), Duration::from_millis(20)),
+            read_frame(&mut peer),
+        );
+        let request: Request = serde_json::from_slice(&frame.payload).unwrap();
+        assert_eq!(request.method, "host.tab_close_cascade");
+        assert_eq!(request.params, json!(params));
+        let error = result.unwrap_err();
+        assert!(error.message.contains("timed out"));
+        assert_ne!(error.data.code.as_deref(), Some(CLOSE_REQUEST_NOT_SENT));
+        assert!(client.require_connection().unwrap().pending.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

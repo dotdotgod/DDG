@@ -28,7 +28,7 @@ use ddg_agents_proto::terminal::*;
 use ddg_agents_transport::presets::BUILTIN_AGENT_PRESETS;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 #[cfg(unix)]
 use std::fs::{OpenOptions, Permissions};
@@ -66,6 +66,10 @@ struct Operations {
     spawning: HashMap<(String, u64), watch::Sender<()>>,
     idempotency: HashMap<IdempotencyKey, Option<Value>>,
     close_batch_requests: HashMap<String, CloseBatchRequestState>,
+    close_cascade_requests: CloseCascadeCache,
+    in_flight_room_deletes: HashSet<RoomId>,
+    room_delete_requests: HashMap<String, (RoomDeleteParams, RoomDeleteState)>,
+    room_delete_finished: VecDeque<String>,
     deferred_exits: HashMap<(TabId, u64), PtyKillResult>,
 }
 
@@ -131,10 +135,106 @@ enum CloseBatchRequestState {
     Uncertain(TabCloseWithChildrenParams, String),
 }
 
+const CLOSE_CASCADE_CACHE_LIMIT: usize = 256;
+const CLOSE_CASCADE_ERROR_BYTES: usize = 1024;
+
+fn bounded_cascade_error(mut message: String) -> String {
+    message.truncate(message.floor_char_boundary(CLOSE_CASCADE_ERROR_BYTES));
+    message.shrink_to_fit();
+    message
+}
+
+#[derive(Default)]
+struct CloseCascadeCache {
+    requests: HashMap<String, (TabCloseCascadeParams, CloseCascadeState)>,
+    completed: VecDeque<String>,
+}
+
+enum CloseCascadeState {
+    InFlight,
+    Completed(TabCloseCascadeResult),
+    Uncertain(String),
+}
+
+impl CloseCascadeCache {
+    fn replay(&self, params: &TabCloseCascadeParams) -> Option<Result<TabCloseCascadeResult, RpcError>> {
+        let (stored, state) = self.requests.get(&params.request_id)?;
+        Some(if stored != params {
+            Err(conflict("request_id already used with different parameters"))
+        } else {
+            match state {
+                CloseCascadeState::InFlight => Err(conflict("idempotent request is already in flight")),
+                CloseCascadeState::Completed(result) => Ok(result.clone()),
+                CloseCascadeState::Uncertain(message) => Err(conflict(&format!(
+                    "previous request outcome uncertain: {message}"
+                ))),
+            }
+        })
+    }
+
+    fn admit(&mut self, catalog: &Catalog, parent: &CloseTargetRef) -> Result<(), RpcError> {
+        self.requests.retain(|_, (params, state)| {
+            !matches!(state, CloseCascadeState::Uncertain(_))
+                || find_tab(catalog, &params.parent.tab_id)
+                    .is_ok_and(|(_, tab)| tab.run_generation == params.parent.run_generation)
+        });
+        for (params, state) in self.requests.values() {
+            if &params.parent == parent {
+                match state {
+                    CloseCascadeState::InFlight => return Err(conflict("cascade is already in flight for this parent run")),
+                    CloseCascadeState::Uncertain(_) => return Err(conflict("previous cascade outcome uncertain for this parent run")),
+                    CloseCascadeState::Completed(_) => {}
+                }
+            }
+        }
+        // Any in-flight request may become uncertain. Reserve capacity for both states.
+        if self.requests.len() - self.completed.len() >= CLOSE_CASCADE_CACHE_LIMIT {
+            return Err(conflict("too many in-flight or uncertain cascade requests"));
+        }
+        Ok(())
+    }
+
+    fn complete(&mut self, request_id: String, result: TabCloseCascadeResult) {
+        self.requests.get_mut(&request_id).unwrap().1 = CloseCascadeState::Completed(result);
+        self.completed.push_back(request_id);
+        if self.completed.len() > CLOSE_CASCADE_CACHE_LIMIT {
+            self.requests.remove(&self.completed.pop_front().unwrap());
+        }
+    }
+}
+
+enum RoomDeleteState {
+    InFlight,
+    Completed(RoomDeleteResult),
+    Uncertain,
+}
+
+impl Operations {
+    fn check_room_delete(&self, room_id: &str) -> Result<(), RpcError> {
+        if self.in_flight_room_deletes.contains(room_id) {
+            Err(conflict("room delete in flight"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn finish_room_delete_request(&mut self, id: &str, state: RoomDeleteState) {
+        self.room_delete_requests.get_mut(id).expect("reserved delete").1 = state;
+        self.room_delete_finished.push_back(id.to_owned());
+    }
+}
+
+enum CloseRequestNamespace {
+    Batch,
+    Cascade,
+    RoomDelete(RoomId),
+}
+
 struct CloseBatchGuard {
     host: Arc<HostService>,
     term: Arc<TermConn>,
     request_id: String,
+    namespace: CloseRequestNamespace,
     remaining: HashMap<TabId, TabRecord>,
 }
 
@@ -166,22 +266,51 @@ impl CloseBatchGuard {
                 return None;
             }
         };
+        Some(self.finish_deferred_exit(tab, exit).await)
+    }
+
+    async fn reconcile_deferred_exit(&mut self, tab: &TabRecord) -> Option<Result<TabCloseResult, RpcError>> {
+        let exit = self.host.lock().ops.deferred_exits
+            .get(&(tab.id.clone(), tab.run_generation)).cloned()?;
+        Some(self.finish_deferred_exit(tab, exit).await)
+    }
+
+    async fn finish_deferred_exit(&mut self, tab: &TabRecord, exit: PtyKillResult) -> Result<TabCloseResult, RpcError> {
         let result = self.host.finish_exit(&self.term, tab, exit, false).await;
         self.release(tab);
-        Some(result)
+        result
     }
 }
 
 impl Drop for CloseBatchGuard {
     fn drop(&mut self) {
         let mut st = self.host.lock();
-        if let Some(state @ CloseBatchRequestState::InFlight(_)) =
-            st.ops.close_batch_requests.get_mut(&self.request_id)
-        {
-            let CloseBatchRequestState::InFlight(params) = state else {
-                unreachable!()
-            };
-            *state = CloseBatchRequestState::Uncertain(params.clone(), "request cancelled".into());
+        match self.namespace {
+            CloseRequestNamespace::Batch => {
+                if let Some(state @ CloseBatchRequestState::InFlight(_)) =
+                    st.ops.close_batch_requests.get_mut(&self.request_id)
+                {
+                    let CloseBatchRequestState::InFlight(params) = state else {
+                        unreachable!()
+                    };
+                    *state = CloseBatchRequestState::Uncertain(params.clone(), "request cancelled".into());
+                }
+            }
+            CloseRequestNamespace::Cascade => {
+                if let Some((_, state @ CloseCascadeState::InFlight)) =
+                    st.ops.close_cascade_requests.requests.get_mut(&self.request_id)
+                {
+                    *state = CloseCascadeState::Uncertain("request cancelled".into());
+                }
+            }
+            CloseRequestNamespace::RoomDelete(ref room_id) => {
+                st.ops.in_flight_room_deletes.remove(room_id);
+                self.host.observe_first_tab_changes(&mut st);
+                self.host.auto_repo_notify.notify_one();
+                if matches!(st.ops.room_delete_requests.get(&self.request_id), Some((_, RoomDeleteState::InFlight))) {
+                    st.ops.finish_room_delete_request(&self.request_id, RoomDeleteState::Uncertain);
+                }
+            }
         }
         for (_, tab) in self.remaining.drain() {
             if let Some(exit) = st
@@ -245,6 +374,10 @@ struct HostState {
     resume: crate::resume_store::ResumeStore,
     recovery: crate::resume_policy::RecoveryState,
     ops: Operations,
+    auto_repo_first_tabs: HashMap<RoomId, Option<TabId>>,
+    auto_repo_dirty: VecDeque<RoomId>,
+    auto_repo_dirty_set: HashSet<RoomId>,
+    auto_repo_in_flight: usize,
     term: Arc<TermConn>,
 }
 
@@ -259,7 +392,9 @@ pub struct HostService {
     recovery_batch: Arc<Semaphore>,
     audit: Mutex<File>,
     next_conn_id: AtomicU64,
-    pub stop: Notify,
+    pub stop: Arc<Notify>,
+    auto_repo_notify: Arc<Notify>,
+    auto_repo_idle: Notify,
     pub reload_gate: Arc<RwLock<()>>,
     worktrees: tokio::sync::Mutex<()>,
     pub icon_ops: Arc<Semaphore>,
@@ -354,6 +489,12 @@ impl CreateTarget {
     }
 }
 
+impl Drop for HostService {
+    fn drop(&mut self) {
+        self.auto_repo_notify.notify_one();
+    }
+}
+
 impl HostService {
     pub async fn start(
         paths: Paths,
@@ -417,6 +558,10 @@ impl HostService {
             recovery_slots: Semaphore::new(2),
             recovery_batch: Arc::new(Semaphore::new(1)),
             state: Mutex::new(HostState {
+                auto_repo_first_tabs: worktrees::first_tabs(&catalog),
+                auto_repo_dirty: VecDeque::new(),
+                auto_repo_dirty_set: HashSet::new(),
+                auto_repo_in_flight: 0,
                 catalog,
                 persisted_icon_refs,
                 catalog_save_pending: false,
@@ -433,7 +578,9 @@ impl HostService {
             }),
             audit: Mutex::new(audit),
             next_conn_id: AtomicU64::new(1),
-            stop: Notify::new(),
+            stop: Arc::new(Notify::new()),
+            auto_repo_notify: Arc::new(Notify::new()),
+            auto_repo_idle: Notify::new(),
             reload_gate: Arc::new(RwLock::new(())),
             worktrees: tokio::sync::Mutex::new(()),
             icon_ops: Arc::new(Semaphore::new(8)),
@@ -445,6 +592,7 @@ impl HostService {
             service.flush_startup_catalog()?;
         }
         service.watch_terminal(term, ch, rx);
+        service.watch_auto_repos();
         Ok(service)
     }
 
@@ -627,7 +775,19 @@ impl HostService {
         self.next_conn_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn commit(&self, st: &mut HostState, catalog: Catalog) -> Result<(), RpcError> {
+    fn commit(&self, st: &mut HostState, mut catalog: Catalog) -> Result<(), RpcError> {
+        // Restart and resume can publish a cloned tab after detach or inventory cleanup.
+        // The worktree scope belongs to the current catalog, not to the new PTY run.
+        for id in &st.ops.in_flight_restarts {
+            if let (Ok((_, current)), Ok((r, t))) =
+                (find_tab(&st.catalog, id), tab_position(&catalog, id))
+            {
+                let next = &mut catalog.rooms[r].tabs[t];
+                if next.run_generation != current.run_generation {
+                    next.worktree_scope.clone_from(&current.worktree_scope);
+                }
+            }
+        }
         catalog.validate().map_err(internal)?;
         save_catalog(&self.paths.catalog_file, &catalog, st.reset_notice.as_ref())
             .map_err(internal)?;
@@ -679,6 +839,7 @@ impl HostService {
     }
 
     fn catalog_changed(&self, st: &mut HostState) {
+        self.observe_first_tab_changes(st);
         if has_visible_room(&st.catalog) {
             st.reset_notice = None;
         }
@@ -1143,13 +1304,14 @@ impl HostService {
         }
         let mut st = self.lock();
         let (r, t) = tab_position(&st.catalog, &tab.id)?;
+        let deleting_room = st.ops.in_flight_room_deletes.contains(&st.catalog.rooms[r].id);
         let room = &mut st.catalog.rooms[r];
         let background = room.kind == RoomKind::Background;
         let room_id = room.id.clone();
         let mut removed_room = false;
         if close || background {
             remove_room_tab(room, t);
-            if room.tabs.is_empty() && !background && room.name.is_none() && room.icon.is_none() {
+            if !deleting_room && room.tabs.is_empty() && !background && room.name.is_none() && room.icon.is_none() {
                 st.catalog.rooms.remove(r);
                 removed_room = true;
             }
@@ -1216,6 +1378,7 @@ impl HostService {
     ) -> Result<Guard<'_>, RpcError> {
         let mut st = self.lock();
         let id = target.id();
+        st.ops.check_room_delete(id)?;
         let room = st.catalog.rooms.iter().find(|r| r.id == id);
         if matches!(
             target,
@@ -1630,6 +1793,7 @@ impl HostService {
 
     pub(crate) fn plan_room_update(&self, room_id: &str) -> Result<RoomUpdatePlan, RpcError> {
         let st = self.lock();
+        st.ops.check_room_delete(room_id)?;
         let room = icon_room(&st.catalog, room_id)?;
         Ok(RoomUpdatePlan {
             seq: st.seq,
@@ -1686,6 +1850,7 @@ impl HostService {
     ) -> Result<Option<RoomUpdateResult>, RpcError> {
         let mut st = self.lock();
         check_operator()?;
+        st.ops.check_room_delete(&staged.plan.catalog.rooms[staged.plan.room].id)?;
         if st.seq != staged.plan.seq {
             return Ok(None);
         }
@@ -1742,6 +1907,7 @@ impl HostService {
         visible_only: bool,
     ) -> Result<RoomRenameResult, RpcError> {
         let mut st = self.lock();
+        st.ops.check_room_delete(&params.room_id)?;
         let mut catalog = st.catalog.clone();
         let room = catalog
             .rooms
@@ -1774,6 +1940,7 @@ impl HostService {
         params: RoomSetLayoutParams,
     ) -> Result<RoomSetLayoutResult, RpcError> {
         let mut st = self.lock();
+        st.ops.check_room_delete(&params.room_id)?;
         let mut catalog = st.catalog.clone();
         let room = catalog
             .rooms
@@ -2179,6 +2346,7 @@ impl HostService {
                 host: self.clone(),
                 term: st.term.clone(),
                 request_id: params.request_id.clone(),
+                namespace: CloseRequestNamespace::Batch,
                 remaining: children
                     .iter()
                     .map(|(_, tab)| tab)
@@ -2238,6 +2406,229 @@ impl HostService {
             params.request_id.clone(),
             CloseBatchRequestState::Completed(params, result.clone()),
         );
+        Ok(result)
+    }
+
+    pub async fn tab_close_cascade(
+        self: &Arc<Self>,
+        params: TabCloseCascadeParams,
+    ) -> Result<TabCloseCascadeResult, RpcError> {
+        if params.request_id.trim().is_empty() || params.request_id.len() > 256 {
+            return Err(RpcError::invalid_params(
+                "request_id must be non-empty and at most 256 bytes",
+            ));
+        }
+        if params.host_id != self.host_id {
+            return Err(conflict("host identity mismatch"));
+        }
+        if params.parent.run_generation == 0 {
+            return Err(RpcError::invalid_params("parent run_generation must be >= 1"));
+        }
+
+        let request_id = params.request_id.clone();
+        let (mut batch, parent, mut outcomes, descendants) = {
+            let mut st = self.lock();
+            if let Some(result) = st.ops.close_cascade_requests.replay(&params) {
+                return result;
+            }
+            let (_, parent) = find_tab(&st.catalog, &params.parent.tab_id)?;
+            if parent.plugin_origin.is_some() {
+                return Err(conflict("cascade close requires a non-plugin parent"));
+            }
+            if close_batch_busy(&st.ops, parent) {
+                return Err(conflict("session lifecycle operation in flight"));
+            }
+            if parent.run_generation != params.parent.run_generation {
+                return Err(RpcError::generation_mismatch("parent run generation changed"));
+            }
+            if !running_close_target(parent) {
+                return Err(conflict("parent session is no longer running"));
+            }
+            let parent = parent.clone();
+            let (outcomes, descendants) = cascade_descendants(&st, [parent.id.as_str()], &self.host_id)?;
+            let HostState { catalog, ops, .. } = &mut *st;
+            ops.close_cascade_requests.admit(catalog, &params.parent)?;
+            let remaining: HashMap<_, _> = descendants
+                .iter()
+                .map(|(_, _, tab)| tab)
+                .chain(std::iter::once(&parent))
+                .map(|tab| (tab.id.clone(), tab.clone()))
+                .collect();
+            ops.in_flight_closes.extend(remaining.keys().cloned());
+            ops.close_cascade_requests.requests.insert(
+                request_id.clone(), (params, CloseCascadeState::InFlight),
+            );
+            let batch = CloseBatchGuard {
+                host: self.clone(),
+                term: st.term.clone(),
+                request_id: request_id.clone(),
+                namespace: CloseRequestNamespace::Cascade,
+                remaining,
+            };
+            (batch, parent, outcomes, descendants)
+        };
+
+        let removed_room = match self.close_reserved_on(&batch.term, &parent).await {
+            Ok(result) => {
+                batch.release(&parent);
+                result.removed_room
+            }
+            Err(mut error) => {
+                let _ = batch.drain_exit(&parent).await;
+                for (_, _, child) in &descendants {
+                    let _ = batch.drain_exit(child).await;
+                }
+                self.lock().ops.close_cascade_requests.requests.get_mut(&request_id).unwrap().1 =
+                    CloseCascadeState::Uncertain(bounded_cascade_error(error.message.clone()));
+                error.message = format!(
+                    "parent close outcome uncertain; no descendant close requests sent: {}",
+                    error.message,
+                );
+                return Err(error);
+            }
+        };
+        self.close_cascade_descendants(&mut batch, &mut outcomes, descendants, HashSet::new()).await;
+        let result = TabCloseCascadeResult { removed_room, descendants: outcomes };
+        self.lock().ops.close_cascade_requests.complete(request_id, result.clone());
+        Ok(result)
+    }
+
+    async fn close_cascade_descendants(
+        &self,
+        batch: &mut CloseBatchGuard,
+        outcomes: &mut [CascadeCloseOutcome],
+        descendants: Vec<ReservedDescendant>,
+        mut blocked_ancestors: HashSet<TabId>,
+    ) {
+        for (index, parent_id, child) in descendants {
+            let blocked = blocked_ancestors.contains(&parent_id);
+            let outcome = &mut outcomes[index];
+            let result = if blocked {
+                blocked_ancestors.insert(child.id.clone());
+                match batch.drain_exit(&child).await {
+                    Some(result) => result.map(|_| Some(CascadeSkipReason::AlreadyEnded)),
+                    None => Ok(Some(CascadeSkipReason::AncestorFailed)),
+                }
+            } else if let Some(result) = batch.reconcile_deferred_exit(&child).await {
+                result.map(|_| Some(CascadeSkipReason::AlreadyEnded))
+            } else {
+                match self.close_reserved_on(&batch.term, &child).await {
+                    Ok(_) => {
+                        batch.release(&child);
+                        Ok(None)
+                    }
+                    Err(error) => {
+                        let _ = batch.drain_exit(&child).await;
+                        Err(error)
+                    }
+                }
+            };
+            match result {
+                Ok(None) => {}
+                Ok(Some(reason)) => {
+                    outcome.status = ChildCloseStatus::Skipped;
+                    outcome.skip_reason = Some(reason);
+                }
+                Err(error) => {
+                    blocked_ancestors.insert(child.id);
+                    outcome.status = ChildCloseStatus::Failed;
+                    outcome.error = Some(bounded_cascade_error(error.message));
+                }
+            }
+        }
+    }
+
+    pub async fn room_delete(
+        self: &Arc<Self>,
+        params: RoomDeleteParams,
+    ) -> Result<RoomDeleteResult, RpcError> {
+        if params.request_id.trim().is_empty() || params.request_id.len() > 256 {
+            return Err(RpcError::invalid_params("request_id must be non-empty and at most 256 bytes"));
+        }
+        if params.host_id != self.host_id {
+            return Err(conflict("host identity mismatch"));
+        }
+        let room_id = params.room_id.clone();
+        let request_id = params.request_id.clone();
+        let (mut batch, roots, outcomes, descendants) = {
+            let mut st = self.lock();
+            if let Some((stored, state)) = st.ops.room_delete_requests.get(&request_id) {
+                return if stored != &params {
+                    Err(conflict("request_id already used with different parameters"))
+                } else {
+                    match state {
+                        RoomDeleteState::InFlight => Err(conflict("idempotent request is already in flight")),
+                        RoomDeleteState::Completed(result) => Ok(result.clone()),
+                        RoomDeleteState::Uncertain => Err(conflict("previous room delete outcome uncertain")),
+                    }
+                };
+            }
+            st.ops.check_room_delete(&room_id)?;
+            let room = st.catalog.rooms.iter().find(|room| room.id == room_id).ok_or_else(room_not_found)?;
+            ensure_visible(room)?;
+            let mut roots = room.tabs.clone();
+            roots.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+            let mut expected: Vec<_> = params.expected_tab_ids.iter().collect();
+            expected.sort_unstable();
+            if !roots.iter().map(|tab| &tab.id).eq(expected) {
+                return Err(RpcError::with_code(ErrorKind::Conflict, "room_membership_changed", "room membership changed", None));
+            }
+            if st.ops.in_flight_creates.contains_key(&room_id) || roots.iter().any(|tab| close_batch_busy(&st.ops, tab)) {
+                return Err(conflict("session lifecycle operation in flight"));
+            }
+            let (outcomes, descendants) = cascade_descendants(&st, roots.iter()
+                .filter(|tab| tab.plugin_origin.is_none() && running_close_target(tab))
+                .map(|tab| tab.id.as_str()), &self.host_id)?;
+            if st.ops.room_delete_requests.len() == CLOSE_CASCADE_CACHE_LIMIT {
+                let evicted = st.ops.room_delete_finished.pop_front()
+                    .ok_or_else(|| conflict("too many room deletes in flight"))?;
+                st.ops.room_delete_requests.remove(&evicted);
+            }
+            let remaining: HashMap<_, _> = roots.iter().chain(descendants.iter().map(|(_, _, tab)| tab))
+                .map(|tab| (tab.id.clone(), tab.clone())).collect();
+            st.ops.in_flight_closes.extend(remaining.keys().cloned());
+            st.ops.in_flight_room_deletes.insert(room_id.clone());
+            st.ops.room_delete_requests.insert(request_id.clone(), (params, RoomDeleteState::InFlight));
+            let batch = CloseBatchGuard {
+                host: self.clone(), term: st.term.clone(), request_id: request_id.clone(),
+                namespace: CloseRequestNamespace::RoomDelete(room_id.clone()), remaining,
+            };
+            (batch, roots, outcomes, descendants)
+        };
+        let mut result = RoomDeleteResult {
+            room_id: room_id.clone(), deleted: false, closed_tab_ids: Vec::new(),
+            failed_tabs: Vec::new(), descendants: outcomes,
+        };
+        let mut blocked = HashSet::new();
+        for tab in roots {
+            match self.close_reserved_on(&batch.term, &tab).await {
+                Ok(_) => {
+                    batch.release(&tab);
+                    result.closed_tab_ids.push(tab.id);
+                }
+                Err(error) => {
+                    let _ = batch.drain_exit(&tab).await;
+                    blocked.insert(tab.id.clone());
+                    result.failed_tabs.push(RoomDeleteTabFailure { tab_id: tab.id, error: bounded_cascade_error(error.message) });
+                }
+            }
+        }
+        self.close_cascade_descendants(&mut batch, &mut result.descendants, descendants, blocked).await;
+        let mut st = self.lock();
+        let room = st.catalog.rooms.iter().find(|room| room.id == room_id);
+        if !result.failed_tabs.is_empty() || room.is_some_and(|room| !room.tabs.is_empty()) {
+            let _ = self.publish_observed(&mut st);
+        } else {
+            if room.is_some() {
+                let mut catalog = st.catalog.clone();
+                catalog.rooms.retain(|room| room.id != room_id);
+                self.prune_resume(&mut st, &mut catalog)?;
+                self.commit(&mut st, catalog)?;
+            }
+            self.audit("room_delete", &room_id);
+            result.deleted = true;
+        }
+        st.ops.finish_room_delete_request(&request_id, RoomDeleteState::Completed(result.clone()));
         Ok(result)
     }
 
@@ -2351,8 +2742,9 @@ impl HostService {
             ensure_current_term(&st, &term)?;
             let mut catalog = st.catalog.clone();
             let (r, t) = tab_position(&catalog, id)?;
-            // The alias can be renamed while spawning the replacement PTY.
+            // The alias and scope can change while spawning the replacement PTY.
             tab.name.clone_from(&catalog.rooms[r].tabs[t].name);
+            tab.worktree_scope.clone_from(&catalog.rooms[r].tabs[t].worktree_scope);
             catalog.rooms[r].tabs[t] = tab.clone();
             let room = catalog.rooms[r].clone();
             self.commit(&mut st, catalog)?;
@@ -2429,6 +2821,7 @@ impl HostService {
             return Err(RpcError::invalid_params("scoped creation requires a standard room ID"));
         }
         let gate = self.worktrees.lock().await;
+        self.lock().ops.check_room_delete(target.id())?;
         self.validate_scope(target, &mut scope).await?;
         if tab.space_cwd.is_none() {
             tab.space_cwd = Some(scope.worktree_path.clone());
@@ -2700,6 +3093,7 @@ impl HostService {
         }
         let dst = match target {
             SessionMoveTarget::ExistingRoom { room_id } => {
+                st.ops.check_room_delete(&room_id)?;
                 let idx = catalog
                     .rooms
                     .iter()
@@ -3879,6 +4273,54 @@ fn close_batch_busy(ops: &Operations, tab: &TabRecord) -> bool {
 
 fn running_close_target(tab: &TabRecord) -> bool {
     tab.pty_id.is_some() && matches!(tab.runtime, TabRuntimeState::Running { .. })
+}
+
+// Snapshot only published catalog entries. Barriers are never enqueued.
+type ReservedDescendant = (usize, TabId, TabRecord);
+
+fn cascade_descendants<'a>(
+    st: &HostState,
+    roots: impl IntoIterator<Item = &'a str>,
+    host_id: &str,
+) -> Result<(Vec<CascadeCloseOutcome>, Vec<ReservedDescendant>), RpcError> {
+    let mut by_parent: HashMap<TabId, Vec<TabRecord>> = HashMap::new();
+    for room in st.catalog.rooms.iter().filter(|room| room.kind == RoomKind::Background) {
+        for tab in &room.tabs {
+            if let Some(parent_id) = &tab.parent_session_id
+                && tab.plugin_origin.is_none()
+                && tab.parent_host_id.as_deref().is_none_or(|host| host == host_id)
+            {
+                by_parent.entry(parent_id.clone()).or_default().push(tab.clone());
+            }
+        }
+    }
+    let mut queue: VecDeque<_> = roots.into_iter().map(str::to_owned).collect();
+    let mut visited: HashSet<_> = queue.iter().cloned().collect();
+    let mut outcomes = Vec::new();
+    let mut reserved = Vec::new();
+    while let Some(parent_id) = queue.pop_front() {
+        for tab in by_parent.remove(&parent_id).into_iter().flatten() {
+            if !visited.insert(tab.id.clone()) || !running_close_target(&tab) {
+                continue;
+            }
+            if outcomes.len() == MAX_BACKGROUND_TABS {
+                return Err(RpcError::invalid_params("too many cascade descendants"));
+            }
+            let busy = close_batch_busy(&st.ops, &tab);
+            outcomes.push(CascadeCloseOutcome {
+                tab_id: tab.id.clone(),
+                run_generation: tab.run_generation,
+                status: if busy { ChildCloseStatus::Skipped } else { ChildCloseStatus::Ended },
+                skip_reason: busy.then_some(CascadeSkipReason::Busy),
+                error: None,
+            });
+            if !busy {
+                queue.push_back(tab.id.clone());
+                reserved.push((outcomes.len() - 1, parent_id.clone(), tab));
+            }
+        }
+    }
+    Ok((outcomes, reserved))
 }
 
 fn close_batch_child<'a>(

@@ -69,7 +69,180 @@ fn registered<'a>(items: &'a [WorktreeInfo], path: &str) -> Result<&'a WorktreeI
     })
 }
 
+fn first_tab(room: &RoomRecord) -> Option<&TabRecord> {
+    room.tabs.first()
+}
+
+fn first_tab_path(tab: &TabRecord) -> Option<&str> {
+    if tab.plugin_origin.is_some() {
+        tab.space_cwd.as_deref()
+    } else {
+        tab.last_cwd.as_deref().or(tab.space_cwd.as_deref())
+    }
+}
+
+pub(super) fn first_tabs(catalog: &Catalog) -> HashMap<RoomId, Option<TabId>> {
+    catalog.rooms.iter().filter(|room| resume::visible_standard(room))
+        .map(|room| (room.id.clone(), first_tab(room).map(|tab| tab.id.clone())))
+        .collect()
+}
+
+fn enqueue_auto_repo(st: &mut HostState, room_id: RoomId) -> bool {
+    if !st.auto_repo_dirty_set.insert(room_id.clone()) {
+        return false;
+    }
+    st.auto_repo_dirty.push_back(room_id);
+    true
+}
+
+struct AutoRepoJob<'a>(&'a HostService);
+
+impl Drop for AutoRepoJob<'_> {
+    fn drop(&mut self) {
+        self.0.lock().auto_repo_in_flight -= 1;
+        self.0.auto_repo_idle.notify_waiters();
+    }
+}
+
 impl HostService {
+    pub(super) fn observe_first_tab_changes(&self, st: &mut HostState) {
+        let mut current = first_tabs(&st.catalog);
+        st.auto_repo_first_tabs.retain(|id, _| current.contains_key(id));
+        st.auto_repo_dirty.retain(|id| current.contains_key(id));
+        st.auto_repo_dirty_set.retain(|id| current.contains_key(id));
+        for i in 0..st.catalog.rooms.len() {
+            let id = &st.catalog.rooms[i].id;
+            let Some(tab) = current.remove(id) else { continue };
+            let id = id.clone();
+            if st.ops.in_flight_room_deletes.contains(&id) {
+                continue;
+            }
+            let prev = st.auto_repo_first_tabs.insert(id.clone(), tab.clone());
+            if prev.unwrap_or(None) != tab && enqueue_auto_repo(st, id) {
+                self.auto_repo_notify.notify_one();
+            }
+        }
+        self.auto_repo_idle.notify_waiters();
+    }
+
+    pub(super) fn watch_auto_repos(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let weak = Arc::downgrade(self);
+        let wake = self.auto_repo_notify.clone();
+        let mut stop = Box::pin(self.stop.clone().notified_owned());
+        stop.as_mut().enable();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = &mut stop => {},
+                _ = async {
+                    loop {
+                        wake.notified().await;
+                        while let Some(host) = weak.upgrade() {
+                            let room_id = {
+                                let mut st = host.lock();
+                                let Some(i) = st.auto_repo_dirty.iter().position(|id| {
+                                    !st.ops.in_flight_room_deletes.contains(id)
+                                }) else { break };
+                                let id = st.auto_repo_dirty.remove(i).unwrap();
+                                st.auto_repo_dirty_set.remove(&id);
+                                st.auto_repo_in_flight += 1;
+                                id
+                            };
+                            let _job = AutoRepoJob(&host);
+                            host.reconcile_auto_repo_room(&room_id).await;
+                        }
+                        if weak.strong_count() == 0 {
+                            break;
+                        }
+                    }
+                } => {},
+            }
+            if let Some(host) = weak.upgrade() {
+                let mut st = host.lock();
+                st.auto_repo_dirty.clear();
+                st.auto_repo_dirty_set.clear();
+                host.auto_repo_idle.notify_waiters();
+            }
+        })
+    }
+
+    pub(super) async fn reconcile_auto_repo_room(&self, room_id: &str) {
+        let snapshot = |room: &RoomRecord| {
+            first_tab(room).map(|tab| (tab.id.clone(), first_tab_path(tab).map(str::to_owned)))
+        };
+        let expected = {
+            let mut st = self.lock();
+            let Ok(r) = visible_room(&st.catalog, room_id) else { return };
+            if st.ops.in_flight_room_deletes.contains(room_id) {
+                enqueue_auto_repo(&mut st, room_id.to_owned());
+                return;
+            }
+            snapshot(&st.catalog.rooms[r])
+        };
+        let target = match &expected {
+            None => None,
+            Some((_, None)) => {
+                self.audit("auto_repo_probe_failed", &format!("{room_id} missing_cwd"));
+                return;
+            }
+            Some((_, Some(path))) => match git::probe_auto_attach(path).await {
+                git::AutoProbeOutcome::Repo(repo) => Some(repo),
+                git::AutoProbeOutcome::NotGitRepo => None,
+                git::AutoProbeOutcome::TransientError(code, message) => {
+                    self.audit("auto_repo_probe_failed", &format!("{room_id} {code:?}: {message}"));
+                    return;
+                }
+            },
+        };
+
+        // Do not write a catalog after daemon handoff has drained host operations.
+        let _reload = self.reload_gate.read().await;
+        let _gate = self.worktrees.lock().await;
+        let mut st = self.lock();
+        let Ok(r) = visible_room(&st.catalog, room_id) else { return };
+        if st.ops.in_flight_room_deletes.contains(room_id) {
+            enqueue_auto_repo(&mut st, room_id.to_owned());
+            return;
+        }
+        let room = &st.catalog.rooms[r];
+        if st.auto_repo_dirty_set.contains(room_id) || snapshot(room) != expected {
+            return;
+        }
+        let repos: Vec<_> = target.into_iter().map(|target| {
+            room.repos.iter().find(|repo| repo.common_dir == target.common_dir)
+                .cloned().unwrap_or(target)
+        }).collect();
+        if room.repos == repos {
+            return;
+        }
+        let removed: HashSet<_> = room.repos.iter()
+            .filter(|old| !repos.iter().any(|repo| repo.id == old.id))
+            .map(|repo| repo.id.clone()).collect();
+        let mut catalog = st.catalog.clone();
+        let room = &mut catalog.rooms[r];
+        room.repos = repos;
+        reclassify([room], |scope| removed.contains(&scope.repo_id));
+        match self.commit(&mut st, catalog) {
+            Ok(()) => self.audit("auto_repo_sync", room_id),
+            Err(_) => self.audit("auto_repo_save_failed", room_id),
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) async fn wait_auto_repo_idle(&self) {
+        loop {
+            let mut ready = std::pin::pin!(self.auto_repo_idle.notified());
+            ready.as_mut().enable();
+            {
+                let st = self.lock();
+                if st.auto_repo_dirty.is_empty() && st.auto_repo_in_flight == 0 {
+                    return;
+                }
+            }
+            ready.await;
+        }
+    }
+
     /// Hold the worktree gate through creation so detach, remove and list reconciliation
     /// cannot invalidate this scope while its PTY is being spawned.
     pub(super) async fn validate_scope(
@@ -122,9 +295,14 @@ impl HostService {
         p: RoomAttachRepoParams,
     ) -> Result<RoomAttachRepoResult, RpcError> {
         let _gate = self.worktrees.lock().await;
-        visible_room(&self.lock().catalog, &p.room_id)?;
+        {
+            let st = self.lock();
+            st.ops.check_room_delete(&p.room_id)?;
+            visible_room(&st.catalog, &p.room_id)?;
+        }
         let repo = git::attach(&p.path, p.label.as_deref()).await?;
         let mut st = self.lock();
+        st.ops.check_room_delete(&p.room_id)?;
         let mut catalog = st.catalog.clone();
         let position = visible_room(&catalog, &p.room_id)?;
         let room = &mut catalog.rooms[position];
@@ -150,6 +328,7 @@ impl HostService {
     ) -> Result<RoomDetachRepoResult, RpcError> {
         let _gate = self.worktrees.lock().await;
         let mut st = self.lock();
+        st.ops.check_room_delete(&p.room_id)?;
         let mut catalog = st.catalog.clone();
         let position = visible_room(&catalog, &p.room_id)?;
         let room = &mut catalog.rooms[position];

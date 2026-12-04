@@ -4,7 +4,7 @@ mod room_icons_tests;
 mod resume_tests;
 use ddg_agents_proto::frame::{HEADER_LEN, decode_header};
 use ddg_agents_proto::rpc::{Request, Response};
-use std::path::PathBuf;
+use std::{fs, path::PathBuf};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
@@ -35,34 +35,9 @@ impl Fixture {
         let listener = UnixListener::bind(&paths.terminal_sock).unwrap();
         let connect = TermConn::connect(&paths, "test-host");
         let handshake = async {
-            // ensure_terminal_server probes with a disposable connection before the hello.
+            // ensure_terminal_server probes with a disposable connection before hello.
             let _probe = listener.accept().await.unwrap();
-            let (peer, _) = listener.accept().await.unwrap();
-            let mut peer = BufReader::new(peer);
-            let mut line = String::new();
-            peer.read_line(&mut line).await.unwrap();
-            let req: Request = serde_json::from_str(&line).unwrap();
-            assert_eq!(req.method, "hello");
-            let hello = Response::ok(
-                req.id,
-                json!(HelloResult {
-                    protocol_version: PROTOCOL_VERSION,
-                    server_id: "test".into(),
-                    boot_generation: 1,
-                    conn_id: 1,
-                    features: Vec::new(),
-                    app_version: None,
-                    platform: None,
-                    holder_protocol_version: None,
-                    holder_instance: None,
-                    active_pty_count: None,
-                }),
-            );
-            peer.get_mut()
-                .write_all(format!("{}\n", json!(hello)).as_bytes())
-                .await
-                .unwrap();
-            peer
+            terminal_hello(&listener).await
         };
         let (term, peer) = tokio::join!(connect, handshake);
         let audit_path = root.join("host.log");
@@ -81,6 +56,10 @@ impl Fixture {
             relay: Relay::default(),
             state: Mutex::new(HostState {
                 persisted_icon_refs: room_icons::refs(&catalog),
+                auto_repo_first_tabs: worktrees::first_tabs(&catalog),
+                auto_repo_dirty: VecDeque::new(),
+                auto_repo_dirty_set: HashSet::new(),
+                auto_repo_in_flight: 0,
                 catalog,
                 catalog_save_pending: false,
                 activities: HashMap::new(),
@@ -95,7 +74,9 @@ impl Fixture {
                 term: term.unwrap(),
             }),
             next_conn_id: AtomicU64::new(1),
-            stop: Notify::new(),
+            stop: Arc::new(Notify::new()),
+            auto_repo_notify: Arc::new(Notify::new()),
+            auto_repo_idle: Notify::new(),
             reload_gate: Arc::new(RwLock::new(())),
             worktrees: tokio::sync::Mutex::new(()),
             icon_ops: Arc::new(Semaphore::new(8)),
@@ -135,10 +116,412 @@ impl Fixture {
     }
 }
 
+async fn terminal_hello(listener: &UnixListener) -> BufReader<UnixStream> {
+    let (peer, _) = listener.accept().await.unwrap();
+    let mut peer = BufReader::new(peer);
+    let mut line = String::new();
+    peer.read_line(&mut line).await.unwrap();
+    let req: Request = serde_json::from_str(&line).unwrap();
+    assert_eq!(req.method, "hello");
+    let hello = Response::ok(
+        req.id,
+        json!(HelloResult {
+            protocol_version: PROTOCOL_VERSION,
+            server_id: "test".into(),
+            boot_generation: 1,
+            conn_id: 1,
+            features: Vec::new(),
+            app_version: None,
+            platform: None,
+            holder_protocol_version: None,
+            holder_instance: None,
+            active_pty_count: None,
+        }),
+    );
+    peer.get_mut()
+        .write_all(format!("{}\n", json!(hello)).as_bytes())
+        .await
+        .unwrap();
+    peer
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.root).unwrap();
     }
+}
+
+fn auto_git(dir: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {:?}", output);
+}
+
+fn auto_repo(f: &Fixture, name: &str) -> PathBuf {
+    let dir = f.root.join(name);
+    fs::create_dir(&dir).unwrap();
+    auto_git(&dir, &["init", "-q"]);
+    auto_git(&dir, &["-c", "user.name=Fixture", "-c", "user.email=test@example.org",
+        "commit", "-qm", "fixture", "--allow-empty"]);
+    dir
+}
+
+fn auto_room(host: &HostService, id: &str) -> RoomRecord {
+    host.lock().catalog.rooms.iter().find(|room| room.id == id).unwrap().clone()
+}
+
+async fn auto_idle(host: &HostService) {
+    tokio::time::timeout(Duration::from_secs(15), host.wait_auto_repo_idle()).await.unwrap();
+}
+
+async fn auto_create(f: &mut Fixture, dir: &Path, pty: u32) -> RoomRecord {
+    let host = f.host.clone();
+    let p = parse(json!({"space_cwd":dir,"name":"Keep room","cols":80,"rows":24})).unwrap();
+    let create = tokio::spawn(async move { host.room_create(p).await.unwrap().room });
+    let spawn = f.expect("pty.spawn").await;
+    f.reply(spawn, json!({"pty_id": pty, "pid": 100 + pty})).await;
+    create.await.unwrap()
+}
+
+async fn auto_add(f: &mut Fixture, room: Option<&str>, dir: &Path, pty: u32,
+    scope: Option<WorktreeScope>) -> TabRecord {
+    let host = f.host.clone();
+    let p = parse(json!({"room_id":room,"space_cwd":dir,"worktree_scope":scope,
+        "cols":80,"rows":24})).unwrap();
+    let create = tokio::spawn(async move { host.tab_create(p).await.unwrap().tab });
+    let spawn = f.expect("pty.spawn").await;
+    f.reply(spawn, json!({"pty_id": pty, "pid": 100 + pty})).await;
+    create.await.unwrap()
+}
+
+async fn auto_close(f: &mut Fixture, tab: &TabRecord) {
+    let host = f.host.clone();
+    let id = tab.id.clone();
+    let close = tokio::spawn(async move { host.close(&id, false).await.unwrap() });
+    let kill = cascade_kill(f, tab.pty_id.unwrap()).await;
+    f.reply(kill, json!({})).await;
+    close.await.unwrap();
+}
+
+fn auto_scope(repo: &AttachedRepoRecord, dir: &Path) -> WorktreeScope {
+    WorktreeScope { repo_id: repo.id.clone(), worktree_path: dir.canonicalize().unwrap().display().to_string() }
+}
+
+async fn auto_manual(f: &Fixture, room: &str, dir: &Path, label: &str) -> AttachedRepoRecord {
+    let result = f.host.worktree_rpc("host.room_attach_repo", json!({"room_id":room,"path":dir,"label":label})).await.unwrap();
+    serde_json::from_value(result["repo"].clone()).unwrap()
+}
+
+#[tokio::test]
+async fn auto_repo_creation_and_first_tab_replacement_are_atomic() {
+    let mut f = Fixture::new(Catalog::empty("test")).await;
+    let a = auto_repo(&f, "a");
+    let b = auto_repo(&f, "b");
+    let subdir = a.join("subdir");
+    fs::create_dir(&subdir).unwrap();
+    let linked = f.root.join("linked");
+    auto_git(&a, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap(), "HEAD"]);
+    let worker = f.host.watch_auto_repos();
+    let room = auto_create(&mut f, &subdir, 70).await;
+    let no_git = f.root.clone();
+    let plain = auto_create(&mut f, &no_git, 71).await;
+    let linked_room = auto_create(&mut f, &linked, 72).await;
+    auto_idle(&f.host).await;
+    let repo = auto_room(&f.host, &room.id).repos[0].clone();
+    assert_eq!(repo.common_dir, a.join(".git").canonicalize().unwrap().to_str().unwrap());
+    assert!(auto_room(&f.host, &plain.id).repos.is_empty());
+    assert_eq!(auto_room(&f.host, &linked_room.id).repos, [repo.clone()]);
+
+    let next = auto_add(&mut f, Some(&room.id), &b, 73, None).await;
+    let scope = auto_scope(&repo, &linked);
+    let scoped = auto_add(&mut f, Some(&room.id), &linked, 74, Some(scope.clone())).await;
+    auto_idle(&f.host).await;
+    assert_eq!(auto_room(&f.host, &room.id).repos, [repo.clone()]);
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let sub = f.host.catalog_subscribe(1, 2, tx);
+    auto_close(&mut f, &room.tabs[0]).await;
+    auto_idle(&f.host).await;
+    for revision in 1..=2 {
+        let note: Notification = serde_json::from_slice(&events.try_recv().unwrap()).unwrap();
+        assert_eq!(note.params["seq"], sub.seq + revision);
+        let catalog: Catalog = serde_json::from_value(note.params["catalog"].clone()).unwrap();
+        let room = catalog.rooms.iter().find(|r| r.id == room.id).unwrap();
+        assert_eq!(room.tabs[0].id, next.id);
+        assert_eq!(room.tabs[1].id, scoped.id);
+        assert_eq!(room.tabs[1].runtime, scoped.runtime);
+        if revision == 1 {
+            assert_eq!(room.repos, [repo.clone()]);
+            assert_eq!(room.tabs[1].worktree_scope.as_ref(), Some(&scope));
+        } else {
+            assert_eq!(room.repos.len(), 1);
+            assert_eq!(room.repos[0].common_dir, b.join(".git").canonicalize().unwrap().to_str().unwrap());
+            assert_eq!(room.tabs[1].worktree_scope, None);
+        }
+    }
+    assert!(events.try_recv().is_err());
+    assert!(linked.join(".git").exists());
+    f.host.stop.notify_waiters();
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn auto_repo_manual_label_and_matching_scopes_survive_same_repo_and_unification() {
+    let mut f = Fixture::new(Catalog::empty("test")).await;
+    let a = auto_repo(&f, "keep");
+    let b = auto_repo(&f, "remove");
+    let sub = a.join("subdir");
+    fs::create_dir(&sub).unwrap();
+    let plain = f.root.clone();
+    let room = auto_create(&mut f, &a, 70).await;
+    let retained = auto_manual(&f, &room.id, &a, "Custom label").await;
+    f.host.watch_auto_repos();
+    auto_idle(&f.host).await;
+    let next = auto_add(&mut f, Some(&room.id), &sub, 71, None).await;
+    let keep_scope = auto_scope(&retained, &a);
+    let scoped = auto_add(&mut f, Some(&room.id), &a, 72, Some(keep_scope.clone())).await;
+    let seq = f.host.lock().seq;
+    auto_close(&mut f, &room.tabs[0]).await;
+    auto_idle(&f.host).await;
+    assert_eq!(f.host.lock().seq, seq + 1, "same repo must not publish again");
+    assert_eq!(auto_room(&f.host, &room.id).repos, [retained.clone()]);
+    assert_eq!(f.host.lookup_tab_any(&scoped.id).unwrap().worktree_scope, Some(keep_scope.clone()));
+
+    let removed = auto_manual(&f, &room.id, &b, "Manual second").await;
+    let drop_scope = auto_scope(&removed, &b);
+    let other = auto_add(&mut f, Some(&room.id), &b, 73, Some(drop_scope)).await;
+    auto_add(&mut f, Some(&room.id), &plain, 74, None).await;
+    auto_add(&mut f, Some(&room.id), &a, 75, Some(keep_scope.clone())).await;
+    auto_idle(&f.host).await;
+    assert_eq!(auto_room(&f.host, &room.id).repos, [retained.clone(), removed]);
+    auto_close(&mut f, &next).await;
+    auto_idle(&f.host).await;
+    assert_eq!(auto_room(&f.host, &room.id).repos, [retained]);
+    assert_eq!(f.host.lookup_tab_any(&scoped.id).unwrap().worktree_scope, Some(keep_scope));
+    assert_eq!(f.host.lookup_tab_any(&other.id).unwrap().worktree_scope, None);
+    auto_close(&mut f, &scoped).await;
+    auto_idle(&f.host).await;
+    auto_close(&mut f, &other).await;
+    auto_idle(&f.host).await;
+    let now = auto_room(&f.host, &room.id);
+    assert!(now.repos.is_empty());
+    assert!(now.tabs.iter().all(|t| t.worktree_scope.is_none()));
+    assert_eq!(now.tabs.last().unwrap().pty_id, Some(75));
+}
+
+#[tokio::test]
+async fn auto_repo_ignores_layout_osc7_split_and_background_then_handles_empty_and_promotion() {
+    let mut f = Fixture::new(Catalog::empty("test")).await;
+    let a = auto_repo(&f, "a");
+    let b = auto_repo(&f, "b");
+    f.host.watch_auto_repos();
+    let room = auto_create(&mut f, &a, 70).await;
+    auto_idle(&f.host).await;
+    let repo = auto_room(&f.host, &room.id).repos[0].clone();
+    let first = &room.tabs[0];
+    let next = auto_add(&mut f, Some(&room.id), &b, 71, None).await;
+    let layout = RoomLayout::default_for_tabs(&[next.clone(), first.clone()]);
+    assert_eq!(layout.groups.len(), 2);
+    f.host.room_set_layout(RoomSetLayoutParams { room_id: room.id.clone(), layout: Some(layout.clone()) }).unwrap();
+    f.event(PtyEvent::CwdChanged { pty_id: 70, session_id: first.id.clone(), run_generation: 1,
+        cwd: b.to_str().unwrap().into() }).await;
+    let host = f.host.clone();
+    let p = parse(json!({"anchor_tab_id":first.id,"axis":"horizontal","cols":80,"rows":24})).unwrap();
+    let split = tokio::spawn(async move { host.tab_split(p).await.unwrap().tab });
+    let spawn = f.expect("pty.spawn").await;
+    f.reply(spawn, json!({"pty_id":72,"pid":172})).await;
+    let split = split.await.unwrap();
+    let background = auto_add(&mut f, None, &a, 73, None).await;
+    auto_idle(&f.host).await;
+    let live = auto_room(&f.host, &room.id);
+    assert_eq!(live.tabs[0].id, first.id);
+    assert_eq!(live.tabs[0].last_cwd.as_deref(), b.to_str());
+    assert_eq!(live.tabs.last().unwrap().id, split.id);
+    assert_eq!(live.repos, [repo.clone()]);
+    assert!(find_tab(&f.host.lock().catalog, &background.id).unwrap().0.repos.is_empty());
+
+    auto_close(&mut f, first).await;
+    auto_idle(&f.host).await;
+    assert_eq!(auto_room(&f.host, &room.id).repos[0].label, "b");
+    auto_close(&mut f, &next).await;
+    auto_close(&mut f, &split).await;
+    auto_idle(&f.host).await;
+    let empty = auto_room(&f.host, &room.id);
+    assert!(empty.tabs.is_empty() && empty.repos.is_empty());
+    let added = auto_add(&mut f, Some(&room.id), &b, 74, None).await;
+    auto_idle(&f.host).await;
+    assert_eq!(auto_room(&f.host, &room.id).repos[0].label, "b");
+    auto_close(&mut f, &added).await;
+    auto_idle(&f.host).await;
+    f.host.session_move(&background.id, SessionMoveTarget::ExistingRoom { room_id: room.id.clone() }).unwrap();
+    auto_idle(&f.host).await;
+    assert_eq!(auto_room(&f.host, &room.id).repos, [repo]);
+}
+
+#[tokio::test]
+async fn auto_repo_probe_failures_retain_previous_repo_and_audit_without_path() {
+    let mut f = Fixture::new(Catalog::empty("test")).await;
+    let a = auto_repo(&f, "a");
+    let broken = auto_repo(&f, "broken");
+    let broken_linked = f.root.join("broken-linked");
+    auto_git(&broken, &["worktree", "add", "-q", "--detach", broken_linked.to_str().unwrap(), "HEAD"]);
+    // Discovery from the linked checkout still works, but inventory at its
+    // common directory reports the same NotAGitRepo code as a plain directory.
+    fs::rename(broken.join(".git/HEAD"), broken.join(".git/head.backup")).unwrap();
+    assert!(matches!(
+        crate::git_worktrees::probe_auto_attach(broken_linked.to_str().unwrap()).await,
+        crate::git_worktrees::AutoProbeOutcome::TransientError(RepoWorktreesErrorCode::NotAGitRepo, _)
+    ));
+    let missing = f.root.join("private-missing");
+    fs::create_dir(&missing).unwrap();
+    f.host.watch_auto_repos();
+    let room = auto_create(&mut f, &a, 70).await;
+    let missing_tab = auto_add(&mut f, Some(&room.id), &missing, 71, None).await;
+    let broken_tab = auto_add(&mut f, Some(&room.id), &broken_linked, 72, None).await;
+    fs::remove_dir(&missing).unwrap();
+    let host = f.host.clone();
+    let room_id = room.id.clone();
+    let absent = tokio::spawn(async move {
+        host.tab_create(parse(json!({"room_id":room_id,"cols":80,"rows":24})).unwrap()).await.unwrap()
+    });
+    let spawn = f.expect("pty.spawn").await;
+    f.reply(spawn, json!({"pty_id":73,"pid":173})).await;
+    absent.await.unwrap();
+    auto_idle(&f.host).await;
+    let retained = auto_room(&f.host, &room.id).repos;
+    assert_eq!(retained.len(), 1);
+    for first in [&room.tabs[0], &missing_tab, &broken_tab] {
+        auto_close(&mut f, first).await;
+        auto_idle(&f.host).await;
+        assert_eq!(auto_room(&f.host, &room.id).repos, retained);
+    }
+    let audit = fs::read_to_string(f.root.join("host.log")).unwrap();
+    for reason in ["PathMissing", "NotAGitRepo", "missing_cwd"] {
+        assert!(audit.contains(&format!("auto_repo_probe_failed {} {reason}", room.id)), "{audit}");
+    }
+    assert!(!audit.contains("private-missing"));
+}
+
+#[tokio::test]
+async fn auto_repo_stale_probe_cannot_publish_and_partial_delete_reconciles() {
+    let mut f = Fixture::new(Catalog::empty("test")).await;
+    let a = auto_repo(&f, "a");
+    let b = auto_repo(&f, "b");
+    let c = auto_repo(&f, "c");
+    f.host.watch_auto_repos();
+    let room = auto_create(&mut f, &a, 70).await;
+    let second = auto_add(&mut f, Some(&room.id), &b, 71, None).await;
+    let third = auto_add(&mut f, Some(&room.id), &c, 72, None).await;
+    auto_idle(&f.host).await;
+    let host = f.host.clone();
+    let gate = host.worktrees.lock().await;
+    let (tx, mut updates) = mpsc::unbounded_channel();
+    host.catalog_subscribe(1, 2, tx);
+    auto_close(&mut f, &room.tabs[0]).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host.lock().auto_repo_in_flight == 0 {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    auto_close(&mut f, &second).await;
+    drop(gate);
+    auto_idle(&host).await;
+    let mut labels = Vec::new();
+    while let Ok(line) = updates.try_recv() {
+        let note: Notification = serde_json::from_slice(&line).unwrap();
+        labels.push(note.params["catalog"]["rooms"][0]["repos"][0]["label"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(labels, ["a", "a", "c"]);
+
+    let survivor = auto_add(&mut f, Some(&room.id), &b, 73, None).await;
+    let args = delete_params(&room.id, &[&third.id, &survivor.id]);
+    let deletion = tokio::spawn({ let host = host.clone(); async move { host.room_delete(args).await.unwrap() } });
+    // Delete orders roots by ID, not by insertion order.
+    if third.id < survivor.id {
+        let kill = cascade_kill(&mut f, 72).await;
+        f.reply(kill, json!({})).await;
+    }
+    let fail = cascade_kill(&mut f, 73).await;
+    assert_eq!(auto_room(&host, &room.id).repos[0].label, "c");
+    assert!(host.lock().auto_repo_dirty.is_empty());
+    f.respond(Response::err(fail.id, internal("synthetic PTY failure"))).await;
+    if third.id > survivor.id {
+        let kill = cascade_kill(&mut f, 72).await;
+        f.reply(kill, json!({})).await;
+    }
+    assert!(!deletion.await.unwrap().deleted);
+    auto_idle(&host).await;
+    let current = auto_room(&host, &room.id);
+    assert_eq!(current.tabs[0].id, survivor.id);
+    assert_eq!(current.repos[0].label, "b");
+}
+
+#[tokio::test]
+async fn auto_repo_detach_while_restart_spawns_cannot_restore_scope() {
+    let mut f = Fixture::new(Catalog::empty("test")).await;
+    let a = auto_repo(&f, "a");
+    let b = auto_repo(&f, "b");
+    f.host.watch_auto_repos();
+    let room = auto_create(&mut f, &a, 70).await;
+    auto_idle(&f.host).await;
+    let old = auto_room(&f.host, &room.id).repos[0].clone();
+    auto_add(&mut f, Some(&room.id), &b, 71, None).await;
+    let scoped = auto_add(&mut f, Some(&room.id), &a, 72, Some(auto_scope(&old, &a))).await;
+    let host = f.host.clone();
+    let p = restart_params(&scoped.id);
+    let restart = tokio::spawn(async move { host.tab_restart_with_visibility(p, false).await.unwrap().tab });
+    let kill = cascade_kill(&mut f, 72).await;
+    f.reply(kill, json!({})).await;
+    let spawn = f.expect("pty.spawn").await;
+    auto_close(&mut f, &room.tabs[0]).await;
+    auto_idle(&f.host).await;
+    let current = auto_room(&f.host, &room.id);
+    assert_eq!(current.repos[0].label, "b");
+    assert_eq!(current.tabs[1].worktree_scope, None);
+    f.reply(spawn, json!({"pty_id":73,"pid":173})).await;
+    let restarted = restart.await.unwrap();
+    assert_eq!(restarted.worktree_scope, None);
+    assert_eq!(restarted.run_generation, 2);
+    assert_eq!(auto_room(&f.host, &room.id).tabs[1], restarted);
+}
+
+#[tokio::test]
+async fn auto_repo_daemon_restart_seeds_without_reconciling_persisted_rooms() {
+    let mut f = Fixture::new(Catalog::empty("test")).await;
+    let a = auto_repo(&f, "a");
+    let b = auto_repo(&f, "b");
+    let room = auto_create(&mut f, &a, 70).await;
+    let manual = auto_manual(&f, &room.id, &b, "Persisted manual choice").await;
+    let scoped = auto_add(&mut f, Some(&room.id), &b, 71, Some(auto_scope(&manual, &b))).await;
+    let paths = f.host.paths.clone();
+    fs::remove_file(&paths.terminal_sock).unwrap();
+    let listener = UnixListener::bind(&paths.terminal_sock).unwrap();
+    let (host, _listener) = tokio::join!(
+        HostService::start(paths, Relay::default(), Some(TokenStore::default())),
+        async {
+            f.peer = terminal_hello(&listener).await;
+            let sub = f.expect("pty.subscribe").await;
+            f.reply(sub, json!({"seq":0,"channel":1,"ptys":[]})).await;
+            // Keep the mock peer alive through the assertions.
+            listener
+        },
+    );
+    let host = host.unwrap();
+    auto_idle(&host).await;
+    assert_eq!(host.lock().seq, 0);
+    host.room_rename(RoomRenameParams { room_id: room.id.clone(), name: Some("Renamed".into()) }).unwrap();
+    auto_idle(&host).await;
+    let current = auto_room(&host, &room.id);
+    assert_eq!(current.repos, [manual]);
+    assert_eq!(current.tabs[1].worktree_scope, scoped.worktree_scope);
+    assert_eq!(host.lock().seq, 1);
+    host.stop.notify_waiters();
 }
 
 #[tokio::test]
@@ -150,7 +533,7 @@ async fn relay_rejects_operator_only_methods() {
     let relay = tokio::spawn(wire.run(f.host.clone(), 1, go));
     ready.send(()).unwrap();
     for method in ["host.agent_presets_detect", "host.room_update", "host.room_icon_get",
-        "host.tab_close_with_children",
+        "host.tab_close_with_children", "host.tab_close_cascade",
         "host.session_bind_agent", "host.session_unbind_agent", "host.tab_resume",
         "host.tab_set_resume_excluded", "host.recovery_snapshot", "host.recovery_start",
         "host.recovery_cancel", "host.resume_policy_get", "host.resume_policy_set"] {
@@ -354,6 +737,449 @@ fn start_batch(
 ) -> tokio::task::JoinHandle<Result<TabCloseWithChildrenResult, RpcError>> {
     let host = f.host.clone();
     tokio::spawn(async move { host.tab_close_with_children(params).await })
+}
+
+#[tokio::test]
+async fn room_delete_empty_named_shared_icon_and_plugin_removed() {
+    let mut catalog = fixture_catalog();
+    let other_id = "rm_00000000000000000000000009";
+    catalog.rooms[0].name = Some("Named fixture".into());
+    catalog.rooms.push(standard_room(other_id.into(), Some("Other".into()), None));
+    let mut f = Fixture::new(catalog).await;
+    let closed = tokio::spawn({ let host = f.host.clone(); async move {
+        host.tab_close_with_visibility(TabCloseParams { tab_id: PARENT.into(), request_id: None }, false).await
+    }});
+    let kill = cascade_kill(&mut f, 10).await;
+    f.reply(kill, json!({})).await;
+    assert!(!closed.await.unwrap().unwrap().removed_room, "ordinary close retains a named room");
+    let outbox = Arc::new(PluginOutbox::default());
+    {
+        let mut st = f.host.lock();
+        st.ops.plugin.topology = visible_topology(&st.catalog);
+        st.ops.plugin.instances.insert(1, PluginSub { topics: vec![PluginEventTopic::Room], outbox: outbox.clone() });
+    }
+    let upload = |room_id: &str| RoomUpdateParams {
+        room_id: room_id.into(), name: None,
+        icon: Some(RoomIconPatch::Set { mime: "image/png".into(), data_b64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==".into() }),
+    };
+    let mut digest = String::new();
+    for id in [VISIBLE, other_id] {
+        let staged = f.host.stage_room_update(f.host.plan_room_update(id).unwrap(), &upload(id)).unwrap();
+        digest = f.host.finish_room_update(staged, || Ok(())).unwrap().unwrap().room.icon.unwrap().sha256;
+    }
+    let blob = f.root.join("room-icons").join(format!("{digest}.png"));
+    let deleted = f.host.room_delete(delete_params(VISIBLE, &[])).await.unwrap();
+    assert!(deleted.deleted && deleted.closed_tab_ids.is_empty());
+    assert!(blob.exists(), "shared icon still referenced");
+    let line = outbox.next(&mut 0).unwrap();
+    assert!(String::from_utf8(line).unwrap().contains("removed"));
+    assert!(f.host.room_delete(delete_params(other_id, &[])).await.unwrap().deleted);
+    assert!(!blob.exists(), "unreferenced icon swept");
+    assert!(fs::read_to_string(f.root.join("host.log")).unwrap().contains(&format!("room_delete {VISIBLE}")));
+}
+
+fn delete_params(room: &str, tabs: &[&str]) -> RoomDeleteParams {
+    RoomDeleteParams {
+        host_id: "test".into(), room_id: room.into(),
+        expected_tab_ids: tabs.iter().map(|id| (*id).into()).collect(), request_id: format!("delete-{room}"),
+    }
+}
+
+#[tokio::test]
+async fn room_delete_closes_scoped_roots_and_descendants_without_touching_worktree() {
+    let mut f = Fixture::new(fixture_catalog()).await;
+    let worktree = f.root.join("worktree");
+    fs::create_dir(&worktree).unwrap();
+    fs::write(worktree.join(".git"), "gitdir: ../common/worktrees/fixture").unwrap();
+    fs::write(worktree.join("work"), "keep me").unwrap();
+    {
+        let mut st = f.host.lock();
+        let room = &mut st.catalog.rooms[0];
+        let repo = AttachedRepoRecord {
+            id: "repo_0000000000000001".into(), common_dir: f.root.join("common").display().to_string(), label: "Repo".into(),
+        };
+        let mut scoped = running_tab(SECOND, 12, None);
+        scoped.worktree_scope = Some(WorktreeScope { repo_id: repo.id.clone(), worktree_path: worktree.display().to_string() });
+        room.repos.push(repo);
+        room.tabs.push(scoped);
+        st.catalog.rooms[1].tabs.extend([
+            running_tab(GRANDCHILD, 13, Some(CHILD.into())),
+            running_tab(OTHER, 14, Some(SECOND.into())),
+            running_tab(UNRELATED, 15, None),
+        ]);
+        st.ops.in_flight_restarts.insert(OTHER.into());
+    }
+    let args = delete_params(VISIBLE, &[SECOND, PARENT]);
+    let staged_update = f.host.stage_room_update(f.host.plan_room_update(VISIBLE).unwrap(), &RoomUpdateParams {
+        room_id: VISIBLE.into(), name: Some(RoomNamePatch::Set { name: Some("staged".into()) }), icon: None,
+    }).unwrap();
+    let task = tokio::spawn({ let host = f.host.clone(); let args = args.clone(); async move { host.room_delete(args).await } });
+    let first_kill = cascade_kill(&mut f, 10).await;
+    assert!(f.host.room_delete(args.clone()).await.unwrap_err().message.contains("already in flight"));
+    let other_id = RoomDeleteParams { request_id: "other".into(), ..args.clone() };
+    assert_eq!(f.host.room_delete(other_id).await.unwrap_err().message, "room delete in flight");
+    let rename = f.host.room_rename(RoomRenameParams { room_id: VISIBLE.into(), name: Some("new".into()) });
+    let layout = f.host.room_set_layout(RoomSetLayoutParams { room_id: VISIBLE.into(), layout: None });
+    let move_in = f.host.tab_move(TabMoveParams { tab_id: UNRELATED.into(), target: SessionMoveTarget::ExistingRoom { room_id: VISIBLE.into() } });
+    let create = f.host.tab_create(parse(json!({"room_id": VISIBLE, "cols": 80, "rows": 24})).unwrap()).await;
+    let split = f.host.tab_split(parse(json!({"anchor_tab_id": PARENT, "axis": "horizontal", "cols": 80, "rows": 24})).unwrap()).await;
+    let attach = f.host.worktree_rpc("host.room_attach_repo", json!({"room_id": VISIBLE, "path": worktree})).await;
+    let detach = f.host.worktree_rpc("host.room_detach_repo", json!({"room_id": VISIBLE, "repo_id": "repo_0000000000000001"})).await;
+    for message in [rename.unwrap_err().message, layout.unwrap_err().message, move_in.unwrap_err().message,
+        create.unwrap_err().message, split.unwrap_err().message, attach.unwrap_err().message, detach.unwrap_err().message,
+        f.host.plan_room_update(VISIBLE).err().unwrap().message,
+        f.host.finish_room_update(staged_update, || Ok(())).unwrap_err().message]
+    {
+        assert_eq!(message, "room delete in flight");
+    }
+    f.reply(first_kill, json!({})).await;
+    for pty in [12, 11, 13] {
+        let kill = cascade_kill(&mut f, pty).await;
+        f.reply(kill, json!({})).await;
+    }
+    let result = task.await.unwrap().unwrap();
+    assert!(result.deleted && result.failed_tabs.is_empty());
+    assert_eq!(result.closed_tab_ids, [PARENT, SECOND]);
+    assert_eq!(result.descendants.iter().map(|child| (child.tab_id.as_str(), child.skip_reason)).collect::<Vec<_>>(),
+        [(CHILD, None), (OTHER, Some(CascadeSkipReason::Busy)), (GRANDCHILD, None)]);
+    assert_eq!(f.host.room_delete(args.clone()).await.unwrap(), result);
+    assert!(f.host.room_delete(RoomDeleteParams { expected_tab_ids: vec![], ..args }).await.unwrap_err().message.contains("different parameters"));
+    assert!(f.host.lookup_tab_any(UNRELATED).is_ok());
+    assert_eq!(fs::read_to_string(worktree.join("work")).unwrap(), "keep me");
+    assert_eq!(fs::read_to_string(worktree.join(".git")).unwrap(), "gitdir: ../common/worktrees/fixture");
+    assert!(f.host.lock().catalog.rooms.iter().all(|room| room.id != VISIBLE));
+}
+
+#[tokio::test]
+async fn room_delete_validation_and_partial_root_failure_keep_room() {
+    let mut catalog = fixture_catalog();
+    catalog.rooms[0].tabs.push(running_tab(SECOND, 12, None));
+    let mut f = Fixture::new(catalog).await;
+    let args = delete_params(VISIBLE, &[PARENT, SECOND]);
+    for (input, kind) in [
+        (RoomDeleteParams { request_id: "".into(), ..args.clone() }, ErrorKind::InvalidParams),
+        (RoomDeleteParams { request_id: "é".repeat(129), ..args.clone() }, ErrorKind::InvalidParams),
+        (RoomDeleteParams { host_id: "wrong".into(), ..args.clone() }, ErrorKind::Conflict),
+        (delete_params("missing", &[]), ErrorKind::NotFound),
+        (delete_params(BACKGROUND, &[CHILD]), ErrorKind::PermissionDenied),
+    ] {
+        assert_eq!(f.host.room_delete(input).await.unwrap_err().data.kind, kind);
+    }
+    let mismatch = f.host.room_delete(delete_params(VISIBLE, &[PARENT])).await.unwrap_err();
+    assert_eq!(mismatch.data.code.as_deref(), Some("room_membership_changed"));
+    f.host.lock().ops.in_flight_restarts.insert(SECOND.into());
+    assert!(f.host.room_delete(args.clone()).await.unwrap_err().message.contains("lifecycle"));
+    f.host.lock().ops.in_flight_restarts.clear();
+    let task = tokio::spawn({ let host = f.host.clone(); let args = args.clone(); async move { host.room_delete(args).await } });
+    let first = cascade_kill(&mut f, 10).await;
+    f.respond(Response::err(first.id, internal("é".repeat(1024)))).await;
+    let second = cascade_kill(&mut f, 12).await;
+    f.reply(second, json!({})).await;
+    let result = task.await.unwrap().unwrap();
+    assert!(!result.deleted);
+    assert_eq!(result.closed_tab_ids, [SECOND]);
+    assert_eq!(result.failed_tabs[0].tab_id, PARENT);
+    assert_eq!(result.failed_tabs[0].error.len(), CLOSE_CASCADE_ERROR_BYTES);
+    assert_eq!(result.descendants[0].skip_reason, Some(CascadeSkipReason::AncestorFailed));
+    assert_eq!(f.host.room_delete(args).await.unwrap(), result);
+    assert_eq!(f.host.lock().catalog.rooms[0].tabs.len(), 1);
+}
+
+#[tokio::test]
+async fn room_delete_single_cancel_drains_deferred_exit_and_replays_uncertain() {
+    let mut f = Fixture::new(fixture_catalog()).await;
+    let args = delete_params(VISIBLE, &[PARENT]);
+    let task = tokio::spawn({ let host = f.host.clone(); let args = args.clone(); async move { host.room_delete(args).await } });
+    let _kill = cascade_kill(&mut f, 10).await;
+    f.event(natural_exit(PARENT, 10)).await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(f.host.room_delete(args).await.unwrap_err().message.contains("uncertain"));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while f.host.lookup_tab_any(PARENT).unwrap().pty_id.is_some() { tokio::task::yield_now().await; }
+    }).await.unwrap();
+    assert!(f.host.lock().ops.in_flight_room_deletes.is_empty());
+    let result = f.host.room_delete(RoomDeleteParams { request_id: "fresh-confirmation".into(), ..delete_params(VISIBLE, &[PARENT]) }).await.unwrap();
+    assert!(result.deleted);
+    assert!(result.descendants.is_empty(), "exited root does not cascade");
+}
+
+fn cascade() -> TabCloseCascadeParams {
+    TabCloseCascadeParams {
+        host_id: "test".into(),
+        request_id: "approved-batch".into(),
+        parent: approved(PARENT),
+    }
+}
+
+fn start_cascade(f: &Fixture) -> tokio::task::JoinHandle<Result<TabCloseCascadeResult, RpcError>> {
+    let host = f.host.clone();
+    tokio::spawn(async move { host.tab_close_cascade(cascade()).await })
+}
+
+async fn cascade_kill(f: &mut Fixture, id: u32) -> Request {
+    let kill = f.expect("pty.kill").await;
+    assert_eq!(kill.params["pty_id"], id);
+    kill
+}
+
+#[tokio::test]
+async fn cascade_parent_validation_does_not_reserve_or_kill() {
+    let f = Fixture::new(fixture_catalog()).await;
+    let params = cascade();
+    for (params, kind) in [
+        (TabCloseCascadeParams { request_id: " ".into(), ..params.clone() }, ErrorKind::InvalidParams),
+        (TabCloseCascadeParams { request_id: "é".repeat(129), ..params.clone() }, ErrorKind::InvalidParams),
+        (TabCloseCascadeParams { host_id: "other".into(), ..params.clone() }, ErrorKind::Conflict),
+        (TabCloseCascadeParams { parent: CloseTargetRef { run_generation: 0, ..params.parent.clone() }, ..params.clone() }, ErrorKind::InvalidParams),
+        (TabCloseCascadeParams { parent: CloseTargetRef { run_generation: 2, ..params.parent.clone() }, ..params.clone() }, ErrorKind::Conflict),
+    ] {
+        let error = f.host.tab_close_cascade(params).await.unwrap_err();
+        assert_eq!(error.data.kind, kind);
+    }
+    for expected in ["in flight", "no longer running", "non-plugin parent"] {
+        {
+            let mut st = f.host.lock();
+            let parent = &mut st.catalog.rooms[0].tabs[0];
+            match expected {
+                "in flight" => { st.ops.in_flight_restarts.insert(PARENT.into()); }
+                "no longer running" => { parent.pty_id = None; st.ops.in_flight_restarts.clear(); }
+                _ => { parent.plugin_origin = Some(PluginTabOrigin::ReverseRpc {
+                    plugin_name: "test".into(), source_digest: "a".repeat(64),
+                }); }
+            }
+        }
+        let error = f.host.tab_close_cascade(params.clone()).await.unwrap_err();
+        assert!(error.message.contains(expected), "{error:?}");
+    }
+    let st = f.host.lock();
+    assert!(st.ops.in_flight_closes.is_empty());
+    assert!(st.ops.close_cascade_requests.requests.is_empty());
+}
+
+#[tokio::test]
+async fn cascade_snapshot_has_barriers_and_is_not_rescanned() {
+    let mut catalog = fixture_catalog();
+    for (id, pty, parent) in [
+        (GRANDCHILD, 12, CHILD), (SECOND, 13, PARENT), (PROMOTED, 14, PARENT),
+        (REMOTE, 15, PARENT), (OVERLAY, 16, PARENT), (DEPARTED, 17, PARENT),
+        (OTHER, 18, PARENT),
+    ] {
+        let mut tab = running_tab(id, pty, Some(parent.into()));
+        match id {
+            CHILD | SECOND => tab.parent_host_id = Some("test".into()),
+            REMOTE => tab.parent_host_id = Some("remote".into()),
+            OVERLAY => tab.plugin_origin = Some(PluginTabOrigin::ReverseRpc {
+                plugin_name: "test".into(), source_digest: "a".repeat(64),
+            }),
+            DEPARTED => tab.pty_id = None,
+            _ => {}
+        }
+        catalog.rooms[1].tabs.push(tab);
+    }
+    let barrier_leaves: Vec<_> = [PROMOTED, REMOTE, OVERLAY, DEPARTED, OTHER].into_iter()
+        .enumerate().map(|(i, parent)| running_tab(&format!("ses_{:026}", 20 + i), 20 + i as u32, Some(parent.into())))
+        .collect();
+    catalog.rooms[1].tabs.extend(barrier_leaves.clone());
+    let mut f = Fixture::new(catalog).await;
+    f.host.tab_move(promote(PROMOTED)).unwrap();
+    f.host.lock().ops.in_flight_restarts.insert(OTHER.into());
+    let host = f.host.clone();
+    let create = tokio::spawn(async move {
+        host.session_local(
+            "host.session_create", json!({}),
+            &Caller { session_id: PARENT.into(), host_id: "test".into(), is_remote: false },
+        ).await.unwrap()
+    });
+    let list = f.expect("pty.list").await;
+    f.reply(list, json!({"ptys": []})).await;
+    let spawn = f.expect("pty.spawn").await;
+    let task = start_cascade(&f);
+    let parent = cascade_kill(&mut f, 10).await;
+    assert!(f.host.tab_move(promote(CHILD)).unwrap_err().message.contains("in flight"));
+    assert!(f.host.tab_close_cascade(cascade()).await.unwrap_err().message.contains("in flight"));
+    f.reply(spawn, json!({"pty_id": 40, "pid": 140})).await;
+    let late = create.await.unwrap()["session"]["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(f.host.lookup_tab_any(&late).unwrap().parent_session_id.as_deref(), Some(PARENT));
+    f.reply(parent, json!({})).await;
+    for pty in [11, 13, 12] {
+        let kill = cascade_kill(&mut f, pty).await;
+        f.reply(kill, json!({})).await;
+    }
+    let result = task.await.unwrap().unwrap();
+    assert!(result.removed_room);
+    assert_eq!(result.descendants.iter().map(|c| (c.tab_id.as_str(), c.skip_reason)).collect::<Vec<_>>(), [
+        (CHILD, None), (SECOND, None), (OTHER, Some(CascadeSkipReason::Busy)), (GRANDCHILD, None),
+    ]);
+    assert_eq!(f.host.tab_close_cascade(cascade()).await.unwrap(), result);
+    let mut different = cascade();
+    different.parent = approved(OTHER);
+    assert!(f.host.tab_close_cascade(different).await.unwrap_err().message.contains("different parameters"));
+    for id in [PROMOTED, REMOTE, OVERLAY, DEPARTED, OTHER, &late].into_iter()
+        .chain(barrier_leaves.iter().map(|tab| tab.id.as_str()))
+    {
+        assert!(f.host.lookup_tab_any(id).is_ok(), "{id}");
+    }
+    for id in [PARENT, CHILD, SECOND, GRANDCHILD] {
+        assert!(f.host.lookup_tab_any(id).is_err(), "{id}");
+    }
+}
+
+#[tokio::test]
+async fn cascade_propagates_failed_branch_and_reconciles_deferred_exits() {
+    for deferred in [true, false] {
+        let mut catalog = fixture_catalog();
+        for (id, pty, parent) in [
+            (SECOND, 12, PARENT), (GRANDCHILD, 13, CHILD), (OTHER, 14, GRANDCHILD),
+            (FAILED, 15, SECOND),
+        ] {
+            catalog.rooms[1].tabs.push(running_tab(id, pty, Some(parent.into())));
+        }
+        let mut f = Fixture::new(catalog).await;
+        let task = start_cascade(&f);
+        let parent = cascade_kill(&mut f, 10).await;
+        f.event(natural_exit(SECOND, 12)).await;
+        if deferred {
+            f.event(natural_exit(GRANDCHILD, 13)).await;
+        }
+        f.reply(parent, json!({})).await;
+        let child = cascade_kill(&mut f, 11).await;
+        f.respond(Response::err(child.id, internal("é".repeat(CLOSE_CASCADE_ERROR_BYTES)))).await;
+        if deferred {
+            let notice = f.expect("session.send").await;
+            assert_eq!(notice.params["to_session_id"], CHILD);
+            f.reply(notice, json!({})).await;
+        }
+        let sibling_leaf = cascade_kill(&mut f, 15).await;
+        f.reply(sibling_leaf, json!({})).await;
+        let result = task.await.unwrap().unwrap();
+        use CascadeSkipReason::*;
+        use ChildCloseStatus::*;
+        assert_eq!(result.descendants.iter().map(|c| (c.tab_id.as_str(), c.status, c.skip_reason)).collect::<Vec<_>>(), [
+            (CHILD, Failed, None),
+            (SECOND, Skipped, Some(AlreadyEnded)),
+            (GRANDCHILD, Skipped, Some(if deferred { AlreadyEnded } else { AncestorFailed })),
+            (FAILED, Ended, None),
+            (OTHER, Skipped, Some(AncestorFailed)),
+        ]);
+        assert_eq!(result.descendants[0].error.as_ref().unwrap().len(), CLOSE_CASCADE_ERROR_BYTES);
+        assert_eq!(f.host.lookup_tab_any(GRANDCHILD).is_err(), deferred);
+        assert!(f.host.lookup_tab_any(OTHER).is_ok());
+        let st = f.host.lock();
+        assert!(st.ops.in_flight_closes.is_empty());
+        assert!(st.ops.deferred_exits.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn cascade_failure_or_cancellation_drains_exits_and_blocks_new_ids() {
+    for cancel in [false, true] {
+        let mut catalog = fixture_catalog();
+        catalog.rooms[1].tabs.push(running_tab(OTHER, 12, Some(PARENT.into())));
+        let mut f = Fixture::new(catalog).await;
+        // Same request ID in the legacy namespace must be untouched by cascade cancellation.
+        let batch = close_batch(&[]);
+        f.host.lock().ops.close_batch_requests.insert(batch.request_id.clone(), CloseBatchRequestState::InFlight(batch));
+        let task = start_cascade(&f);
+        let kill = cascade_kill(&mut f, 10).await;
+        f.event(natural_exit(CHILD, 11)).await;
+        let task = if cancel {
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            None
+        } else {
+            f.respond(Response::err(kill.id, internal("parent kill refused"))).await;
+            Some(task)
+        };
+        let notice = f.expect("session.send").await;
+        assert_eq!(notice.params["to_session_id"], PARENT);
+        assert!(f.host.tab_close_cascade(TabCloseCascadeParams { request_id: "new".into(), ..cascade() })
+            .await.unwrap_err().message.contains(if cancel { "uncertain" } else { "in flight" }));
+        f.reply(notice, json!({})).await;
+        if let Some(task) = task {
+            let error = task.await.unwrap().unwrap_err();
+            assert!(error.message.contains("no descendant close requests sent"));
+        } else {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while f.host.lock().ops.in_flight_closes.contains(CHILD) {
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+        }
+        assert!(f.host.tab_close_cascade(cascade()).await.unwrap_err().message.contains("uncertain"));
+        for i in 0..4 {
+            assert!(f.host.tab_close_cascade(TabCloseCascadeParams { request_id: format!("retry-{i}"), ..cascade() })
+                .await.unwrap_err().message.contains("uncertain"));
+        }
+        assert!(f.host.lookup_tab_any(CHILD).is_err());
+        assert!(f.host.lookup_tab_any(OTHER).is_ok());
+        let st = f.host.lock();
+        assert!(st.ops.in_flight_closes.is_empty());
+        assert!(st.ops.deferred_exits.is_empty());
+        assert_eq!(st.ops.close_cascade_requests.requests.len(), 1);
+        assert!(matches!(st.ops.close_batch_requests.get(&cascade().request_id), Some(CloseBatchRequestState::InFlight(_))));
+    }
+}
+
+#[tokio::test]
+async fn cascade_bounded_snapshot_handles_wide_deep_and_root_cycles() {
+    for deep in [true, false] {
+        let mut catalog = fixture_catalog();
+        let mut parent = catalog.rooms[0].tabs.pop().unwrap();
+        parent.parent_session_id = Some(if deep { CHILD } else { PARENT }.into());
+        if deep {
+            // Make the root a hidden member of a cycle (the root is not a descendant).
+            catalog.rooms[1].tabs.push(parent);
+        } else {
+            catalog.rooms[0].tabs.push(parent);
+        }
+        let mut previous = CHILD.to_owned();
+        for i in 0..MAX_BACKGROUND_TABS - 1 {
+            let id = format!("ses_{:026}", i + 50);
+            catalog.rooms[1].tabs.push(running_tab(&id, i as u32 + 50, Some(if deep { &previous } else { PARENT }.to_owned())));
+            previous = id;
+        }
+        let f = Fixture::new(catalog).await;
+        let mut st = f.host.lock();
+        let (outcomes, reserved) = cascade_descendants(&st, [PARENT], "test").unwrap();
+        assert_eq!(outcomes.len(), MAX_BACKGROUND_TABS);
+        assert_eq!(reserved.len(), MAX_BACKGROUND_TABS);
+        assert_eq!(outcomes.first().unwrap().tab_id, CHILD);
+        assert_eq!(outcomes.last().unwrap().tab_id, previous);
+        st.catalog.rooms[1].tabs.push(running_tab(OTHER, 199, Some(previous)));
+        assert!(cascade_descendants(&st, [PARENT], "test").is_err());
+    }
+}
+
+#[test]
+fn cascade_cache_is_fifo_and_preserves_active_requests_with_bounded_admission() {
+    use CloseCascadeState::*;
+    let mut cache = CloseCascadeCache::default();
+    let mut catalog = fixture_catalog();
+    for i in 0..CLOSE_CASCADE_CACHE_LIMIT {
+        let tab = running_tab(&format!("ses_{:026}", i + 50), 500 + i as u32, None);
+        let params = TabCloseCascadeParams { request_id: format!("active-{i}"), parent: approved(&tab.id), ..cascade() };
+        catalog.rooms[0].tabs.push(tab);
+        cache.admit(&catalog, &params.parent).unwrap();
+        cache.requests.insert(params.request_id.clone(), (params, if i == 0 { InFlight } else { Uncertain("unknown".into()) }));
+    }
+    assert!(cache.admit(&catalog, &approved(PARENT)).unwrap_err().message.contains("too many"));
+    for i in 0..=CLOSE_CASCADE_CACHE_LIMIT {
+        let params = TabCloseCascadeParams { request_id: format!("completed-{i}"), ..cascade() };
+        let id = params.request_id.clone();
+        cache.requests.insert(id.clone(), (params, InFlight));
+        cache.complete(id, TabCloseCascadeResult { removed_room: true, descendants: vec![] });
+    }
+    assert!(!cache.requests.contains_key("completed-0"));
+    assert_eq!(cache.completed.len(), CLOSE_CASCADE_CACHE_LIMIT);
+    assert!(matches!(cache.requests["active-0"].1, InFlight));
+    assert!(matches!(cache.requests["active-1"].1, Uncertain(_)));
+    assert!(matches!(cache.requests["completed-1"].1, Completed(_)));
+    catalog.rooms[0].tabs[2].run_generation += 1;
+    cache.admit(&catalog, &approved(PARENT)).unwrap();
+    assert!(cache.requests.contains_key("active-0"));
+    assert!(!cache.requests.contains_key("active-1"));
+    assert!(cache.requests.contains_key("active-2"));
 }
 
 fn promote(id: &str) -> TabMoveParams {

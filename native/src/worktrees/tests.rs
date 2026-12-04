@@ -72,7 +72,7 @@ fn request(d: &Desktop) -> (WorktreeTicket, WorktreeCommand) {
         .remove(0)
 }
 
-fn respond(d: &mut Desktop, repos: Vec<RepoWorktreesResult>) -> WorktreeTicket {
+fn respond(d: &mut Desktop, repos: Vec<RepoWorktreesResult>, cx: &mut gpui::Context<Desktop>) -> WorktreeTicket {
     let (ticket, command) = request(d);
     assert!(matches!(
         command,
@@ -80,7 +80,8 @@ fn respond(d: &mut Desktop, repos: Vec<RepoWorktreesResult>) -> WorktreeTicket {
     ));
     assert!(d.apply_worktree_reply(
         ticket.clone(),
-        Ok(WorktreeReply::List(WorktreeListResult { repos }))
+        Ok(WorktreeReply::List(WorktreeListResult { repos })),
+        cx,
     ));
     ticket
 }
@@ -123,7 +124,7 @@ fn room_tree_projects_groups_and_restores_the_exact_leaf(cx: &mut TestAppContext
     cx.update(|_, app| {
         view.update(app, |d, cx| {
             assert_eq!(active(d), None);
-            respond(d, vec![ok(0, vec![info(A)])]);
+            respond(d, vec![ok(0, vec![info(A)])], cx);
             cx.notify();
         })
     });
@@ -170,7 +171,7 @@ fn room_tree_projects_groups_and_restores_the_exact_leaf(cx: &mut TestAppContext
                 prunable: Some("missing".into()),
                 ..info(C)
             };
-            respond(d, vec![ok(0, vec![info(A), c]), ok(1, vec![info(B)])]);
+            respond(d, vec![ok(0, vec![info(A), c]), ok(1, vec![info(B)])], cx);
             cx.notify();
         })
     });
@@ -213,6 +214,51 @@ fn room_tree_projects_groups_and_restores_the_exact_leaf(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn atomic_repo_replacement_keeps_sidebar_open_and_falls_back_to_general(cx: &mut TestAppContext) {
+    let (view, cx) = desktop(cx);
+    let mut record = split_room_rec();
+    record.repos = vec![repo(0)];
+    for tab in &mut record.tabs[1..] {
+        tab.worktree_scope = Some(scope(0, A));
+    }
+    cx.update(|_, app| view.update(app, |d, cx| {
+        mock(d);
+        catalog(d, &record, cx);
+        cx.notify();
+    }));
+    click(cx, "room-worktrees-chevron");
+    cx.update(|_, app| view.update(app, |d, cx| {
+        respond(d, vec![ok(0, vec![info(A)])], cx);
+        cx.notify();
+    }));
+    click(cx, "worktree-/api/main");
+    cx.update(|_, app| view.update(app, |d, cx| {
+        assert_eq!(active(d), Some(&scope(0, A)));
+        let key = RoomKey { host_id: "local".into(), room_id: record.id.clone() };
+        record.repos = vec![repo(1)];
+        for tab in &mut record.tabs {
+            tab.worktree_scope = None;
+        }
+        catalog(d, &record, cx);
+        assert_eq!(active(d), None);
+        assert!(d.worktrees.expanded_rooms.contains(&key));
+        assert_eq!(d.room().unwrap().repos, [repo(1)]);
+        assert_eq!(d.room().unwrap().tabs[1].channel, Some(11));
+        cx.notify();
+    }));
+    cx.run_until_parked();
+    cx.update(|_, app| view.update(app, |d, cx| {
+        let ticket = respond(d, vec![ok(1, vec![info(B)])], cx);
+        let inventory = &d.worktrees.inventory[&ticket.key];
+        assert_eq!(inventory.repos, [repo(1).id]);
+        assert_eq!(inventory.result, Some(Ok(vec![ok(1, vec![info(B)])])));
+        cx.notify();
+    }));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("worktree-/web/main").is_some());
+}
+
+#[gpui::test]
 fn empty_scopes_create_exact_parameters_and_share_the_room_cap(cx: &mut TestAppContext) {
     let (view, cx) = desktop(cx);
     let mut record = split_room_rec();
@@ -235,7 +281,7 @@ fn empty_scopes_create_exact_parameters_and_share_the_room_cap(cx: &mut TestAppC
     });
     click(cx, "room-worktrees-chevron");
     cx.update(|_, app| view.update(app, |d, cx| {
-        respond(d, vec![ok(0, vec![info(A), info(C)])]);
+        respond(d, vec![ok(0, vec![info(A), info(C)])], cx);
         d.agents = serde_json::from_value(serde_json::json!({
             "schema_version": 1, "default_agent_id": "pi", "agents": [{"id": "pi", "label": "Pi", "argv": ["pi"], "default_cwd": "/default"}]
         })).unwrap();
@@ -322,11 +368,13 @@ fn inventory_rejects_late_replies_and_distinguishes_errors_from_empty(cx: &mut T
             d.select_sidebar_scope(&stale.key, None, window, cx);
             assert!(!d.apply_worktree_reply(
                 stale.clone(),
-                Err(RpcError::new(ErrorKind::Unavailable, "late failure", None))
+                Err(RpcError::new(ErrorKind::Unavailable, "late failure", None)),
+                cx,
             ));
             assert!(!d.apply_worktree_reply(
                 stale,
-                Ok(WorktreeReply::List(WorktreeListResult { repos: vec![] }))
+                Ok(WorktreeReply::List(WorktreeListResult { repos: vec![] })),
+                cx,
             ));
             d.sync_worktree_inventory();
             let (stale, _) = request(d);
@@ -337,7 +385,8 @@ fn inventory_rejects_late_replies_and_distinguishes_errors_from_empty(cx: &mut T
                     ErrorKind::Unavailable,
                     "stale reconnect",
                     None
-                ))
+                )),
+                cx,
             ));
             d.sync_worktree_inventory();
             respond(
@@ -349,6 +398,7 @@ fn inventory_rejects_late_replies_and_distinguishes_errors_from_empty(cx: &mut T
                         message: "Git not found".into(),
                     },
                 }],
+                cx,
             );
             cx.notify();
         })
@@ -361,7 +411,7 @@ fn inventory_rejects_late_replies_and_distinguishes_errors_from_empty(cx: &mut T
     click(cx, "refresh-worktrees");
     cx.update(|_, app| {
         view.update(app, |d, cx| {
-            respond(d, vec![ok(0, vec![])]);
+            respond(d, vec![ok(0, vec![])], cx);
             cx.notify();
         })
     });
@@ -396,6 +446,9 @@ fn actual_forms_use_typed_actions_and_force_requires_explicit_confirmation(
     cx.update(|_, app| {
         view.update(app, |d, cx| {
             mock(d);
+            let mut icons = crate::host_bridge::TestRoomIcons::default();
+            icons.connections.insert("local".into(), crate::host_bridge::TestRoomIcons::connection("local", 1, true));
+            d.bridge.test_room_icons = Some(icons);
             d.machines[0].profile.transport = HostTransport::Ssh {
                 target: "mock.example".into(),
                 port: None,
@@ -405,22 +458,20 @@ fn actual_forms_use_typed_actions_and_force_requires_explicit_confirmation(
             cx.notify();
         })
     });
-    click(cx, "attach-repo");
-    cx.update(|_, app| {
-        view.update(app, |d, cx| {
-            let Some(ActiveOverlay::Worktree(modal)) = &d.active_overlay else {
-                panic!()
-            };
-            modal.inputs[0].update(cx, |input, _| input.set_worktree_value(WINDOWS_REPO));
-            cx.notify();
-        })
+    cx.update(|window, app| view.update(app, |d, cx| {
+        let key = RoomKey { host_id: "local".into(), room_id: d.room().unwrap().id.clone() };
+        d.open_rename(crate::RenameTarget::Room(key), String::new(), window, cx);
+    }));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("room-repo-choose").is_none());
+    click(cx, "room-repo-path-input");
+    cx.update(|window, app| {
+        use gpui::EntityInputHandler as _;
+        let Some(ActiveOverlay::RenameModal(state)) = &view.read(app).active_overlay else { panic!() };
+        let input = state.room_edit.as_ref().unwrap().repo_input.clone();
+        input.update(app, |input, cx| input.replace_text_in_range(None, WINDOWS_REPO, window, cx));
     });
-    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
-        "cmd-a"
-    } else {
-        "ctrl-a"
-    });
-    click(cx, "submit-worktree");
+    click(cx, "room-repo-attach");
     let mut record = split_room_rec();
     record.repos = vec![repo(0)];
     let mut a = tab_rec(4, true);
@@ -431,13 +482,22 @@ fn actual_forms_use_typed_actions_and_force_requires_explicit_confirmation(
         let (ticket, command) = request(d);
         assert!(matches!(command, WorktreeCommand::Attach(RoomAttachRepoParams { path, .. }) if path == WINDOWS_REPO));
         catalog(d, &record, cx);
-        assert!(d.apply_worktree_reply(ticket, Ok(WorktreeReply::Attached)));
+        d.worktrees.expanded_rooms.insert(ticket.key.clone());
+        d.sync_worktree_inventory();
+        assert!(d.bridge.test_worktrees.as_ref().unwrap().requests.borrow().is_empty());
+        d.worktrees.expanded_rooms.remove(&ticket.key);
+        assert!(d.apply_worktree_reply(ticket, Ok(WorktreeReply::Attached), cx));
+        let Some(ActiveOverlay::RenameModal(state)) = &d.active_overlay else { panic!() };
+        let edit = state.room_edit.as_ref().unwrap();
+        assert_eq!(edit.repo_input.read(cx).value(), "");
+        assert_eq!(edit.repo_notice.as_deref(), Some("Repository attached."));
         cx.notify();
     }));
+    click(cx, "rename-cancel");
     click(cx, "room-worktrees-chevron");
     cx.update(|_, app| {
         view.update(app, |d, cx| {
-            respond(d, vec![ok(0, vec![info(A)])]);
+            respond(d, vec![ok(0, vec![info(A)])], cx);
             cx.notify();
         })
     });
@@ -461,9 +521,9 @@ fn actual_forms_use_typed_actions_and_force_requires_explicit_confirmation(
         assert!(matches!(command, WorktreeCommand::Create(WorktreeCreateParams { path, branch_mode: WorktreeBranchMode::Detached { target }, .. }) if path == C && target == "HEAD~2"));
         assert!(d.apply_worktree_reply(ticket, Ok(WorktreeReply::Created(WorktreeCreateResult {
             worktree: info(C), repo_worktrees: ok(0, vec![info(A), info(C)]),
-        }))));
+        })), cx));
         d.sync_worktree_inventory();
-        respond(d, vec![ok(0, vec![info(A), info(C)])]);
+        respond(d, vec![ok(0, vec![info(A), info(C)])], cx);
         cx.notify();
     }));
     click(cx, "worktree-/api/main");
@@ -474,7 +534,7 @@ fn actual_forms_use_typed_actions_and_force_requires_explicit_confirmation(
         let (ticket, command) = request(d);
         assert!(matches!(command, WorktreeCommand::Remove(WorktreeRemoveParams { force_level: 0, worktree_path, .. }) if worktree_path == A));
         assert!(d.apply_worktree_reply(ticket, Err(RpcError::with_code(ErrorKind::InvalidParams, "git_command_failed",
-            "fatal: cannot remove a locked working tree\nuse 'remove -f -f' to override or unlock first", None))));
+            "fatal: cannot remove a locked working tree\nuse 'remove -f -f' to override or unlock first", None)), cx));
         assert_eq!(active(d), Some(&scope(0, A)));
         cx.notify();
     }));
@@ -509,7 +569,7 @@ fn actual_forms_use_typed_actions_and_force_requires_explicit_confirmation(
         assert!(d.apply_worktree_reply(ticket, Ok(WorktreeReply::Removed(WorktreeRemoveResult {
             removed_path: A.into(), git_removed: true, catalog_saved: false, catalog_save_error: Some("disk full".into()),
             reclassified_tabs: vec![], repo_worktrees: ok(0, vec![info(C)]),
-        }))));
+        })), cx));
         assert!(d.notice.as_deref().unwrap().contains("do not retry removal"));
         assert!(d.active_overlay.is_none());
         record.tabs.last_mut().unwrap().worktree_scope = None;
@@ -524,7 +584,7 @@ fn actual_forms_use_typed_actions_and_force_requires_explicit_confirmation(
         let (ticket, cancel_refresh) = request(d);
         assert!(matches!(cancel_refresh, WorktreeCommand::List(_)));
         assert!(matches!(request(d).1, WorktreeCommand::Detach(RoomDetachRepoParams { repo_id, .. }) if repo_id == repo(0).id));
-        assert!(!d.apply_worktree_reply(ticket, Err(RpcError::new(ErrorKind::Unavailable, "late error", None))));
+        assert!(!d.apply_worktree_reply(ticket, Err(RpcError::new(ErrorKind::Unavailable, "late error", None)), cx));
         cx.notify();
     }));
 }
@@ -574,7 +634,7 @@ fn scoped_layout_edits_keep_inactive_trees_and_closing_a_scope_keeps_the_room(
         assert_eq!(d.room().unwrap().focused_tab_id(), Some(record.tabs[2].id.as_str()));
 
         d.select_sidebar_scope(&key, Some(scope(1, B)), window, cx);
-        assert!(!d.apply_worktree_reply(request_ticket, Err(RpcError::new(ErrorKind::Unavailable, "late split", None))));
+        assert!(!d.apply_worktree_reply(request_ticket, Err(RpcError::new(ErrorKind::Unavailable, "late split", None)), cx));
         d.close_focused_tab(window, cx);
         assert_eq!(d.active_room_id.as_ref(), Some(&record.id));
         assert_eq!(active(d), Some(&scope(1, B)));

@@ -119,6 +119,41 @@ function Run-Msi([string]$Operation, [string]$Target, [string]$ErrorText = '') {
     $log = Join-Path $work ('msi-{0:D3}.log' -f (++$script:logNumber))
     $process = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList @(
         $Operation, "`"$Target`"", '/qn', '/l*v', "`"$log`"") -PassThru -Wait
+    $expectedExit = if ($ErrorText) { 1603 } else { 0 }
+    if ($process.ExitCode -ne $expectedExit) {
+        $logName = [IO.Path]::GetFileName($log)
+        $operationName = switch ($Operation) { '/i' { 'install' } '/fa' { 'repair' } '/x' { 'uninstall' } default { 'unknown' } }
+        $phase = if ($ErrorText) { 'expected rejection' } elseif ($Target.StartsWith('{')) { 'cleanup' } else { 'lifecycle' }
+        $version = $versions | Where-Object { [IO.Path]::GetFileName($Target) -ceq "ddg-agents-$_-windows-x86_64.msi" }
+        if (-not $version) { $version = 'unknown' }
+        Write-Host "MSI $phase / $operationName / DDG $version ($logName): exit $($process.ExitCode), expected $expectedExit."
+        try {
+            $marker = '^Action ended [0-9]{1,2}:[0-9]{2}:[0-9]{2}: .*\. Return value 3\.$'
+            $failure = Select-String -LiteralPath $log -Pattern $marker -CaseSensitive -Context 4,4 -ErrorAction Stop | Select-Object -First 1
+            if ($failure) {
+                Write-Host 'First Return value 3 (sanitized context):'
+                # Render only bounded identifiers and codes from recognized MSI records, never their message text.
+                $identifier = '[A-Za-z0-9_.-]{1,72}'
+                $prefix = '^(?:MSI \([cs]\) \([0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\) \[[0-9]{1,2}:[0-9]{2}:[0-9]{2}:[0-9]{3}\]: )?'
+                foreach ($line in ($failure.Context.PreContext + @($failure.Line) + $failure.Context.PostContext)) {
+                    if ($line -cmatch "^Action (start|ended) [0-9]{1,2}:[0-9]{2}:[0-9]{2}: ($identifier)\.(?: Return value ([0-5])\.)?$") {
+                        $result = if ($Matches.ContainsKey(3)) { " Return value $($Matches[3])." } else { '' }
+                        Write-Host "  Action $($Matches[1]): $($Matches[2]).$result"
+                    } elseif ($line -cmatch "${prefix}CustomAction ($identifier) returned actual error code ([0-9]{1,10})(?=$|[ \t.(])") {
+                        Write-Host "  CustomAction $($Matches[1]) returned actual error code $($Matches[2])"
+                    } elseif ($line -cmatch "${prefix}Error ([0-9]{1,10})(?=$|[ \t.:])") {
+                        Write-Host "  Error $($Matches[1])"
+                    } else {
+                        Write-Host '  [log details omitted]'
+                    }
+                }
+            } else {
+                Write-Host 'No Return value 3 action record found.'
+            }
+        } catch {
+            Write-Host 'Could not read MSI failure context.'
+        }
+    }
     if ($ErrorText) {
         Assert ($process.ExitCode -eq 1603) "Expected safe failure, got $($process.ExitCode): $log"
         Assert ((Get-Content -Raw -LiteralPath $log).Contains($ErrorText)) "Expected '$ErrorText': $log"

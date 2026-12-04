@@ -1,8 +1,10 @@
-use super::{CACHE_BYTES, CACHE_ENTRIES, RoomEdit, RoomIconDraft, RoomIcons, room_icon};
+use super::{CACHE_BYTES, CACHE_ENTRIES, RoomEdit, RoomEditField, RoomIconDraft, RoomIcons, room_icon};
 use crate::{
-    ActiveOverlay, AppAssets, Catalog, ConnectionState, ControlMode, Desktop, DesktopWindow,
-    HostBridge, HostProfile, HostsConfig, MachineView, RoomRecord, RoomView, TabView, UiPrefs, Vt,
-    host_bridge::{BridgeMessage, RoomRpcReply, TestRoomIcons},
+    ActiveOverlay, AppAssets, AttachedRepoRecord, Catalog, ConnectionState, ControlMode, Desktop,
+    DesktopWindow, HostBridge, HostProfile, HostsConfig, MachineView, RoomRecord, RoomView, TabView,
+    UiPrefs, Vt, WorktreeCommand, WorktreeTicket,
+    host_bridge::{BridgeMessage, RoomRpcReply, TestRoomIcons, TestWorktrees},
+    worktrees::WorktreeReply,
     tests::{room_rec, tab_rec},
 };
 use ddg_agents_proto::host::{RoomIconMeta, RoomIconPatch, RoomNamePatch};
@@ -145,6 +147,197 @@ fn open_inactive(cx: &mut VisualTestContext) {
     cx.simulate_mouse_move(badge.center(), None, Modifiers::none());
     cx.run_until_parked();
     click(cx, "room-edit:local:rm_00000000000000000000000002");
+}
+
+fn enable_room_delete(d: &mut Desktop) {
+    d.bridge.test_room_icons.as_mut().unwrap().connections.get_mut("local").unwrap().delete_supported = true;
+}
+
+fn delete_reply(
+    d: &mut Desktop,
+    cx: &mut gpui::Context<Desktop>,
+    index: usize,
+    result: Result<ddg_agents_proto::host::RoomDeleteResult, ddg_agents_proto::rpc::RpcError>,
+) {
+    let (target, instance_id, req_id, params) = d.bridge.test_room_icons.as_ref().unwrap().deletes.borrow()[index].clone();
+    d.apply_room_rpc(target, RoomRpcReply::Delete { room_id: params.room_id, instance_id, req_id, result }, cx);
+}
+
+#[test]
+fn room_delete_confirmation_copy() {
+    use super::room_delete_prompt;
+    assert_eq!(room_delete_prompt("Exact label", 0), "Delete room \"Exact label\"? Attached repository links will be removed; files on disk are not deleted.");
+    assert_eq!(room_delete_prompt("Exact label", 1), "Delete room \"Exact label\" and close 1 session? Running processes and background children will end. Files on disk are not deleted.");
+    assert_eq!(room_delete_prompt("Exact label", 2), "Delete room \"Exact label\" and close 2 sessions? Running processes and background children will end. Files on disk are not deleted.");
+}
+
+#[gpui::test]
+fn room_delete_inactive_scoped_confirmation_and_catalog_before_reply(cx: &mut TestAppContext) {
+    use ddg_agents_proto::host::{CascadeCloseOutcome, CascadeSkipReason, ChildCloseStatus, RoomDeleteResult, WorktreeScope};
+    let (view, cx, packets) = fixture(cx, true);
+    let [a, mut b] = records();
+    let mut scoped = tab_rec(3, true);
+    scoped.worktree_scope = Some(WorktreeScope { repo_id: "repo_0000000000000001".into(), worktree_path: "/isolated/tree".into() });
+    b.tabs.insert(0, scoped);
+    cx.update(|_, app| view.update(app, |d, cx| {
+        enable_room_delete(d);
+        d.apply_catalog("local", 1, 2, Catalog { rooms: vec![a.clone(), b.clone()], ..Catalog::empty("daemon-a") }, cx);
+    }));
+    cx.run_until_parked();
+    open_inactive(cx);
+    click(cx, "room-icon-choose");
+    click(cx, "room-delete");
+    assert!(cx.debug_bounds("room-delete-confirm").is_none());
+    select(&view, cx, Some(PathBuf::from(SVG)));
+    let (input, preview) = cx.update(|window, app| {
+        let d = view.read(app);
+        let input = d.rename_input.clone().unwrap();
+        input.update(app, |input, cx| input.replace_text_in_range(None, "unsaved", window, cx));
+        let RoomIconDraft::Replace(preview) = &edit(view.read(app)).draft else { panic!("missing draft") };
+        (input, Arc::downgrade(&preview.preview))
+    });
+    click(cx, "room-delete");
+    assert!(cx.debug_bounds("room-delete-confirm").is_some());
+    assert!(cx.update(|_, app| edit(view.read(app)).delete_locked()));
+    cx.update(|window, app| input.update(app, |input, cx| {
+        input.replace_and_mark_text_in_range(None, "한", None, window, cx);
+        input.replace_text_in_range(None, "ignored", window, cx);
+        assert_eq!(input.value(), "unsaved");
+        assert!(!input.has_marked());
+    }));
+    key(cx, "enter");
+    click(cx, "rename-cancel");
+    assert!(cx.update(|_, app| edit(view.read(app)).confirm_delete.is_none()));
+    click(cx, "room-delete");
+    key(cx, "escape");
+    assert!(cx.update(|_, app| edit(view.read(app)).confirm_delete.is_none()));
+    key(cx, "escape");
+    assert!(cx.update(|_, app| view.read(app).active_overlay.is_none()));
+    open_inactive(cx);
+    click(cx, "room-delete");
+    cx.update(|_, app| view.update(app, |d, cx| {
+        b.tabs.push(tab_rec(4, true));
+        d.apply_catalog("local", 1, 3, Catalog { rooms: vec![a.clone(), b.clone()], ..Catalog::empty("daemon-a") }, cx);
+        assert!(edit(d).confirm_delete.is_none());
+    }));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rename-error").is_some());
+    click(cx, "room-delete");
+    click(cx, "room-delete-confirm-action");
+    click(cx, "room-delete-confirm-action");
+    cx.update(|_, app| view.update(app, |d, cx| {
+        let test = d.bridge.test_room_icons.as_ref().unwrap();
+        assert!(test.updates.borrow().is_empty());
+        assert_eq!(test.deletes.borrow().len(), 1);
+        let (_, _, _, params) = test.deletes.borrow()[0].clone();
+        assert_eq!(params.room_id, b.id);
+        assert_eq!(params.expected_tab_ids, [b.tabs[1].id.clone(), b.tabs[0].id.clone(), b.tabs[2].id.clone()]);
+        assert!(edit(d).deleting);
+        assert_eq!(d.active_room_id.as_ref(), Some(&a.id));
+        assert_eq!(d.machines[0].cached_rooms.len(), 2, "no optimistic removal");
+        d.apply_catalog("local", 1, 4, Catalog { rooms: vec![a.clone()], ..Catalog::empty("daemon-a") }, cx);
+        assert!(d.active_overlay.is_none());
+        assert_eq!(d.active_room_id.as_ref(), Some(&a.id));
+        assert_eq!(d.machines[0].cached_rooms[0].room_id, a.id);
+        assert_eq!(d.machines[0].cached_rooms.len(), 1);
+        delete_reply(d, cx, 0, Ok(RoomDeleteResult { room_id: b.id.clone(), deleted: true,
+            closed_tab_ids: params.expected_tab_ids, failed_tabs: vec![],
+            descendants: vec![CascadeCloseOutcome { tab_id: "background".into(), run_generation: 1,
+                status: ChildCloseStatus::Skipped, skip_reason: Some(CascadeSkipReason::Busy), error: None }],
+        }));
+        assert!(d.notice.as_deref().unwrap().contains("1 background"));
+    }));
+    cx.run_until_parked();
+    assert!(preview.upgrade().is_none());
+    assert!(packets.borrow().is_empty());
+}
+
+#[gpui::test]
+fn room_delete_disabled_partial_cancel_disconnect_and_final_room(cx: &mut TestAppContext) {
+    use crate::{RenameTarget, RoomKey};
+    use ddg_agents_proto::{host::{RoomDeleteResult, RoomDeleteTabFailure}, rpc::{ErrorKind, RpcError}};
+    let (view, cx, _) = fixture(cx, true);
+    let [a, b] = records();
+    open_inactive(cx);
+    assert!(cx.debug_bounds("room-delete").is_some());
+    click(cx, "room-delete");
+    assert!(cx.debug_bounds("room-delete-confirm").is_none(), "legacy host");
+    key(cx, "escape");
+    cx.update(|_, app| view.update(app, |d, _| enable_room_delete(d)));
+    open_inactive(cx);
+    cx.update(|window, app| view.update(app, |d, cx| {
+        let Some(ActiveOverlay::RenameModal(state)) = d.active_overlay.as_mut() else { panic!() };
+        state.saving = true;
+        let instance = edit(d).instance_id;
+        d.room_delete_click(instance, false, cx);
+        assert!(edit(d).confirm_delete.is_none(), "save in flight");
+        let Some(ActiveOverlay::RenameModal(state)) = d.active_overlay.as_mut() else { panic!() };
+        state.saving = false;
+        let conn = d.bridge.test_room_icons.as_mut().unwrap().connections.remove("local").unwrap();
+        d.room_delete_click(instance, false, cx);
+        assert!(edit(d).confirm_delete.is_none(), "offline");
+        let mut stale = TestRoomIcons::connection("daemon-a", 9, true);
+        stale.delete_supported = true;
+        d.bridge.test_room_icons.as_mut().unwrap().connections.insert("local".into(), stale);
+        d.room_delete_click(instance, false, cx);
+        assert!(edit(d).confirm_delete.is_none(), "replacement connection");
+        d.bridge.test_room_icons.as_mut().unwrap().connections.insert("local".into(), conn);
+        d.finish_rename(false, window, cx);
+        d.open_tab_rename(window, cx);
+    }));
+    cx.run_until_parked();
+    cx.update(|_, app| view.update(app, |d, cx| {
+        let Some(ActiveOverlay::RenameModal(state)) = &d.active_overlay else { panic!("missing tab modal") };
+        assert!(matches!(state.target, RenameTarget::Tab(_)));
+        let (prompt, action) = d.room_delete_controls(state, cx);
+        assert!(prompt.is_none() && action.is_none());
+    }));
+    key(cx, "escape");
+    open_inactive(cx);
+    click(cx, "room-delete");
+    click(cx, "room-delete-confirm-action");
+    cx.update(|_, app| view.update(app, |d, cx| {
+        delete_reply(d, cx, 0, Ok(RoomDeleteResult { room_id: b.id.clone(), deleted: false,
+            closed_tab_ids: vec![], failed_tabs: vec![RoomDeleteTabFailure { tab_id: b.tabs[0].id.clone(), error: "reap failed".into() }], descendants: vec![] }));
+        assert!(!edit(d).delete_locked());
+    }));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rename-error").is_some());
+    click(cx, "room-delete");
+    click(cx, "room-delete-confirm-action");
+    key(cx, "escape");
+    cx.update(|_, app| view.update(app, |d, cx| {
+        assert_eq!(d.notice.as_deref(), Some(super::DELETE_SENT));
+        delete_reply(d, cx, 1, Err(RpcError::new(ErrorKind::Unavailable, "timeout", None)));
+        assert!(d.notice.as_deref().unwrap().contains("not confirmed"));
+    }));
+    open_inactive(cx);
+    click(cx, "room-delete");
+    click(cx, "room-delete-confirm-action");
+    cx.update(|window, app| view.update(app, |d, cx| {
+        let conn = d.bridge.test_room_icons.as_mut().unwrap().connections.remove("local").unwrap();
+        d.dismiss_unavailable_room_rename(cx);
+        assert!(d.active_overlay.is_none());
+        assert_eq!(d.notice.as_deref(), Some(super::DELETE_LOST));
+        d.bridge.test_room_icons.as_mut().unwrap().connections.insert("local".into(), conn);
+        delete_reply(d, cx, 2, Ok(RoomDeleteResult { room_id: b.id.clone(), deleted: true, closed_tab_ids: vec![], failed_tabs: vec![], descendants: vec![] }));
+        assert_eq!(d.notice.as_deref(), Some(super::DELETE_LOST));
+        d.apply_catalog("local", 1, 2, Catalog { rooms: vec![b.clone()], ..Catalog::empty("daemon-a") }, cx);
+        assert_eq!(d.active_room_id.as_ref(), Some(&b.id));
+        assert!(d.machines[0].cached_rooms.iter().all(|r| r.room_id != a.id));
+        d.open_rename(RenameTarget::Room(RoomKey { host_id: "local".into(), room_id: b.id.clone() }), "".into(), window, cx);
+    }));
+    cx.run_until_parked();
+    click(cx, "room-delete");
+    click(cx, "room-delete-confirm-action");
+    cx.update(|_, app| view.update(app, |d, cx| {
+        delete_reply(d, cx, 3, Ok(RoomDeleteResult { room_id: b.id.clone(), deleted: true, closed_tab_ids: vec![], failed_tabs: vec![], descendants: vec![] }));
+        assert!(d.active_overlay.is_none());
+        d.apply_catalog("local", 1, 3, Catalog::empty("daemon-a"), cx);
+        assert!(d.active_room_id.is_none());
+        assert!(d.machines[0].cached_rooms.is_empty());
+        assert!(d.machines[0].cached_host_id.is_none());
+    }));
 }
 
 fn select(view: &Entity<Desktop>, cx: &mut VisualTestContext, path: Option<PathBuf>) {
@@ -617,6 +810,419 @@ fn name_and_clear_save_independently_and_failure_preserves_both(cx: &mut TestApp
             assert!(d.active_overlay.is_none());
         })
     });
+}
+
+fn repo(index: usize) -> AttachedRepoRecord {
+    AttachedRepoRecord {
+        id: format!("repo_{index:016x}"),
+        label: format!("repo {index}"),
+        common_dir: format!("/projects/{index}/{}/.git", "long path é/".repeat(24)),
+    }
+}
+
+fn enable_repos(d: &mut Desktop) {
+    d.bridge.test_worktrees = Some(TestWorktrees {
+        generation: 1,
+        supported: true,
+        ..Default::default()
+    });
+}
+
+fn attach_request(d: &Desktop, path: &str) -> WorktreeTicket {
+    let mut requests = d.bridge.test_worktrees.as_ref().unwrap().requests.borrow_mut();
+    assert_eq!(requests.len(), 1);
+    let (ticket, command) = requests.remove(0);
+    let WorktreeCommand::Attach(params) = command else { panic!("{command:?}") };
+    assert_eq!(params.room_id, records()[1].id);
+    assert_eq!(params.path, path);
+    assert_eq!(params.label, None);
+    ticket
+}
+
+fn set_repo_path(view: &Entity<Desktop>, cx: &mut VisualTestContext, path: &str) {
+    cx.update(|_, app| view.update(app, |d, cx| {
+        edit(d).repo_input.update(cx, |input, _| input.set_worktree_value(path));
+        cx.notify();
+    }));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn room_edit_repository_list_tracks_atomic_replacement(cx: &mut TestAppContext) {
+    let (view, cx, _) = fixture(cx, true);
+    let [a, mut b] = records();
+    cx.update(|_, app| view.update(app, |d, _| enable_repos(d)));
+    open_inactive(cx);
+    let selectors = ["room-edit-repo:repo_0000000000000000", "room-edit-repo:repo_0000000000000001"];
+    for index in 0..2 {
+        b.repos = vec![repo(index)];
+        cx.update(|_, app| view.update(app, |d, cx| {
+            d.apply_catalog("local", 1, 2 + index as u64,
+                Catalog { rooms: vec![a.clone(), b.clone()], ..Catalog::empty("daemon-a") }, cx);
+            assert_eq!(d.machines[0].rooms[1].repos, b.repos);
+            cx.notify();
+        }));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(selectors[index]).is_some());
+        assert!(cx.debug_bounds(selectors[1 - index]).is_none());
+    }
+}
+
+#[gpui::test]
+fn room_repo_attach_preserves_inactive_room_drafts_in_both_event_orders(cx: &mut TestAppContext) {
+    let (view, cx, packets) = fixture(cx, true);
+    let [a, mut b] = records();
+    cx.update(|_, app| view.update(app, |d, _| enable_repos(d)));
+    for (index, catalog_first) in [true, false].into_iter().enumerate() {
+        open_inactive(cx);
+        cx.simulate_keystrokes("d r a f t");
+        click(cx, "room-icon-choose");
+        select(&view, cx, Some(PathBuf::from(SVG)));
+        let name = cx.update(|_, app| view.read(app).rename_input.as_ref().unwrap().read(app).value().to_owned());
+        assert!(name.ends_with("draft"));
+        set_repo_path(&view, cx, "/path é ");
+        click(cx, "room-repo-attach");
+        b.repos.push(repo(index));
+        cx.update(|_, app| view.update(app, |d, cx| {
+            let ticket = attach_request(d, "/path é ");
+            assert_eq!(d.active_room_id.as_ref(), Some(&a.id));
+            let catalog = |d: &mut Desktop, cx: &mut gpui::Context<Desktop>| {
+                d.apply_catalog("local", 1, 2 + index as u64,
+                    Catalog { rooms: vec![a.clone(), b.clone()], ..Catalog::empty("daemon-a") }, cx);
+            };
+            if catalog_first {
+                catalog(d, cx);
+                assert_eq!(edit(d).repo_pending.as_ref(), Some(&ticket));
+                assert_eq!(edit(d).repo_input.read(cx).value(), "/path é ");
+            }
+            assert!(d.apply_worktree_reply(ticket, Ok(WorktreeReply::Attached), cx));
+            assert_eq!(edit(d).repo_input.read(cx).value(), "");
+            assert_eq!(edit(d).repo_notice.as_deref(), Some("Repository attached."));
+            if !catalog_first {
+                assert_eq!(d.machines[0].rooms[1].repos.len(), index, "ack is not catalog");
+                catalog(d, cx);
+            }
+            assert_eq!(d.rename_input.as_ref().unwrap().read(cx).value(), name);
+            assert!(matches!(edit(d).draft, RoomIconDraft::Replace(_)));
+            assert!(d.room().unwrap().repos.is_empty());
+            cx.notify();
+        }));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("room-repo-notice").is_some());
+        if catalog_first {
+            click(cx, "rename-cancel");
+            cx.update(|_, app| {
+                let d = view.read(app);
+                assert!(d.active_overlay.is_none());
+                assert_eq!(d.machines[0].rooms[1].repos, b.repos);
+                assert!(d.bridge.test_room_icons.as_ref().unwrap().updates.borrow().is_empty());
+            });
+        } else {
+            click(cx, "rename-name-input");
+            key(cx, "enter");
+            cx.update(|_, app| view.update(app, |d, cx| {
+                let (target, instance_id, req_id, params) = d.bridge.test_room_icons.as_ref().unwrap().updates.borrow()[0].clone();
+                let RoomIconDraft::Replace(icon) = &edit(d).draft else { panic!() };
+                assert_eq!(params.room_id, b.id);
+                assert_eq!(params.name, Some(RoomNamePatch::Set { name: Some(name.clone()) }));
+                assert!(matches!(params.icon, Some(RoomIconPatch::Set { .. })));
+                b.name = Some(name);
+                b.icon = Some(icon.meta.clone());
+                d.apply_room_rpc(target, RoomRpcReply::Update {
+                    room_id: b.id.clone(), instance_id, req_id,
+                    result: Ok(Box::new((b.clone(), Some(4)))), uploaded: None, base_seq: Some(3),
+                }, cx);
+                assert!(d.active_overlay.is_none());
+                assert_eq!(d.machines[0].rooms[1].name, b.name);
+                assert_eq!(d.machines[0].rooms[1].icon, b.icon);
+                assert_eq!(d.machines[0].rooms[1].repos, b.repos);
+            }));
+        }
+    }
+    assert!(packets.borrow().is_empty());
+}
+
+#[gpui::test]
+fn room_repo_focus_ime_keys_and_pending_attach_guards(cx: &mut TestAppContext) {
+    use ddg_agents_proto::rpc::{ErrorKind, RpcError};
+    let (view, cx, packets) = fixture(cx, true);
+    cx.update(|_, app| view.update(app, |d, _| { enable_repos(d); enable_room_delete(d); }));
+    open_inactive(cx);
+    let (name, path) = cx.update(|_, app| {
+        let d = view.read(app);
+        assert_eq!(edit(d).field, RoomEditField::Name);
+        (d.rename_input.clone().unwrap(), edit(d).repo_input.clone())
+    });
+    key(cx, "tab");
+    cx.update(|window, app| {
+        assert_eq!(edit(view.read(app)).field, RoomEditField::RepoPath);
+        name.update(app, |input, cx| input.replace_text_in_range(None, "stale", window, cx));
+        assert!(name.read(app).value().is_empty());
+        path.update(app, |input, cx| input.replace_and_mark_text_in_range(None, "한", None, window, cx));
+    });
+    key(cx, "shift-tab");
+    click(cx, "rename-name-input");
+    key(cx, "enter");
+    click(cx, "room-repo-attach");
+    click(cx, "rename-save");
+    click(cx, "room-delete");
+    cx.update(|window, app| {
+        let d = view.read(app);
+        assert_eq!(edit(d).field, RoomEditField::RepoPath);
+        assert!(edit(d).repo_pending.is_none() && !edit(d).delete_locked());
+        assert!(path.read(app).has_marked());
+        path.update(app, |input, cx| input.replace_text_in_range(None, "", window, cx));
+        app.write_to_clipboard(gpui::ClipboardItem::new_string("/project ".into()));
+    });
+    key(cx, if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" });
+    cx.simulate_keystrokes("x backspace");
+    key(cx, "shift-tab");
+    cx.update(|window, app| {
+        assert_eq!(edit(view.read(app)).field, RoomEditField::Name);
+        path.update(app, |input, cx| input.replace_text_in_range(None, "stale", window, cx));
+        assert_eq!(path.read(app).value(), "/project ");
+    });
+    click(cx, "room-repo-path-input");
+    for code in ["enter", "escape"] {
+        cx.simulate_event(KeyDownEvent { keystroke: Keystroke::parse(code).unwrap(), is_held: true });
+    }
+    assert!(cx.update(|_, app| edit(view.read(app)).repo_pending.is_none()));
+    key(cx, "enter");
+    for selector in ["rename-name-input", "room-repo-choose", "room-repo-attach", "rename-save", "room-delete", "room-icon-choose", "room-icon-reset"] {
+        click(cx, selector);
+    }
+    key(cx, "tab");
+    key(cx, "backspace");
+    key(cx, "enter");
+    cx.update(|window, app| {
+        path.update(app, |input, cx| input.replace_text_in_range(None, "stale", window, cx));
+        view.update(app, |d, cx| {
+            let ticket = attach_request(d, "/project ");
+            assert_eq!(edit(d).repo_pending.as_ref(), Some(&ticket));
+            assert!(!edit(d).repo_picking && !edit(d).picking && !edit(d).delete_locked());
+            assert!(d.bridge.test_room_icons.as_ref().unwrap().updates.borrow().is_empty());
+            assert!(d.apply_worktree_reply(ticket, Err(RpcError::new(ErrorKind::InvalidParams, "not a Git repo", None)), cx));
+            assert_eq!(path.read(cx).value(), "/project ");
+            assert_eq!(edit(d).repo_error.as_deref(), Some("not a Git repo"));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("room-repo-error").is_some());
+    key(cx, "escape");
+    assert!(cx.update(|_, app| view.read(app).active_overlay.is_none()));
+    assert!(packets.borrow().is_empty());
+}
+
+fn finish_repo_picker(view: &Entity<Desktop>, cx: &mut VisualTestContext, path: Option<PathBuf>) {
+    cx.update(|_, app| view.update(app, |d, _| d.worktrees.repo_picker.take().unwrap().send(path).unwrap()));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn room_repo_local_picker_and_mutual_exclusion(cx: &mut TestAppContext) {
+    let (view, cx, _) = fixture(cx, true);
+    cx.update(|_, app| view.update(app, |d, _| { enable_repos(d); enable_room_delete(d); }));
+    open_inactive(cx);
+    set_repo_path(&view, cx, "relative");
+    click(cx, "room-repo-attach");
+    assert!(cx.debug_bounds("room-repo-error").is_some());
+    click(cx, "room-repo-choose");
+    for selector in ["rename-save", "room-delete", "room-icon-choose", "room-icon-reset", "room-repo-choose", "room-repo-attach"] {
+        click(cx, selector);
+    }
+    cx.simulate_keystrokes("x enter tab");
+    cx.update(|_, app| {
+        let d = view.read(app);
+        assert!(edit(d).repo_picking && !edit(d).picking && !edit(d).delete_locked());
+        assert!(edit(d).repo_pending.is_none());
+        assert!(d.rename_input.as_ref().unwrap().read(app).value().is_empty());
+    });
+    finish_repo_picker(&view, cx, None);
+    cx.update(|window, app| {
+        let d = view.read(app);
+        assert!(d.focus.is_focused(window));
+        assert_eq!(edit(d).field, RoomEditField::Name);
+        assert_eq!(edit(d).repo_input.read(app).value(), "relative");
+        assert!(edit(d).repo_error.is_some());
+    });
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        click(cx, "room-repo-choose");
+        finish_repo_picker(&view, cx, Some(OsString::from_vec(b"/tmp/\xff".to_vec()).into()));
+        cx.update(|_, app| {
+            assert_eq!(edit(view.read(app)).repo_error.as_deref(), Some("The selected path is not valid UTF-8."));
+        });
+    }
+    click(cx, "room-repo-choose");
+    finish_repo_picker(&view, cx, Some(PathBuf::from("/tmp/repo é ")));
+    cx.update(|window, app| {
+        let d = view.read(app);
+        assert!(d.focus.is_focused(window));
+        assert_eq!(edit(d).field, RoomEditField::RepoPath);
+        assert_eq!(edit(d).repo_input.read(app).value(), "/tmp/repo é ");
+        assert!(edit(d).repo_error.is_none());
+    });
+    click(cx, "room-repo-choose");
+    key(cx, "escape");
+    open_inactive(cx);
+    finish_repo_picker(&view, cx, Some(PathBuf::from("/tmp/late")));
+    cx.update(|_, app| assert!(edit(view.read(app)).repo_input.read(app).value().is_empty()));
+
+    click(cx, "room-icon-choose");
+    click(cx, "room-repo-choose");
+    click(cx, "room-repo-attach");
+    click(cx, "room-repo-path-input");
+    cx.update(|_, app| {
+        let d = view.read(app);
+        assert!(edit(d).picking && !edit(d).repo_busy());
+        assert_eq!(edit(d).field, RoomEditField::Name);
+    });
+    select(&view, cx, None);
+    set_repo_path(&view, cx, "/tmp/valid");
+    click(cx, "room-delete");
+    cx.simulate_event(KeyDownEvent { keystroke: Keystroke::parse("escape").unwrap(), is_held: true });
+    click(cx, "room-repo-choose");
+    click(cx, "room-repo-attach");
+    cx.update(|_, app| assert!(edit(view.read(app)).delete_locked() && !edit(view.read(app)).repo_busy()));
+    key(cx, "escape");
+    assert!(cx.update(|_, app| !edit(view.read(app)).delete_locked()));
+    click(cx, "room-delete");
+    click(cx, "room-delete-confirm-action");
+    click(cx, "room-repo-choose");
+    click(cx, "room-repo-attach");
+    cx.update(|_, app| assert!(edit(view.read(app)).deleting && !edit(view.read(app)).repo_busy()));
+    key(cx, "escape");
+    cx.update(|_, app| view.update(app, |d, cx| {
+        assert_eq!(d.notice.as_deref(), Some(super::DELETE_SENT));
+        delete_reply(d, cx, 0, Err(ddg_agents_proto::rpc::RpcError::new(ddg_agents_proto::rpc::ErrorKind::Unavailable, "timeout", None)));
+    }));
+    open_inactive(cx);
+    cx.simulate_keystrokes("n a m e enter");
+    set_repo_path(&view, cx, "/tmp/valid");
+    click(cx, "room-repo-choose");
+    click(cx, "room-repo-attach");
+    click(cx, "room-repo-path-input");
+    cx.update(|_, app| {
+        let d = view.read(app);
+        let Some(ActiveOverlay::RenameModal(state)) = &d.active_overlay else { panic!() };
+        assert!(state.saving && !edit(d).repo_busy());
+        assert_eq!(edit(d).field, RoomEditField::Name);
+        assert!(d.bridge.test_worktrees.as_ref().unwrap().requests.borrow().is_empty());
+    });
+}
+
+#[gpui::test]
+fn room_repo_dismissed_reply_does_not_touch_reopened_editor(cx: &mut TestAppContext) {
+    let (view, cx, _) = fixture(cx, true);
+    cx.update(|_, app| view.update(app, |d, _| enable_repos(d)));
+    open_inactive(cx);
+    set_repo_path(&view, cx, "/sent");
+    click(cx, "room-repo-attach");
+    click(cx, "rename-cancel");
+    let ticket = cx.update(|_, app| {
+        let d = view.read(app);
+        assert_eq!(d.notice.as_deref(), Some("Repository attach was already sent to the host; waiting for host confirmation."));
+        attach_request(d, "/sent")
+    });
+    open_inactive(cx);
+    set_repo_path(&view, cx, "/reopened");
+    cx.update(|_, app| view.update(app, |d, cx| {
+        assert!(d.apply_worktree_reply(ticket, Ok(WorktreeReply::Attached), cx));
+        assert_eq!(edit(d).repo_input.read(cx).value(), "/reopened");
+        assert!(edit(d).repo_notice.is_none());
+        assert_eq!(d.notice.as_deref(), Some("Repository attached."));
+    }));
+    click(cx, "room-repo-attach");
+    cx.update(|_, app| view.update(app, |d, cx| {
+        let ticket = attach_request(d, "/reopened");
+        d.bridge.test_worktrees.as_mut().unwrap().generation += 1;
+        d.dismiss_unavailable_room_rename(cx);
+        assert!(d.active_overlay.is_none());
+        assert!(d.notice.as_deref().unwrap().starts_with("Connection lost"));
+        assert!(!d.apply_worktree_reply(ticket, Ok(WorktreeReply::Attached), cx));
+        cx.notify();
+    }));
+}
+
+#[gpui::test]
+fn room_repo_unavailable_and_tab_rename_stays_single_field(cx: &mut TestAppContext) {
+    let (view, cx, _) = fixture(cx, true);
+    cx.update(|_, app| view.update(app, |d, _| {
+        enable_repos(d);
+        d.bridge.test_worktrees.as_mut().unwrap().supported = false;
+    }));
+    open_inactive(cx);
+    assert!(cx.debug_bounds("worktree-status:host_update_required").is_some());
+    for selector in ["room-repo-path-input", "room-repo-choose", "room-repo-attach"] {
+        assert!(cx.debug_bounds(selector).is_none());
+    }
+    key(cx, "tab");
+    cx.update(|_, app| view.update(app, |d, cx| {
+        assert_eq!(edit(d).field, RoomEditField::Name);
+        d.bridge.test_worktrees.as_mut().unwrap().supported = true;
+        cx.notify();
+    }));
+    cx.run_until_parked();
+    key(cx, "tab");
+    cx.update(|_, app| view.update(app, |d, cx| {
+        assert_eq!(edit(d).field, RoomEditField::RepoPath);
+        d.bridge.test_room_icons.as_mut().unwrap().connections.remove("local");
+        cx.notify();
+    }));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("worktree-status:offline").is_some());
+    // GPUI retains debug bounds for fields painted on a previous frame.
+    cx.update(|_, app| assert_eq!(edit(view.read(app)).field, RoomEditField::Name));
+    key(cx, "escape");
+    cx.update(|window, app| view.update(app, |d, cx| d.open_tab_rename(window, cx)));
+    cx.run_until_parked();
+    let expected = cx.update(|_, app| px(view.read(app).ui_scale.px(306.)));
+    assert!((f32::from(cx.debug_bounds("rename-modal-panel").unwrap().size.width - expected)).abs() <= 1.);
+    cx.update(|_, app| {
+        let Some(ActiveOverlay::RenameModal(state)) = &view.read(app).active_overlay else { panic!() };
+        assert!(state.room_edit.is_none());
+    });
+    key(cx, "tab");
+    cx.simulate_keystrokes("t a b");
+    cx.update(|_, app| {
+        let d = view.read(app);
+        assert!(d.rename_input.as_ref().unwrap().read(app).value().ends_with("tab"));
+    });
+}
+
+#[gpui::test]
+fn room_repo_sixteen_repos_scroll_with_footer_at_high_scale(cx: &mut TestAppContext) {
+    use gpui::{ScrollDelta, ScrollWheelEvent, point};
+    let (view, cx, _) = fixture(cx, true);
+    cx.simulate_resize(size(px(410.), px(300.)));
+    cx.update(|window, app| view.update(app, |d, cx| {
+        enable_repos(d);
+        d.machines[0].rooms[1].repos = (0..16).map(repo).collect();
+        d.apply_ui_scale(crate::UiScale::from_percent(150), window, cx);
+        let key = crate::RoomKey { host_id: "local".into(), room_id: records()[1].id.clone() };
+        d.open_rename(crate::RenameTarget::Room(key), String::new(), window, cx);
+    }));
+    cx.run_until_parked();
+    let panel = cx.debug_bounds("rename-modal-panel").unwrap();
+    let footer = cx.debug_bounds("rename-cancel").unwrap();
+    assert!(panel.size.width <= px(410.) && panel.size.height <= px(300.));
+    assert!(footer.top() >= panel.bottom());
+    assert!(cx.debug_bounds("room-edit-repositories").unwrap().right() <= panel.right());
+    for _ in 0..2 {
+        cx.simulate_event(ScrollWheelEvent {
+            position: panel.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-1400.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    }
+    let footer = cx.debug_bounds("rename-cancel").unwrap();
+    assert!(footer.top() >= panel.top() && footer.bottom() <= panel.bottom(), "{panel:?} {footer:?}");
+    assert!(cx.debug_bounds("room-repo-attach").unwrap().bottom() < footer.top());
+    click(cx, "rename-cancel");
+    assert!(cx.update(|_, app| view.read(app).active_overlay.is_none()));
 }
 
 fn meta(index: usize, dimension: u16) -> RoomIconMeta {

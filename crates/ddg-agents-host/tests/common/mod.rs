@@ -10,7 +10,8 @@ use ddg_agents_vt::Vt;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -26,10 +27,11 @@ pub struct HostSandbox {
     pub space: PathBuf,
     host: Option<Child>,
     core: Option<Child>,
+    phase: &'static str,
 }
 
 impl HostSandbox {
-    pub fn new(_name: &str) -> Self {
+    pub fn new(name: &'static str) -> Self {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         // Keep the socket path under sockaddr_un's limit even in the workspace TMPDIR.
@@ -59,7 +61,12 @@ impl HostSandbox {
             space,
             host: None,
             core: None,
+            phase: name,
         }
+    }
+
+    pub fn set_phase(&mut self, phase: &'static str) {
+        self.phase = phase;
     }
 
     fn host_bin() -> &'static str {
@@ -100,15 +107,15 @@ impl HostSandbox {
         let mut command = Command::new(Self::host_bin());
         self.configure(command.arg("serve"));
         configure(&mut command);
-        self.host = Some(command.spawn().unwrap());
-        wait_for_socket(&self.run.join("host.sock"));
+        self.host = Some(spawn_daemon(&mut command, self.phase, "host.sock", &self.root));
+        wait_for_socket(self.phase, &self.run.join("host.sock"), self.host.as_mut().unwrap(), &self.root);
     }
 
     pub fn start_core(&mut self) {
         let mut command = Command::new(Self::term_bin());
         self.configure(command.arg("core"));
-        self.core = Some(command.spawn().unwrap());
-        wait_for_socket(&self.run.join("terminal.sock"));
+        self.core = Some(spawn_daemon(&mut command, self.phase, "terminal.sock", &self.root));
+        wait_for_socket(self.phase, &self.run.join("terminal.sock"), self.core.as_mut().unwrap(), &self.root);
     }
 
     pub fn wait_core_exit(&mut self) {
@@ -122,14 +129,14 @@ impl HostSandbox {
     }
 
     pub fn stop_host(&mut self) {
-        stop(&mut self.host);
-        stop_replacement(&self.run.join("host.sock"));
+        stop(self.phase, "host.sock", &mut self.host, &self.root);
+        stop_replacement(self.phase, &self.run.join("host.sock"));
     }
 
     pub fn stop_host_and_terminal(&mut self) {
         self.stop_host();
-        stop(&mut self.core);
-        stop_replacement(&self.run.join("terminal.sock"));
+        stop(self.phase, "terminal.sock", &mut self.core, &self.root);
+        stop_replacement(self.phase, &self.run.join("terminal.sock"));
         if let Ok(mut holder) = UnixStream::connect(self.run.join("holder.sock")) {
             holder
                 .set_read_timeout(Some(Duration::from_secs(2)))
@@ -216,21 +223,99 @@ impl Drop for HostSandbox {
     }
 }
 
-fn stop(proc: &mut Option<Child>) {
-    if let Some(mut child) = proc.take() {
-        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-        let _ = child.wait();
+const WAIT: Duration = Duration::from_secs(6);
+const POLL: Duration = Duration::from_millis(20);
+
+fn spawn_daemon(command: &mut Command, phase: &str, socket: &str, root: &Path) -> Child {
+    let file = File::create(root.join(format!("{socket}.stderr"))).unwrap();
+    command.stderr(file).spawn().unwrap_or_else(|err| {
+        panic!("{phase}: start {socket}: spawn failed ({:?})", err.kind())
+    })
+}
+
+fn stderr_tail(root: &Path, socket: &str) -> String {
+    const TAIL_BYTES: u64 = 2048;
+    let read_tail = || -> io::Result<Vec<u8>> {
+        let mut file = File::open(root.join(format!("{socket}.stderr")))?;
+        let len = file.metadata()?.len();
+        file.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES)))?;
+        let mut tail = Vec::new();
+        file.take(TAIL_BYTES).read_to_end(&mut tail)?;
+        Ok(tail)
+    };
+    let Ok(tail) = read_tail() else {
+        return "stderr tail unavailable".into();
+    };
+    // Never copy arbitrary child output. Report only fixed diagnostic classes.
+    let text = String::from_utf8_lossy(&tail);
+    let hints: Vec<_> = [
+        "Address already in use", "Permission denied", "No such file or directory",
+        "Resource temporarily unavailable", "Connection refused", "panicked at",
+        "already listens at", "timed out waiting for holder socket",
+        "holder closed before WELCOME", "incompatible Holder protocol",
+        "ddg-terminal-server did not listen within 5s",
+    ]
+    .into_iter()
+    .filter(|hint| text.contains(hint))
+    .collect();
+    format!("stderr tail: {} bytes, hints={hints:?} (raw text withheld)", tail.len())
+}
+
+fn stop_failure(message: String) {
+    if std::thread::panicking() {
+        eprintln!("{message}");
+    } else {
+        panic!("{message}");
     }
 }
 
-fn stop_replacement(path: &Path) {
+fn stop(phase: &str, socket: &str, proc: &mut Option<Child>, root: &Path) {
+    let Some(child) = proc.as_mut() else { return };
+    let started = Instant::now();
+    if matches!(child.try_wait(), Ok(None)) {
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    }
+    loop {
+        let reason = match child.try_wait() {
+            Ok(Some(_)) => { proc.take(); return; }
+            Ok(None) if started.elapsed() < WAIT => {
+                std::thread::sleep(POLL);
+                continue;
+            }
+            Ok(None) => "child still running after SIGTERM".into(),
+            Err(err) => format!("child status unavailable ({:?})", err.kind()),
+        };
+        let _ = child.kill();
+        stop_failure(format!("{phase}: stop {socket} after {:?}: {reason}; {}", started.elapsed(), stderr_tail(root, socket)));
+        return;
+    }
+}
+
+fn stop_replacement(phase: &str, path: &Path) {
     if let Ok(stream) = UnixStream::connect(path)
         && let Ok(peer) = ddg_agents_os::ipc::peer_credentials(&stream)
         && peer.uid == unsafe { libc::geteuid() }
         && let Some(pid) = peer.pid.filter(|pid| *pid > 1)
     {
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-        eventually(|| UnixStream::connect(path).is_err().then_some(()));
+        let started = Instant::now();
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        let signal_error = (rc != 0).then(io::Error::last_os_error);
+        loop {
+            let last = match UnixStream::connect(path) {
+                Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => return,
+                Err(err) => format!("connect: {err}"),
+                Ok(current) => match ddg_agents_os::ipc::peer_credentials(&current) {
+                    Ok(current) if current == peer => "same peer still listening".into(),
+                    Ok(_) => "different peer now listening".into(),
+                    Err(err) => format!("peer credentials: {err}"),
+                },
+            };
+            if started.elapsed() >= WAIT {
+                stop_failure(format!("{phase}: stop replacement {:?} pid={pid} after {:?}: {last}; SIGTERM error={signal_error:?}", path.file_name().unwrap(), started.elapsed()));
+                return;
+            }
+            std::thread::sleep(POLL);
+        }
     }
 }
 
@@ -245,18 +330,62 @@ pub fn plain_rpc(path: &Path, method: &str, params: Value) -> Response {
     serde_json::from_str(&line).unwrap()
 }
 
-fn wait_for_socket(path: &Path) {
-    eventually(|| UnixStream::connect(path).ok());
+fn wait_for_socket(phase: &str, path: &Path, child: &mut Child, root: &Path) {
+    let socket = path.file_name().unwrap().to_str().unwrap();
+    let started = Instant::now();
+    let hello = Request::new(1, "hello", json!(HelloParams {
+        protocol_version: PROTOCOL_VERSION,
+        framed: false,
+        client_id: Some("host-test-ready".into()),
+    }));
+    let mut last = "socket probe not attempted".into();
+    loop {
+        let status = child.try_wait();
+        let elapsed = started.elapsed();
+        if !matches!(status, Ok(None)) || elapsed >= WAIT {
+            panic!("{phase}: start {socket} after {elapsed:?}: child={status:?}; last probe={last}; {}", stderr_tail(root, socket));
+        }
+        let probe = || -> io::Result<bool> {
+            let mut stream = UnixStream::connect(path)?;
+            let timeout = (WAIT - elapsed).min(Duration::from_millis(100));
+            stream.set_read_timeout(Some(timeout))?;
+            stream.set_write_timeout(Some(timeout))?;
+            writeln!(stream, "{}", json!(hello))?;
+            let mut line = String::new();
+            BufReader::new(stream).take(8192).read_line(&mut line)?;
+            Ok(serde_json::from_str::<Response>(&line).is_ok_and(|reply| {
+                reply.id == 1 && reply.error.is_none()
+                    && reply.result.is_some_and(|r| r["protocol_version"] == PROTOCOL_VERSION)
+            }))
+        };
+        last = match probe() {
+            Ok(true) => return,
+            Ok(false) => "no valid hello reply".into(),
+            Err(err) => err.to_string(),
+        };
+        std::thread::sleep(POLL);
+    }
 }
 
+#[track_caller]
 pub fn eventually<T>(mut check: impl FnMut() -> Option<T>) -> T {
-    let end = Instant::now() + Duration::from_secs(6);
+    eventually_with(|| check().ok_or(()), |_| "condition")
+}
+
+#[track_caller]
+pub fn eventually_with<T, E, D: std::fmt::Display>(
+    mut check: impl FnMut() -> Result<T, E>,
+    describe: impl FnOnce(E) -> D,
+) -> T {
+    let started = Instant::now();
     loop {
-        if let Some(result) = check() {
-            return result;
+        match check() {
+            Ok(result) => return result,
+            Err(last) if started.elapsed() >= WAIT => {
+                panic!("timed out after {:?}: {}", started.elapsed(), describe(last));
+            }
+            Err(_) => std::thread::sleep(POLL),
         }
-        assert!(Instant::now() < end, "timed out waiting for condition");
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 

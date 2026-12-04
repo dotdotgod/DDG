@@ -17,9 +17,9 @@ use ddg_agents_proto::host::{
 };
 use ddg_agents_proto::host::{
     Catalog, CloseTargetRef, ExecutorSpec, FEATURE_AGENT_PRESETS_V1, HostHelloResult, PresetDetectStatus,
-    ResetNotice, RoomCreateParams, RoomIconGetParams, RoomIconMeta, RoomId, RoomLayout,
+    ResetNotice, RoomCreateParams, RoomDeleteParams, RoomDeleteResult, RoomIconGetParams, RoomIconMeta, RoomId, RoomLayout,
     RoomNamePatch, RoomRecord, RoomUpdateParams, SessionMoveTarget, SplitAxis, TabActivity,
-    TabCloseWithChildrenParams, TabCloseWithChildrenResult, TabCreateParams, TabId, TabRecord, TabSplitParams,
+    TabCloseCascadeParams, TabCloseCascadeResult, TabCreateParams, TabId, TabRecord, TabSplitParams,
 };
 use ddg_agents_proto::rpc::ErrorKind;
 use ddg_agents_proto::terminal::ControlMode;
@@ -230,15 +230,17 @@ pub enum BridgeEvent {
         peek_request: Option<String>,
         message: String,
     },
-    TabCloseWithChildrenFinished {
+    CloseCatalogRefreshed { request_id: String, conn_id: u64, seq: u64, catalog: Catalog },
+    CloseCatalogRefreshFailed { request_id: String, conn_id: u64 },
+    TabCloseCascadeFinished {
         request_id: String,
         parent_tab_id: TabId,
         peek: bool,
-        result: Result<TabCloseWithChildrenResult, TabCloseWithChildrenError>,
+        result: Result<TabCloseCascadeResult, TabCloseCascadeError>,
     },
 }
 
-pub struct TabCloseWithChildrenError {
+pub struct TabCloseCascadeError {
     pub message: String,
     pub uncertain: bool,
 }
@@ -380,6 +382,7 @@ pub struct RoomConnection {
     identity: PresetConnection,
     generation: u64,
     pub supported: bool,
+    pub delete_supported: bool,
 }
 
 impl RoomConnection {
@@ -407,6 +410,12 @@ pub enum RoomRpcReply {
     Icon {
         req_id: u64,
         pixels: Result<image::RgbaImage, ()>,
+    },
+    Delete {
+        room_id: RoomId,
+        instance_id: u64,
+        req_id: u64,
+        result: Result<RoomDeleteResult, ddg_agents_proto::rpc::RpcError>,
     },
     Update {
         room_id: RoomId,
@@ -721,6 +730,7 @@ pub struct HostBridge {
     inbox: Option<BridgeInbox>,
     tx: BridgeSender,
     req_seq: AtomicU64,
+    cascade_nonce: Option<u128>,
     #[cfg(test)]
     pub(crate) test_rename: Option<TestRename>,
     #[cfg(test)]
@@ -794,6 +804,7 @@ pub(crate) struct TestRoomIcons {
     pub connections: HashMap<String, RoomConnection>,
     pub updates: std::cell::RefCell<Vec<(RoomRpcTarget, u64, u64, RoomUpdateParams)>>,
     pub gets: std::cell::RefCell<Vec<(RoomRpcTarget, u64, RoomIconGetParams)>>,
+    pub deletes: std::cell::RefCell<Vec<(RoomRpcTarget, u64, u64, RoomDeleteParams)>>,
 }
 
 #[cfg(test)]
@@ -803,6 +814,7 @@ impl TestRoomIcons {
             identity: PresetConnection { host_id: host_id.into(), epoch, conn_id: 1, boot_generation: 1, supported: false, resume_supported: false },
             generation: 1,
             supported,
+            delete_supported: false,
         }
     }
 }
@@ -862,6 +874,10 @@ impl HostBridge {
             }),
             tx: BridgeSender(tx),
             req_seq: AtomicU64::new(1),
+            cascade_nonce: {
+                let mut nonce = [0; 16];
+                ddg_agents_proto::id::fill_csprng(&mut nonce).ok().map(|_| u128::from_be_bytes(nonce))
+            },
             #[cfg(test)]
             test_rename: None,
             #[cfg(test)]
@@ -1964,10 +1980,12 @@ impl HostBridge {
         let state = self.clients.get(profile)?;
         let identity = state.preset_connection()?;
         let supported = state.client.supports_room_icons();
+        let delete_supported = state.client.supports_room_delete();
         (state.preset_connection().as_ref() == Some(&identity)).then_some(RoomConnection {
             identity,
             generation: state.generation,
             supported,
+            delete_supported,
         })
     }
 
@@ -1993,6 +2011,55 @@ impl HostBridge {
                 Err(())
             };
             let _ = tx.send(BridgeMessage::RoomIcon(target, RoomRpcReply::Icon { req_id, pixels }));
+        });
+        Some(req_id)
+    }
+
+    pub fn delete_room(
+        &self,
+        target: RoomRpcTarget,
+        instance_id: u64,
+        room_id: RoomId,
+        expected_tab_ids: Vec<TabId>,
+    ) -> Option<u64> {
+        if !target.connection.delete_supported
+            || self.room_connection(&target.profile).as_ref() != Some(&target.connection)
+        {
+            return None;
+        }
+        let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        let params = RoomDeleteParams {
+            host_id: target.connection.host_id().to_owned(),
+            room_id: room_id.clone(),
+            expected_tab_ids,
+            request_id: format!("room-delete-{:032x}-{req_id}", self.cascade_nonce?),
+        };
+        #[cfg(test)]
+        if let Some(test) = &self.test_room_icons {
+            test.deletes.borrow_mut().push((target, instance_id, req_id, params));
+            return Some(req_id);
+        }
+        let state = self.clients.get(&target.profile)?;
+        let (client, epoch, generation, tx) = (state.client.clone(), state.preset_epoch.clone(), state.generation, self.tx.clone());
+        self.rt.spawn(async move {
+            if !target.connection.is_live(&client, &epoch, generation) {
+                return;
+            }
+            let conn_id = target.connection.conn_id();
+            let result = client.room_delete_on_conn(conn_id, params).await;
+            let uncertain = result.as_ref().is_err_and(|err| {
+                matches!(err.data.kind, ErrorKind::Unavailable | ErrorKind::Internal)
+                    && !matches!(err.data.code.as_deref(), Some(ddg_agents_transport::client::CLOSE_REQUEST_NOT_SENT | "host_update_required"))
+            });
+            let _ = tx.send(BridgeMessage::RoomIcon(target.clone(), RoomRpcReply::Delete {
+                room_id, instance_id, req_id, result,
+            }));
+            if uncertain && target.connection.is_live(&client, &epoch, generation)
+                && let Ok(snapshot) = client.close_reconciliation_catalog(target.connection.host_id(), conn_id).await
+                && target.connection.is_live(&client, &epoch, generation)
+            {
+                tx.deliver_room_catalog_refresh(target, snapshot.seq, snapshot.catalog, None, |_| {});
+            }
         });
         Some(req_id)
     }
@@ -2331,88 +2398,96 @@ impl HostBridge {
 
     pub fn close_tab(
         &self,
-        host_id: &str,
-        tab_id: TabId,
-        peek_connection: Option<(&str, u64)>,
-    ) -> Option<String> {
-        let req_id = self.next_req_id("tab-close");
-        #[cfg(test)]
-        if peek_connection.is_some() && self.clients.is_empty() {
-            return Some(req_id);
-        }
-        let client = self.client(host_id)?;
-        let generation = self.generation(host_id);
-        let host_id = host_id.to_owned();
-        let tx = self.tx.clone();
-        let peek_connection = peek_connection.map(|(identity, conn)| (identity.to_owned(), conn));
-        let request = req_id.clone();
-        self.rt.spawn(async move {
-            let error = if let Some((identity, conn)) = &peek_connection
-                && !matches!(client.state(), ConnectionState::Connected { host_id, conn_id, .. }
-                    if host_id == *identity && conn_id == *conn)
-            {
-                "Connection changed before the session could be ended.".into()
-            } else {
-                match client.tab_close(tab_id.clone(), Some(request.clone())).await {
-                    Ok(_) => return,
-                    Err(e) if peek_connection.is_some() => format!("Failed to end session: {}", e.message),
-                    Err(e) => format!("Failed to close tab: {}", e.message),
-                }
-            };
-            let _ = tx.send(BridgeMessage::Host(
-                host_id,
-                generation,
-                BridgeEvent::TabCloseFailed {
-                    tab_id,
-                    peek_request: peek_connection.map(|_| request),
-                    message: error,
-                },
-            ));
-        });
-        Some(req_id)
-    }
-
-    pub fn close_tab_with_children(
-        &self,
-        host_id: &str,
+        host: &str,
         identity: &str,
         conn_id: u64,
-        parent: CloseTargetRef,
-        children: Vec<CloseTargetRef>,
+        tab_id: TabId,
         peek: bool,
     ) -> Option<String> {
-        let request_id = self.next_req_id("tab-close-children");
+        let request_id = self.next_req_id("tab-close");
         #[cfg(test)]
         if self.clients.is_empty() {
             return Some(request_id);
         }
-        let client = self.client(host_id)?;
-        let generation = self.generation(host_id);
-        let host_id = host_id.to_owned();
+        let client = self.client(host)?;
+        let generation = self.generation(host);
+        let host = host.to_owned();
+        let identity = identity.to_owned();
         let tx = self.tx.clone();
-        let params = TabCloseWithChildrenParams {
-            host_id: identity.to_owned(), parent, children, request_id: request_id.clone(),
-        };
+        let request = request_id.clone();
         self.rt.spawn(async move {
-            let request_id = params.request_id.clone();
-            let parent_tab_id = params.parent.tab_id.clone();
-            let result = if matches!(client.state(), ConnectionState::Connected {
-                host_id, conn_id: live_conn, ..
-            } if host_id == params.host_id && live_conn == conn_id) {
-                client.tab_close_with_children(params).await.map_err(|error| TabCloseWithChildrenError {
-                    message: format!("The end request was not confirmed: {}. Inspect current sessions before trying again.", error.message),
-                    uncertain: true,
-                })
-            } else {
-                Err(TabCloseWithChildrenError {
-                    message: "Connection changed before the session could be ended.".into(),
-                    uncertain: false,
-                })
-            };
-            let _ = tx.send(BridgeMessage::Host(host_id, generation,
-                BridgeEvent::TabCloseWithChildrenFinished { request_id, parent_tab_id, peek, result }));
+            let result = client.tab_close_on_conn(&identity, conn_id, tab_id.clone(), request.clone()).await;
+            if let Err(error) = result {
+                let action = if peek { "end session" } else { "close tab" };
+                let message = format!("Could not confirm {action}: {}", error.message);
+                let _ = tx.send(BridgeMessage::Host(host, generation, BridgeEvent::TabCloseFailed {
+                    tab_id, peek_request: peek.then_some(request), message,
+                }));
+            } else if peek {
+                Self::send_close_catalog(client, tx, host, identity, conn_id, generation, request).await;
+            }
         });
         Some(request_id)
+    }
+
+    pub fn close_tab_cascade(
+        &self,
+        host: &str,
+        identity: &str,
+        conn_id: u64,
+        parent: CloseTargetRef,
+        peek: bool,
+    ) -> Option<String> {
+        let nonce = self.cascade_nonce?;
+        let request_id = self.next_req_id(&format!("tab-close-cascade-{nonce:032x}"));
+        #[cfg(test)]
+        if self.clients.is_empty() {
+            return Some(request_id);
+        }
+        let client = self.client(host)?;
+        let generation = self.generation(host);
+        let host = host.to_owned();
+        let tx = self.tx.clone();
+        let params = TabCloseCascadeParams {
+            host_id: identity.to_owned(), parent, request_id: request_id.clone(),
+        };
+        self.rt.spawn(async move {
+            use ddg_agents_transport::client::CLOSE_REQUEST_NOT_SENT;
+
+            let request_id = params.request_id.clone();
+            let parent_tab_id = params.parent.tab_id.clone();
+            let result = client.tab_close_cascade_on_conn(conn_id, params).await.map_err(|error| {
+                let uncertain = !matches!(error.data.code.as_deref(), Some(CLOSE_REQUEST_NOT_SENT | "host_update_required"));
+                let message = if uncertain {
+                    format!("The end request was not confirmed: {}. Inspect current sessions before trying again.", error.message)
+                } else {
+                    error.message
+                };
+                TabCloseCascadeError { message, uncertain }
+            });
+            let _ = tx.send(BridgeMessage::Host(host, generation,
+                BridgeEvent::TabCloseCascadeFinished { request_id, parent_tab_id, peek, result }));
+        });
+        Some(request_id)
+    }
+
+    pub fn refresh_close_catalog(&self, host: &str, identity: &str, conn_id: u64, request_id: String) {
+        let Some(client) = self.client(host) else { return; };
+        let (host, identity, generation, tx) = (host.to_owned(), identity.to_owned(), self.generation(host), self.tx.clone());
+        self.rt.spawn(Self::send_close_catalog(client, tx, host, identity, conn_id, generation, request_id));
+    }
+
+    async fn send_close_catalog(
+        client: Arc<HostClient>, tx: BridgeSender, host: String, identity: String,
+        conn_id: u64, generation: Option<u64>, request_id: String,
+    ) {
+        let event = match client.close_reconciliation_catalog(&identity, conn_id).await {
+            Ok(snapshot) => BridgeEvent::CloseCatalogRefreshed {
+                request_id, conn_id, seq: snapshot.seq, catalog: snapshot.catalog,
+            },
+            Err(_) => BridgeEvent::CloseCatalogRefreshFailed { request_id, conn_id },
+        };
+        let _ = tx.send(BridgeMessage::Host(host, generation, event));
     }
 
     pub fn restart_tab(&self, host_id: &str, tab_id: TabId, cols: u16, rows: u16) {
@@ -2704,9 +2779,9 @@ async fn ut08_managed_bridge_refresh_reuses_subscription_and_old_connection_cann
 
 #[cfg(all(test, unix))]
 #[tokio::test]
-async fn parent_close_bridge_checks_connection_and_sends_exact_batch_once() {
+async fn cascade_close_bridge_pins_connection_and_classifies_delivery() {
     use ddg_agents_proto::frame::{CONTROL_CHANNEL, Frame, FrameKind, HEADER_LEN, decode_header};
-    use ddg_agents_proto::host::FEATURE_PARENT_CLOSE_V1;
+    use ddg_agents_proto::host::FEATURE_PARENT_CLOSE_CASCADE_V1;
     use ddg_agents_proto::rpc::{Request, Response};
     use ddg_agents_proto::terminal::PROTOCOL_VERSION;
     use serde_json::json;
@@ -2730,11 +2805,11 @@ async fn parent_close_bridge_checks_connection_and_sends_exact_batch_once() {
     }
 
     async fn finished(inbox: &mut BridgeInbox, expected_id: &str, expected_peek: bool)
-        -> Result<TabCloseWithChildrenResult, TabCloseWithChildrenError>
+        -> Result<TabCloseCascadeResult, TabCloseCascadeError>
     {
         loop {
             let event = inbox.recv().await.unwrap().message;
-            if let BridgeMessage::Host(profile, Some(_), BridgeEvent::TabCloseWithChildrenFinished {
+            if let BridgeMessage::Host(profile, Some(_), BridgeEvent::TabCloseCascadeFinished {
                 request_id, parent_tab_id, peek, result,
             }) = event {
                 assert_eq!((profile.as_str(), request_id.as_str(), parent_tab_id.as_str(), peek),
@@ -2761,7 +2836,7 @@ async fn parent_close_bridge_checks_connection_and_sends_exact_batch_once() {
         assert_eq!(hello.method, "hello");
         let response = Response::ok(hello.id, json!({
             "protocol_version": PROTOCOL_VERSION, "host_id": "fixture", "conn_id": 7,
-            "boot_generation": 1, "features": [FEATURE_PARENT_CLOSE_V1],
+            "boot_generation": 1, "features": [FEATURE_PARENT_CLOSE_CASCADE_V1],
         }));
         peer.get_mut().write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes()).await.unwrap();
         let req = request(&mut peer).await;
@@ -2769,23 +2844,21 @@ async fn parent_close_bridge_checks_connection_and_sends_exact_batch_once() {
         reply(&mut peer, req.id, json!({"seq": 1, "catalog": Catalog::empty("fixture"), "channel": 1})).await;
 
         let parent = CloseTargetRef { tab_id: "parent".into(), run_generation: 3 };
-        let children = vec![CloseTargetRef { tab_id: "child".into(), run_generation: 11 },
-            CloseTargetRef { tab_id: "other-child".into(), run_generation: 19 }];
         for (identity, conn_id) in [("wrong-identity", 7), ("fixture", 6)] {
-            let id = bridge.close_tab_with_children("local", identity, conn_id, parent.clone(), children.clone(), true).unwrap();
+            let id = bridge.close_tab_cascade("local", identity, conn_id, parent.clone(), true).unwrap();
             let error = finished(&mut inbox, &id, true).await.err().expect("stale close rejected");
             assert!(!error.uncertain);
             assert_eq!(error.message, "Connection changed before the session could be ended.");
         }
         let mut previous = None;
-        for (sent, peek) in [(vec![], false), (children, true)] {
-            let id = bridge.close_tab_with_children("local", "fixture", 7, parent.clone(), sent.clone(), peek).unwrap();
+        for peek in [false, true] {
+            let id = bridge.close_tab_cascade("local", "fixture", 7, parent.clone(), peek).unwrap();
             assert_ne!(previous.as_ref(), Some(&id));
             previous = Some(id.clone());
             let req = request(&mut peer).await;
-            assert_eq!(req.method, "host.tab_close_with_children");
+            assert_eq!(req.method, "host.tab_close_cascade");
             assert_eq!(req.params, json!({
-                "host_id": "fixture", "parent": parent, "children": sent, "request_id": id,
+                "host_id": "fixture", "parent": parent, "request_id": id,
             }));
             if peek {
                 // Disconnect after reading the request, before sending any result.
@@ -2794,12 +2867,12 @@ async fn parent_close_bridge_checks_connection_and_sends_exact_batch_once() {
                 assert!(error.uncertain);
                 return;
             }
-            let outcome = json!({"removed_room": true, "children": []});
+            let outcome = json!({"removed_room": true, "descendants": []});
             reply(&mut peer, req.id, outcome.clone()).await;
             let result = finished(&mut inbox, &id, peek).await.ok().expect("reply delivered");
             assert_eq!(serde_json::to_value(result).unwrap(), outcome);
         }
-    }).await.expect("isolated parent-close bridge fixture timed out");
+    }).await.expect("isolated cascade-close bridge fixture timed out");
 }
 
 #[cfg(test)]

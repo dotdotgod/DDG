@@ -3,7 +3,7 @@
 # =============================================================================
 # Stage 1: Build libghostty-vt 1.0.1 statically from official release tarballs
 # =============================================================================
-FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS vt-builder
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS vt-builder
 ARG BUILDARCH
 
 ENV ZIG_VERSION=0.17.1 \
@@ -60,7 +60,7 @@ RUN set -eux; \
 # =============================================================================
 # Stage 2: Compile ddg-terminal-server and ddg-host
 # =============================================================================
-FROM --platform=$BUILDPLATFORM rust:1-bookworm AS rust-builder
+FROM --platform=$BUILDPLATFORM rust:1.100.1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS rust-builder
 ARG BUILDARCH
 ARG TARGETARCH
 
@@ -70,8 +70,10 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-# Exclude macOS/desktop GPUI client from the headless Linux server image.
-RUN sed -i '/"native",/d' Cargo.toml
+# Keep the workspace intact for --locked without copying or building the desktop client.
+COPY native/Cargo.toml native/Cargo.toml
+RUN mkdir -p native/src \
+    && printf '%s\n' 'compile_error!("desktop is not built in this headless image");' > native/src/main.rs
 
 ENV GHOSTTY_VT_LIB_DIR=/opt/ghostty-vt/lib
 RUN set -eux; \
@@ -97,7 +99,7 @@ RUN set -eux; \
         RELEASE_DIR="target/${RUST_TARGET}/release"; \
         STRIP="${CROSS_PREFIX}-strip"; \
     fi; \
-    cargo build --release "$@" --bin ddg-terminal-server --bin ddg-host; \
+    cargo build --locked --release "$@" -p ddg-terminal-server -p ddg-agents-host --bin ddg-terminal-server --bin ddg-host; \
     install -Dt /out/bin "${RELEASE_DIR}/ddg-terminal-server" "${RELEASE_DIR}/ddg-host"; \
     "${STRIP}" /out/bin/ddg-terminal-server /out/bin/ddg-host
 
@@ -110,7 +112,7 @@ FROM rust-builder AS release-builder
 ARG BUILDARCH
 ARG TARGETARCH
 RUN test "${TARGETARCH}" = "${BUILDARCH}" \
-    && cargo build --locked --release --bin ddg \
+    && cargo build --locked --release -p ddg-agents-cli --bin ddg \
     && install -Dt /out/bin target/release/ddg \
     && strip /out/bin/ddg
 
@@ -121,7 +123,7 @@ COPY THIRD_PARTY_NOTICES.txt /THIRD_PARTY_NOTICES.txt
 # =============================================================================
 # Stage 3: Minimal non-root runtime image (tini + optional hardened sshd)
 # =============================================================================
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \

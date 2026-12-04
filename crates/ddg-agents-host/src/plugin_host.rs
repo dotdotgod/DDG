@@ -1372,7 +1372,7 @@ async fn hello(
     Ok(hello.methods)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 async fn handle_plugin_reverse_call(
     plugin_name: &str,
     caps: &HashSet<PluginCapability>,

@@ -9,6 +9,10 @@
 
 ## Reports
 
+- [클립보드 이미지·PDF 초안 첨부: 플래닝 최종 완료 보고서](report/2026-12-04/clipboard-image-paste/PLANNING.md) — 계획 작성·저장 완료; FZ·구현·실기·머지 미수행 (0/24 PASS).
+
+- [DDG 탭 별칭과 에이전트 대화 이름: 계획 작성 보고서](report/2026-11-30/agent-session-name-sync/PLANNING.md) — 계획 완료; 구현·검증·머지 미수행.
+
 - [Plugin system phases 1–3 report index](report/2026-11-29/plugin-system/README.md) — [R0 and I1–I10 implementation batch](report/2026-11-29/plugin-system/BATCH_I1_I10.md); S1, [S2 macOS window](report/2026-11-29/plugin-system/VERIFY_V2.md), [S3 remote SSH](report/2026-11-29/plugin-system/VERIFY_V3.md), S4, and regression checks complete; Release checks on a real network and hands-on Windows/mobile checks NOT RUN
 - [Agent local notifications planning report](report/2026-11-29/agent-local-notifications/README.md) — Planning complete; implementation, verification, and merge not performed
 

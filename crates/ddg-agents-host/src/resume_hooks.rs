@@ -22,15 +22,19 @@ pub(crate) static OPERATIONS: Mutex<()> = Mutex::new(());
 
 pub(crate) struct Hooks {
     account: Option<Account>,
+    #[cfg(unix)]
     helper: PathBuf,
+    #[cfg(unix)]
     host: Option<PathBuf>,
 }
 
 impl Hooks {
-    pub fn current(paths: &Paths) -> Self {
+    pub fn current(#[cfg(unix)] paths: &Paths, #[cfg(not(unix))] _paths: &Paths) -> Self {
         Self {
             account: Account::current(),
+            #[cfg(unix)]
             helper: paths.state_dir.join("hooks/ddg-resume-hook.sh"),
+            #[cfg(unix)]
             host: std::env::current_exe().ok(),
         }
     }

@@ -2,6 +2,7 @@ target/
 .git/
 docs/
 assets/
-native/
+native/*
+!native/Cargo.toml
 *.log
 /tmp/

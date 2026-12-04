@@ -49,6 +49,9 @@ pub(super) struct WorktreeState {
     context: Option<(RoomKey, Option<WorktreeScope>)>,
     seq: u64,
     tab_request: Option<WorktreeTicket>,
+    pending_attach_notice: Option<WorktreeTicket>,
+    #[cfg(test)]
+    pub(super) repo_picker: Option<tokio::sync::oneshot::Sender<Option<PathBuf>>>,
     pending_tab: Option<(WorktreeTicket, TabId)>,
     keyboard: bool,
 }
@@ -61,7 +64,6 @@ struct Inventory {
 
 #[derive(Clone)]
 enum WorktreeAction {
-    Attach,
     Detach(AttachedRepoRecord),
     Create(AttachedRepoRecord),
     Remove(AttachedRepoRecord, WorktreeInfo),
@@ -70,7 +72,6 @@ enum WorktreeAction {
 pub(super) struct WorktreeModal {
     key: RoomKey,
     connection: WorktreeConnection,
-    id: u64,
     action: WorktreeAction,
     inputs: Vec<Entity<ModalTextInput>>,
     field: usize,
@@ -80,6 +81,8 @@ pub(super) struct WorktreeModal {
     error: Option<String>,
 }
 
+const ATTACH_SENT: &str = "Repository attach was already sent to the host; waiting for host confirmation.";
+const ATTACH_LOST: &str = "Connection lost while attaching the repository. Check the room after reconnecting.";
 const MODES: [&str; 3] = ["New Branch", "Existing Branch", "Detached"];
 
 pub(super) fn layout_matches_tabs(layout: &RoomLayout, tabs: &[TabRecord]) -> bool {
@@ -172,7 +175,7 @@ impl Desktop {
             .find(|room| room.id == key.room_id)
     }
 
-    fn worktree_status(&self, host: &str) -> Option<&'static str> {
+    pub(super) fn worktree_status(&self, host: &str) -> Option<&'static str> {
         if !self.machine(host).is_some_and(MachineView::has_live_catalog)
             || self.bridge.worktree_connection(host).is_none()
         {
@@ -226,7 +229,6 @@ impl Desktop {
             let target_exists =
                 self.worktree_room(&modal.key)
                     .is_some_and(|room| match &modal.action {
-                        WorktreeAction::Attach => true,
                         WorktreeAction::Create(repo) | WorktreeAction::Remove(repo, _) => {
                             room.repos.iter().any(|r| r.id == repo.id)
                         }
@@ -274,6 +276,7 @@ impl Desktop {
             if inventory.contains_key(key)
                 || self.worktree_status(&key.host_id).is_some()
                 || matches!(&self.active_overlay, Some(ActiveOverlay::Worktree(modal)) if modal.key == *key && modal.pending.is_some())
+                || self.room_repo_pending().is_some_and(|ticket| ticket.key == *key)
             {
                 continue;
             }
@@ -345,6 +348,7 @@ impl Desktop {
         &mut self,
         ticket: WorktreeTicket,
         result: Result<WorktreeReply, RpcError>,
+        cx: &mut Context<Self>,
     ) -> bool {
         if !self
             .machine(&ticket.key.host_id)
@@ -356,6 +360,15 @@ impl Desktop {
                 != Some(&ticket.connection)
         {
             return false;
+        }
+        if self.room_repo_pending() == Some(&ticket) {
+            // Catalog/connection events may reach the editor before this reply.
+            self.dismiss_unavailable_room_rename(cx);
+        }
+        if self.room_repo_pending() == Some(&ticket)
+            || self.worktrees.pending_attach_notice.as_ref() == Some(&ticket)
+        {
+            return self.apply_room_repo_reply(&ticket, result, cx);
         }
         if self.worktrees.tab_request.as_ref() == Some(&ticket) {
             self.worktrees.tab_request = None;
@@ -429,7 +442,6 @@ impl Desktop {
                         ),
                     };
                     self.notice = Some(match reply {
-                        WorktreeReply::Attached => "Repository attached.".into(),
                         WorktreeReply::Detached => {
                             "Repository detached. Git files and sessions were not removed.".into()
                         }
@@ -612,7 +624,7 @@ impl Desktop {
             .into_any_element()
     }
 
-    fn worktree_badge(message: &str) -> Div {
+    pub(super) fn worktree_badge(message: &str) -> Div {
         let display = sanitize_display_text(message, 1024);
         let selector = display.clone();
         div()
@@ -837,29 +849,6 @@ impl Desktop {
             }))
     }
 
-    pub(super) fn worktree_room_controls(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let room = self.room()?;
-        let key = RoomKey {
-            host_id: self.active_host_id.clone(),
-            room_id: room.id.clone(),
-        };
-        if let Some(status) = self.worktree_status(&key.host_id) {
-            return (status == "host_update_required" || !room.repos.is_empty())
-                .then(|| Self::worktree_badge(status).id("worktree-room-status"));
-        }
-        Some(
-            Self::action_button(
-                cx,
-                "attach-repo",
-                "Attach Repo…",
-                move |this, window, cx| {
-                    this.open_worktree_modal(key.clone(), WorktreeAction::Attach, window, cx);
-                },
-            )
-            .debug_selector(|| "attach-repo".into()),
-        )
-    }
-
     pub(super) fn scoped_tab_reorder_controls(&self, cx: &mut Context<Self>) -> Option<Div> {
         let room = self.room()?;
         if room.repos.is_empty() || !self.is_active_connected() || !self.active_scope_available() {
@@ -979,6 +968,101 @@ impl Desktop {
             })
     }
 
+    fn room_repo_pending(&self) -> Option<&WorktreeTicket> {
+        let Some(ActiveOverlay::RenameModal(state)) = &self.active_overlay else { return None };
+        state.room_edit.as_ref()?.repo_pending.as_ref()
+    }
+
+    pub(super) fn submit_room_repo_attach(&mut self, instance: u64, cx: &mut Context<Self>) {
+        let Some(ActiveOverlay::RenameModal(state)) = &self.active_overlay else { return };
+        let (RenameTarget::Room(key), Some(edit)) = (&state.target, &state.room_edit) else { return };
+        if edit.instance_id != instance || !self.room_repo_editable(state, key)
+            || self.rename_has_marked(state, cx)
+        {
+            return;
+        }
+        let path = edit.repo_input.read(cx).value().to_owned();
+        let ticket = if is_absolute_host_path(&path) { self.ticket(key.clone()) } else { None };
+        let Some(ActiveOverlay::RenameModal(state)) = &mut self.active_overlay else { return };
+        let edit = state.room_edit.as_mut().unwrap();
+        edit.repo_notice = None;
+        if let Some(ticket) = ticket {
+            edit.repo_error = None;
+            edit.repo_pending = Some(ticket.clone());
+            self.worktrees.inventory.remove(&ticket.key);
+            let room_id = ticket.key.room_id.clone();
+            self.bridge.request_worktree(ticket, WorktreeCommand::Attach(RoomAttachRepoParams {
+                room_id,
+                path,
+                label: None,
+            }));
+        } else {
+            edit.repo_error = Some("Enter an absolute path on the target machine.".into());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn note_room_repo_dismissed(&mut self, ticket: WorktreeTicket, target_lost: bool) {
+        let connected = self.worktree_status(&ticket.key.host_id) != Some("offline")
+            && self.bridge.worktree_connection(&ticket.key.host_id).as_ref() == Some(&ticket.connection);
+        self.notice = Some(if !target_lost {
+            ATTACH_SENT
+        } else if !connected {
+            ATTACH_LOST
+        } else {
+            "The room is no longer available. Repository attach was already sent to the host."
+        }.into());
+        if connected {
+            self.worktrees.pending_attach_notice = Some(ticket);
+        }
+    }
+
+    pub(super) fn reconcile_room_repo_connections(&mut self, cx: &mut Context<Self>) {
+        let disconnected = |ticket: &WorktreeTicket| {
+            self.worktree_status(&ticket.key.host_id) == Some("offline")
+                || self.bridge.worktree_connection(&ticket.key.host_id).as_ref() != Some(&ticket.connection)
+        };
+        let lost_editor = self.room_repo_pending().is_some_and(disconnected);
+        if self.worktrees.pending_attach_notice.as_ref().is_some_and(disconnected) {
+            self.worktrees.pending_attach_notice = None;
+            self.notice = Some(ATTACH_LOST.into());
+        }
+        if lost_editor {
+            self.dismiss_rename(true, cx);
+        }
+    }
+
+    fn apply_room_repo_reply(
+        &mut self,
+        ticket: &WorktreeTicket,
+        result: Result<WorktreeReply, RpcError>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let error = match result {
+            Ok(WorktreeReply::Attached) => None,
+            Err(error) => Some(error.message),
+            _ => unreachable!("repository attach returned a non-attach response"),
+        };
+        if error.is_none() {
+            self.worktrees.inventory.remove(&ticket.key);
+        }
+        if let Some(ActiveOverlay::RenameModal(state)) = &mut self.active_overlay
+            && let Some(edit) = &mut state.room_edit
+            && edit.repo_pending.as_ref() == Some(ticket)
+        {
+            edit.repo_pending = None;
+            edit.repo_error = error;
+            if edit.repo_error.is_none() {
+                edit.repo_input.update(cx, |input, _| input.set_worktree_value(""));
+                edit.repo_notice = Some("Repository attached.".into());
+            }
+        } else {
+            self.worktrees.pending_attach_notice = None;
+            self.notice = Some(error.unwrap_or_else(|| "Repository attached.".into()));
+        }
+        true
+    }
+
     fn open_worktree_modal(
         &mut self,
         key: RoomKey,
@@ -990,11 +1074,10 @@ impl Desktop {
         if self.active_overlay.is_some() || self.worktree_status(&key.host_id).is_some() {
             return;
         }
-        let Some(ticket) = self.ticket(key.clone()) else {
+        let Some(connection) = self.bridge.worktree_connection(&key.host_id) else {
             return;
         };
         let count = match action {
-            WorktreeAction::Attach => 1,
             WorktreeAction::Create(_) => 3,
             _ => 0,
         };
@@ -1005,8 +1088,7 @@ impl Desktop {
         self.worktrees.keyboard = false;
         self.active_overlay = Some(ActiveOverlay::Worktree(Box::new(WorktreeModal {
             key,
-            connection: ticket.connection,
-            id: ticket.seq,
+            connection,
             action,
             inputs,
             field: 0,
@@ -1030,17 +1112,12 @@ impl Desktop {
         let room_id = modal.key.room_id.clone();
         let field = |i: usize| modal.inputs[i].read(cx).value().to_owned();
         let command = match &modal.action {
-            WorktreeAction::Attach | WorktreeAction::Create(_)
+            WorktreeAction::Create(_)
                 if !is_absolute_host_path(modal.inputs[0].read(cx).value()) =>
             {
                 modal.error = Some("Enter an absolute path on the target machine.".into());
                 return;
             }
-            WorktreeAction::Attach => WorktreeCommand::Attach(RoomAttachRepoParams {
-                room_id,
-                path: field(0),
-                label: None,
-            }),
             WorktreeAction::Detach(repo) => WorktreeCommand::Detach(RoomDetachRepoParams {
                 room_id,
                 repo_id: repo.id.clone(),
@@ -1088,47 +1165,6 @@ impl Desktop {
         self.bridge.request_worktree(ticket, command);
     }
 
-    fn pick_repo_folder(&mut self, cx: &mut Context<Self>) {
-        let Some(ActiveOverlay::Worktree(modal)) = &self.active_overlay else {
-            return;
-        };
-        let id = modal.id;
-        let result = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Attach Git Repository".into()),
-        });
-        cx.spawn(async move |desktop, cx| {
-            let Ok(result) = result.await else { return };
-            let _ = desktop.update(cx, |this, cx| {
-                this.sync_worktree_context();
-                let Some(ActiveOverlay::Worktree(modal)) = &mut this.active_overlay else {
-                    return;
-                };
-                if modal.id != id || modal.pending.is_some() {
-                    return;
-                }
-                match result {
-                    Ok(Some(paths)) => {
-                        if let Some(path) = paths.first() {
-                            if let Some(path) = path.to_str() {
-                                modal.inputs[0]
-                                    .update(cx, |input, _| input.set_worktree_value(path));
-                            } else {
-                                modal.error = Some("The selected path is not valid UTF-8.".into());
-                            }
-                        }
-                    }
-                    Ok(None) => return,
-                    Err(error) => modal.error = Some(error.to_string()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     pub(super) fn worktree_input_is_current(&self, input: EntityId) -> bool {
         matches!(&self.active_overlay, Some(ActiveOverlay::Worktree(modal)) if modal.pending.is_none()
             && modal.inputs.get(modal.field).is_some_and(|field| field.entity_id() == input))
@@ -1142,10 +1178,6 @@ impl Desktop {
         let room = self.worktree_room(&modal.key)?;
         let pending = modal.pending.is_some();
         let (title, detail) = match &modal.action {
-            WorktreeAction::Attach => (
-                "Attach Repo",
-                "Link an existing Git repository without changing its files.".into(),
-            ),
             WorktreeAction::Detach(repo) => (
                 "Detach Repo",
                 format!(
@@ -1189,7 +1221,6 @@ impl Desktop {
             }
         };
         let fields: &[&str] = match &modal.action {
-            WorktreeAction::Attach => &["Repository absolute path"],
             WorktreeAction::Create(_) => match modal.mode {
                 0 => &[
                     "Worktree absolute path",
@@ -1212,9 +1243,6 @@ impl Desktop {
             .min_h_0().flex().flex_col().gap_2()
             .child(div().text_xs().child(format!("Machine: {} ({}) · Room: {}", host.profile.label, modal.key.host_id, room.label())))
             .children(detail.lines().map(|s| div().child(sanitize_display_text(s, 1024))))
-            .when(!pending && matches!(modal.action, WorktreeAction::Attach) && matches!(host.profile.transport, HostTransport::Local { .. }), |d| {
-                d.child(Self::action_button(cx, "pick-repo-folder", "Choose Folder…", |this, _, cx| this.pick_repo_folder(cx)))
-            })
             .when(matches!(modal.action, WorktreeAction::Create(_)), |d| d.child(div().text_xs().text_color(rgb(0xbcbcbc))
                 .child("Alt+←/→ Change mode · Tab Next field"))
                 .child(div().flex().flex_wrap().gap_1()

@@ -232,7 +232,41 @@ pub(super) async fn attach(
     path: &str,
     label: Option<&str>,
 ) -> Result<AttachedRepoRecord, RpcError> {
-    let path = absolute(path)?;
+    resolve_repo(absolute(path)?, label).await.map_err(|err| err.failure.into())
+}
+
+pub(super) enum AutoProbeOutcome {
+    Repo(AttachedRepoRecord),
+    NotGitRepo,
+    TransientError(Code, String),
+}
+
+pub(super) async fn probe_auto_attach(path: &str) -> AutoProbeOutcome {
+    let path = match absolute(path) {
+        Ok(path) => path,
+        Err(err) => return AutoProbeOutcome::TransientError(Code::GitCommandFailed, err.message),
+    };
+    match resolve_repo(path, None).await {
+        Ok(repo) => AutoProbeOutcome::Repo(repo),
+        Err(ResolveError { confirmed_non_git: true, .. }) => AutoProbeOutcome::NotGitRepo,
+        Err(ResolveError { failure: Failure(code, msg), .. }) => {
+            AutoProbeOutcome::TransientError(code, msg)
+        }
+    }
+}
+
+struct ResolveError {
+    confirmed_non_git: bool,
+    failure: Failure,
+}
+
+impl From<Failure> for ResolveError {
+    fn from(failure: Failure) -> Self {
+        Self { confirmed_non_git: false, failure }
+    }
+}
+
+async fn resolve_repo(path: &Path, label: Option<&str>) -> Result<AttachedRepoRecord, ResolveError> {
     directory(path)?;
     let output = run(
         path,
@@ -241,7 +275,11 @@ pub(super) async fn attach(
         READ,
     )
     .await?
-    .checked(None)?;
+    .checked(None)
+    .map_err(|failure| ResolveError {
+        confirmed_non_git: matches!(failure, Failure(Code::NotAGitRepo, _)),
+        failure,
+    })?;
     let output = output.strip_suffix(b"\n").ok_or_else(bad_inventory)?;
     #[cfg(windows)]
     let output = output.strip_suffix(b"\r").unwrap_or(output);

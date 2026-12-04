@@ -5,7 +5,8 @@ mod common;
 use common::{HostSandbox, code, control_note, executor};
 use ddg_agents_proto::frame::{Frame, FrameKind, decode_resize};
 use ddg_agents_proto::host::{
-    ChildCloseStatus, FEATURE_DEFAULT_SIZE_FIT_V1, FEATURE_PARENT_CLOSE_V1, HostHelloResult,
+    ChildCloseStatus, FEATURE_DEFAULT_SIZE_FIT_V1, FEATURE_PARENT_CLOSE_CASCADE_V1,
+    FEATURE_PARENT_CLOSE_V1, HostHelloResult, TabCloseCascadeResult,
     RoomCreateResult, RoomVisibility, SessionCreateResult, SessionMoveResult, SessionRestartResult,
     TabAttachResult, TabCloseWithChildrenResult, TabCreateResult, TabRestartResult, TabSplitResult,
 };
@@ -487,6 +488,56 @@ fn parent_close_advertises_and_ends_only_approved_runs() {
         ),
         "token_revoked"
     );
+}
+
+#[test]
+fn cascade_close_recurses_but_leaves_a_promoted_branch_running() {
+    let mut sb = HostSandbox::new("cascade-close");
+    sb.start_host();
+    let mut operator = sb.connect();
+    let hello: HostHelloResult = operator
+        .call(
+            "hello",
+            json!({"protocol_version": ddg_agents_proto::terminal::PROTOCOL_VERSION}),
+        )
+        .unwrap();
+    assert!(hello.features.iter().any(|f| f == FEATURE_PARENT_CLOSE_CASCADE_V1));
+    let visible = operator.visible();
+    let parent = &visible.room.tabs[0];
+    let (parent_token, _) = sb.get_token(&parent.id);
+    let mut bridge = sb.connect();
+    let child = bridge.hidden(&parent_token, "exec cat").session;
+    let (child_token, _) = sb.get_token(&child.session_id);
+    let grandchild = bridge.hidden(&child_token, "exec cat").session;
+    let promoted = bridge.hidden(&parent_token, "exec cat").session;
+    let (promoted_token, _) = sb.get_token(&promoted.session_id);
+    let survivor = bridge.hidden(&promoted_token, "exec cat").session;
+    operator.call::<SessionMoveResult>("host.tab_move", json!({
+        "tab_id": promoted.session_id,
+        "target": {"kind": "new_room"}
+    })).unwrap();
+    let request = json!({
+        "host_id": hello.host_id, "request_id": "integration-cascade",
+        "parent": {"tab_id": parent.id, "run_generation": parent.run_generation}
+    });
+    assert_eq!(code(bridge.call::<Value>("host.tab_close_cascade", request.clone()).unwrap_err()), "permission_denied");
+    let result: TabCloseCascadeResult = operator.call("host.tab_close_cascade", request.clone()).unwrap();
+    assert!(result.removed_room);
+    assert_eq!(result.descendants.len(), 2);
+    for (outcome, expected) in result.descendants.iter().zip([&child, &grandchild]) {
+        assert_eq!(outcome.tab_id, expected.session_id);
+        assert_eq!(outcome.run_generation, expected.run_generation);
+        assert_eq!(outcome.status, ChildCloseStatus::Ended);
+    }
+    assert_eq!(operator.call::<TabCloseCascadeResult>("host.tab_close_cascade", request).unwrap(), result);
+    let catalog = operator.catalog().catalog;
+    let find = |id: &str| catalog.rooms.iter().flat_map(|room| &room.tabs).find(|tab| tab.id == id);
+    for id in [&parent.id, &child.session_id, &grandchild.session_id] {
+        assert!(find(id).is_none(), "{id}");
+    }
+    for id in [&promoted.session_id, &survivor.session_id] {
+        assert!(find(id).unwrap().pty_id.is_some(), "{id}");
+    }
 }
 
 fn catalog_missing(bytes: &[u8], session: &str) -> bool {
