@@ -53,7 +53,15 @@ use ddg_agents_proto::host::{
     ResumePolicyGetResult, ResumePolicySetParams, ResumePolicySetResult, TabResumeParams,
     TabResumeResult, TabSetResumeExcludedParams, TabSetResumeExcludedResult,
 };
-use ddg_agents_proto::rpc::{ErrorKind, Notification, Request, Response, RpcError};
+use ddg_agents_proto::host::{
+    ATTACHMENT_CHUNK_MAX_BYTES, AttachmentStageAbortParams, AttachmentStageAbortResult,
+    AttachmentStageBeginParams,
+    AttachmentStageBeginResult, AttachmentStageChunkParams, AttachmentStageChunkResult,
+    AttachmentStageCommitParams, AttachmentStageCommitResult, ManagedRootOs,
+    is_attachment_staged_batch_id, validate_attachment_upload_id,
+};
+use ddg_agents_proto::id::encode_base64;
+use ddg_agents_proto::rpc::{ErrorKind, JSONRPC_VERSION, Notification, Request, Response, RpcError};
 use ddg_agents_proto::terminal::{
     AgentStatus, ControlMode, ForegroundHint, PingResult, PtyClaimControlResult,
     PtyReleaseControlResult,
@@ -61,6 +69,7 @@ use ddg_agents_proto::terminal::{
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -715,6 +724,19 @@ impl HostClient {
             .ok_or_else(|| RpcError::new(ErrorKind::Unavailable, "not connected to host", None))
     }
 
+    /// Capture the connection before asking for approval. Never obtain a new
+    /// stager for an already approved batch after a reconnect.
+    pub fn attachment_stager(self: &Arc<Self>) -> Result<AttachmentStager, AttachmentStageError> {
+        let conn = self.connection().ok_or(AttachmentStageError::NotPublished)?;
+        if !conn.hello.supports_session_attachments() {
+            return Err(AttachmentStageError::Unsupported);
+        }
+        Ok(AttachmentStager {
+            client: Arc::clone(self),
+            conn,
+        })
+    }
+
     pub fn is_connected(&self) -> bool {
         self.active
             .lock()
@@ -1109,6 +1131,20 @@ impl HostClient {
         attach: PendingAttach,
         timeout: Duration,
     ) -> Result<(Arc<ActiveConn>, Value), RpcError> {
+        let resp = Self::call_response_on(&conn, method, params, attach, timeout).await?;
+        match resp.error {
+            Some(err) => Err(err),
+            None => Ok((conn, resp.result.unwrap_or(Value::Null))),
+        }
+    }
+
+    async fn call_response_on(
+        conn: &ActiveConn,
+        method: &str,
+        params: Value,
+        attach: PendingAttach,
+        timeout: Duration,
+    ) -> Result<Response, RpcError> {
         let id = conn.next_id.fetch_add(1, Ordering::Relaxed);
         let req = Request::new(id, method, params);
         let bytes = serde_json::to_vec(&req)
@@ -1136,7 +1172,7 @@ impl HostClient {
                 None,
             ));
         }
-        let resp = tokio::time::timeout(timeout, rx)
+        tokio::time::timeout(timeout, rx)
             .await
             .map_err(|_| {
                 conn.pending
@@ -1155,11 +1191,7 @@ impl HostClient {
                     "host connection closed before reply",
                     None,
                 )
-            })?;
-        match resp.error {
-            Some(err) => Err(err),
-            None => Ok((conn, resp.result.unwrap_or(Value::Null))),
-        }
+            })
     }
 
     async fn worktree_call<T: DeserializeOwned>(
@@ -1837,6 +1869,314 @@ host_rpc_methods! { worktree_call;
     session_worktree_list: SessionWorktreeListParams => WorktreeListResult,
     session_worktree_create: SessionWorktreeCreateParams => WorktreeCreateResult,
     session_worktree_remove: SessionWorktreeRemoveParams => WorktreeRemoveResult,
+}
+
+/// Result of staging only; no variant implies a change to a runner's draft.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttachmentStageError {
+    Unsupported,
+    InvalidBatch,
+    Cancelled,
+    Refused(ErrorKind),
+    /// No commit was sent. Private staging may still be awaiting host cleanup.
+    NotPublished,
+    /// Commit may have published, but no usable acknowledgement was received.
+    Unknown,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct StagedAttachmentBatch {
+    pub begin: AttachmentStageBeginResult,
+    pub commit: AttachmentStageCommitResult,
+}
+
+pub struct AttachmentStager {
+    client: Arc<HostClient>,
+    conn: Arc<ActiveConn>,
+}
+
+impl AttachmentStager {
+    pub fn hello(&self) -> &HostHelloResult {
+        &self.conn.hello
+    }
+
+    /// Recheck this as well as the active runner context before any delivery.
+    pub fn is_current(&self) -> bool {
+        self.client
+            .connection()
+            .is_some_and(|active| Arc::ptr_eq(&active, &self.conn))
+    }
+
+    /// Enqueue only on the captured connection and its registered tab stream.
+    /// This is not an acknowledgement or an authority-side expected-epoch write.
+    pub fn enqueue_input(&self, tab_id: &str, channel: u32, bytes: &[u8]) -> bool {
+        let Ok(frame) = encode_frame(channel, FrameKind::Data, bytes) else {
+            return false;
+        };
+        let active = self.client.active.lock().unwrap_or_else(|p| p.into_inner());
+        if !active.as_ref().is_some_and(|conn| Arc::ptr_eq(conn, &self.conn)) {
+            return false;
+        }
+        let channels = self.conn.channels.lock().unwrap_or_else(|p| p.into_inner());
+        matches!(channels.get(&channel), Some(ChannelKind::TabStream { tab_id: registered, .. }) if registered == tab_id)
+            && self.conn.tx.send(frame).is_ok()
+    }
+
+    /// Stage the already format-validated, approved snapshot. Resolve `cancel`
+    /// to cancel (do not drop the staging future if a result is needed).
+    pub async fn stage(
+        &self,
+        approved: &AttachmentStageBeginParams,
+        bytes: &[&[u8]],
+        cancel: impl Future<Output = ()>,
+    ) -> Result<StagedAttachmentBatch, AttachmentStageError> {
+        use AttachmentStageError as Stage;
+
+        if !self.is_current() {
+            return Err(Stage::NotPublished);
+        }
+        if approved.validate().is_err()
+            || approved.items.len() != bytes.len()
+            || approved.items.iter().zip(bytes).any(|(item, bytes)| {
+                item.byte_len != bytes.len() as u64
+                    || item.sha256 != crate::install::sha256_hex(bytes)
+            })
+        {
+            return Err(Stage::InvalidBatch);
+        }
+        let mut cancel = std::pin::pin!(cancel);
+        tokio::select! {
+            biased;
+            _ = &mut cancel => return Err(Stage::Cancelled),
+            () = std::future::ready(()) => {}
+        }
+
+        // If cancelled during begin, wait for its ID (or timeout) so we can
+        // abort the private upload on its owner rather than guess an ID.
+        let begin: AttachmentStageBeginResult = self
+            .rpc("host.attachment_stage_begin", json!(approved), false)
+            .await?;
+        if validate_attachment_upload_id(&begin.upload_id).is_err()
+            || begin.chunk_max_bytes != ATTACHMENT_CHUNK_MAX_BYTES
+            || self.hello().platform.as_deref().is_some_and(|platform| {
+                platform.starts_with("windows-")
+                    != (begin.managed_root_os == ManagedRootOs::Windows)
+            })
+            || !valid_attachment_prefix(&begin, approved)
+        {
+            return Err(Stage::NotPublished);
+        }
+
+        let chunks = async {
+            for (item_index, bytes) in bytes.iter().enumerate() {
+                let mut offset = 0;
+                for part in bytes.chunks(begin.chunk_max_bytes) {
+                    let params = AttachmentStageChunkParams {
+                        upload_id: begin.upload_id.clone(),
+                        item_index,
+                        offset,
+                        data_b64: encode_base64(part),
+                    };
+                    let reply: AttachmentStageChunkResult = self
+                        .rpc("host.attachment_stage_chunk", json!(params), false)
+                        .await?;
+                    offset += part.len() as u64;
+                    if reply.next_offset != offset {
+                        return Err(Stage::NotPublished);
+                    }
+                }
+            }
+            Ok(())
+        };
+        let transfer = tokio::select! {
+            biased;
+            _ = &mut cancel => Err(Stage::Cancelled),
+            result = chunks => result,
+        };
+        if let Err(error) = transfer {
+            self.abort(begin.upload_id).await;
+            return Err(error);
+        }
+
+        let params = AttachmentStageCommitParams {
+            upload_id: begin.upload_id.clone(),
+            session_id: approved.session_id.clone(),
+            run_generation: approved.run_generation,
+            pty_id: approved.pty_id,
+            control_epoch: approved.control_epoch,
+        };
+        let mut commit_started = false;
+        let result = tokio::select! {
+            biased;
+            _ = &mut cancel => {
+                if commit_started {
+                    return Err(Stage::Unknown);
+                }
+                self.abort(begin.upload_id).await;
+                return Err(Stage::Cancelled);
+            }
+            result = async {
+                commit_started = true;
+                self.rpc("host.attachment_stage_commit", json!(params), true).await
+            } => result?,
+        };
+        if !valid_attachment_commit(&result, &begin, approved) || !self.is_current() {
+            return Err(Stage::Unknown);
+        }
+        Ok(StagedAttachmentBatch { begin, commit: result })
+    }
+
+    async fn abort(&self, upload_id: String) {
+        // Best effort. If the owner is gone the host reclaims private staging.
+        let _ = self
+            .rpc::<AttachmentStageAbortResult>(
+                "host.attachment_stage_abort",
+                json!(AttachmentStageAbortParams { upload_id }),
+                false,
+            )
+            .await;
+    }
+
+    async fn rpc<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+        commit: bool,
+    ) -> Result<T, AttachmentStageError> {
+        use AttachmentStageError as Stage;
+        if !self.is_current() {
+            return Err(Stage::NotPublished);
+        }
+        let uncertain = if commit {
+            Stage::Unknown
+        } else {
+            Stage::NotPublished
+        };
+        let response = HostClient::call_response_on(
+            &self.conn,
+            method,
+            params,
+            PendingAttach::None,
+            RPC_TIMEOUT,
+        )
+        .await
+        .map_err(|_| uncertain.clone())?;
+        if !self.is_current() || response.jsonrpc != JSONRPC_VERSION {
+            return Err(uncertain);
+        }
+        match (response.result, response.error) {
+            (Some(value), None) => serde_json::from_value(value).map_err(|_| uncertain),
+            (None, Some(error))
+                if error.code == RpcError::new(error.data.kind.clone(), "", None).code =>
+            {
+                // Generic service failures do not establish that commit did not publish.
+                match error.data.kind {
+                    ErrorKind::Internal | ErrorKind::Unavailable if commit => Err(Stage::Unknown),
+                    kind => Err(Stage::Refused(kind)),
+                }
+            }
+            _ => Err(uncertain),
+        }
+    }
+}
+
+fn attachment_separator(os: ManagedRootOs) -> char {
+    match os {
+        ManagedRootOs::Unix => '/',
+        ManagedRootOs::Windows => '\\',
+    }
+}
+
+fn valid_attachment_prefix(
+    begin: &AttachmentStageBeginResult,
+    approved: &AttachmentStageBeginParams,
+) -> bool {
+    let prefix = &begin.managed_live_prefix;
+    let windows = begin.managed_root_os == ManagedRootOs::Windows;
+    let sep = attachment_separator(begin.managed_root_os);
+    let absolute_dir = match (begin.managed_root_os, prefix.as_bytes()) {
+        (ManagedRootOs::Windows, [drive, b':', b'\\', ..]) if drive.is_ascii_alphabetic() => {
+            &prefix[3..]
+        }
+        (ManagedRootOs::Unix, [b'/', ..]) => &prefix[1..],
+        _ => return false,
+    };
+    let suffix = format!(
+        "{sep}live{sep}{}{sep}g{}{sep}",
+        approved.session_id, approved.run_generation
+    );
+    let Some(root) = absolute_dir.strip_suffix(&suffix) else {
+        return false;
+    };
+    root.split(sep).all(|component| {
+        !matches!(component, "" | "." | "..")
+            && !component.chars().any(char::is_control)
+            && (!windows || valid_windows_attachment_component(component))
+    })
+}
+
+fn valid_windows_attachment_component(component: &str) -> bool {
+    if component.contains(['/', ':', '<', '>', '"', '|', '?', '*'])
+        || component.ends_with([' ', '.'])
+    {
+        return false;
+    }
+    // Win32 aliases device names even when followed by a file extension.
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) && !["COM", "LPT"].iter().any(|p| {
+        stem.strip_prefix(p).is_some_and(|n| {
+            matches!(
+                n,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    })
+}
+
+fn valid_attachment_commit(
+    result: &AttachmentStageCommitResult,
+    begin: &AttachmentStageBeginResult,
+    approved: &AttachmentStageBeginParams,
+) -> bool {
+    if result.client_request_id != approved.client_request_id
+        || result.session_id != approved.session_id
+        || result.run_generation != approved.run_generation
+        || result.pty_id != approved.pty_id
+        || result.control_epoch != approved.control_epoch
+        || result.managed_root_os != begin.managed_root_os
+        || !is_attachment_staged_batch_id(&result.staged_batch_id)
+        || result.items.len() != approved.items.len()
+    {
+        return false;
+    }
+    let sep = attachment_separator(begin.managed_root_os);
+    result
+        .items
+        .iter()
+        .zip(&approved.items)
+        .enumerate()
+        .all(|(index, (item, expected))| {
+            item.index == index
+                && item.kind == expected.kind
+                && item.byte_len == expected.byte_len
+                && item.sha256 == expected.sha256
+                && item.host_path
+                    == format!(
+                        "{}{}{sep}{:02}.{}",
+                        begin.managed_live_prefix,
+                        result.staged_batch_id,
+                        index + 1,
+                        expected.kind.extension(),
+                    )
+        })
 }
 
 fn decode_result<T: DeserializeOwned>(value: Value) -> Result<T, RpcError> {

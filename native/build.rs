@@ -14,6 +14,11 @@ fn main() {
             .file("src/macos_ime.m")
             .flag("-fobjc-arc")
             .compile("ddg_macos_ime");
+        println!("cargo:rerun-if-changed=src/macos_clipboard.m");
+        cc::Build::new()
+            .file("src/macos_clipboard.m")
+            .flag("-fobjc-arc")
+            .compile("ddg_macos_clipboard");
         for framework in ["UserNotifications", "AppKit", "Foundation", "Carbon"] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }

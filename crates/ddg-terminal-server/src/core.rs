@@ -3,7 +3,7 @@
 //! streams, and broadcasts lifecycle/metadata events.
 
 #[cfg(all(test, unix))]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(all(test, unix))]
 mod core_activity_and_lifecycle {
@@ -39,6 +39,7 @@ mod core_activity_and_lifecycle {
             ServerIdentity {
                 server_id: "test".into(),
                 boot_generation: 1,
+                core_generation: 1,
             },
             tx,
             &mut core,
@@ -358,7 +359,7 @@ mod core_activity_and_lifecycle {
     }
 }
 
-use crate::control::ControlState;
+use crate::control::{ControlState, LeaseFence};
 use crate::holder;
 use crate::mailbox::{self, MAX_MESSAGE_BYTES, MAX_MESSAGES, Mailboxes};
 use crate::outbox::Conn;
@@ -371,11 +372,12 @@ use ddg_agents_proto::rpc::{ErrorKind, Notification, RpcError};
 use ddg_agents_proto::terminal::{
     AgentStatus, CloseReason, ControlMode, ForegroundHint, PtyAttachParams, PtyAttachResult,
     PtyClaimControlParams, PtyClaimControlResult, PtyEvent, PtyInfo, PtyKillParams, PtyKillResult,
-    PtyProbeBinsResult, PtyReleaseControlParams, PtyReleaseControlResult, PtySpawnParams,
-    PtySpawnResult, PtySubscribeResult, SessionInboxSubscribeParams, SessionInboxSubscribeResult,
-    SessionReadScreenParams, SessionReadScreenResult, SessionRecvParams, SessionRecvResult,
-    SessionSendParams, SessionSendResult, SessionWriteInputParams, SessionWriteInputResult,
-    SpawnAuthPolicy,
+    PtyLeaseFenceAcquireParams, PtyLeaseFenceAcquireResult, PtyLeaseFenceCommitAndReleaseParams,
+    PtyLeaseFenceCommitAndReleaseResult, PtyProbeBinsResult, PtyReleaseControlParams,
+    PtyReleaseControlResult, PtySpawnParams, PtySpawnResult, PtySubscribeResult,
+    SessionInboxSubscribeParams, SessionInboxSubscribeResult, SessionReadScreenParams,
+    SessionReadScreenResult, SessionRecvParams, SessionRecvResult, SessionSendParams,
+    SessionSendResult, SessionWriteInputParams, SessionWriteInputResult, SpawnAuthPolicy,
 };
 use ddg_agents_vt::{Relay, Vt};
 use serde::{Deserialize, Serialize};
@@ -465,6 +467,9 @@ fn unix_now_ms() -> u64 {
 pub struct ServerIdentity {
     pub server_id: String,
     pub boot_generation: u64,
+    // Holder generation survives adoption; connection/fence IDs must not.
+    #[serde(default)]
+    core_generation: u32,
 }
 
 struct Viewer {
@@ -576,7 +581,9 @@ pub struct Core {
     foreground_active_changed: Notify,
     status_pending: Notify,
     state: Mutex<CoreState>,
-    next_conn_id: AtomicU64,
+    next_scoped_id: AtomicU64,
+    #[cfg(test)]
+    fence_clock: Mutex<Option<Instant>>,
     pub stop: Notify,
     pub stopping: AtomicBool,
 }
@@ -672,6 +679,7 @@ impl Core {
                 mailboxes.open(&pty.session_id, pty.pty_id);
             }
         }
+        let first_id = (u64::from(identity.core_generation) << 32) | 1;
         Self {
             identity,
             holder_tx: Mutex::new(holder_tx),
@@ -693,7 +701,9 @@ impl Core {
                 event_seq: 0,
                 event_subs: Vec::new(),
             }),
-            next_conn_id: AtomicU64::new(1),
+            next_scoped_id: AtomicU64::new(first_id),
+            #[cfg(test)]
+            fence_clock: Mutex::new(None),
             stop: Notify::new(),
             stopping: AtomicBool::new(false),
         }
@@ -703,8 +713,21 @@ impl Core {
         self.lock().no_session_bridge_supported
     }
 
-    pub fn next_conn_id(&self) -> u64 {
-        self.next_conn_id.fetch_add(1, Ordering::Relaxed)
+    pub fn next_scoped_id(&self) -> io::Result<u64> {
+        self.next_scoped_id
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+                // Never wrap the low 32-bit counter into another Core's namespace.
+                ((id as u32) < u32::MAX).then(|| id + 1)
+            })
+            .map_err(|_| io::Error::other("Core ID namespace exhausted"))
+    }
+
+    fn fence_now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = *self.fence_clock.lock().unwrap() {
+            return now;
+        }
+        Instant::now()
     }
 
     fn lock(&self) -> MutexGuard<'_, CoreState> {
@@ -726,6 +749,7 @@ impl Core {
     fn handle_holder_disconnect(&self) {
         {
             let mut st = self.lock();
+            self.stopping.store(true, Ordering::Release);
             st.probe_bins_supported = false;
             st.no_session_bridge_supported = false;
             st.pending_probe = None;
@@ -928,11 +952,13 @@ impl Core {
             initial_viewport_fitted: !pending.default_size,
             viewers: Vec::new(),
         };
-        if let Some(old) = st.mailboxes.owner(&pty.session_id)
-            && st.ptys[&old].run_generation != pty.run_generation
-        {
-            st.mailboxes
-                .purge_session(&pty.session_id, &CloseReason::Detached);
+        if let Some(old) = st.mailboxes.owner(&pty.session_id) {
+            let old_pty = st.ptys.get_mut(&old).expect("mailbox has a live PTY");
+            old_pty.control.fence = None;
+            if old_pty.run_generation != pty.run_generation {
+                st.mailboxes
+                    .purge_session(&pty.session_id, &CloseReason::Detached);
+            }
         }
         st.mailboxes.open(&pty.session_id, pty_id);
         let info = pty.info();
@@ -1404,6 +1430,7 @@ impl Core {
             .ptys
             .get_mut(&params.pty_id)
             .ok_or_else(|| RpcError::not_found(format!("no live PTY with id {}", params.pty_id)))?;
+        ensure_connection_open(conn)?;
         let (mode, control_epoch, control_changed) =
             pty.control.on_attach(conn.id, params.want_control);
         let mut resized = false;
@@ -1468,6 +1495,16 @@ impl Core {
             .ptys
             .get_mut(&params.pty_id)
             .ok_or_else(|| RpcError::not_found(format!("no live PTY with id {}", params.pty_id)))?;
+        ensure_connection_open(conn)?;
+        if params.force
+            && pty
+                .control
+                .current()
+                .is_some_and(|lease| lease.conn_id != conn.id)
+            && pty.control.fence_active(self.fence_now())
+        {
+            return Err(fenced_control_denied());
+        }
         let (epoch, changed) = pty
             .control
             .claim(conn.id, params.force)
@@ -1486,6 +1523,79 @@ impl Core {
         })
     }
 
+    pub fn lease_fence_acquire(
+        &self,
+        conn: &Arc<Conn>,
+        params: PtyLeaseFenceAcquireParams,
+    ) -> Result<PtyLeaseFenceAcquireResult, RpcError> {
+        params.validate()?;
+        let mut st = self.lock();
+        if self.stopping.load(Ordering::Acquire)
+            || conn.gone.load(Ordering::SeqCst)
+            || conn.id != params.conn_id
+            || st.mailboxes.owner(&params.session_id) != Some(params.pty_id)
+        {
+            return Err(fence_denied());
+        }
+        let pty = st.ptys.get_mut(&params.pty_id).ok_or_else(fence_denied)?;
+        let lease = pty.control.current().ok_or_else(fence_denied)?;
+        let now = self.fence_now();
+        if pty.session_id != params.session_id
+            || pty.run_generation != params.run_generation
+            || lease.conn_id != conn.id
+            || lease.epoch != params.expect_epoch
+            || pty.control.fence_active(now)
+        {
+            return Err(fence_denied());
+        }
+        let fence_id = self
+            .next_scoped_id()
+            .map_err(|err| RpcError::new(ErrorKind::Unavailable, err.to_string(), None))?;
+        pty.control.fence = Some(LeaseFence {
+            id: fence_id,
+            lease,
+            deadline: now + Duration::from_millis(params.ttl_ms),
+        });
+        Ok(PtyLeaseFenceAcquireResult {
+            fence_id,
+            boot_generation: self.identity.boot_generation,
+        })
+    }
+
+    pub fn lease_fence_commit_and_release(
+        &self,
+        conn: &Arc<Conn>,
+        params: PtyLeaseFenceCommitAndReleaseParams,
+    ) -> Result<PtyLeaseFenceCommitAndReleaseResult, RpcError> {
+        let mut st = self.lock();
+        if self.stopping.load(Ordering::Acquire) || conn.gone.load(Ordering::SeqCst) {
+            return Err(fence_denied());
+        }
+        let CoreState {
+            ptys, mailboxes, ..
+        } = &mut *st;
+        // The fence resides on the exact LivePty and in this Core only.
+        let pty = ptys
+            .values_mut()
+            .find(|pty| {
+                pty.control
+                    .fence
+                    .as_ref()
+                    .is_some_and(|f| f.id == params.fence_id)
+            })
+            .ok_or_else(fence_denied)?;
+        let fence = pty.control.fence.as_ref().unwrap();
+        if fence.lease.conn_id != conn.id
+            || pty.control.current() != Some(fence.lease)
+            || mailboxes.owner(&pty.session_id) != Some(pty.pty_id)
+            || self.fence_now() >= fence.deadline
+        {
+            return Err(fence_denied());
+        }
+        pty.control.fence = None;
+        Ok(PtyLeaseFenceCommitAndReleaseResult { committed: true })
+    }
+
     pub fn release_control(
         &self,
         conn: &Arc<Conn>,
@@ -1496,6 +1606,14 @@ impl Core {
             .ptys
             .get_mut(&params.pty_id)
             .ok_or_else(|| RpcError::not_found(format!("no live PTY with id {}", params.pty_id)))?;
+        if pty
+            .control
+            .current()
+            .is_some_and(|lease| lease.conn_id == conn.id)
+            && pty.control.fence_active(self.fence_now())
+        {
+            return Err(fenced_control_denied());
+        }
         let released = pty.control.release(conn.id);
         if released {
             for viewer in &mut pty.viewers {
@@ -1555,12 +1673,13 @@ impl Core {
             let mut st = self.lock();
             let pty = st
                 .ptys
-                .get(&pty_id)
+                .get_mut(&pty_id)
                 .ok_or_else(|| RpcError::not_found(format!("no live PTY with id {pty_id}")))?;
             let session_id = pty.session_id.clone();
             if !send_signal(signal) {
                 return Err(disconnected());
             }
+            pty.control.fence = None;
             if st.mailboxes.owner(&session_id) == Some(pty_id) {
                 st.mailboxes.purge_session(
                     &session_id,
@@ -1683,6 +1802,7 @@ impl Core {
 
     pub fn disconnect_conn(&self, conn: &Arc<Conn>) {
         let mut st = self.lock();
+        conn.gone.store(true, Ordering::SeqCst);
         st.event_subs.retain(|s| s.conn.id != conn.id);
         st.mailboxes.unsubscribe(conn, None);
         let mut events = Vec::new();
@@ -1707,7 +1827,10 @@ impl Core {
     }
 
     pub async fn goodbye(&self, mode: hproto::HolderGoodbye) -> io::Result<()> {
-        self.stopping.store(true, Ordering::Release);
+        {
+            let _st = self.lock();
+            self.stopping.store(true, Ordering::Release);
+        }
         if !self.send_holder(hproto::encode_json(hproto::GOODBYE, 0, &mode)) {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
@@ -1853,12 +1976,39 @@ fn connect_or_spawn_holder(
     Err(io::Error::other("timed out waiting for holder socket"))
 }
 
+fn ensure_connection_open(conn: &Conn) -> Result<(), RpcError> {
+    if conn.gone.load(Ordering::SeqCst) {
+        return Err(RpcError::new(
+            ErrorKind::Unavailable,
+            "connection closed",
+            None,
+        ));
+    }
+    Ok(())
+}
+
+fn fence_denied() -> RpcError {
+    RpcError::permission_denied("no matching live attachment commit fence or controller lease")
+}
+
+fn fenced_control_denied() -> RpcError {
+    RpcError::new(
+        ErrorKind::ControlDenied,
+        "attachment commit fence active",
+        None,
+    )
+}
+
 fn load_or_bump_identity(paths: &Paths, adopted: bool) -> io::Result<ServerIdentity> {
-    let existing = std::fs::read(&paths.server_json)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<ServerIdentity>(&bytes).ok())
-        .filter(|id| !id.server_id.trim().is_empty());
-    let identity = match existing {
+    // Do not recycle a namespace when an existing identity cannot be read.
+    let existing = match std::fs::read(&paths.server_json) {
+        Ok(bytes) => {
+            Some(serde_json::from_slice::<ServerIdentity>(&bytes).map_err(io::Error::other)?)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    let mut identity = match existing {
         Some(mut id) => {
             if !adopted {
                 id.boot_generation += 1;
@@ -1868,8 +2018,13 @@ fn load_or_bump_identity(paths: &Paths, adopted: bool) -> io::Result<ServerIdent
         None => ServerIdentity {
             server_id: paths::random_hex(),
             boot_generation: 1,
+            core_generation: 0,
         },
     };
+    identity.core_generation = identity
+        .core_generation
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("Core generation exhausted"))?;
     let bytes = serde_json::to_vec_pretty(&identity).map_err(io::Error::other)?;
     paths::write_atomic(&paths.server_json, &bytes)?;
     Ok(identity)

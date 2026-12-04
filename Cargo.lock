@@ -1352,11 +1352,13 @@ dependencies = [
  "ddg-agents-transport",
  "ddg-agents-update",
  "ddg-agents-vt",
+ "ddg-attachment-validate",
  "libc",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -1371,6 +1373,7 @@ dependencies = [
  "ddg-agents-transport",
  "ddg-agents-update",
  "ddg-agents-vt",
+ "ddg-attachment-validate",
  "ddg-room-image",
  "gpui",
  "image",
@@ -1383,6 +1386,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "unicode-segmentation",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1456,6 +1460,23 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "ddg-agents-proto",
+]
+
+[[package]]
+name = "ddg-attachment-validate"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "image",
+ "image-webp",
+ "libc",
+ "png 0.18.1",
+ "sha2 0.10.9",
+ "tempfile",
+ "tiff",
+ "windows-sys 0.61.2",
+ "zune-jpeg",
 ]
 
 [[package]]

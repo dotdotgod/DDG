@@ -2022,6 +2022,134 @@
       "summary": "Release exclusive control over a PTY."
     },
     {
+      "name": "pty.lease_fence_acquire",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "conn_id": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "expect_epoch": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pty_id": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "run_generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "session_id": {
+                "type": "string"
+              },
+              "ttl_ms": {
+                "description": "Attachment commit fences have a 500 ms TTL.",
+                "format": "uint64",
+                "maximum": 500,
+                "minimum": 500,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "pty_id",
+              "session_id",
+              "run_generation",
+              "conn_id",
+              "expect_epoch",
+              "ttl_ms"
+            ],
+            "title": "PtyLeaseFenceAcquireParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "boot_generation": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "fence_id": {
+              "description": "Opaque terminal-issued identifier scoped to this server boot.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "fence_id",
+            "boot_generation"
+          ],
+          "title": "PtyLeaseFenceAcquireResult",
+          "type": "object"
+        }
+      },
+      "summary": "Acquire a 500 ms fence for the live PTY and exact controller connection and epoch. Requires lease_fence_v1."
+    },
+    {
+      "name": "pty.lease_fence_commit_and_release",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "fence_id": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "fence_id"
+            ],
+            "title": "PtyLeaseFenceCommitAndReleaseParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "committed": {
+              "description": "Only an explicitly committed result authorizes publication.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "committed"
+          ],
+          "title": "PtyLeaseFenceCommitAndReleaseResult",
+          "type": "object"
+        }
+      },
+      "summary": "Commit and release in the same terminal state lock as lease handoffs. Expired or unauthorized fences fail with permission_denied; only committed=true authorizes publication."
+    },
+    {
       "name": "pty.kill",
       "paramStructure": "by-name",
       "params": [
