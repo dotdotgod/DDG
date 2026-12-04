@@ -25,6 +25,7 @@ mod ui_scale;
 mod update_apply;
 mod update_controller;
 mod update_modal;
+mod tab_drag;
 mod worktrees;
 mod find_input;
 
@@ -64,6 +65,7 @@ use host_bridge::{
     BridgeEvent, BridgeInbox, BridgeMessage, HostBridge, PresetConnection, QueuedMessage, TabFrame,
 };
 use icons::{AppAssets, Icon, icon};
+use tab_drag::{TabDrag, TabDragPreview, TabDragState};
 use worktrees::{WorktreeCommand, WorktreeModal, WorktreeState, WorktreeTicket};
 use layout::{
     DividerHit, NavDir, PANE_DIVIDER, PaneRect, SplitPath, compute_layout, navigate_direction,
@@ -1644,6 +1646,8 @@ struct Desktop {
     sidebar_split_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     sidebar_divider_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pane_drag: Option<PaneDrag>,
+    tab_drag: Option<TabDragState>,
+    tab_scroll: ScrollHandle,
     canvas: PaneRect,
     viewport_grid: (u16, u16),
     viewport_measured: bool,
@@ -2083,6 +2087,7 @@ impl Desktop {
             let was_active = this.window_active;
             this.window_active = window.is_window_active();
             if !this.window_active {
+                this.cancel_tab_drag(window, cx);
                 this.focus_control = None;
                 this.startup_focus = false;
                 this.pause_recovery();
@@ -2215,6 +2220,8 @@ impl Desktop {
             sidebar_split_bounds: Rc::default(),
             sidebar_divider_bounds: Rc::default(),
             pane_drag: None,
+            tab_drag: None,
+            tab_scroll: ScrollHandle::new(),
             canvas: PaneRect {
                 x: 0.,
                 y: 0.,
@@ -2970,6 +2977,7 @@ impl Desktop {
             false,
             self.viewport_measured && self.window_active && !self.is_releasing(host, tab_id),
         ));
+        self.invalidate_tab_drag();
         self.peek = Some(PeekState {
             host: host.to_owned(),
             room: room.to_owned(),
@@ -4078,6 +4086,9 @@ impl Desktop {
                     }
                 }
                 if lost_conn || new_connection {
+                    if self.tab_drag.as_ref().is_some_and(|drag| drag.source.host_id == host_id) {
+                        self.invalidate_tab_drag();
+                    }
                     self.forget_room_icon_connection(host_id);
                     self.dismiss_unavailable_tab_rename();
                     if self
@@ -8190,6 +8201,7 @@ impl Desktop {
         if !self.machine(host).is_some_and(MachineView::has_live_catalog) {
             return;
         }
+        self.cancel_tab_drag(window, cx);
         self.dismiss_rename(false, cx);
         let desktop = cx.weak_entity();
         self.rename_input = Some(cx.new(|_| ModalTextInput::new(desktop.clone(), &draft)));
@@ -8584,6 +8596,8 @@ impl Desktop {
                     .group(ICON_HOVER_GROUP)
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(0x505050)))
+                    // GPUI arms the button before bubbling to the tab’s drag source.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.run_tab_action(action, window, cx);
@@ -9070,8 +9084,14 @@ impl Desktop {
     fn render_tab_controls(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let room = self.room()?;
         let scale = self.ui_scale;
-        let tabs = room
-            .projected_groups()
+        let projected = room.projected_groups();
+        let count = projected.len();
+        let drag_connection = self.connection_id(&self.active_host_id)
+            .filter(|_| count > 1 && self.tab_drag_allowed());
+        let painted_ids = Rc::new(
+            projected.iter().map(|(_, group)| first_leaf(group).to_owned()).collect::<Vec<_>>(),
+        );
+        let tabs = projected
             .into_iter()
             .enumerate()
             .map(|(i, (raw_index, group))| {
@@ -9106,6 +9126,15 @@ impl Desktop {
                             .as_ref()
                             .map(|s| self.tab_status_badge(s.state, a.activity_seq > a.seen_seq))
                     });
+                let drag = self.tab_drag.as_ref();
+                let source = drag.is_some_and(|drag| drag.source.primary_tab_id == primary);
+                let before = drag.and_then(|drag| drag.insert_before_vis);
+                let left = before == Some(i);
+                let right = i + 1 == count && before == Some(count);
+                let ids = painted_ids.clone();
+                let start_drag = cx.listener(move |this, drag: &TabDrag, window, cx| {
+                    this.start_tab_drag(drag, ids.clone(), window, cx);
+                });
                 div()
                     .id(stable_elem_id(
                         "terminal-tab",
@@ -9124,6 +9153,28 @@ impl Desktop {
                     .cursor_pointer()
                     .when(active, |tab| tab.bg(rgb(0x373737)))
                     .when(!active, |tab| tab.hover(|s| s.bg(rgb(0x262626))))
+                    .when(source, |tab| tab.opacity(0.45))
+                    .when(left || right, |tab| tab.relative().child(
+                        div().absolute().w(px(2.)).top_0p5().bottom_0p5().rounded_full()
+                            .bg(rgb(0x6b9fff))
+                            .debug_selector(|| "tab-insertion-cue".into())
+                            .when(left, |bar| bar.left(px(-3.)))
+                            .when(right, |bar| bar.right(px(-3.))),
+                    ))
+                    .when_some(drag_connection, |tab, conn_id| tab.on_drag(
+                        TabDrag {
+                            host_id: self.active_host_id.clone(),
+                            conn_id,
+                            room_id: room.id.clone(),
+                            scope: room.active_scope.clone(),
+                            primary_tab_id: primary.clone(),
+                            label: name.clone(),
+                        },
+                        move |drag, _, window, cx| {
+                            start_drag(drag, window, cx);
+                            cx.new(|_| TabDragPreview(drag.label.clone(), scale))
+                        },
+                    ))
                     .child((i + 1).to_string())
                     .children(tab_icon)
                     .child(div().max_w(px(scale.px(95.))).truncate().child(name.clone()))
@@ -9184,15 +9235,19 @@ impl Desktop {
                 .child(
                     div()
                         .id("tab-scroll")
+                        .debug_selector(|| "tab-scroll".into())
                         .flex()
-                        .flex_initial()
+                        .flex_1()
                         .items_center()
                         .gap_1()
+                        .px(px(3.)) // Keep the leading and trailing cues inside the clip.
                         .min_w_0()
                         .overflow_x_scroll()
-                        .children(tabs),
-                )
-                .children(self.scoped_tab_reorder_controls(cx)),
+                        .track_scroll(&self.tab_scroll)
+                        .children(tabs)
+                        .on_drag_move(cx.listener(Self::move_tab_drag))
+                        .on_drop(cx.listener(Self::drop_tab_drag)),
+                ),
         )
     }
 
@@ -9797,6 +9852,12 @@ impl Desktop {
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape" && self.cancel_tab_drag(window, cx) {
+            self.input_owner_repeat.insert(event.keystroke.key.clone());
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
         if self.recovery_review_has_input() {
             self.pause_recovery();
             cx.stop_propagation();
@@ -11693,6 +11754,11 @@ impl Render for Desktop {
         let link_offer = live_catalog.then(|| self.recovery_link_offer(window, cx)).flatten();
         perf(|p| p.desktop_renders += 1);
         self.sync_worktree_context();
+        if !cx.has_active_drag() {
+            self.tab_drag = None; // GPUI clears drags when mouse-up misses the drop handler.
+        } else if self.tab_drag.as_ref().is_some_and(|drag| !self.tab_drag_is_current(drag)) {
+            self.cancel_tab_drag(window, cx);
+        }
         self.reconcile_room_repo_connections(cx);
         self.sync_worktree_inventory();
         self.normalize_room_edit_field(cx);
@@ -11940,6 +12006,12 @@ impl Render for Desktop {
                 }
             }))
             .capture_any_mouse_up(cx.listener(Self::end_resize_drag))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                // The strip’s drop runs first in bubble order.
+                if this.tab_drag.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::end_resize_drag))
             .on_mouse_up_out(MouseButton::Right, cx.listener(Self::end_resize_drag))
             .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::end_resize_drag))

@@ -205,6 +205,7 @@ impl Desktop {
         if self.worktrees.context != context {
             let changed_room = self.worktrees.context.as_ref().map(|(key, _)| key)
                 != context.as_ref().map(|(key, _)| key);
+            self.invalidate_tab_drag();
             self.worktrees.context = context;
             self.worktrees.tab_request = None;
             self.worktrees.pending_tab = None;
@@ -849,64 +850,27 @@ impl Desktop {
             }))
     }
 
-    pub(super) fn scoped_tab_reorder_controls(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let room = self.room()?;
-        if room.repos.is_empty() || !self.is_active_connected() || !self.active_scope_available() {
-            return None;
-        }
-        let groups = room.projected_groups();
-        let active = groups
-            .iter()
-            .position(|(idx, _)| *idx == room.selected_group)?;
-        (groups.len() > 1).then(|| {
-            div().flex().gap_1().children(
-                [
-                    (active.checked_sub(1), "Move Tab Left", "←"),
-                    (
-                        (active + 1 < groups.len()).then_some(active + 1),
-                        "Move Tab Right",
-                        "→",
-                    ),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (target, label, arrow))| {
-                    Self::action_button_with_style(
-                        cx,
-                        ("reorder-tab", i),
-                        arrow,
-                        target.is_some(),
-                        |d| d.hover(|d| d.bg(rgb(0x394354))),
-                        move |this, _, _| {
-                            if let Some(target) = target {
-                                this.reorder_scoped_group(target);
-                            }
-                        },
-                    )
-                    .tooltip(move |_, cx| cx.new(|_| AgentTooltip(label.into(), 200.)).into())
-                }),
-            )
-        })
-    }
-
-    fn reorder_scoped_group(&mut self, target: usize) {
-        if self.pane_drag.is_some() || !self.is_active_connected() || !self.active_scope_available()
-        {
-            return;
-        }
-        let Some(room) = self.room_mut() else { return };
-        let Some((target, _)) = room.projected_groups().into_iter().nth(target) else {
-            return;
+    pub(super) fn insert_tab_group(&mut self, drag: &TabDrag, insert_before_vis: usize) -> bool {
+        let Some((projected, src)) = self.tab_drag_source(drag) else {
+            return false;
         };
-        if target == room.selected_group {
-            return;
+        if insert_before_vis > projected.len() || (src..=src + 1).contains(&insert_before_vis) {
+            return false;
         }
-        let Some(focus) = room.focused_tab_id().map(str::to_owned) else {
-            return;
-        };
-        // Swap only the two active slots; inactive groups keep their original indices and trees.
-        room.layout.groups.swap(target, room.selected_group);
-        room.select_tab_in_scope(&focus);
+        let room = self.room_mut().unwrap();
+        let focused = room.focused_tab_id().map(str::to_owned);
+        // Rotate only the visible raw slots. A projected tree may omit closing leaves.
+        let slots: Vec<_> = projected.into_iter().map(|(raw, _)| raw).collect();
+        let mut groups: Vec<_> = slots.iter().map(|&raw| room.layout.groups[raw].clone()).collect();
+        let moved = groups.remove(src);
+        groups.insert(insert_before_vis - usize::from(insert_before_vis > src), moved);
+        for (raw, group) in slots.into_iter().zip(groups) {
+            room.layout.groups[raw] = group;
+        }
+        // Focus, remembered scope focus, and zoom are leaf IDs, not raw slots.
+        if let Some(focused) = focused {
+            room.selected_group = room.layout.groups.iter().position(|g| g.contains(&focused)).unwrap();
+        }
         let (id, layout) = (room.id.clone(), room.layout.clone());
         self.bridge.set_room_layout(
             &self.active_host_id,
@@ -914,6 +878,7 @@ impl Desktop {
             self.active_machine().and_then(|m| m.catalog_seq),
             layout,
         );
+        true
     }
 
     pub(super) fn empty_scope_view(&self, cx: &mut Context<Self>) -> Div {
