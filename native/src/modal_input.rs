@@ -22,6 +22,7 @@ impl ModalTextInput {
         Self { desktop, text: String::new(), worktree: true, marked: String::new() }
     }
 
+    #[cfg(test)]
     pub(super) fn set_worktree_value(&mut self, value: &str) {
         self.text = value.into();
         self.marked.clear();
@@ -55,8 +56,7 @@ impl ModalTextInput {
         let id = cx.entity_id();
         let desktop = self.desktop.clone();
         let _ = desktop.update(cx, |desktop, cx| {
-            if desktop.worktree_input_is_current(id)
-                || desktop.rename_input_is_current(id)
+            if desktop.rename_input_is_current(id) || desktop.worktree_input_is_current(id)
             {
                 edit(self);
                 cx.notify();

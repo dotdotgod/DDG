@@ -3,7 +3,7 @@
 use ddg_agents_proto::{
     holder,
     id::encode_base64,
-    rpc::{Request, Response},
+    rpc::Request,
     terminal::{PtyInfo, PtyListResult},
 };
 use serde_json::{Value, json};
@@ -502,67 +502,13 @@ fn git(sb: &Sandbox, dir: &Path, args: &[&str]) {
 }
 
 #[test]
-fn legacy_host_refuses_worktree_commands_without_fallback() {
+fn operator_parser_rejects_manual_repository_commands() {
     let sb = Sandbox::new();
-    let socket = sb.root.join("h.sock");
-    let listener = ddg_agents_os::ipc::LocalListener::bind(&socket).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let config = sb.root.join("hosts.json");
-    fs::write(&config, json!({
-        "schema_version": 1,
-        "default_host_id": "local",
-        "hosts": [
-            { "id": "local", "label": "Legacy", "transport": { "kind": "local", "sock_path": socket } }
-        ]
-    }).to_string()).unwrap();
-    for command in [
-        &["worktree", "ls", "room"][..],
-        &[
-            "session",
-            "create",
-            "--room",
-            "room",
-            "--repo",
-            "repo",
-            "--worktree",
-            "/tree",
-        ][..],
+    for argv in [
+        &["repo", "attach", "room", "/repo", "--label", "name"][..],
+        &["repo", "detach", "room", "repo_0000000000000000"][..],
     ] {
-        let mut argv = vec![
-            "--json",
-            "--config",
-            config.to_str().unwrap(),
-            "-H",
-            "local",
-        ];
-        argv.extend(command);
-        let process = sb.start_cli(&argv);
-        let stream = eventually(|| listener.accept().ok()).0;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut peer = BufReader::new(stream);
-        let mut hello = String::new();
-        peer.read_line(&mut hello).unwrap();
-        let req: Request = serde_json::from_str(&hello).unwrap();
-        assert_eq!(req.method, "hello");
-        writeln!(
-            peer.get_mut(),
-            "{}",
-            json!(Response::ok(
-                req.id,
-                json!({
-                    "protocol_version": 1, "host_id": "legacy", "conn_id": 1, "boot_generation": 1,
-                    "features": []
-                })
-            ))
-        )
-        .unwrap();
-        let output = finish(process);
-        assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
-        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
-        assert_eq!(error["error"]["code"], "host_update_required");
+        assert!(sb.error(argv, "invalid_params").contains("expected a command"));
     }
 }
 
@@ -600,33 +546,24 @@ fn operator_repo_worktree_workflow_uses_real_git_and_daemons() {
         &["worktree", "add", "--detach", "--", external_path, "HEAD"],
     );
 
-    let room = sb.json(&["room", "create", "--name", "worktree room"]);
+    let create = |repo: &Path| sb.json(&["room", "create", "--cwd", repo.to_str().unwrap(), "--", "/bin/cat"]);
+    let room = create(&api);
+    let web_room = create(&web);
+    let first_id = room["room"]["tabs"][0]["id"].as_str().unwrap();
     let room = room["room"]["id"].as_str().unwrap();
-    let a = sb.json(&[
-        "repo",
-        "attach",
-        room,
-        api.to_str().unwrap(),
-        "--label",
-        "Backend",
-        "-H",
-        "local",
-    ]);
-    let b = sb.json(&["repo", "attach", room, web.to_str().unwrap()]);
-    let a_id = a["repo"]["id"].as_str().unwrap();
-    let b_id = b["repo"]["id"].as_str().unwrap();
+    let web_room = web_room["room"]["id"].as_str().unwrap();
+    let list = |id| eventually(|| {
+        let listing = sb.json(&["worktree", "ls", id, "-H", "local"]);
+        (!listing["repos"].as_array().unwrap().is_empty()).then_some(listing)
+    });
+    let a = list(room);
+    let b = list(web_room);
+    let a_id = a["repos"][0]["repo_id"].as_str().unwrap();
+    let b_id = b["repos"][0]["repo_id"].as_str().unwrap();
     assert_ne!(a_id, b_id);
-    assert_eq!(a["repo"]["label"], "Backend");
-
-    let listing = sb.json(&["worktree", "ls", room, "-H", "local"]);
-    assert_eq!(listing["repos"].as_array().unwrap().len(), 2);
-    for (id, repo) in [(a_id, &api), (b_id, &web)] {
-        let listed = listing["repos"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|item| item["repo_id"] == id)
-            .unwrap();
+    for (listing, repo) in [(&a, &api), (&b, &web)] {
+        assert_eq!(listing["repos"].as_array().unwrap().len(), 1);
+        let listed = &listing["repos"][0];
         assert!(
             listed["status"]["items"]
                 .as_array()
@@ -795,12 +732,18 @@ fn operator_repo_worktree_workflow_uses_real_git_and_daemons() {
     assert_eq!(removed["catalog_saved"], true);
     assert!(!partial.exists());
 
-    let detached = sb.json(&["repo", "detach", room, a_id, "-H", "local"]);
-    assert_eq!(detached["reclassified_tabs"], json!([]));
+    // The first surviving tab must be the unscoped one in web, not the
+    // reclassified tab still pointing at the deleted external checkout.
+    sb.json(&["session", "close", tab_id]);
+    sb.json(&["session", "close", first_id]);
+    eventually(|| {
+        let listing = sb.json(&["worktree", "ls", room]);
+        (listing["repos"][0]["repo_id"] == b_id).then_some(())
+    });
     assert!(api.join(".git").exists());
 
     fs::rename(web.join(".git"), web.join("offline")).unwrap();
-    let unavailable = sb.json(&["worktree", "ls", room, "--repo", b_id]);
+    let unavailable = sb.json(&["worktree", "ls", web_room, "--repo", b_id]);
     assert_eq!(unavailable["repos"][0]["status"]["kind"], "error");
     assert_eq!(unavailable["repos"][0]["status"]["code"], "path_missing");
     sb.error(&["worktree", "ls", room, "--repo", a_id], "not_found");
@@ -817,6 +760,7 @@ fn operator_repo_worktree_workflow_uses_real_git_and_daemons() {
         "invalid_params",
     );
     sb.json(&["room", "close", room, "--yes"]);
+    sb.json(&["room", "close", web_room, "--yes"]);
 }
 
 #[test]

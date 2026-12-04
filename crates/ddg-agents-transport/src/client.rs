@@ -41,8 +41,6 @@ use ddg_agents_proto::host::{
     TabSplitParams, TabSplitResult, TabWriteParams,
 };
 use ddg_agents_proto::host::{
-    FEATURE_GIT_WORKTREES_V1, RoomAttachRepoParams, RoomAttachRepoResult, RoomDetachRepoParams,
-    RoomDetachRepoResult, SessionRoomAttachRepoParams, SessionRoomDetachRepoParams,
     SessionWorktreeCreateParams, SessionWorktreeListParams, SessionWorktreeRemoveParams,
     WorktreeCreateParams, WorktreeCreateResult, WorktreeListParams, WorktreeListResult,
     WorktreeRemoveParams, WorktreeRemoveResult,
@@ -655,10 +653,6 @@ impl HostClient {
         self.supports_feature(FEATURE_AGENT_PRESETS_V1)
     }
 
-    pub fn supports_git_worktrees(&self) -> bool {
-        self.supports_feature(FEATURE_GIT_WORKTREES_V1)
-    }
-
     /// Probe the current host once; never retry on a replacement connection.
     pub async fn detect_agent_presets(&self) -> Result<PresetDetectOutcome, PresetDetectError> {
         let conn = self.require_connection().map_err(PresetDetectError::Rpc)?;
@@ -1201,14 +1195,6 @@ impl HostClient {
         params: Value,
         timeout: Duration,
     ) -> Result<T, RpcError> {
-        if !conn.supports_feature(FEATURE_GIT_WORKTREES_V1) {
-            return Err(RpcError::with_code(
-                ErrorKind::Unavailable,
-                "host_update_required",
-                "host does not advertise git_worktrees_v1",
-                None,
-            ));
-        }
         let reply = Self::call_on(conn.clone(), method, params, PendingAttach::None, timeout).await;
         if !self
             .connection()
@@ -1963,13 +1949,9 @@ host_rpc_methods! { resume_call;
 }
 
 host_rpc_methods! { worktree_call;
-    room_attach_repo: RoomAttachRepoParams => RoomAttachRepoResult,
-    room_detach_repo: RoomDetachRepoParams => RoomDetachRepoResult,
     worktree_list: WorktreeListParams => WorktreeListResult,
     worktree_create: WorktreeCreateParams => WorktreeCreateResult,
     worktree_remove: WorktreeRemoveParams => WorktreeRemoveResult,
-    session_room_attach_repo: SessionRoomAttachRepoParams => RoomAttachRepoResult,
-    session_room_detach_repo: SessionRoomDetachRepoParams => RoomDetachRepoResult,
     session_worktree_list: SessionWorktreeListParams => WorktreeListResult,
     session_worktree_create: SessionWorktreeCreateParams => WorktreeCreateResult,
     session_worktree_remove: SessionWorktreeRemoveParams => WorktreeRemoveResult,
@@ -2966,23 +2948,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn worktree_rpc_and_scoped_creates_are_gated_but_legacy_creates_are_unchanged() {
+    async fn scoped_and_unscoped_creates_work_without_feature_advertisement() {
         let (old, _events, mut peer) = mock_client();
         let (mut tab, mut session) = scoped_create_test_params();
-        assert!(!old.supports_git_worktrees());
-        for err in [
-            old.worktree_list(WorktreeListParams {
-                room_id: WORKTREE_TEST_ROOM.into(),
-                repo_id: None,
-            })
-            .await
-            .unwrap_err(),
-            old.tab_create_with_agent(tab.clone()).await.unwrap_err(),
-            old.session_create(session.clone()).await.unwrap_err(),
-        ] {
-            assert_eq!(err.data.kind, ErrorKind::Unavailable);
-            assert_eq!(err.data.code.as_deref(), Some("host_update_required"));
-        }
         tab.worktree_scope = None;
         session.worktree_scope = None;
         let tab_result = json!({"tab":{
@@ -3015,8 +2983,7 @@ mod tests {
         );
         assert!(result.is_ok());
 
-        let (new, _events, mut peer) =
-            mock_client_with_features(vec![FEATURE_GIT_WORKTREES_V1.into()]);
+        let (new, _events, mut peer) = mock_client();
         let (tab, mut session) = scoped_create_test_params();
         session.host_id = Some("other-host".into());
         assert_eq!(
@@ -3062,7 +3029,7 @@ mod tests {
             assert_eq!(sent.method, expected_method);
             // Keep the old peer alive to exercise the check after a reply actually arrives.
             let mut replacement =
-                install_mock_connection(client, vec![FEATURE_GIT_WORKTREES_V1.into()]);
+                install_mock_connection(client, vec![]);
             let reply = if error {
                 Response::err(sent.id, RpcError::invalid_params("old host result"))
             } else {
@@ -3086,8 +3053,7 @@ mod tests {
             replacement
         }
 
-        let (client, _events, mut peer) =
-            mock_client_with_features(vec![FEATURE_GIT_WORKTREES_V1.into()]);
+        let (client, _events, mut peer) = mock_client();
         let mut peer = replace_and_reply(
             &client,
             &mut peer,
@@ -3125,7 +3091,7 @@ mod tests {
             {"id":"docker", "label":"Docker", "expected_host_id":"docker-host", "transport":{"kind":"docker_exec", "container":"example"}}
         ])).unwrap();
         let mut hosts = profiles.into_iter().map(|profile| {
-            mock_profile_client(profile, vec![FEATURE_GIT_WORKTREES_V1.into()], false)
+            mock_profile_client(profile, vec![], false)
         });
         let (ssh, _ssh_events, mut ssh_peer) = hosts.next().unwrap();
         let (docker, _docker_events, mut docker_peer) = hosts.next().unwrap();

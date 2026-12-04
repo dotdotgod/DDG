@@ -15,7 +15,7 @@ struct Command {
     enter: bool,
 }
 
-const USAGE: &str = "usage: ddg-host <serve|connect|health|host list|session <create|list|move|close|restart|screen|write|bind-agent|unbind-agent>|repo <attach|detach>|worktree <ls|add|rm>|msg <send|recv|subscribe>>; Agent? Run: ddg-host --skill";
+const USAGE: &str = "usage: ddg-host <serve|connect|health|host list|session <create|list|move|close|restart|screen|write|bind-agent|unbind-agent>|worktree <ls|add|rm>|msg <send|recv|subscribe>>; Agent? Run: ddg-host --skill";
 const SKILL: &str = include_str!("SKILL.md");
 const MAX_INPUT: usize = 65536;
 
@@ -43,8 +43,6 @@ fn parse(args: &[String]) -> Result<Command, RpcError> {
             &["room", "host", "cwd", "name", "repo", "worktree"],
             &[],
         ),
-        ("repo", "attach") => ("host.session_room_attach_repo", &["room", "label"], &[]),
-        ("repo", "detach") => ("host.session_room_detach_repo", &["room", "repo"], &[]),
         ("worktree", "ls") => ("host.session_worktree_list", &["room", "repo"], &[]),
         ("worktree", "add") => (
             "host.session_worktree_create",
@@ -189,22 +187,11 @@ fn parse(args: &[String]) -> Result<Command, RpcError> {
                 params["executor"] = json!({"kind": "command", "argv": argv});
             }
         }
-        "host.session_room_attach_repo"
-        | "host.session_room_detach_repo"
-        | "host.session_worktree_list"
+        "host.session_worktree_list"
         | "host.session_worktree_create"
         | "host.session_worktree_remove" => {
             params["room_id"] = json!(required("room")?);
             match method {
-                "host.session_room_attach_repo" => {
-                    params["path"] =
-                        json!(positional.next().ok_or_else(|| RpcError::invalid_params(
-                            "expected a repository path"
-                        ))?);
-                    if let Some(label) = flag("label") {
-                        params["label"] = json!(label);
-                    }
-                }
                 "host.session_worktree_list" => {
                     if let Some(repo) = flag("repo") {
                         params["repo_id"] = json!(repo);
@@ -408,8 +395,6 @@ pub fn run(args: &[String]) -> io::Result<()> {
                 }};
             }
             match command.method {
-                "host.session_room_attach_repo" => typed!(session_room_attach_repo),
-                "host.session_room_detach_repo" => typed!(session_room_detach_repo),
                 "host.session_worktree_list" => typed!(session_worktree_list),
                 "host.session_worktree_create" => typed!(session_worktree_create),
                 "host.session_worktree_remove" => typed!(session_worktree_remove),

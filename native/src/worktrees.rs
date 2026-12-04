@@ -4,8 +4,8 @@ mod tests;
 use super::*;
 use ddg_agents_proto::{
     host::{
-        RepoWorktreesErrorCode, RepoWorktreesResult, RepoWorktreesStatus, RoomAttachRepoParams,
-        RoomDetachRepoParams, WorktreeBranchMode, WorktreeCreateParams, WorktreeCreateResult,
+        RepoWorktreesErrorCode, RepoWorktreesResult, RepoWorktreesStatus,
+        WorktreeBranchMode, WorktreeCreateParams, WorktreeCreateResult,
         WorktreeInfo, WorktreeListParams, WorktreeListResult, WorktreeRemoveParams,
         WorktreeRemoveResult,
     },
@@ -25,8 +25,6 @@ pub(super) struct WorktreeTicket {
 #[derive(Debug)]
 pub(super) enum WorktreeCommand {
     List(WorktreeListParams),
-    Attach(RoomAttachRepoParams),
-    Detach(RoomDetachRepoParams),
     Create(WorktreeCreateParams),
     Remove(WorktreeRemoveParams),
     Tab(TabCreateParams),
@@ -35,8 +33,6 @@ pub(super) enum WorktreeCommand {
 
 pub(super) enum WorktreeReply {
     List(WorktreeListResult),
-    Attached,
-    Detached,
     Created(WorktreeCreateResult),
     Removed(WorktreeRemoveResult),
     Tab(TabId),
@@ -49,9 +45,6 @@ pub(super) struct WorktreeState {
     context: Option<(RoomKey, Option<WorktreeScope>)>,
     seq: u64,
     tab_request: Option<WorktreeTicket>,
-    pending_attach_notice: Option<WorktreeTicket>,
-    #[cfg(test)]
-    pub(super) repo_picker: Option<tokio::sync::oneshot::Sender<Option<PathBuf>>>,
     pending_tab: Option<(WorktreeTicket, TabId)>,
     keyboard: bool,
 }
@@ -64,7 +57,6 @@ struct Inventory {
 
 #[derive(Clone)]
 enum WorktreeAction {
-    Detach(AttachedRepoRecord),
     Create(AttachedRepoRecord),
     Remove(AttachedRepoRecord, WorktreeInfo),
 }
@@ -81,8 +73,6 @@ pub(super) struct WorktreeModal {
     error: Option<String>,
 }
 
-const ATTACH_SENT: &str = "Repository attach was already sent to the host; waiting for host confirmation.";
-const ATTACH_LOST: &str = "Connection lost while attaching the repository. Check the room after reconnecting.";
 const MODES: [&str; 3] = ["New Branch", "Existing Branch", "Detached"];
 
 pub(super) fn layout_matches_tabs(layout: &RoomLayout, tabs: &[TabRecord]) -> bool {
@@ -180,8 +170,6 @@ impl Desktop {
             || self.bridge.worktree_connection(host).is_none()
         {
             Some("offline")
-        } else if !self.bridge.supports_git_worktrees(host) {
-            Some("host_update_required")
         } else {
             None
         }
@@ -233,9 +221,6 @@ impl Desktop {
                         WorktreeAction::Create(repo) | WorktreeAction::Remove(repo, _) => {
                             room.repos.iter().any(|r| r.id == repo.id)
                         }
-                        WorktreeAction::Detach(repo) => {
-                            modal.pending.is_some() || room.repos.iter().any(|r| r.id == repo.id)
-                        }
                     });
             if !connected || !target_exists {
                 if modal.pending.is_some() {
@@ -277,7 +262,6 @@ impl Desktop {
             if inventory.contains_key(key)
                 || self.worktree_status(&key.host_id).is_some()
                 || matches!(&self.active_overlay, Some(ActiveOverlay::Worktree(modal)) if modal.key == *key && modal.pending.is_some())
-                || self.room_repo_pending().is_some_and(|ticket| ticket.key == *key)
             {
                 continue;
             }
@@ -349,7 +333,7 @@ impl Desktop {
         &mut self,
         ticket: WorktreeTicket,
         result: Result<WorktreeReply, RpcError>,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) -> bool {
         if !self
             .machine(&ticket.key.host_id)
@@ -361,15 +345,6 @@ impl Desktop {
                 != Some(&ticket.connection)
         {
             return false;
-        }
-        if self.room_repo_pending() == Some(&ticket) {
-            // Catalog/connection events may reach the editor before this reply.
-            self.dismiss_unavailable_room_rename(cx);
-        }
-        if self.room_repo_pending() == Some(&ticket)
-            || self.worktrees.pending_attach_notice.as_ref() == Some(&ticket)
-        {
-            return self.apply_room_repo_reply(&ticket, result, cx);
         }
         if self.worktrees.tab_request.as_ref() == Some(&ticket) {
             self.worktrees.tab_request = None;
@@ -443,9 +418,6 @@ impl Desktop {
                         ),
                     };
                     self.notice = Some(match reply {
-                        WorktreeReply::Detached => {
-                            "Repository detached. Git files and sessions were not removed.".into()
-                        }
                         WorktreeReply::Created(result) => format!(
                             "Created {}.{}",
                             result.worktree.path,
@@ -687,9 +659,7 @@ impl Desktop {
             _ => None,
         };
         let key_create = key.clone();
-        let key_detach = key.clone();
         let create = repo.clone();
-        let detach = repo.clone();
         div()
             .id(stable_elem_id("room-repo", &[&repo.id]))
             .flex()
@@ -729,22 +699,6 @@ impl Desktop {
                                 },
                             )
                             .debug_selector(|| "new-worktree".into()),
-                        )
-                        .child(
-                            Self::action_button(
-                                cx,
-                                "detach-repo",
-                                "Detach Repo",
-                                move |this, window, cx| {
-                                    this.open_worktree_modal(
-                                        key_detach.clone(),
-                                        WorktreeAction::Detach(detach.clone()),
-                                        window,
-                                        cx,
-                                    );
-                                },
-                            )
-                            .debug_selector(|| "detach-repo".into()),
                         ),
                 )
             })
@@ -933,101 +887,6 @@ impl Desktop {
             })
     }
 
-    fn room_repo_pending(&self) -> Option<&WorktreeTicket> {
-        let Some(ActiveOverlay::RenameModal(state)) = &self.active_overlay else { return None };
-        state.room_edit.as_ref()?.repo_pending.as_ref()
-    }
-
-    pub(super) fn submit_room_repo_attach(&mut self, instance: u64, cx: &mut Context<Self>) {
-        let Some(ActiveOverlay::RenameModal(state)) = &self.active_overlay else { return };
-        let (RenameTarget::Room(key), Some(edit)) = (&state.target, &state.room_edit) else { return };
-        if edit.instance_id != instance || !self.room_repo_editable(state, key)
-            || self.rename_has_marked(state, cx)
-        {
-            return;
-        }
-        let path = edit.repo_input.read(cx).value().to_owned();
-        let ticket = if is_absolute_host_path(&path) { self.ticket(key.clone()) } else { None };
-        let Some(ActiveOverlay::RenameModal(state)) = &mut self.active_overlay else { return };
-        let edit = state.room_edit.as_mut().unwrap();
-        edit.repo_notice = None;
-        if let Some(ticket) = ticket {
-            edit.repo_error = None;
-            edit.repo_pending = Some(ticket.clone());
-            self.worktrees.inventory.remove(&ticket.key);
-            let room_id = ticket.key.room_id.clone();
-            self.bridge.request_worktree(ticket, WorktreeCommand::Attach(RoomAttachRepoParams {
-                room_id,
-                path,
-                label: None,
-            }));
-        } else {
-            edit.repo_error = Some("Enter an absolute path on the target machine.".into());
-        }
-        cx.notify();
-    }
-
-    pub(super) fn note_room_repo_dismissed(&mut self, ticket: WorktreeTicket, target_lost: bool) {
-        let connected = self.worktree_status(&ticket.key.host_id) != Some("offline")
-            && self.bridge.worktree_connection(&ticket.key.host_id).as_ref() == Some(&ticket.connection);
-        self.notice = Some(if !target_lost {
-            ATTACH_SENT
-        } else if !connected {
-            ATTACH_LOST
-        } else {
-            "The room is no longer available. Repository attach was already sent to the host."
-        }.into());
-        if connected {
-            self.worktrees.pending_attach_notice = Some(ticket);
-        }
-    }
-
-    pub(super) fn reconcile_room_repo_connections(&mut self, cx: &mut Context<Self>) {
-        let disconnected = |ticket: &WorktreeTicket| {
-            self.worktree_status(&ticket.key.host_id) == Some("offline")
-                || self.bridge.worktree_connection(&ticket.key.host_id).as_ref() != Some(&ticket.connection)
-        };
-        let lost_editor = self.room_repo_pending().is_some_and(disconnected);
-        if self.worktrees.pending_attach_notice.as_ref().is_some_and(disconnected) {
-            self.worktrees.pending_attach_notice = None;
-            self.notice = Some(ATTACH_LOST.into());
-        }
-        if lost_editor {
-            self.dismiss_rename(true, cx);
-        }
-    }
-
-    fn apply_room_repo_reply(
-        &mut self,
-        ticket: &WorktreeTicket,
-        result: Result<WorktreeReply, RpcError>,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let error = match result {
-            Ok(WorktreeReply::Attached) => None,
-            Err(error) => Some(error.message),
-            _ => unreachable!("repository attach returned a non-attach response"),
-        };
-        if error.is_none() {
-            self.worktrees.inventory.remove(&ticket.key);
-        }
-        if let Some(ActiveOverlay::RenameModal(state)) = &mut self.active_overlay
-            && let Some(edit) = &mut state.room_edit
-            && edit.repo_pending.as_ref() == Some(ticket)
-        {
-            edit.repo_pending = None;
-            edit.repo_error = error;
-            if edit.repo_error.is_none() {
-                edit.repo_input.update(cx, |input, _| input.set_worktree_value(""));
-                edit.repo_notice = Some("Repository attached.".into());
-            }
-        } else {
-            self.worktrees.pending_attach_notice = None;
-            self.notice = Some(error.unwrap_or_else(|| "Repository attached.".into()));
-        }
-        true
-    }
-
     fn open_worktree_modal(
         &mut self,
         key: RoomKey,
@@ -1083,10 +942,6 @@ impl Desktop {
                 modal.error = Some("Enter an absolute path on the target machine.".into());
                 return;
             }
-            WorktreeAction::Detach(repo) => WorktreeCommand::Detach(RoomDetachRepoParams {
-                room_id,
-                repo_id: repo.id.clone(),
-            }),
             WorktreeAction::Create(repo) => {
                 let reference = field(1);
                 if reference.is_empty() {
@@ -1143,13 +998,6 @@ impl Desktop {
         let room = self.worktree_room(&modal.key)?;
         let pending = modal.pending.is_some();
         let (title, detail) = match &modal.action {
-            WorktreeAction::Detach(repo) => (
-                "Detach Repo",
-                format!(
-                    "{} ({})\nOnly the room connection is removed. Its tabs move to Room General; files and sessions are kept.",
-                    repo.label, repo.common_dir
-                ),
-            ),
             WorktreeAction::Create(repo) => (
                 "New Worktree",
                 format!("{} ({})", repo.label, repo.common_dir),

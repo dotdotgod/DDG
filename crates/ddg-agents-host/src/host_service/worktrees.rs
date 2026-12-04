@@ -4,9 +4,7 @@ use crate::git_worktrees as git;
 pub(crate) fn operator_method(method: &str) -> bool {
     matches!(
         method,
-        "host.room_attach_repo"
-            | "host.room_detach_repo"
-            | "host.worktree_list"
+        "host.worktree_list"
             | "host.worktree_create"
             | "host.worktree_remove"
     )
@@ -14,8 +12,6 @@ pub(crate) fn operator_method(method: &str) -> bool {
 
 pub(crate) fn bridge_method(method: &str) -> Option<&'static str> {
     Some(match method {
-        "host.session_room_attach_repo" => "host.room_attach_repo",
-        "host.session_room_detach_repo" => "host.room_detach_repo",
         "host.session_worktree_list" => "host.worktree_list",
         "host.session_worktree_create" => "host.worktree_create",
         "host.session_worktree_remove" => "host.worktree_remove",
@@ -105,6 +101,19 @@ impl Drop for AutoRepoJob<'_> {
 }
 
 impl HostService {
+    pub(super) fn enqueue_startup_auto_repos(&self, st: &mut HostState) {
+        let mut queued = false;
+        for index in 0..st.catalog.rooms.len() {
+            let room = &st.catalog.rooms[index];
+            if resume::visible_standard(room) {
+                queued |= enqueue_auto_repo(st, room.id.clone());
+            }
+        }
+        if queued {
+            self.auto_repo_notify.notify_one();
+        }
+    }
+
     pub(super) fn observe_first_tab_changes(&self, st: &mut HostState) {
         let mut current = first_tabs(&st.catalog);
         st.auto_repo_first_tabs.retain(|id, _| current.contains_key(id));
@@ -275,73 +284,11 @@ impl HostService {
         params: Value,
     ) -> Result<Value, RpcError> {
         match method {
-            "host.room_attach_repo" => self
-                .room_attach_repo(parse(params)?)
-                .await
-                .map(|r| json!(r)),
-            "host.room_detach_repo" => self
-                .room_detach_repo(parse(params)?)
-                .await
-                .map(|r| json!(r)),
             "host.worktree_list" => self.worktree_list(parse(params)?).await.map(|r| json!(r)),
             "host.worktree_create" => self.worktree_create(parse(params)?).await.map(|r| json!(r)),
             "host.worktree_remove" => self.worktree_remove(parse(params)?).await.map(|r| json!(r)),
             _ => Err(RpcError::not_found("unknown worktree method")),
         }
-    }
-
-    async fn room_attach_repo(
-        &self,
-        p: RoomAttachRepoParams,
-    ) -> Result<RoomAttachRepoResult, RpcError> {
-        let _gate = self.worktrees.lock().await;
-        {
-            let st = self.lock();
-            st.ops.check_room_delete(&p.room_id)?;
-            visible_room(&st.catalog, &p.room_id)?;
-        }
-        let repo = git::attach(&p.path, p.label.as_deref()).await?;
-        let mut st = self.lock();
-        st.ops.check_room_delete(&p.room_id)?;
-        let mut catalog = st.catalog.clone();
-        let position = visible_room(&catalog, &p.room_id)?;
-        let room = &mut catalog.rooms[position];
-        if let Some(existing) = room.repos.iter().find(|r| r.common_dir == repo.common_dir) {
-            return Ok(RoomAttachRepoResult {
-                repo: existing.clone(),
-                room: room.clone(),
-            });
-        }
-        if room.repos.len() >= MAX_REPOS_PER_ROOM {
-            return Err(RpcError::invalid_params("room repository limit reached"));
-        }
-        room.repos.push(repo.clone());
-        let room = room.clone();
-        self.commit(&mut st, catalog)?;
-        self.audit("room_attach_repo", &room.id);
-        Ok(RoomAttachRepoResult { repo, room })
-    }
-
-    async fn room_detach_repo(
-        &self,
-        p: RoomDetachRepoParams,
-    ) -> Result<RoomDetachRepoResult, RpcError> {
-        let _gate = self.worktrees.lock().await;
-        let mut st = self.lock();
-        st.ops.check_room_delete(&p.room_id)?;
-        let mut catalog = st.catalog.clone();
-        let position = visible_room(&catalog, &p.room_id)?;
-        let room = &mut catalog.rooms[position];
-        attached_repo(room, &p.repo_id)?;
-        room.repos.retain(|repo| repo.id != p.repo_id);
-        let reclassified_tabs = reclassify([&mut *room], |scope| scope.repo_id == p.repo_id);
-        let room = room.clone();
-        self.commit(&mut st, catalog)?;
-        self.audit("room_detach_repo", &room.id);
-        Ok(RoomDetachRepoResult {
-            room,
-            reclassified_tabs,
-        })
     }
 
     async fn worktree_list(&self, p: WorktreeListParams) -> Result<WorktreeListResult, RpcError> {

@@ -186,6 +186,17 @@ echo ok > "$OUT/done"
 }
 
 #[test]
+fn bridge_parser_rejects_manual_repository_commands() {
+    for (verb, extra) in [("attach", ["--label", "name", "/repo"]), ("detach", ["--repo", "repo_0000000000000000", ""])] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ddg-host"))
+            .args(["repo", verb, "--room", "rm_00000000000000000000000001"])
+            .args(extra.into_iter().filter(|arg| !arg.is_empty())).output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("usage: ddg-host"));
+    }
+}
+
+#[test]
 fn same_host_worktree_cli_uses_injected_token_and_scopes_its_child() {
     let mut sb = HostSandbox::new("cli-worktrees");
     let root = sb.space.canonicalize().unwrap();
@@ -198,22 +209,26 @@ fn same_host_worktree_cli_uses_injected_token_and_scopes_its_child() {
 exec 2> "$OUT/stderr"
 trap 'echo failed > "$OUT/done"' EXIT
 set -eu
-"$BRIDGE" repo attach --room "$DDG_ROOM_ID" "$REPO" > "$OUT/attached"
-repo_id=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["repo"]["id"])' < "$OUT/attached")
+for attempt in $(seq 1 100); do
+    "$BRIDGE" worktree ls --room "$DDG_ROOM_ID" > "$OUT/initial"
+    repo_id=$(python3 -c 'import json,sys; repos=json.load(sys.stdin)["repos"]; print(repos[0]["repo_id"] if repos else "")' < "$OUT/initial")
+    [ -z "$repo_id" ] || break
+    sleep 0.05
+done
+[ -n "$repo_id" ]
 "$BRIDGE" worktree add --room "$DDG_ROOM_ID" --repo "$repo_id" --detach HEAD "$WORKTREE" > "$OUT/added"
 "$BRIDGE" worktree ls --room "$DDG_ROOM_ID" --repo "$repo_id" > "$OUT/list"
 "$BRIDGE" session create --room "$DDG_ROOM_ID" --repo "$repo_id" --worktree "$WORKTREE" --name "Scoped alias" -- /bin/cat > "$OUT/child"
 "$BRIDGE" worktree rm --room "$DDG_ROOM_ID" --repo "$repo_id" "$WORKTREE" > "$OUT/removed"
-"$BRIDGE" repo detach --room "$DDG_ROOM_ID" --repo "$repo_id" > "$OUT/detached"
 if "$BRIDGE" worktree ls --room "$DDG_ROOM_ID" --host another-host > "$OUT/invalid"; then exit 1; fi
 if "$BRIDGE" session create --room "$DDG_ROOM_ID" --repo "$repo_id" --worktree "$WORKTREE" --host another-host > "$OUT/invalid"; then exit 1; fi
 if env -u DDG_SESSION_TOKEN "$BRIDGE" worktree ls --room "$DDG_ROOM_ID" > "$OUT/invalid"; then exit 1; fi
 trap - EXIT
 echo ok > "$OUT/done"
 "#;
-    let made: RoomCreateResult = host.call("host.room_create", json!({"cols":80,"rows":24,
+    let made: RoomCreateResult = host.call("host.room_create", json!({"cols":80,"rows":24,"space_cwd":repo,
         "executor":{"kind":"command","argv":["/bin/sh","-c",script],"env":{
-            "BRIDGE":env!("CARGO_BIN_EXE_ddg-host"),"OUT":root,"REPO":repo,"WORKTREE":worktree,
+            "BRIDGE":env!("CARGO_BIN_EXE_ddg-host"),"OUT":root,"WORKTREE":worktree,
         }}})).unwrap();
     let status = eventually(|| {
         fs::read_to_string(root.join("done"))
@@ -243,10 +258,9 @@ echo ok > "$OUT/done"
         read("removed")["reclassified_tabs"],
         json!([child["session"]["session_id"]])
     );
-    assert_eq!(
-        read("detached")["room"]["tabs"][1]["space_cwd"],
-        json!(worktree)
-    );
-    assert!(read("detached")["room"]["tabs"][1]["worktree_scope"].is_null());
+    let current = host.catalog().catalog.rooms.into_iter().find(|r| r.id == made.room.id).unwrap();
+    let child_tab = current.tabs.iter().find(|t| t.id == child["session"]["session_id"]).unwrap();
+    assert_eq!(json!(child_tab.space_cwd), json!(worktree));
+    assert!(child_tab.worktree_scope.is_none());
     assert!(!worktree.exists() && repo.join(".git").exists());
 }

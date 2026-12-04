@@ -5,7 +5,7 @@ use crate::{
     selected,
 };
 use ddg_agents_proto::host::{
-    RepoWorktreesStatus, RoomAttachRepoParams, RoomDetachRepoParams, WorktreeBranchMode,
+    RepoWorktreesStatus, WorktreeBranchMode,
     WorktreeCreateParams, WorktreeListParams, WorktreeListResult, WorktreeRemoveParams,
     WorktreeRemoveResult,
 };
@@ -19,39 +19,6 @@ pub async fn run(args: &Args<'_>, config: &HostsConfig, out: Output) -> Result {
     let pos = |i: usize| args.pos[i].to_owned();
     use Action::*;
     match args.action {
-        RepoAttach => {
-            let result = client
-                .room_attach_repo(RoomAttachRepoParams {
-                    room_id,
-                    path: pos(1),
-                    label: args.string("label"),
-                })
-                .await?;
-            out.show(&result, || {
-                format!(
-                    "Attached {} ({}) [Git directory: {}]\n",
-                    cell(&result.repo.id),
-                    cell(&result.repo.label),
-                    cell(&result.repo.common_dir),
-                )
-            })
-        }
-        RepoDetach => {
-            let repo_id = pos(1);
-            let result = client
-                .room_detach_repo(RoomDetachRepoParams {
-                    room_id,
-                    repo_id: repo_id.clone(),
-                })
-                .await?;
-            out.show(&result, || {
-                format!(
-                    "Detached {} ({} tabs moved to room general); Git worktrees unchanged\n",
-                    cell(&repo_id),
-                    result.reclassified_tabs.len()
-                )
-            })
-        }
         WorktreeLs => {
             let result = client
                 .worktree_list(WorktreeListParams {

@@ -190,9 +190,6 @@ fn default_remote_rejects_bad_relay_frames_and_revokes_token_bearing_links() {
         (2, "host.session_list", "invalid_params"),
         (1, "host.relay_exec", "permission_denied"),
         (1, "host.msg_recv", "permission_denied"),
-        (1, "host.room_attach_repo", "permission_denied"),
-        (1, "host.session_room_attach_repo", "permission_denied"),
-        (1, "host.session_room_detach_repo", "permission_denied"),
         (1, "host.session_worktree_list", "permission_denied"),
         (1, "host.session_worktree_create", "permission_denied"),
         (1, "host.session_worktree_remove", "permission_denied"),
@@ -262,18 +259,15 @@ fn worktree_bridge_rejects_invalid_revoked_background_plugin_and_operator_reques
     let visible = operator.visible().room;
     let token = sb.get_token(&visible.tabs[0].id).0;
     let mut bridge = sb.connect();
+    for method in ["host.room_attach_repo", "host.room_detach_repo",
+        "host.session_room_attach_repo", "host.session_room_detach_repo"] {
+        let err = bridge.call::<Value>(method, json!({"session_token":token,"room_id":visible.id,
+            "path":sb.space,"repo_id":"repo_0000000000000000"})).unwrap_err();
+        assert_eq!(err.data.kind, ddg_agents_proto::rpc::ErrorKind::NotFound);
+        assert!(err.message.contains("unknown method"), "{method}: {err:?}");
+    }
     let hidden = bridge.hidden(&token, "exec cat");
     for (session_method, operator_method, args) in [
-        (
-            "host.session_room_attach_repo",
-            "host.room_attach_repo",
-            json!({"path":sb.space}),
-        ),
-        (
-            "host.session_room_detach_repo",
-            "host.room_detach_repo",
-            json!({"repo_id":"repo_0000000000000000"}),
-        ),
         (
             "host.session_worktree_list",
             "host.worktree_list",

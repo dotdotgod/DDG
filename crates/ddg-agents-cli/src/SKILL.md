@@ -59,12 +59,12 @@ An operator connection or an authenticated session on the same host can name a n
 
 ## Repositories and worktrees
 
-- `ddg repo attach <room_id> <path> [--label <name>]` registers a Git repository in a visible room; the result gives its `repo_id` (`repo.id` in JSON). `ddg repo detach <room_id> <repo_id>` unregisters it without deleting Git worktrees; affected tabs move to the room's general scope.
+- A visible room automatically follows the Git repository of its first tab, including after host startup. Create a room with `ddg room create --cwd <path>` and discover its `repo_id` with `ddg worktree ls <room_id>`.
 - `ddg worktree ls <room_id> [--repo <repo_id>]` lists worktrees from Git, including ones created outside DDG. With `--json`, check each repository's `status.kind`: an inventory error is not an empty inventory.
 - `ddg worktree add <room_id> <repo_id> <path> (--branch <name> | --new-branch <name> [--from <ref>] | --detach <ref>)` creates a worktree on the selected host.
 - `ddg worktree rm <room_id> <repo_id> <worktree_path> [--force | --force-locked]` deletes a worktree using Git. The default refuses dirty or locked trees; `--force` permits dirty removal, and `--force-locked` passes Git's double force to also override locks. Never retry automatically. If `git_removed: true` but `catalog_saved: false`, Git deletion succeeded; use `worktree ls` to reconcile the catalog, not another removal.
 - `ddg session create --room <room_id> --repo <repo_id> --worktree <path> [--cwd <dir>] [-- <cmd...>]` places the tab in a registered worktree. Provide both scope flags and a visible room (not `--background`). Without explicit `--cwd`, the worktree is the starting directory, even for an agent profile. `ddg run` does not take scope flags.
-- These commands accept `--json` and `-H <host>`, not `-H all`. Paths are on the selected host; use absolute paths. The host must advertise `git_worktrees_v1` (otherwise `host_update_required`).
+- These commands accept `--json` and `-H <host>`, not `-H all`. Paths are on the selected host; use absolute paths.
 
 ## Rooms and sessions
 
