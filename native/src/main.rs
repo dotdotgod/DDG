@@ -1,6 +1,7 @@
 mod agent_launcher;
 mod agent_list;
 mod agent_modal;
+mod attachment_paste;
 mod config_watch;
 mod host_bridge;
 mod recovery_ui;
@@ -13,7 +14,9 @@ mod modal_input;
 mod room_icon;
 mod room_icon_ui;
 mod room_list_cache;
+mod runner_attach;
 mod notifications;
+mod platform_clipboard;
 mod platform_ime;
 mod platform_notify;
 mod settings_modal;
@@ -1558,6 +1561,8 @@ struct Desktop {
     #[cfg(test)]
     test_input_sink: Option<TestInputSink>,
     #[cfg(test)]
+    test_paste_reader: Option<fn() -> platform_clipboard::ClipboardRead>,
+    #[cfg(test)]
     test_tab_requests: Vec<TestTabRequest>,
     ui_scale: UiScale,
     pending_ui_scale: Option<UiScale>,
@@ -1596,6 +1601,8 @@ struct Desktop {
     terminal_pointer: Point<Pixels>,
     terminal_autoscroll: Option<Task<()>>,
     pending_paste: Option<PendingPaste>,
+    pending_attachment: Option<attachment_paste::PendingAttachment>,
+    attachment_confirmation_keys: attachment_paste::ConfirmationKeys,
     swallow_paste_enter_repeat: bool,
     hovered_agent: Option<String>,
     collapsed_agent_parents: HashSet<String>,
@@ -2094,6 +2101,7 @@ impl Desktop {
                 this.sidebar_split_drag = None;
                 this.cancel_terminal_mouse();
                 this.pending_paste = None;
+                this.cancel_attachment();
                 this.terminal_input = None;
             } else {
                 this.refresh_os_permission();
@@ -2127,6 +2135,8 @@ impl Desktop {
             #[cfg(test)]
             test_input_sink: None,
             #[cfg(test)]
+            test_paste_reader: None,
+            #[cfg(test)]
             test_launch_requests: Vec::new(),
             #[cfg(test)]
             test_tab_requests: Vec::new(),
@@ -2155,6 +2165,8 @@ impl Desktop {
             terminal_pointer: Point::default(),
             terminal_autoscroll: None,
             pending_paste: None,
+            pending_attachment: None,
+            attachment_confirmation_keys: Default::default(),
             swallow_paste_enter_repeat: false,
             hovered_agent: None,
             collapsed_agent_parents: HashSet::new(),
@@ -2232,6 +2244,12 @@ impl Desktop {
             viewport_measured: false,
         };
         this.focus.focus(window);
+        cx.on_blur(&this.focus, window, |this, _, cx| {
+            if this.pending_attachment.is_some() {
+                this.cancel_attachment();
+                cx.notify();
+            }
+        }).detach();
         this
     }
 
@@ -2780,6 +2798,7 @@ impl Desktop {
         self.active_overlay = None;
         self.cancel_terminal_mouse();
         self.pending_paste = None;
+        self.cancel_attachment();
         self.focus.focus(window);
         if background {
             if !self.peek.as_ref().is_some_and(|peek| {
@@ -2978,6 +2997,7 @@ impl Desktop {
             self.viewport_measured && self.window_active && !self.is_releasing(host, tab_id),
         ));
         self.invalidate_tab_drag();
+        self.cancel_attachment();
         self.peek = Some(PeekState {
             host: host.to_owned(),
             room: room.to_owned(),
@@ -3309,6 +3329,7 @@ impl Desktop {
     fn record_focus_control(&mut self) {
         self.startup_focus = false;
         self.focus_seq += 1;
+        self.cancel_attachment();
         self.focus_control = None;
         if !self.window_active || self.active_overlay.is_some() || self.recovery_review_has_input()
             || self.find.is_some() || self.pending_paste.is_some() || self.pane_drag.is_some()
@@ -3741,6 +3762,7 @@ impl Desktop {
             return false;
         }
         machine.collapsed = false;
+        self.cancel_attachment();
         self.active_host_id.clone_from(&key.host_id);
         self.active_room_id = Some(key.room_id.clone());
         self.sync_worktree_context();
@@ -7108,6 +7130,7 @@ impl Desktop {
     }
 
     fn open_launcher(&mut self) {
+        self.cancel_attachment();
         self.active_overlay =
             if matches!(self.active_overlay, Some(ActiveOverlay::AgentLauncher(_))) {
                 None
@@ -9671,6 +9694,7 @@ impl Desktop {
                     )
             }))
             .children(self.render_pending_paste(cx))
+            .children(self.render_pending_attachment(cx))
     }
 
     fn switch_agent(
@@ -10204,6 +10228,7 @@ impl Desktop {
             return false;
         }
         self.close_find(window);
+        self.cancel_attachment();
         self.terminal_input = None;
         let desktop = cx.weak_entity();
         let input = cx.new(|_| FindTextInput::new(desktop, target.clone()));
@@ -10702,8 +10727,9 @@ impl Desktop {
     fn sync_terminal_interaction(&mut self, window: Option<&mut Window>, cx: &App) -> bool {
         // The windowless autoscroll tick leaves Find invalidation to the window callbacks.
         let (closed_find, focused) = window.map_or((false, true), |window| {
+            let stale_attachment = self.sync_attachment(window);
             let closed_find = self.invalidate_find_if_stale(window);
-            (closed_find, self.focus.contains_focused(window, cx))
+            (closed_find || stale_attachment, self.focus.contains_focused(window, cx))
         });
         if self
             .terminal_mouse
@@ -11315,6 +11341,11 @@ impl Desktop {
             cx.stop_propagation();
             return;
         }
+        if self.pending_attachment.is_some() {
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
         if self.pending_paste.is_some() {
             if m.control && !m.shift && !m.alt && !m.platform && key.key == "c" {
                 self.confirm_paste(false, window, cx);
@@ -11424,9 +11455,12 @@ impl Desktop {
                     });
                 }
             }
-            TerminalShortcut::Paste => self.request_terminal_paste(window, cx, |cx| {
-                cx.read_from_clipboard().and_then(|item| item.text())
-            }),
+            TerminalShortcut::Paste => {
+                let read = platform_clipboard::read;
+                #[cfg(test)]
+                let read = self.test_paste_reader.unwrap_or(read);
+                self.paste_clipboard(window, cx, read);
+            }
             _ => {
                 let Some((host, tab)) = self.active_terminal_target() else {
                     return false;
@@ -11887,7 +11921,11 @@ impl Render for Desktop {
             .text_sm()
             .track_focus(&self.focus)
             .when(self.sidebar_split_drag.is_some(), |el| el.cursor_row_resize())
+            .capture_key_down(cx.listener(Self::attachment_keys))
             .on_key_down(cx.listener(Self::key))
+            .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
+                this.attachment_confirmation_keys.up(&event.keystroke.key);
+            }))
             .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
                 this.input_owner_repeat.remove(&event.keystroke.key);
             }))
@@ -20835,19 +20873,18 @@ mod tests {
         fn paste_checks_permission_before_read_and_keyboard_confirms_only_the_banner(
             cx: &mut TestAppContext,
         ) {
-            use super::super::{ControlMode, PeekState};
-            use gpui::ClipboardItem;
+            use super::super::{ControlMode, PeekState, platform_clipboard::ClipboardRead};
             let (view, cx) = desktop(cx);
             let tab_id = cx.update(|window, app| {
                 view.update(app, |d, cx| {
                     connected_terminals(d);
                     d.window_active = true;
                     d.focus.focus(window);
-                    d.request_terminal_paste(window, cx, |_| {
-                        panic!("read-only paste read clipboard")
-                    });
+                    d.paste_clipboard(window, cx, || panic!("read-only paste read clipboard"));
                     let tab = d.room_mut().unwrap().focused_tab_mut().unwrap();
                     tab.mode = ControlMode::Control;
+                    tab.control.conn_id = Some(1);
+                    tab.control.epoch = 1;
                     let mut peek = tab.metadata_copy();
                     peek.mode = ControlMode::Control;
                     peek.channel = tab.channel;
@@ -20859,11 +20896,9 @@ mod tests {
                         tab: peek,
                         claim: None,
                     });
-                    d.request_terminal_paste(window, cx, |_| panic!("Peek paste read clipboard"));
+                    d.paste_clipboard(window, cx, || panic!("Peek paste read clipboard"));
                     d.peek = None;
-                    cx.write_to_clipboard(ClipboardItem::new_string(
-                        "secret payload\nnext line".into(),
-                    ));
+                    d.test_paste_reader = Some(|| ClipboardRead::Text("secret payload\nnext line".into()));
                     cx.notify();
                     id
                 })

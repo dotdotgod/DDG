@@ -1,11 +1,20 @@
 //! Explicit single-controller lease and monotonic epoch tracking per PTY.
 
 use ddg_agents_proto::terminal::{ControlLease, ControlMode};
+use std::time::Instant;
+
+#[derive(Clone, Debug)]
+pub struct LeaseFence {
+    pub id: u64,
+    pub lease: ControlLease,
+    pub deadline: Instant,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct ControlState {
     controller: Option<ControlLease>,
     next_epoch: u64,
+    pub fence: Option<LeaseFence>,
 }
 
 impl ControlState {
@@ -43,6 +52,7 @@ impl ControlState {
                 lease.conn_id
             )),
             _ => {
+                self.fence = None;
                 self.next_epoch += 1;
                 self.controller = Some(ControlLease {
                     conn_id,
@@ -53,9 +63,14 @@ impl ControlState {
         }
     }
 
+    pub fn fence_active(&self, now: Instant) -> bool {
+        self.fence.as_ref().is_some_and(|f| now < f.deadline)
+    }
+
     pub fn release(&mut self, conn_id: u64) -> bool {
         if self.controller.is_some_and(|l| l.conn_id == conn_id) {
             self.controller = None;
+            self.fence = None;
             true
         } else {
             false

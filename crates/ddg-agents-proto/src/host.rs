@@ -28,6 +28,21 @@ pub const MAX_ROOM_ICON_BYTES: usize = 128 * 1024;
 pub const MAX_ROOM_ICON_DIM: u16 = 256;
 pub const MAX_ROOM_ICON_B64_BYTES: usize = MAX_ROOM_ICON_BYTES.div_ceil(3) * 4;
 
+/// Advertise only when the connected terminal server advertises `lease_fence_v1`.
+/// A missing capability means no attachment transfer.
+pub const FEATURE_SESSION_ATTACHMENTS_V1: &str = "session_attachments_v1";
+pub const MAX_ATTACHMENT_ITEMS: usize = 8;
+pub const MAX_ATTACHMENT_FILE_BYTES: u64 = 20 << 20;
+pub const MAX_ATTACHMENT_BATCH_BYTES: u64 = 64 << 20;
+pub const ATTACHMENT_CHUNK_MAX_BYTES: usize = 262_144;
+pub const ATTACHMENT_CHUNK_MAX_B64_BYTES: usize = ATTACHMENT_CHUNK_MAX_BYTES.div_ceil(3) * 4;
+pub const MAX_ATTACHMENT_UPLOADS_PER_SESSION: usize = 1;
+pub const MAX_ATTACHMENT_UPLOADS_PER_HOST: usize = 2;
+pub const MAX_ATTACHMENT_GENERATION_BYTES: u64 = 256 << 20;
+pub const MAX_ATTACHMENT_GENERATION_ITEMS: usize = 64;
+pub const MAX_ATTACHMENT_HOST_BYTES: u64 = 1 << 30;
+pub const ATTACHMENT_UPLOAD_IDLE_SECS: u64 = 60;
+
 pub const CATALOG_SCHEMA_VERSION: u32 = 2;
 pub const MAX_TABS_PER_ROOM: usize = 16;
 pub const MAX_BACKGROUND_TABS: usize = 64;
@@ -617,6 +632,242 @@ pub struct HostHelloResult {
     pub active_pty_count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback_version: Option<String>,
+}
+
+impl HostHelloResult {
+    pub fn supports_session_attachments(&self) -> bool {
+        self.features
+            .iter()
+            .any(|feature| feature == FEATURE_SESSION_ATTACHMENTS_V1)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentFormat {
+    Png,
+    Jpeg,
+    /// Only static WebP is supported.
+    Webp,
+}
+
+impl AttachmentFormat {
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Webp => "webp",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedRootOs {
+    Unix,
+    Windows,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentStageItem {
+    pub kind: AttachmentFormat,
+    #[schemars(range(min = 1, max = MAX_ATTACHMENT_FILE_BYTES))]
+    pub byte_len: u64,
+    #[schemars(regex(pattern = "^[0-9a-f]{64}$"))]
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentStageBeginParams {
+    /// Opaque correlation only; never use in a filesystem path or as authorization.
+    pub client_request_id: String,
+    pub session_id: TabId,
+    pub run_generation: u64,
+    pub pty_id: u32,
+    pub control_epoch: u64,
+    /// Ordered, with zero-based item indices implied by array positions.
+    #[schemars(length(min = 1, max = MAX_ATTACHMENT_ITEMS))]
+    pub items: Vec<AttachmentStageItem>,
+}
+
+impl AttachmentStageBeginParams {
+    /// Validate manifest shape and byte budgets before creating any staging state.
+    pub fn validate(&self) -> Result<(), RpcError> {
+        validate_attachment_session_id(&self.session_id)?;
+        if !(1..=MAX_ATTACHMENT_ITEMS).contains(&self.items.len()) {
+            return Err(RpcError::invalid_params(
+                "attachment batch must contain 1–8 items",
+            ));
+        }
+        let mut total = 0;
+        for item in &self.items {
+            if !(1..=MAX_ATTACHMENT_FILE_BYTES).contains(&item.byte_len) {
+                return Err(RpcError::invalid_params("invalid attachment byte_len"));
+            }
+            if !is_room_icon_sha256(&item.sha256) {
+                return Err(RpcError::invalid_params("invalid attachment sha256"));
+            }
+            total += item.byte_len;
+        }
+        if total > MAX_ATTACHMENT_BATCH_BYTES {
+            return Err(RpcError::invalid_params("attachment batch exceeds 64 MiB"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentStageBeginResult {
+    #[schemars(regex(pattern = "^upl_[0-9a-f]{32}$"))]
+    pub upload_id: String,
+    #[schemars(range(min = ATTACHMENT_CHUNK_MAX_BYTES, max = ATTACHMENT_CHUNK_MAX_BYTES))]
+    pub chunk_max_bytes: usize,
+    pub managed_root_os: ManagedRootOs,
+    /// Host-OS live generation prefix, not a final batch directory or item path.
+    pub managed_live_prefix: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentStageChunkParams {
+    #[schemars(regex(pattern = "^upl_[0-9a-f]{32}$"))]
+    pub upload_id: String,
+    /// Zero-based position in the begin manifest.
+    #[schemars(range(max = MAX_ATTACHMENT_ITEMS - 1))]
+    pub item_index: usize,
+    #[schemars(range(max = MAX_ATTACHMENT_FILE_BYTES - 1))]
+    pub offset: u64,
+    /// Standard base64; decoded chunk length must be 1..=262144 bytes.
+    #[schemars(length(min = 4, max = ATTACHMENT_CHUNK_MAX_B64_BYTES))]
+    pub data_b64: String,
+}
+
+impl AttachmentStageChunkParams {
+    /// Bound and decode the payload. Call only after authorizing the upload owner.
+    /// The caller still checks the declared item length and exact next offset.
+    pub fn decode_chunk(&self) -> Result<Vec<u8>, RpcError> {
+        validate_attachment_upload_id(&self.upload_id)?;
+        if self.item_index >= MAX_ATTACHMENT_ITEMS || self.offset >= MAX_ATTACHMENT_FILE_BYTES {
+            return Err(RpcError::invalid_params(
+                "invalid attachment chunk index or offset",
+            ));
+        }
+        if self.data_b64.is_empty() {
+            return Err(RpcError::invalid_params("empty attachment chunk"));
+        }
+        crate::id::decode_base64_bounded(&self.data_b64, ATTACHMENT_CHUNK_MAX_BYTES)
+            .map_err(|_| RpcError::invalid_params("invalid or oversized attachment chunk base64"))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentStageChunkResult {
+    #[schemars(range(max = MAX_ATTACHMENT_FILE_BYTES))]
+    pub next_offset: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentStageCommitParams {
+    #[schemars(regex(pattern = "^upl_[0-9a-f]{32}$"))]
+    pub upload_id: String,
+    pub session_id: TabId,
+    pub run_generation: u64,
+    pub pty_id: u32,
+    pub control_epoch: u64,
+}
+
+impl AttachmentStageCommitParams {
+    pub fn validate(&self) -> Result<(), RpcError> {
+        validate_attachment_upload_id(&self.upload_id)?;
+        validate_attachment_session_id(&self.session_id)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentStagedItem {
+    #[schemars(range(max = MAX_ATTACHMENT_ITEMS - 1))]
+    pub index: usize,
+    pub kind: AttachmentFormat,
+    #[schemars(range(min = 1, max = MAX_ATTACHMENT_FILE_BYTES))]
+    pub byte_len: u64,
+    #[schemars(regex(pattern = "^[0-9a-f]{64}$"))]
+    pub sha256: String,
+    pub host_path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentStageCommitResult {
+    /// Echoed for correlation only.
+    pub client_request_id: String,
+    #[schemars(regex(pattern = "^bat_[0-9a-f]{32}$"))]
+    pub staged_batch_id: String,
+    pub session_id: TabId,
+    pub run_generation: u64,
+    pub pty_id: u32,
+    pub control_epoch: u64,
+    pub managed_root_os: ManagedRootOs,
+    #[schemars(length(min = 1, max = MAX_ATTACHMENT_ITEMS))]
+    pub items: Vec<AttachmentStagedItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentStageAbortParams {
+    #[schemars(regex(pattern = "^upl_[0-9a-f]{32}$"))]
+    pub upload_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentStageAbortResult {
+    pub aborted: bool,
+}
+
+fn validate_attachment_session_id(id: &str) -> Result<(), RpcError> {
+    parse_session_id(id)
+        .map(|_| ())
+        .map_err(|_| RpcError::invalid_params("invalid attachment session_id"))
+}
+
+pub fn validate_attachment_upload_id(id: &str) -> Result<(), RpcError> {
+    if is_attachment_storage_id(id, "upl_") {
+        Ok(())
+    } else {
+        Err(RpcError::invalid_params("invalid attachment upload_id"))
+    }
+}
+
+pub fn is_attachment_staged_batch_id(id: &str) -> bool {
+    is_attachment_storage_id(id, "bat_")
+}
+
+fn is_attachment_storage_id(id: &str, prefix: &str) -> bool {
+    id.strip_prefix(prefix).is_some_and(|hex| {
+        hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// Generate only on the host; the caller must still create storage with no replacement.
+pub fn generate_attachment_upload_id() -> Result<String, crate::id::IdError> {
+    generate_attachment_storage_id("upl_")
+}
+
+/// Generate only on the host after terminal commit approval.
+pub fn generate_attachment_staged_batch_id() -> Result<String, crate::id::IdError> {
+    generate_attachment_storage_id("bat_")
+}
+
+fn generate_attachment_storage_id(prefix: &str) -> Result<String, crate::id::IdError> {
+    let mut bytes = [0; 16];
+    crate::id::fill_csprng(&mut bytes)?;
+    Ok(format!("{prefix}{:032x}", u128::from_be_bytes(bytes)))
 }
 
 /// Detection accepts no client-supplied commands, paths, or basenames.
@@ -1663,7 +1914,7 @@ mod tests {
                     params["default_size"] = json!(flag);
                 }
                 let decoded: T = serde_json::from_value(params.clone()).unwrap();
-                let expected = (flag == Some(true)).then(|| json!(true));
+                let expected = (flag == Some(true)).then_some(json!(true));
                 assert_eq!(json!(decoded).get("default_size"), expected.as_ref());
             }
         }

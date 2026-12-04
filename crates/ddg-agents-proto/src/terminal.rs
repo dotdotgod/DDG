@@ -7,6 +7,9 @@ use std::collections::BTreeMap;
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const FEATURE_DEFAULT_SIZE_FIT_V1: &str = "default_size_fit_v1";
 pub const FEATURE_NO_SESSION_BRIDGE_V1: &str = "no_session_bridge_v1";
+/// Required before the host can advertise session_attachments_v1.
+pub const FEATURE_LEASE_FENCE_V1: &str = "lease_fence_v1";
+pub const LEASE_FENCE_TTL_MS: u64 = 500;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HelloParams {
@@ -333,6 +336,49 @@ pub struct PtyReleaseControlParams {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PtyReleaseControlResult {
     pub released: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PtyLeaseFenceAcquireParams {
+    pub pty_id: u32,
+    pub session_id: String,
+    pub run_generation: u64,
+    pub conn_id: u64,
+    pub expect_epoch: u64,
+    /// Attachment commit fences have a 500 ms TTL.
+    #[schemars(range(min = LEASE_FENCE_TTL_MS, max = LEASE_FENCE_TTL_MS))]
+    pub ttl_ms: u64,
+}
+
+impl PtyLeaseFenceAcquireParams {
+    pub fn validate(&self) -> Result<(), crate::rpc::RpcError> {
+        if self.ttl_ms != LEASE_FENCE_TTL_MS {
+            return Err(crate::rpc::RpcError::invalid_params("lease fence TTL must be 500 ms"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PtyLeaseFenceAcquireResult {
+    /// Opaque terminal-issued identifier scoped to this server boot.
+    pub fence_id: u64,
+    pub boot_generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PtyLeaseFenceCommitAndReleaseParams {
+    pub fence_id: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PtyLeaseFenceCommitAndReleaseResult {
+    /// Only an explicitly committed result authorizes publication.
+    pub committed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
