@@ -5193,6 +5193,156 @@
       "summary": "Atomically update a visible room's name and icon as the framed operator. Omitted patches keep existing values."
     },
     {
+      "name": "host.room_delete",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "properties": {
+              "expected_tab_ids": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "host_id": {
+                "type": "string"
+              },
+              "request_id": {
+                "type": "string"
+              },
+              "room_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "host_id",
+              "room_id",
+              "expected_tab_ids",
+              "request_id"
+            ],
+            "title": "RoomDeleteParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "CascadeCloseOutcome": {
+              "properties": {
+                "error": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "run_generation": {
+                  "format": "uint64",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "skip_reason": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/CascadeSkipReason"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "status": {
+                  "$ref": "#/$defs/ChildCloseStatus"
+                },
+                "tab_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "tab_id",
+                "run_generation",
+                "status"
+              ],
+              "type": "object"
+            },
+            "CascadeSkipReason": {
+              "enum": [
+                "busy",
+                "already_ended",
+                "ancestor_failed"
+              ],
+              "type": "string"
+            },
+            "ChildCloseStatus": {
+              "enum": [
+                "ended",
+                "skipped",
+                "failed"
+              ],
+              "type": "string"
+            },
+            "RoomDeleteTabFailure": {
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "tab_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "tab_id",
+                "error"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "closed_tab_ids": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "deleted": {
+              "type": "boolean"
+            },
+            "descendants": {
+              "items": {
+                "$ref": "#/$defs/CascadeCloseOutcome"
+              },
+              "type": "array"
+            },
+            "failed_tabs": {
+              "items": {
+                "$ref": "#/$defs/RoomDeleteTabFailure"
+              },
+              "type": "array"
+            },
+            "room_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "room_id",
+            "deleted",
+            "closed_tab_ids",
+            "failed_tabs",
+            "descendants"
+          ],
+          "title": "RoomDeleteResult",
+          "type": "object"
+        }
+      },
+      "summary": "Operator-only: close the confirmed room membership and eligible hidden descendants, then remove the visible room without deleting files. Requires room_delete_v1."
+    },
+    {
       "name": "host.room_icon_get",
       "paramStructure": "by-name",
       "params": [
@@ -10340,6 +10490,135 @@
         }
       },
       "summary": "Operator-only: close a parent run first, then only the eligible, explicitly selected direct background child runs. Requires parent_close_v1."
+    },
+    {
+      "name": "host.tab_close_cascade",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$defs": {
+              "CloseTargetRef": {
+                "properties": {
+                  "run_generation": {
+                    "format": "uint64",
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "tab_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "tab_id",
+                  "run_generation"
+                ],
+                "type": "object"
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "properties": {
+              "host_id": {
+                "type": "string"
+              },
+              "parent": {
+                "$ref": "#/$defs/CloseTargetRef"
+              },
+              "request_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "host_id",
+              "parent",
+              "request_id"
+            ],
+            "title": "TabCloseCascadeParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "CascadeCloseOutcome": {
+              "properties": {
+                "error": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "run_generation": {
+                  "format": "uint64",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "skip_reason": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/CascadeSkipReason"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "status": {
+                  "$ref": "#/$defs/ChildCloseStatus"
+                },
+                "tab_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "tab_id",
+                "run_generation",
+                "status"
+              ],
+              "type": "object"
+            },
+            "CascadeSkipReason": {
+              "enum": [
+                "busy",
+                "already_ended",
+                "ancestor_failed"
+              ],
+              "type": "string"
+            },
+            "ChildCloseStatus": {
+              "enum": [
+                "ended",
+                "skipped",
+                "failed"
+              ],
+              "type": "string"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "descendants": {
+              "items": {
+                "$ref": "#/$defs/CascadeCloseOutcome"
+              },
+              "type": "array"
+            },
+            "removed_room": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "removed_room",
+            "descendants"
+          ],
+          "title": "TabCloseCascadeResult",
+          "type": "object"
+        }
+      },
+      "summary": "Operator-only: close a parent run first, then recursively close eligible published same-host hidden ordinary descendants in breadth-first (BFS) order. Requires parent_close_cascade_v1."
     },
     {
       "name": "host.tab_restart",

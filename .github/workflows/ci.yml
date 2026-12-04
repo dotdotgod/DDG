@@ -2,8 +2,13 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -60,35 +65,99 @@ jobs:
           - platform: darwin-arm64
             runner: macos-15
           - platform: windows-x86_64
-            runner: windows-latest
+            runner: windows-2022
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - if: runner.os == 'macOS'
-        run: scripts/release/setup-macos.sh --target-arch arm64 --out-dir "$RUNNER_TEMP/ghostty-vt"
       - if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@a102174a2b586eec2ea151a69e6fd14404a8ce7c # v1.13.0
         with:
           arch: x64
+      - name: Identify SDK and isolate Cargo home
+        id: sdk
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            sdk=$(xcrun --sdk macosx --show-sdk-build-version)
+          else
+            sdk="${WindowsSDKVersion//[!0-9.]/}-$VCToolsVersion"
+            RUNNER_TEMP=$(cygpath -m "$RUNNER_TEMP")
+          fi
+          echo "version=$sdk" >> "$GITHUB_OUTPUT"
+          echo "CARGO_HOME=$RUNNER_TEMP/ci-cargo" >> "$GITHUB_ENV"
+      - name: Restore macOS Ghostty VT
+        id: mac_vt
+        if: runner.os == 'macOS'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ runner.temp }}/ghostty-vt/lib/libghostty-vt.a
+            ${{ runner.temp }}/ghostty-vt/lib/libghostty-vt.a.sha256
+          key: ${{ format('vt-v1-arm64-{0}-{1}-{2}', runner.os, runner.arch, hashFiles('scripts/release/setup-macos.sh', 'scripts/release/patches/ghostty-vt-1.0.1-macos-min-version.patch')) }}
+      - name: Restore Windows Ghostty VT
+        id: win_vt
+        if: runner.os == 'Windows'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ runner.temp }}/ghostty-vt-msvc/lib/ghostty-vt-static.lib
+            ${{ runner.temp }}/ghostty-vt-msvc/lib/ghostty-vt-static.lib.sha256
+          key: ${{ format('vt-v1-x86_64-{0}-{1}-{2}', runner.os, runner.arch, hashFiles('scripts/release/setup-windows.ps1')) }}
+      - name: Restore Cargo registry downloads
+        id: registry
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ env.CARGO_HOME }}/registry/cache
+            ${{ env.CARGO_HOME }}/registry/index
+          key: registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.platform }}-${{ steps.sdk.outputs.version }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'scripts/release/setup-macos.sh', 'scripts/release/setup-windows.ps1', 'scripts/release/patches/ghostty-vt-1.0.1-macos-min-version.patch') }}
+      - if: runner.os == 'macOS'
+        run: |
+          xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+          scripts/release/setup-macos.sh --target-arch arm64 --out-dir "$RUNNER_TEMP/ghostty-vt" --use-cache
       - if: runner.os == 'Windows'
         shell: pwsh
-        run: scripts/release/setup-windows.ps1
-      - run: rustup update stable --no-self-update
-      - run: rustup component add clippy --toolchain stable
-      - run: cargo +stable test --locked --workspace --no-fail-fast
-      - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
-      - name: Check OpenRPC schemas
-        run: cargo +stable test --locked --no-fail-fast -p ddg-agents-proto openrpc_schemas_are_valid_and_up_to_date
-      - name: Smoke test native version (including release-only shaders)
-        run: cargo +stable run --locked --release -p ddg-agents-native -- --version
-      - name: Build and package thin Apple Silicon binaries
+        run: scripts/release/setup-windows.ps1 -UseCache -OutDir "$env:RUNNER_TEMP/ghostty-vt-msvc"
+      - run: rustup component add clippy
+      - run: cargo test --locked --workspace --no-fail-fast
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Smoke test Windows native version (including release-only shaders)
+        if: runner.os == 'Windows'
+        run: cargo run --locked --release -p ddg-agents-native -- --version
+      - name: Build, smoke test and package thin Apple Silicon binaries
         if: runner.os == 'macOS'
         run: |
-          cargo +stable build --locked --release --bins --target aarch64-apple-darwin
-          scripts/release/package-macos.sh --platform darwin-arm64 --bin-dir target/aarch64-apple-darwin/release --version 0.0.0-ci --out-dir "$RUNNER_TEMP/dist" --unsigned-dry-run
+          cargo build --locked --release --bins --target aarch64-apple-darwin
+          bin_dir=target/aarch64-apple-darwin/release
+          "$bin_dir/ddg-native" --version
+          scripts/release/package-macos.sh --platform darwin-arm64 --bin-dir "$bin_dir" --version 0.0.0-ci --out-dir "$RUNNER_TEMP/dist" --unsigned-dry-run
           test -f "$RUNNER_TEMP/dist/ddg-agents-0.0.0-ci-darwin-arm64.app.zip"
+      - name: Save macOS Ghostty VT
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.mac_vt.outputs.cache-hit != 'true' && runner.os == 'macOS'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ runner.temp }}/ghostty-vt/lib/libghostty-vt.a
+            ${{ runner.temp }}/ghostty-vt/lib/libghostty-vt.a.sha256
+          key: ${{ steps.mac_vt.outputs.cache-primary-key }}
+      - name: Save Windows Ghostty VT
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.win_vt.outputs.cache-hit != 'true' && runner.os == 'Windows'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ runner.temp }}/ghostty-vt-msvc/lib/ghostty-vt-static.lib
+            ${{ runner.temp }}/ghostty-vt-msvc/lib/ghostty-vt-static.lib.sha256
+          key: ${{ steps.win_vt.outputs.cache-primary-key }}
+      - name: Save Cargo registry downloads
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.registry.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ env.CARGO_HOME }}/registry/cache
+            ${{ env.CARGO_HOME }}/registry/index
+          key: ${{ steps.registry.outputs.cache-primary-key }}
 
   macos-x86_64-cross:
     runs-on: macos-15
@@ -96,48 +165,154 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - run: scripts/release/setup-macos.sh --target-arch x86_64 --out-dir "$RUNNER_TEMP/ghostty-vt"
-      - run: rustup update stable --no-self-update
-      - run: rustup target add x86_64-apple-darwin --toolchain stable
-      - run: rustup component add clippy --toolchain stable
-      - run: cargo +stable clippy --locked --workspace --lib --bins --target x86_64-apple-darwin -- -D warnings
-      - run: cargo +stable build --locked --release --bins --target x86_64-apple-darwin
+      - name: Identify SDK and isolate Cargo home
+        id: sdk
+        run: |
+          sdk=$(xcrun --sdk macosx --show-sdk-build-version)
+          echo "version=$sdk" >> "$GITHUB_OUTPUT"
+          echo "CARGO_HOME=$RUNNER_TEMP/ci-cargo" >> "$GITHUB_ENV"
+      - name: Restore macOS Ghostty VT
+        id: vt
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ runner.temp }}/ghostty-vt/lib/libghostty-vt.a
+            ${{ runner.temp }}/ghostty-vt/lib/libghostty-vt.a.sha256
+          key: ${{ format('vt-v1-x86_64-{0}-{1}-{2}', runner.os, runner.arch, hashFiles('scripts/release/setup-macos.sh', 'scripts/release/patches/ghostty-vt-1.0.1-macos-min-version.patch')) }}
+      - name: Restore Cargo registry downloads
+        id: registry
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ env.CARGO_HOME }}/registry/cache
+            ${{ env.CARGO_HOME }}/registry/index
+          key: registry-v1-${{ runner.os }}-${{ runner.arch }}-darwin-x86_64-${{ steps.sdk.outputs.version }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'scripts/release/setup-macos.sh', 'scripts/release/setup-windows.ps1', 'scripts/release/patches/ghostty-vt-1.0.1-macos-min-version.patch') }}
+      - run: |
+          xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+          scripts/release/setup-macos.sh --target-arch x86_64 --out-dir "$RUNNER_TEMP/ghostty-vt" --use-cache
+      - run: rustup target add x86_64-apple-darwin
+      - run: rustup component add clippy
+      - run: cargo clippy --locked --workspace --lib --bins --target x86_64-apple-darwin -- -D warnings
+      - run: cargo build --locked --release --bins --target x86_64-apple-darwin
       - name: Verify and package thin Intel binaries
         run: |
           bin_dir=target/x86_64-apple-darwin/release
           scripts/release/package-macos.sh --platform darwin-x86_64 --bin-dir "$bin_dir" --version 0.0.0-ci --out-dir "$RUNNER_TEMP/dist" --unsigned-dry-run
           test -f "$RUNNER_TEMP/dist/ddg-agents-0.0.0-ci-darwin-x86_64.app.zip"
+      - name: Save macOS Ghostty VT
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.vt.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ runner.temp }}/ghostty-vt/lib/libghostty-vt.a
+            ${{ runner.temp }}/ghostty-vt/lib/libghostty-vt.a.sha256
+          key: ${{ steps.vt.outputs.cache-primary-key }}
+      - name: Save Cargo registry downloads
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.registry.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ env.CARGO_HOME }}/registry/cache
+            ${{ env.CARGO_HOME }}/registry/index
+          key: ${{ steps.registry.outputs.cache-primary-key }}
 
   linux:
     name: linux-x86_64 (Bookworm)
     runs-on: ubuntu-24.04
+    env:
+      DOCKER_BUILD_SUMMARY: 'false'
+      DOCKER_BUILD_RECORD_UPLOAD: 'false'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
-      - name: Build Ghostty VT on Bookworm
+      - name: Build native amd64 release binaries
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          target: release-binaries
+          cache-from: |
+            type=gha,version=2,scope=ci-bookworm-amd64-release
+            type=gha,version=2,scope=ci-bookworm-amd64-vt
+          outputs: type=local,dest=${{ runner.temp }}/release-binaries
+      - name: Smoke test actual release binaries on Bookworm
         run: |
-          docker buildx build --platform linux/amd64 --target vt-builder --load -t ddg-ci-vt -f docker/Dockerfile .
+          test "$(uname -m)" = x86_64
+          bin_dir="$RUNNER_TEMP/release-binaries"
+          scripts/release/check-glibc.sh "$bin_dir/ddg" "$bin_dir/ddg-host" "$bin_dir/ddg-terminal-server"
+          cmp THIRD_PARTY_NOTICES.txt "$bin_dir/THIRD_PARTY_NOTICES.txt"
+          version=$(awk -F '"' '/^\[workspace\.package\]/{package=1; next} /^\[/{package=0} package && /^version = /{print $2; exit}' Cargo.toml)
+          test -n "$version"
+          docker run --rm --network none --platform linux/amd64 \
+            -v "$bin_dir:/release:ro" debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e \
+            sh -eu -c 'for bin in ddg ddg-host ddg-terminal-server; do
+              test "$("/release/$bin" --version)" = "$bin $1"
+            done' sh "$version"
+      - name: Build Ghostty VT
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          target: vt-builder
+          cache-from: type=gha,version=2,scope=ci-bookworm-amd64-vt
+          load: true
+          tags: ddg-ci-vt
+      - name: Extract Ghostty VT and define Bookworm tooling
+        id: sdk
+        run: |
           container=$(docker create ddg-ci-vt)
           trap 'docker rm "$container" >/dev/null' EXIT
-          mkdir "$RUNNER_TEMP/ghostty-vt"
+          mkdir -p "$RUNNER_TEMP"/{ghostty-vt,cargo-registry,ci-bookworm}
           docker cp "$container:/out/lib/libghostty-vt.a" "$RUNNER_TEMP/ghostty-vt/libghostty-vt.a"
-      - name: Headless workspace tests, Clippy, OpenRPC and CLI versions on Bookworm
+          cat > "$RUNNER_TEMP/ci-bookworm/Dockerfile" <<'DOCKER'
+          FROM rust:1.100.1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+                binutils clang cmake pkg-config python3 openssl ca-certificates \
+              && rm -rf /var/lib/apt/lists/* \
+              && rustup component add clippy
+          DOCKER
+          echo 'version=bookworm' >> "$GITHUB_OUTPUT"
+      - name: Build shared Bookworm tooling
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: ${{ runner.temp }}/ci-bookworm
+          platforms: linux/amd64
+          cache-from: type=gha,version=2,scope=ci-bookworm-amd64-tools
+          load: true
+          tags: ddg-ci-bookworm
+      - name: Restore Cargo registry downloads
+        id: registry
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ runner.temp }}/cargo-registry/cache
+            ${{ runner.temp }}/cargo-registry/index
+          key: registry-v1-${{ runner.os }}-${{ runner.arch }}-linux-amd64-${{ steps.sdk.outputs.version }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'docker/Dockerfile', '.github/workflows/ci.yml') }}
+      - name: Headless workspace tests and Clippy on Bookworm
         run: |
+          # Transport integration tests need target/debug; pre-create the nested mountpoint before mounting /work read-only.
+          mkdir -p "$RUNNER_TEMP/test-src/target" "$RUNNER_TEMP/test-target"
+          git archive HEAD | tar -xf - -C "$RUNNER_TEMP/test-src"
           docker run --rm --platform linux/amd64 \
-            -v "$GITHUB_WORKSPACE:/work" -v "$RUNNER_TEMP/ghostty-vt:/vt:ro" -w /work \
+            -v "$RUNNER_TEMP/test-src:/work:ro" -v "$RUNNER_TEMP/ghostty-vt:/vt:ro" \
+            -v "$RUNNER_TEMP/test-target:/work/target" \
+            -v "$RUNNER_TEMP/cargo-registry:/usr/local/cargo/registry" -w /work \
             -e GHOSTTY_VT_LIB_DIR=/vt -e CARGO_TERM_COLOR -e CARGO_PROFILE_TEST_DEBUG=0 -e RUST_BACKTRACE=1 \
-            rust:1-bookworm bash -euxo pipefail -c '
-              apt-get update
-              apt-get install -y --no-install-recommends clang cmake pkg-config
-              rustup component add clippy
+            -e CARGO_TARGET_DIR=/work/target \
+            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+            ddg-ci-bookworm bash -euxo pipefail -c '
+              restore_ownership() {
+                local status=$? cleanup=0
+                chown -hR -P -- "+$HOST_UID:+$HOST_GID" /usr/local/cargo/registry /work/target || cleanup=$?
+                exit "$((status != 0 ? status : cleanup))"
+              }
+              trap restore_ownership EXIT
               cargo test --locked --workspace --exclude ddg-agents-native --no-fail-fast
               cargo clippy --locked --workspace --exclude ddg-agents-native --all-targets -- -D warnings
-              cargo test --locked --no-fail-fast -p ddg-agents-proto openrpc_schemas_are_valid_and_up_to_date
-              cargo run --locked -p ddg-agents-cli -- --version
-              cargo run --locked -p ddg-agents-host -- --version
-              cargo run --locked -p ddg-terminal-server -- --version
             '
       - name: Release metadata and publish boundary unit tests
         env:
@@ -145,20 +320,22 @@ jobs:
         run: python3 -m unittest scripts/release/test_verify_installer_release.py scripts/release/test_generate_manifest.py
       - name: Build native installer fixtures on Bookworm
         run: |
-          docker build -t ddg-ci-installer - <<'DOCKER'
-          FROM rust:1-bookworm
-          RUN apt-get update && apt-get install -y --no-install-recommends \
-              binutils clang cmake pkg-config python3 openssl ca-certificates \
-              && rm -rf /var/lib/apt/lists/*
-          DOCKER
           mkdir "$RUNNER_TEMP/installer-fixtures"
           docker run --rm --platform linux/amd64 \
             -v "$GITHUB_WORKSPACE:/repo:ro" -v "$RUNNER_TEMP/ghostty-vt:/vt:ro" \
+            -v "$RUNNER_TEMP/cargo-registry:/usr/local/cargo/registry" \
             -v "$RUNNER_TEMP/installer-fixtures:/fixtures" \
             -e GHOSTTY_VT_LIB_DIR=/vt -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_DEV_DEBUG=0 \
-            ddg-ci-installer bash -euxo pipefail -c '
+            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+            ddg-ci-bookworm bash -euxo pipefail -c '
+              restore_ownership() {
+                local status=$? cleanup=0
+                chown -hR -P -- "+$HOST_UID:+$HOST_GID" /usr/local/cargo/registry /fixtures || cleanup=$?
+                exit "$((status != 0 ? status : cleanup))"
+              }
+              trap restore_ownership EXIT
               mkdir /build && cd /build
-              cp -a /repo/Cargo.toml /repo/Cargo.lock /repo/crates /repo/native .
+              cp -a /repo/Cargo.toml /repo/Cargo.lock /repo/rust-toolchain.toml /repo/crates /repo/native .
               for version in 0.1.0 0.1.1 0.1.1-beta.1; do
                 sed -i "/^\[workspace.package\]/,+1 s/^version = .*/version = \"$version\"/" Cargo.toml
                 cargo update --workspace
@@ -175,7 +352,7 @@ jobs:
         run: |
           docker run --rm --network none --platform linux/amd64 \
             -v "$GITHUB_WORKSPACE:/repo:ro" -v "$RUNNER_TEMP/installer-fixtures:/fixtures:ro" -w /repo \
-            ddg-ci-installer bash -euxo pipefail -c '
+            ddg-ci-bookworm bash -euxo pipefail -c '
               bash -n scripts/release/package-linux-deb.sh
               bash -n scripts/release/test-package-linux-deb.sh
               sh -n scripts/release/install.sh
@@ -183,3 +360,40 @@ jobs:
               bash scripts/release/test-package-linux-deb.sh amd64 0.1.0 /fixtures/0.1.0 0.1.1 /fixtures/0.1.1 /tmp/packages
               sh scripts/release/test-install.sh /fixtures
             '
+      - name: Save Cargo registry downloads
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.registry.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ runner.temp }}/cargo-registry/cache
+            ${{ runner.temp }}/cargo-registry/index
+          key: ${{ steps.registry.outputs.cache-primary-key }}
+      # Publish only after all checks pass; these solves reuse this job's builder.
+      - name: Save release build cache
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          target: release-binaries
+          cache-from: type=gha,version=2,scope=ci-bookworm-amd64-release
+          cache-to: type=gha,version=2,mode=max,scope=ci-bookworm-amd64-release
+      - name: Save Ghostty VT build cache
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          target: vt-builder
+          cache-from: type=gha,version=2,scope=ci-bookworm-amd64-vt
+          cache-to: type=gha,version=2,mode=max,scope=ci-bookworm-amd64-vt
+      - name: Save Bookworm tooling build cache
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: ${{ runner.temp }}/ci-bookworm
+          platforms: linux/amd64
+          cache-from: type=gha,version=2,scope=ci-bookworm-amd64-tools
+          cache-to: type=gha,version=2,mode=max,scope=ci-bookworm-amd64-tools

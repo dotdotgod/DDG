@@ -78,12 +78,14 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
       - name: Build and verify macOS 11.0 Ghostty VT
         run: scripts/release/setup-macos.sh --target-arch "${{ matrix.arch }}" --out-dir "$RUNNER_TEMP/ghostty-vt"
-      - run: rustup update stable --no-self-update
-      - run: rustup target add "${{ matrix.target }}" --toolchain stable
-      - run: cargo +stable build --locked --release --bins --target "${{ matrix.target }}"
+      - run: |
+          rustc --version
+          rustup target add "${{ matrix.target }}"
+      - run: cargo build --locked --release --bins --target "${{ matrix.target }}"
       - if: matrix.native_smoke
         run: target/${{ matrix.target }}/release/ddg-native --version
       - name: Sign, notarize and staple the app
@@ -156,6 +158,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
       - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
       - name: Build and package Bookworm binaries
@@ -192,13 +195,13 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
       - uses: ilammy/msvc-dev-cmd@a102174a2b586eec2ea151a69e6fd14404a8ce7c # v1.13.0
         with:
           arch: x64
       - run: scripts/release/setup-windows.ps1
-      - run: rustup update stable --no-self-update
-      - run: cargo +stable build --locked --release --bins
+      - run: cargo build --locked --release --bins
       - name: Validate exact Windows names, versions and hashes
         id: payload
         shell: pwsh
@@ -495,36 +498,9 @@ jobs:
         run: |
           smoke=$(mktemp -d "$RUNNER_TEMP/verify-manifest.XXXXXX")
           trap 'rm -rf "$smoke"' EXIT
-          mkdir "$smoke/src"
-          printf '%s\n' "$INSTALLER_ED25519_PUBLIC_KEY" | openssl pkey -pubin -pubout -outform DER -out "$smoke/installer.der"
-          cp Cargo.lock "$smoke/"
-          printf '%s\n' '[package]' 'name = "verify-release-manifest"' 'version = "0.0.0"' 'edition = "2024"' \
-            '[dependencies]' "ddg-agents-update = { path = '$PWD/crates/ddg-agents-update', features = ['network'] }" \
-            > "$smoke/Cargo.toml"
-          cat > "$smoke/src/main.rs" <<'RS'
-          use ddg_agents_update::{integrity::{RELEASE_PUBKEYS, verify_manifest}, version::ReleaseTag};
-          use std::{fs, io::ErrorKind, path::PathBuf};
-          fn main() -> Result<(), Box<dyn std::error::Error>> {
-              let tag = ReleaseTag::parse(&std::env::var("TAG")?)?;
-              let dir = PathBuf::from(std::env::var("DIST")?);
-              let detached = match fs::read(dir.join("manifest.json.sig")) {
-                  Ok(bytes) => Some(bytes),
-                  Err(err) if err.kind() == ErrorKind::NotFound => None,
-                  Err(err) => return Err(err.into()),
-              };
-              if detached.is_some() == RELEASE_PUBKEYS.is_empty() {
-                  return Err("unexpected manifest signature presence for the updater signing phase".into());
-              }
-              let installer = include_bytes!("../installer.der");
-              if RELEASE_PUBKEYS.iter().any(|(_, key)| key[..] == installer[12..]) {
-                  return Err("installer Ed25519 pin must not reuse an updater key".into());
-              }
-              verify_manifest(&fs::read(dir.join("manifest.json"))?, detached.as_deref(), &tag)?;
-              Ok(())
-          }
-          RS
-          rustup toolchain install stable --profile minimal
-          cargo +stable run --quiet --manifest-path "$smoke/Cargo.toml"
+          export INSTALLER_DER_PATH="$smoke/installer.der"
+          printf '%s\n' "$INSTALLER_ED25519_PUBLIC_KEY" | openssl pkey -pubin -pubout -outform DER -out "$INSTALLER_DER_PATH"
+          cargo run --locked --quiet -p ddg-agents-update --features network --example verify-release-manifest
 
   publish:
     needs: [prepare, collect, verify, windows-sign]

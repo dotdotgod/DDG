@@ -144,20 +144,16 @@ async fn operator_can_message_attach_restart_and_close_hidden_tabs() {
     operator.close();
 }
 
-fn start_cwd_host(sb: &HostSandbox, home: Option<&std::path::Path>) -> std::process::Child {
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ddg-host"));
-    sb.configure(command.arg("serve"));
-    command
-        .current_dir(&sb.root)
-        .env("SHELL", "/bin/sh")
-        .env_remove("ENV");
-    match home {
-        Some(home) => command.env("HOME", home),
-        None => command.env_remove("HOME"),
-    };
-    let child = command.spawn().unwrap();
-    common::eventually(|| std::os::unix::net::UnixStream::connect(sb.run.join("host.sock")).ok());
-    child
+fn start_cwd_host(sb: &mut HostSandbox, home: Option<&std::path::Path>) {
+    let root = sb.root.clone();
+    let home = home.map(std::path::Path::to_owned);
+    sb.start_host_with(|command| {
+        command.current_dir(root).env("SHELL", "/bin/sh").env_remove("ENV");
+        match home {
+            Some(home) => command.env("HOME", home),
+            None => command.env_remove("HOME"),
+        };
+    });
 }
 
 fn send_cwd_command(ui: &mut common::HostClient, tab: &TabRecord, input: &str) {
@@ -174,18 +170,52 @@ fn send_cwd_command(ui: &mut common::HostClient, tab: &TabRecord, input: &str) {
 
 fn assert_shell_cwd(ui: &mut common::HostClient, tab: &TabRecord, dir: &std::path::Path) {
     assert_eq!(tab.executor, ExecutorSpec::DefaultShell);
-    send_cwd_command(ui, tab, "printf 'CWD:%s\\n' \"$(pwd -P)\"\n");
-    let expected = format!("CWD:{}", dir.canonicalize().unwrap().display());
-    common::eventually(|| {
-        let screen: SessionScreenResult = ui
-            .call("host.tab_screen", json!({"tab_id": tab.id}))
-            .unwrap();
-        screen
-            .text
-            .lines()
-            .any(|line| line.trim() == expected)
-            .then_some(())
-    });
+    let expected = dir.canonicalize().unwrap();
+    let expected = expected.to_str().unwrap();
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT_PROBE: AtomicUsize = AtomicUsize::new(0);
+    let probe = NEXT_PROBE.fetch_add(1, Ordering::Relaxed);
+    let ready_marker = format!("DDG_PTY_READY_{probe}");
+    let begin_marker = format!("DDG_PWD_BEGIN_{probe}");
+    let end_marker = format!("DDG_PWD_END_{probe}");
+    let ready_echo = format!("DDG_ PTY_READY_{probe}");
+    let pwd_echo = format!("DDG_ PWD_BEGIN_{probe}");
+    // Split markers so echo cannot satisfy the checks; suffixes exclude stale output.
+    send_cwd_command(ui, tab, &format!("printf '\\n%s%s\\n' {ready_echo}\n"));
+    let mut ready = false;
+    common::eventually_with(
+        || {
+            let screen: SessionScreenResult = ui
+                .call("host.tab_screen", json!({"tab_id": tab.id}))
+                .unwrap();
+            let text = &screen.text;
+            let mut lines = text.lines();
+            if !ready && lines.clone().any(|line| line.trim() == ready_marker) {
+                ready = true;
+                send_cwd_command(ui, tab, &format!("p=$(pwd -P) && printf '\\n%s%s\\n%s\\n%s%s\\n' {pwd_echo} \"$p\" DDG_ PWD_END_{probe}\n"));
+            }
+            let actual = lines.find(|line| line.trim() == begin_marker).and_then(|_| {
+                let path = lines.next()?.trim_end();
+                (lines.next().is_some_and(|line| line.trim() == end_marker)).then_some(path)
+            });
+            if actual == Some(expected) {
+                return Ok(());
+            }
+            // Only report probe evidence, never unrelated shell startup output.
+            Err((
+                ready,
+                actual.map(|path| path.chars().take(256).collect::<String>()),
+                text.contains(&ready_echo),
+                text.contains(&pwd_echo),
+                text.lines().any(|line| line.trim() == begin_marker),
+                text.lines().any(|line| line.trim() == end_marker),
+            ))
+        },
+        |(ready, actual, ready_echo, pwd_echo, begin, end)| {
+            let phase = if ready { "pwd -P" } else { "PTY readiness" };
+            format!("{phase}: tab={} expected={expected:?} actual={actual:?}; last screen: ready_echo={ready_echo}, pwd_echo={pwd_echo}, begin={begin}, end={end}", tab.id)
+        },
+    );
 }
 
 fn wait_for_source(ui: &mut common::HostClient, tab_id: &str, ready: impl Fn(&TabRecord) -> bool) {
@@ -203,7 +233,8 @@ fn wait_for_source(ui: &mut common::HostClient, tab_id: &str, ready: impl Fn(&Ta
 #[test]
 fn operator_new_room_uses_target_home_only_when_requested() {
     let mut sb = HostSandbox::new("cwd-home");
-    let mut child = start_cwd_host(&sb, Some(&sb.space));
+    let home = sb.space.clone();
+    start_cwd_host(&mut sb, Some(&home));
     let mut ui = sb.connect();
     for (opt_in, expected) in [(false, &sb.root), (true, &sb.space)] {
         let created: RoomCreateResult = ui
@@ -221,13 +252,13 @@ fn operator_new_room_uses_target_home_only_when_requested() {
         }
     }
     sb.stop_host_and_terminal();
-    child.wait().unwrap();
 }
 
 #[test]
 fn operator_new_tab_inherits_source_cwd_and_always_starts_requested_shell() {
     let mut sb = HostSandbox::new("cwd-source");
-    let mut child = start_cwd_host(&sb, Some(&sb.space));
+    let home = sb.space.clone();
+    start_cwd_host(&mut sb, Some(&home));
     let mut ui = sb.connect();
     let observed = sb.root.join("with spaces");
     std::fs::create_dir(&observed).unwrap();
@@ -292,7 +323,6 @@ fn operator_new_tab_inherits_source_cwd_and_always_starts_requested_shell() {
         inherit(&mut ui, &source, expected);
     }
     sb.stop_host_and_terminal();
-    child.wait().unwrap();
 }
 
 #[test]
@@ -396,7 +426,7 @@ fn operator_room_home_rejects_invalid_home_and_uses_account_when_unset() {
         (None, false),
     ] {
         let mut sb = HostSandbox::new("cwd-env");
-        let mut child = start_cwd_host(&sb, home);
+        start_cwd_host(&mut sb, home);
         let mut ui = sb.connect();
         let result = ui.call::<RoomCreateResult>(
             "host.room_create",
@@ -419,7 +449,6 @@ fn operator_room_home_rejects_invalid_home_and_uses_account_when_unset() {
             assert_eq!(code(error), "invalid_params");
         }
         sb.stop_host_and_terminal();
-        child.wait().unwrap();
     }
 }
 

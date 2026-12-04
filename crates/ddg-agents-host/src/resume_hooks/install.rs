@@ -140,7 +140,7 @@ impl Hooks {
         }
         let mut config = decode(old.bytes())?;
         let entry = self.entry(id)?;
-        Ok(edit(&mut config, id, &entry, false)?)
+        edit(&mut config, id, &entry, false)
     }
 
     fn helper_snapshot(&self) -> io::Result<Option<Snapshot>> {
@@ -430,10 +430,9 @@ fn edit(
                     .as_str()
                     .is_some_and(|c| c.contains(HELPER_NAME))
             })
-        }) {
-            if group != expected || owned.replace(i).is_some() {
-                return Err(invalid());
-            }
+        }) && (group != expected || owned.replace(i).is_some())
+        {
+            return Err(invalid());
         }
     }
     match (owned, add) {

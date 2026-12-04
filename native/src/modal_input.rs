@@ -56,8 +56,7 @@ impl ModalTextInput {
         let desktop = self.desktop.clone();
         let _ = desktop.update(cx, |desktop, cx| {
             if desktop.worktree_input_is_current(id)
-                || (desktop.rename_input.as_ref().is_some_and(|input| input.entity_id() == id)
-                    && matches!(&desktop.active_overlay, Some(ActiveOverlay::RenameModal(state)) if !state.saving))
+                || desktop.rename_input_is_current(id)
             {
                 edit(self);
                 cx.notify();

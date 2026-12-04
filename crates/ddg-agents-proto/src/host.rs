@@ -22,6 +22,8 @@ pub const FEATURE_GIT_WORKTREES_V1: &str = "git_worktrees_v1";
 pub const MAX_REPOS_PER_ROOM: usize = 16;
 pub const FEATURE_TAB_CREATE_NAME_V1: &str = "tab_create_name_v1";
 pub const FEATURE_PARENT_CLOSE_V1: &str = "parent_close_v1";
+pub const FEATURE_PARENT_CLOSE_CASCADE_V1: &str = "parent_close_cascade_v1";
+pub const FEATURE_ROOM_DELETE_V1: &str = "room_delete_v1";
 pub const FEATURE_ROOM_ICONS_V1: &str = "room_icons_v1";
 pub const MAX_ROOM_ICON_BYTES: usize = 128 * 1024;
 pub const MAX_ROOM_ICON_DIM: u16 = 256;
@@ -1198,6 +1200,62 @@ pub struct TabCloseWithChildrenResult {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TabCloseCascadeParams {
+    pub host_id: String,
+    pub parent: CloseTargetRef,
+    pub request_id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CascadeSkipReason {
+    Busy,
+    AlreadyEnded,
+    AncestorFailed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CascadeCloseOutcome {
+    pub tab_id: TabId,
+    #[schemars(range(min = 1))]
+    pub run_generation: u64,
+    pub status: ChildCloseStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<CascadeSkipReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TabCloseCascadeResult {
+    pub removed_room: bool,
+    pub descendants: Vec<CascadeCloseOutcome>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RoomDeleteParams {
+    pub host_id: String,
+    pub room_id: RoomId,
+    pub expected_tab_ids: Vec<TabId>,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RoomDeleteTabFailure {
+    pub tab_id: TabId,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RoomDeleteResult {
+    pub room_id: RoomId,
+    pub deleted: bool,
+    pub closed_tab_ids: Vec<TabId>,
+    pub failed_tabs: Vec<RoomDeleteTabFailure>,
+    pub descendants: Vec<CascadeCloseOutcome>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TabRestartParams {
     pub tab_id: TabId,
     pub cols: u16,
@@ -2015,6 +2073,47 @@ mod tests {
             );
             assert_eq!(wire, serde_json::from_str::<Value>(legacy).unwrap());
         }
+    }
+
+    #[test]
+    fn room_delete_wire_contract() {
+        let params = serde_json::json!({
+            "host_id": "host", "room_id": "rm_room", "request_id": "req",
+            "expected_tab_ids": ["ses_1", "ses_2"],
+        });
+        let decoded: RoomDeleteParams = serde_json::from_value(params.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), params);
+        let result = serde_json::json!({
+            "room_id": "rm_room", "deleted": false, "closed_tab_ids": ["ses_1"],
+            "failed_tabs": [{"tab_id": "ses_2", "error": "could not close"}],
+            "descendants": [{"tab_id": "ses_3", "run_generation": 1,
+                "status": "skipped", "skip_reason": "ancestor_failed"}],
+        });
+        let decoded: RoomDeleteResult = serde_json::from_value(result.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), result);
+    }
+
+    #[test]
+    fn tab_close_cascade_wire_contract() {
+        let params = json!({
+            "host_id": "host",
+            "parent": {"tab_id": "ses_00000000000000000000000001", "run_generation": 1},
+            "request_id": "cascade-1"
+        });
+        let decoded: TabCloseCascadeParams = serde_json::from_value(params.clone()).unwrap();
+        assert_eq!(json!(decoded), params);
+
+        let result = json!({
+            "removed_room": true,
+            "descendants": [
+                {"tab_id": "ses_00000000000000000000000002", "run_generation": 2, "status": "ended"},
+                {"tab_id": "ses_00000000000000000000000003", "run_generation": 3, "status": "skipped", "skip_reason": "ancestor_failed"}
+            ]
+        });
+        let decoded: TabCloseCascadeResult = serde_json::from_value(result.clone()).unwrap();
+        assert_eq!(json!(decoded), result);
+        assert_eq!(json!(CascadeSkipReason::Busy), "busy");
+        assert_eq!(json!(CascadeSkipReason::AlreadyEnded), "already_ended");
     }
 
     #[test]

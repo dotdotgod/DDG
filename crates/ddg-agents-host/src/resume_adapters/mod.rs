@@ -32,6 +32,7 @@ pub(crate) struct Account {
     pub pi: PathBuf,
     pub claude: PathBuf,
     pub codex: PathBuf,
+    #[cfg(unix)]
     pub opencode: PathBuf,
     pub path: Vec<PathBuf>,
 }
@@ -45,6 +46,7 @@ impl Account {
             claude: env::var_os("CLAUDE_CONFIG_DIR")
                 .map_or_else(|| home.join(".claude"), PathBuf::from),
             codex: env::var_os("CODEX_HOME").map_or_else(|| home.join(".codex"), PathBuf::from),
+            #[cfg(unix)]
             opencode: env::var_os("XDG_CONFIG_HOME")
                 .filter(|p| !p.is_empty())
                 .map_or_else(|| home.join(".config"), PathBuf::from)
