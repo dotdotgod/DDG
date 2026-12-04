@@ -45,6 +45,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, mpsc};
 
+mod attachment_rpc;
 mod room_icon_rpc;
 use room_icon_rpc::{
     ICON_OUTPUT_SLOTS, IconOutput, is_icon_method, response_id, start_icon_rpc, write_icon_reply,
@@ -112,6 +113,7 @@ pub fn serve(restoring: bool) -> io::Result<()> {
             let mut output = io::stdout().lock();
             admin::await_bind(&mut input, &mut output)?;
             let binding = Binding::bind(&paths)?;
+            host.start_attachments();
             admin::ready(&mut output)?;
             drop(output);
             if let Err(e) = host.flush_startup_catalog() {
@@ -119,6 +121,9 @@ pub fn serve(restoring: bool) -> io::Result<()> {
             }
             Some(binding)
         };
+        if !restoring {
+            host.start_attachments();
+        }
         drop(input);
         let plugins = host.plugins.clone();
         let weak = Arc::downgrade(&host);
@@ -183,6 +188,7 @@ struct ClientSession {
     operator_revoked: Notify,
     relay_seen: AtomicBool,
     icon_relay_revoked: Notify,
+    attachment_rpc: Arc<tokio::sync::Semaphore>,
     plugin_channel: Mutex<Option<(u32, mpsc::Sender<u32>)>>,
     peer: Option<ipc::PeerCred>,
     /// Per-client connection to `ddg-terminal-server` so single-controller leases
@@ -203,6 +209,7 @@ impl ClientSession {
             operator_revoked: Notify::new(),
             relay_seen: AtomicBool::new(false),
             icon_relay_revoked: Notify::new(),
+            attachment_rpc: Arc::new(tokio::sync::Semaphore::new(1)),
             plugin_channel: Mutex::new(None),
             peer: None,
             term: tokio::sync::Mutex::new(None),
@@ -220,6 +227,7 @@ impl ClientSession {
             && !self.token_seen.swap(true, Ordering::AcqRel)
         {
             self.operator_revoked.notify_waiters();
+            host.attachments.invalidate_operator(self.conn_id);
             self.plugin_channel.lock().unwrap_or_else(|p| p.into_inner()).take();
             host.relay.detach(self.conn_id, None);
         }
@@ -238,8 +246,10 @@ impl ClientSession {
         let control = host.term()?;
         if let Some(conn) = guard.as_ref()
             && conn.is_alive()
+            && conn.hello.server_id == control.hello.server_id
             && conn.hello.boot_generation == control.hello.boot_generation
         {
+            host.register_client_term_link(self.conn_id, conn.hello.conn_id);
             return Ok(conn.clone());
         }
         let conn = TermConn::connect(&host.paths, &format!("host-client-{}", self.conn_id))
@@ -257,6 +267,7 @@ impl ClientSession {
         host.register_client_term_link(self.conn_id, conn.hello.conn_id);
         if let Some(previous) = guard.replace(conn.clone()) {
             previous.close();
+            host.attachments.invalidate_operator(self.conn_id);
         }
         Ok(conn)
     }
@@ -298,26 +309,34 @@ async fn handle_client(
         }
     };
     #[cfg(unix)]
-    let upgraded = negotiate.await?;
+    let upgraded = negotiate.await;
     #[cfg(windows)]
     let upgraded = tokio::select! {
-        result = negotiate => result?,
-        _ = closing.wait_for(|close| *close) => false,
+        result = negotiate => result,
+        _ = closing.wait_for(|close| *close) => Ok(false),
     };
-    if !upgraded {
-        return Ok(());
+    if !matches!(upgraded, Ok(true)) {
+        if let Some(term) = session.term.lock().await.take() {
+            term.close();
+        }
+        return upgraded.map(|_| ());
     }
     drop(line);
 
     // Phase 2: 9-byte binary framed mode.
     host.register_client(session.conn_id, session.out_tx.clone());
+    if let Some(term) = session.term.lock().await.as_ref() {
+        host.register_client_term_link(session.conn_id, term.hello.conn_id);
+    }
     let (icon_tx, mut icon_rx) = mpsc::channel(ICON_OUTPUT_SLOTS);
     let icon_output_failed = Arc::new(Notify::new());
+    let (attachment_tx, mut attachment_rx) = mpsc::channel(2);
     let writer = async {
         loop {
             tokio::select! {
                 Some(frame) = out_rx.recv() => write_half.write_all(&frame).await?,
                 Some(reply) = icon_rx.recv() => write_icon_reply(&session, &mut write_half, reply).await?,
+                Some(reply) = attachment_rx.recv() => attachment_rpc::write_reply(&host, &session, &mut write_half, reply).await?,
                 else => return Ok(()),
             }
         }
@@ -327,7 +346,7 @@ async fn handle_client(
     #[cfg(windows)]
     let closing = async { let _ = closing.wait_for(|close| *close).await; };
     let read_res = tokio::select! {
-        res = read_framed(&host, &session, &mut reader, &icon_tx, &icon_output_failed) => res,
+        res = read_framed(&host, &session, &mut reader, &icon_tx, &attachment_tx, &icon_output_failed) => res,
         res = writer => res,
         _ = icon_output_failed.notified() => Ok(()),
         _ = closing => Ok(()),
@@ -337,6 +356,7 @@ async fn handle_client(
     session.closed.store(true, Ordering::Release);
     session.plugin_channel.lock().unwrap_or_else(|p| p.into_inner()).take();
     session.operator_revoked.notify_waiters();
+    host.attachments.invalidate_operator(session.conn_id);
     host.relay.detach(session.conn_id, None);
     host.disconnect_conn(session.conn_id);
     // Close the client link even if an in-flight receive is holding a reference to it.
@@ -370,6 +390,7 @@ async fn read_framed(
     session: &Arc<ClientSession>,
     reader: &mut BufReader<ipc::ReadHalf>,
     icon_tx: &mpsc::Sender<IconOutput>,
+    attachment_tx: &mpsc::Sender<attachment_rpc::Reply>,
     icon_output_failed: &Arc<Notify>,
 ) -> io::Result<()> {
     let mut header = [0u8; HEADER_LEN];
@@ -388,6 +409,10 @@ async fn read_framed(
             let request = match request {
                 Ok(req) if is_icon_method(&req.method) => {
                     start_icon_rpc(host, session, req, len, icon_tx, icon_output_failed);
+                    continue;
+                }
+                Ok(req) if attachment_rpc::is_method(&req.method) => {
+                    attachment_rpc::start(host, session, req, len, attachment_tx, icon_output_failed);
                     continue;
                 }
                 request => request,
@@ -525,6 +550,9 @@ async fn dispatch_rpc(
                 {
                     features.push(FEATURE_DEFAULT_SIZE_FIT_V1.into());
                 }
+                if (p.framed || is_framed) && attachment_rpc::available(host, session).await {
+                    features.push(ddg_agents_proto::host::FEATURE_SESSION_ATTACHMENTS_V1.into());
+                }
                 Ok(json!(HostHelloResult {
                     protocol_version: PROTOCOL_VERSION,
                     host_id: host.host_id.clone(),
@@ -611,6 +639,9 @@ async fn dispatch_rpc(
                 }
                 Err(err) => Err(err),
             }
+        }
+        method if attachment_rpc::is_method(method) => {
+            attachment_rpc::plain_rejection(host, session)
         }
         "host.room_update" | "host.room_icon_get" => {
             Err(RpcError::invalid_params("room icon RPCs require framed mode"))
@@ -765,6 +796,8 @@ async fn dispatch_rpc(
                 Ok(wire) => {
                     session.relay_seen.store(true, Ordering::Release);
                     session.icon_relay_revoked.notify_waiters();
+                    session.operator_revoked.notify_waiters();
+                    host.attachments.invalidate_operator(session.conn_id);
                     let (go, ready) = tokio::sync::oneshot::channel();
                     after_reply = Some(go);
                     tokio::spawn(wire.run(host.clone(), session.conn_id, ready));

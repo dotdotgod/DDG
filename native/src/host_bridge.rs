@@ -23,6 +23,9 @@ use ddg_agents_proto::host::{
 };
 use ddg_agents_proto::rpc::ErrorKind;
 use ddg_agents_proto::terminal::ControlMode;
+use ddg_agents_proto::host::AttachmentStageBeginParams;
+use ddg_agents_transport::client::{AttachmentStager, AttachmentStageError, StagedAttachmentBatch};
+use ddg_attachment_validate::Snapshot;
 use ddg_agents_transport::agent::{AgentsConfig, ResolvedAgent};
 use ddg_agents_transport::programs::ProgramsConfig;
 use ddg_agents_transport::{
@@ -1686,7 +1689,7 @@ impl HostBridge {
         req_id
     }
 
-    fn next_req_id(&self, prefix: &str) -> String {
+    pub(super) fn next_req_id(&self, prefix: &str) -> String {
         let n = self.req_seq.fetch_add(1, Ordering::Relaxed);
         format!("{prefix}-{}-{n}", std::process::id())
     }
@@ -2428,6 +2431,45 @@ impl HostBridge {
                 )));
             }
         });
+    }
+
+    pub(super) fn attachment_stager(
+        &self,
+        target: &crate::attachment_paste::PasteDestination,
+    ) -> Result<AttachmentStager, AttachmentStageError> {
+        let client = self.client(&target.input.0).ok_or(AttachmentStageError::NotPublished)?;
+        let stager = client.attachment_stager()?;
+        let hello = stager.hello();
+        if hello.conn_id != target.conn_id || hello.host_id != target.host_id {
+            return Err(AttachmentStageError::NotPublished);
+        }
+        Ok(stager)
+    }
+
+    pub(super) fn stage_attachment(
+        &self,
+        stager: Arc<AttachmentStager>,
+        approved: AttachmentStageBeginParams,
+        snapshots: Vec<Snapshot>,
+        cancel: oneshot::Receiver<()>,
+    ) -> tokio::task::JoinHandle<Result<StagedAttachmentBatch, AttachmentStageError>> {
+        self.rt.spawn(async move {
+            let bytes: Vec<_> = snapshots.iter().map(Snapshot::bytes).collect();
+            stager.stage(&approved, &bytes, async { let _ = cancel.await; }).await
+        })
+    }
+
+    pub(super) fn attachment_input(
+        &self,
+        stager: &AttachmentStager,
+        expected: &crate::attachment_paste::PasteDestination,
+        observed: &crate::attachment_paste::PasteDestination,
+        bytes: &[u8],
+    ) -> bool {
+        expected == observed
+            && stager.hello().conn_id == expected.conn_id
+            && stager.hello().host_id == expected.host_id
+            && stager.enqueue_input(&expected.input.1, expected.input.3, bytes)
     }
 
     pub fn send_input(&self, host_id: &str, conn_id: Option<u64>, channel: u32, bytes: &[u8]) -> bool {

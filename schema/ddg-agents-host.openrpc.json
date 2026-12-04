@@ -5282,6 +5282,426 @@
       "summary": "Fetch the canonical PNG of a visible room's current icon by SHA-256 as the framed operator."
     },
     {
+      "name": "host.attachment_stage_begin",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$defs": {
+              "AttachmentFormat": {
+                "oneOf": [
+                  {
+                    "enum": [
+                      "png",
+                      "jpeg"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "const": "webp",
+                    "description": "Only static WebP is supported.",
+                    "type": "string"
+                  }
+                ]
+              },
+              "AttachmentStageItem": {
+                "additionalProperties": false,
+                "properties": {
+                  "byte_len": {
+                    "format": "uint64",
+                    "maximum": 20971520,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "kind": {
+                    "$ref": "#/$defs/AttachmentFormat"
+                  },
+                  "sha256": {
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "byte_len",
+                  "sha256"
+                ],
+                "type": "object"
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "client_request_id": {
+                "description": "Opaque correlation only; never use in a filesystem path or as authorization.",
+                "type": "string"
+              },
+              "control_epoch": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "items": {
+                "description": "Ordered, with zero-based item indices implied by array positions.",
+                "items": {
+                  "$ref": "#/$defs/AttachmentStageItem"
+                },
+                "maxItems": 8,
+                "minItems": 1,
+                "type": "array"
+              },
+              "pty_id": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "run_generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "session_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "client_request_id",
+              "session_id",
+              "run_generation",
+              "pty_id",
+              "control_epoch",
+              "items"
+            ],
+            "title": "AttachmentStageBeginParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "ManagedRootOs": {
+              "enum": [
+                "unix",
+                "windows"
+              ],
+              "type": "string"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "chunk_max_bytes": {
+              "format": "uint",
+              "maximum": 262144,
+              "minimum": 262144,
+              "type": "integer"
+            },
+            "managed_live_prefix": {
+              "description": "Host-OS live generation prefix, not a final batch directory or item path.",
+              "type": "string"
+            },
+            "managed_root_os": {
+              "$ref": "#/$defs/ManagedRootOs"
+            },
+            "upload_id": {
+              "pattern": "^upl_[0-9a-f]{32}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "upload_id",
+            "chunk_max_bytes",
+            "managed_root_os",
+            "managed_live_prefix"
+          ],
+          "title": "AttachmentStageBeginResult",
+          "type": "object"
+        }
+      },
+      "summary": "As the operator, begin private staging of 1–8 static images (20 MiB each, 64 MiB total). Requires session_attachments_v1, advertised only with terminal lease_fence_v1 support. No final batch ID or item path is exposed."
+    },
+    {
+      "name": "host.attachment_stage_chunk",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "data_b64": {
+                "description": "Standard base64; decoded chunk length must be 1..=262144 bytes.",
+                "maxLength": 349528,
+                "minLength": 4,
+                "type": "string"
+              },
+              "item_index": {
+                "description": "Zero-based position in the begin manifest.",
+                "format": "uint",
+                "maximum": 7,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "offset": {
+                "format": "uint64",
+                "maximum": 20971519,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "upload_id": {
+                "pattern": "^upl_[0-9a-f]{32}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "upload_id",
+              "item_index",
+              "offset",
+              "data_b64"
+            ],
+            "title": "AttachmentStageChunkParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "next_offset": {
+              "format": "uint64",
+              "maximum": 20971520,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "next_offset"
+          ],
+          "title": "AttachmentStageChunkResult",
+          "type": "object"
+        }
+      },
+      "summary": "Append up to 262144 decoded bytes at the exact next offset on the authorized upload; return the next offset."
+    },
+    {
+      "name": "host.attachment_stage_commit",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "control_epoch": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pty_id": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "run_generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "session_id": {
+                "type": "string"
+              },
+              "upload_id": {
+                "pattern": "^upl_[0-9a-f]{32}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "upload_id",
+              "session_id",
+              "run_generation",
+              "pty_id",
+              "control_epoch"
+            ],
+            "title": "AttachmentStageCommitParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "AttachmentFormat": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "png",
+                    "jpeg"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "const": "webp",
+                  "description": "Only static WebP is supported.",
+                  "type": "string"
+                }
+              ]
+            },
+            "AttachmentStagedItem": {
+              "additionalProperties": false,
+              "properties": {
+                "byte_len": {
+                  "format": "uint64",
+                  "maximum": 20971520,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "host_path": {
+                  "type": "string"
+                },
+                "index": {
+                  "format": "uint",
+                  "maximum": 7,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "kind": {
+                  "$ref": "#/$defs/AttachmentFormat"
+                },
+                "sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "index",
+                "kind",
+                "byte_len",
+                "sha256",
+                "host_path"
+              ],
+              "type": "object"
+            },
+            "ManagedRootOs": {
+              "enum": [
+                "unix",
+                "windows"
+              ],
+              "type": "string"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "client_request_id": {
+              "description": "Echoed for correlation only.",
+              "type": "string"
+            },
+            "control_epoch": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "items": {
+              "items": {
+                "$ref": "#/$defs/AttachmentStagedItem"
+              },
+              "maxItems": 8,
+              "minItems": 1,
+              "type": "array"
+            },
+            "managed_root_os": {
+              "$ref": "#/$defs/ManagedRootOs"
+            },
+            "pty_id": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "run_generation": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "staged_batch_id": {
+              "pattern": "^bat_[0-9a-f]{32}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "client_request_id",
+            "staged_batch_id",
+            "session_id",
+            "run_generation",
+            "pty_id",
+            "control_epoch",
+            "managed_root_os",
+            "items"
+          ],
+          "title": "AttachmentStageCommitResult",
+          "type": "object"
+        }
+      },
+      "summary": "Verify and publish the batch only after terminal lease fence commit approval. Missing or uncertain authorization fails with permission_denied and does not publish."
+    },
+    {
+      "name": "host.attachment_stage_abort",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "upload_id": {
+                "pattern": "^upl_[0-9a-f]{32}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "upload_id"
+            ],
+            "title": "AttachmentStageAbortParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "aborted": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "aborted"
+          ],
+          "title": "AttachmentStageAbortResult",
+          "type": "object"
+        }
+      },
+      "summary": "Abort an uncommitted upload. A caller other than the owning operator connection is denied with permission_denied."
+    },
+    {
       "name": "host.tab_rename",
       "paramStructure": "by-name",
       "params": [

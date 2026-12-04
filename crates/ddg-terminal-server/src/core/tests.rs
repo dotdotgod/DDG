@@ -7,15 +7,275 @@ use std::pin::Pin;
 use std::sync::mpsc::Receiver;
 use std::task::Poll;
 
-const SESSION: &str = "ses_00000000000000000000000001";
+pub(crate) const SESSION: &str = "ses_00000000000000000000000001";
 
-fn core() -> (Core, Receiver<Vec<u8>>) {
+fn connection(core: &Core) -> Arc<Conn> {
+    Arc::new(Conn::new(core.next_scoped_id().unwrap()))
+}
+
+pub(crate) fn freeze_fence_clock(core: &Core) {
+    *core.fence_clock.lock().unwrap() = Some(Instant::now());
+}
+
+async fn fenced_pty(
+    core: &Core,
+    holder: &Receiver<Vec<u8>>,
+) -> (Arc<Conn>, PtyLeaseFenceAcquireParams) {
+    freeze_fence_clock(core);
+    let pty_id = spawn(core, holder, 7, false).await;
+    let owner = connection(core);
+    let expect_epoch = force_claim(core, &owner, pty_id);
+    let params = PtyLeaseFenceAcquireParams {
+        pty_id,
+        session_id: SESSION.into(),
+        run_generation: 7,
+        conn_id: owner.id,
+        expect_epoch,
+        ttl_ms: 500,
+    };
+    (owner, params)
+}
+
+fn force_claim(core: &Core, conn: &Arc<Conn>, pty_id: u32) -> u64 {
+    core.claim_control(
+        conn,
+        PtyClaimControlParams {
+            pty_id,
+            force: true,
+        },
+    )
+    .unwrap()
+    .control_epoch
+}
+
+fn acquire(
+    core: &Core,
+    owner: &Arc<Conn>,
+    p: &PtyLeaseFenceAcquireParams,
+) -> PtyLeaseFenceCommitAndReleaseParams {
+    let fence = core.lease_fence_acquire(owner, p.clone()).unwrap();
+    assert_eq!(fence.boot_generation, core.identity.boot_generation);
+    PtyLeaseFenceCommitAndReleaseParams {
+        fence_id: fence.fence_id,
+    }
+}
+
+fn denied<T: std::fmt::Debug>(result: Result<T, RpcError>) {
+    assert_eq!(result.unwrap_err().data.kind, ErrorKind::PermissionDenied);
+}
+
+#[tokio::test]
+async fn lease_fence_serializes_claim_and_commit_both_orders() {
+    let (core, holder) = core();
+    let (owner, p) = fenced_pty(&core, &holder).await;
+    let contender = connection(&core);
+    let commit = acquire(&core, &owner, &p);
+    let force = PtyClaimControlParams {
+        pty_id: p.pty_id,
+        force: true,
+    };
+    assert_eq!(
+        core.claim_control(&contender, force).unwrap_err().data.kind,
+        ErrorKind::ControlDenied
+    );
+    assert!(
+        core.lease_fence_commit_and_release(&owner, commit.clone())
+            .unwrap()
+            .committed
+    );
+    assert_eq!(force_claim(&core, &contender, p.pty_id), p.expect_epoch + 1);
+    assert_eq!(force_claim(&core, &owner, p.pty_id), p.expect_epoch + 2);
+    denied(core.lease_fence_acquire(&owner, p));
+    denied(core.lease_fence_commit_and_release(&owner, commit));
+}
+
+#[tokio::test]
+async fn lease_fence_validates_target_and_caller_and_is_single_use() {
+    let (core, holder) = core();
+    let (owner, p) = fenced_pty(&core, &holder).await;
+    let foreign = connection(&core);
+    denied(core.lease_fence_acquire(&foreign, p.clone()));
+    denied(core.lease_fence_acquire(
+        &foreign,
+        PtyLeaseFenceAcquireParams {
+            conn_id: foreign.id,
+            ..p.clone()
+        },
+    ));
+    for bad in [
+        PtyLeaseFenceAcquireParams {
+            pty_id: p.pty_id + 1,
+            ..p.clone()
+        },
+        PtyLeaseFenceAcquireParams {
+            session_id: "other".into(),
+            ..p.clone()
+        },
+        PtyLeaseFenceAcquireParams {
+            run_generation: 8,
+            ..p.clone()
+        },
+        PtyLeaseFenceAcquireParams {
+            expect_epoch: p.expect_epoch + 1,
+            ..p.clone()
+        },
+    ] {
+        denied(core.lease_fence_acquire(&owner, bad));
+    }
+    for ttl_ms in [0, 1, 499, 501] {
+        assert_eq!(
+            core.lease_fence_acquire(
+                &owner,
+                PtyLeaseFenceAcquireParams {
+                    ttl_ms,
+                    ..p.clone()
+                }
+            )
+            .unwrap_err()
+            .data
+            .kind,
+            ErrorKind::InvalidParams
+        );
+    }
+    let commit = acquire(&core, &owner, &p);
+    denied(core.lease_fence_acquire(&owner, p.clone()));
+    denied(core.lease_fence_commit_and_release(&foreign, commit.clone()));
+    let release = PtyReleaseControlParams { pty_id: p.pty_id };
+    assert!(
+        !core
+            .release_control(&foreign, release.clone())
+            .unwrap()
+            .released
+    );
+    assert_eq!(
+        core.release_control(&owner, release.clone())
+            .unwrap_err()
+            .data
+            .kind,
+        ErrorKind::ControlDenied
+    );
+    assert!(
+        core.lease_fence_commit_and_release(&owner, commit.clone())
+            .unwrap()
+            .committed
+    );
+    denied(core.lease_fence_commit_and_release(&owner, commit));
+    assert!(core.release_control(&owner, release).unwrap().released);
+}
+
+#[tokio::test]
+async fn lease_fence_expiry_unblocks_handover_without_release() {
+    let (core, holder) = core();
+    let (owner, p) = fenced_pty(&core, &holder).await;
+    let now = core.fence_now();
+    let commit = acquire(&core, &owner, &p);
+    *core.fence_clock.lock().unwrap() = Some(now + Duration::from_millis(500));
+    denied(core.lease_fence_commit_and_release(&owner, commit));
+    assert_eq!(
+        force_claim(&core, &connection(&core), p.pty_id),
+        p.expect_epoch + 1
+    );
+}
+
+#[tokio::test]
+async fn lease_fence_disconnect_revokes_owner_and_unblocks_handover() {
+    let (core, holder) = core();
+    let (owner, p) = fenced_pty(&core, &holder).await;
+    let commit = acquire(&core, &owner, &p);
+    core.disconnect_conn(&owner);
+    denied(core.lease_fence_commit_and_release(&owner, commit.clone()));
+    denied(core.lease_fence_acquire(&owner, p.clone()));
+    let reconnected = connection(&core);
+    assert_ne!(reconnected.id, owner.id);
+    assert_eq!(
+        force_claim(&core, &reconnected, p.pty_id),
+        p.expect_epoch + 1
+    );
+    denied(core.lease_fence_commit_and_release(&reconnected, commit));
+}
+
+#[tokio::test]
+async fn lease_fence_revoked_by_exit_or_replaced_run() {
+    let (core, holder) = core();
+    let (owner, p) = fenced_pty(&core, &holder).await;
+    let commit = acquire(&core, &owner, &p);
+    let next_id = spawn(&core, &holder, 8, false).await;
+    denied(core.lease_fence_commit_and_release(&owner, commit));
+    denied(core.lease_fence_acquire(&owner, p.clone()));
+    let latest = PtyLeaseFenceAcquireParams {
+        pty_id: next_id,
+        run_generation: 8,
+        expect_epoch: force_claim(&core, &owner, next_id),
+        ..p
+    };
+    let commit = acquire(&core, &owner, &latest);
+    core.handle_exited(
+        next_id,
+        hproto::HolderExit {
+            code: Some(0),
+            signal: None,
+        },
+    );
+    denied(core.lease_fence_commit_and_release(&owner, commit));
+}
+
+#[tokio::test]
+async fn lease_fence_core_replacement_does_not_reuse_old_ids() {
+    let dir = std::env::temp_dir().join(format!("ddg-fence-{}", paths::random_hex()));
+    let paths = Paths {
+        state_dir: dir.clone(),
+        run_dir: dir.clone(),
+        terminal_sock: dir.join("terminal.sock"),
+        holder_sock: dir.join("holder.sock"),
+        lock_file: dir.join("terminal.lock"),
+        server_json: dir.join("server.json"),
+    };
+    let build = |adopted| {
+        let (tx, rx) = mpsc::channel();
+        let identity = load_or_bump_identity(&paths, adopted).unwrap();
+        (
+            Core::new(identity, tx, HashMap::new(), 1, false, "test".into()),
+            rx,
+        )
+    };
+    let (original, holder) = build(false);
+    let (owner, p) = fenced_pty(&original, &holder).await;
+    let old = acquire(&original, &owner, &p);
+    original.handle_holder_disconnect();
+    denied(original.lease_fence_commit_and_release(&owner, old.clone()));
+    let (replacement, holder) = build(true);
+    let (new_owner, new_params) = fenced_pty(&replacement, &holder).await;
+    std::fs::remove_dir_all(dir).unwrap();
+    // Same holder epoch, PTY and lease epoch: only the Core namespace differs.
+    assert_eq!(
+        original.identity.boot_generation,
+        replacement.identity.boot_generation
+    );
+    assert_eq!(
+        (p.pty_id, p.expect_epoch),
+        (new_params.pty_id, new_params.expect_epoch)
+    );
+    assert_ne!(owner.id, new_owner.id);
+    let new = acquire(&replacement, &new_owner, &new_params);
+    assert_ne!(old.fence_id, new.fence_id);
+    denied(replacement.lease_fence_acquire(&new_owner, p));
+    denied(replacement.lease_fence_commit_and_release(&new_owner, old));
+    assert!(
+        replacement
+            .lease_fence_commit_and_release(&new_owner, new)
+            .unwrap()
+            .committed
+    );
+}
+
+pub(crate) fn core() -> (Core, Receiver<Vec<u8>>) {
     let (tx, rx) = mpsc::channel();
     (
         Core::new(
             ServerIdentity {
                 server_id: "test".into(),
                 boot_generation: 1,
+                core_generation: 1,
             },
             tx,
             HashMap::new(),
@@ -27,7 +287,7 @@ fn core() -> (Core, Receiver<Vec<u8>>) {
     )
 }
 
-async fn spawn(
+pub(crate) async fn spawn(
     core: &Core,
     holder: &Receiver<Vec<u8>>,
     run_generation: u64,
@@ -86,7 +346,7 @@ fn recv(wait_ms: u64) -> SessionRecvParams {
 }
 
 fn inbox(core: &Core) -> (Arc<Conn>, u32) {
-    let conn = Arc::new(Conn::new(core.next_conn_id()));
+    let conn = Arc::new(Conn::new(core.next_scoped_id().unwrap()));
     let result = core
         .inbox_subscribe(
             &conn,
@@ -177,6 +437,7 @@ fn recovery_releases_exited_pty_and_preserves_live_metadata() {
         ServerIdentity {
             server_id: "test".into(),
             boot_generation: 2,
+            core_generation: 2,
         },
         tx,
         ptys,
@@ -200,7 +461,7 @@ fn viewport_attach(
     fit_initial_readonly: bool,
     (cols, rows): (u16, u16),
 ) -> (Arc<Conn>, PtyAttachResult) {
-    let conn = Arc::new(Conn::new(core.next_conn_id()));
+    let conn = Arc::new(Conn::new(core.next_scoped_id().unwrap()));
     let attached = core
         .attach(
             &conn,
@@ -229,7 +490,7 @@ async fn readonly_fit_resizes_holder_vt_and_viewers_without_granting_control() {
     assert!(core.list_ptys()[0].awaiting_initial_fit);
     while automation.next_frame().is_some() {}
 
-    let sub = Arc::new(Conn::new(core.next_conn_id()));
+    let sub = Arc::new(Conn::new(core.next_scoped_id().unwrap()));
     let channel = core.subscribe(&sub).channel.unwrap();
     sub.with_outbox(|out| out.resume(channel));
     let (viewer, fitted) = viewport_attach(&core, id, false, true, (132, 40));
