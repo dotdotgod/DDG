@@ -85,6 +85,14 @@ fn write_parses_enter_stdin_and_expected_generation() {
 }
 
 #[test]
+fn worktree_list_accepts_only_a_room() {
+    let list = parse(&args(&["worktree", "ls", "--room", "room"])).unwrap();
+    assert_eq!(list.method, "host.session_worktree_list");
+    assert_eq!(list.params, json!({"room_id": "room"}));
+    assert!(parse(&args(&["worktree", "ls", "--room", "room", "--repo", "repo"])).is_err());
+}
+
+#[test]
 fn scoped_arguments_require_same_host_and_explicit_placement() {
     for args_ in [
         &[

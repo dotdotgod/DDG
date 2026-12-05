@@ -120,7 +120,7 @@ struct CacheEntry {
 
 fn room_delete_prompt(label: &str, count: usize) -> String {
     if count == 0 {
-        format!("Delete room \"{label}\"? Attached repository links will be removed; files on disk are not deleted.")
+        format!("Delete room \"{label}\"? The room’s repository link will be removed; files on disk are not deleted.")
     } else {
         let sessions = if count == 1 { "session" } else { "sessions" };
         format!("Delete room \"{label}\" and close {count} {sessions}? Running processes and background children will end. Files on disk are not deleted.")

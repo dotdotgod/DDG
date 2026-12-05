@@ -1,12 +1,12 @@
 use super::{CACHE_BYTES, CACHE_ENTRIES, RoomEdit, RoomIconDraft, RoomIcons, room_icon};
 use crate::{
-    ActiveOverlay, AppAssets, AttachedRepoRecord, Catalog, ConnectionState, ControlMode, Desktop,
+    ActiveOverlay, AppAssets, Catalog, ConnectionState, ControlMode, Desktop,
     DesktopWindow, HostBridge, HostProfile, HostsConfig, MachineView, RoomRecord, RoomView, TabView,
     UiPrefs, Vt,
     host_bridge::{BridgeMessage, RoomRpcReply, TestRoomIcons},
     tests::{room_rec, tab_rec},
 };
-use ddg_agents_proto::host::{RoomIconMeta, RoomIconPatch, RoomNamePatch};
+use ddg_agents_proto::host::{RoomIconMeta, RoomIconPatch, RoomNamePatch, RoomRepoRecord};
 use gpui::{
     AppContext, Entity, EntityInputHandler, KeyDownEvent, Keystroke, Modifiers, RenderImage,
     TestAppContext, VisualTestContext, px, size,
@@ -165,7 +165,7 @@ fn delete_reply(
 #[test]
 fn room_delete_confirmation_copy() {
     use super::room_delete_prompt;
-    assert_eq!(room_delete_prompt("Exact label", 0), "Delete room \"Exact label\"? Attached repository links will be removed; files on disk are not deleted.");
+    assert_eq!(room_delete_prompt("Exact label", 0), "Delete room \"Exact label\"? The room’s repository link will be removed; files on disk are not deleted.");
     assert_eq!(room_delete_prompt("Exact label", 1), "Delete room \"Exact label\" and close 1 session? Running processes and background children will end. Files on disk are not deleted.");
     assert_eq!(room_delete_prompt("Exact label", 2), "Delete room \"Exact label\" and close 2 sessions? Running processes and background children will end. Files on disk are not deleted.");
 }
@@ -811,8 +811,8 @@ fn name_and_clear_save_independently_and_failure_preserves_both(cx: &mut TestApp
     });
 }
 
-fn repo(index: usize) -> AttachedRepoRecord {
-    AttachedRepoRecord {
+fn repo(index: usize) -> RoomRepoRecord {
+    RoomRepoRecord {
         id: format!("repo_{index:016x}"),
         label: format!("repo {index}"),
         common_dir: format!("/projects/{index}/{}/.git", "long path é/".repeat(24)),
@@ -862,11 +862,11 @@ fn edit_room_stays_single_input_and_preserves_drafts_on_auto_repo_update(cx: &mu
     let name = cx.update(|_, app| view.read(app).rename_input.as_ref().unwrap().read(app).value().to_owned());
     assert!(name.ends_with("draft"));
     for index in 0..2 {
-        b.repos = vec![repo(index)];
+        b.repo = Some(repo(index));
         cx.update(|_, app| view.update(app, |d, cx| {
             d.apply_catalog("local", 1, 2 + index as u64,
                 Catalog { rooms: vec![a.clone(), b.clone()], ..Catalog::empty("daemon-a") }, cx);
-            assert_eq!(d.machines[0].rooms[1].repos, b.repos);
+            assert_eq!(d.machines[0].rooms[1].repo, b.repo);
             assert_eq!(d.rename_input.as_ref().unwrap().read(cx).value(), name);
             assert!(matches!(edit(d).draft, RoomIconDraft::Replace(_)));
             cx.notify();

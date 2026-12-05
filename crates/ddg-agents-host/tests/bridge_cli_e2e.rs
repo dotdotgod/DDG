@@ -211,13 +211,16 @@ trap 'echo failed > "$OUT/done"' EXIT
 set -eu
 for attempt in $(seq 1 100); do
     "$BRIDGE" worktree ls --room "$DDG_ROOM_ID" > "$OUT/initial"
-    repo_id=$(python3 -c 'import json,sys; repos=json.load(sys.stdin)["repos"]; print(repos[0]["repo_id"] if repos else "")' < "$OUT/initial")
+    repo_id=$(python3 -c 'import json,sys; repo=json.load(sys.stdin).get("repo"); print(repo["repo_id"] if repo else "")' < "$OUT/initial")
     [ -z "$repo_id" ] || break
     sleep 0.05
 done
 [ -n "$repo_id" ]
+if "$BRIDGE" session create --room "$DDG_ROOM_ID" --repo "$repo_id" --worktree "$REPO" -- /bin/cat > "$OUT/invalid" 2> "$OUT/main-scope-error"; then exit 1; fi
+if "$BRIDGE" worktree rm --room "$DDG_ROOM_ID" --repo "$repo_id" --force-level 2 "$REPO" > "$OUT/invalid" 2> "$OUT/main-remove-error"; then exit 1; fi
 "$BRIDGE" worktree add --room "$DDG_ROOM_ID" --repo "$repo_id" --detach HEAD "$WORKTREE" > "$OUT/added"
-"$BRIDGE" worktree ls --room "$DDG_ROOM_ID" --repo "$repo_id" > "$OUT/list"
+"$BRIDGE" worktree ls --room "$DDG_ROOM_ID" > "$OUT/list"
+if "$BRIDGE" worktree ls --room "$DDG_ROOM_ID" --repo "$repo_id" > "$OUT/invalid"; then exit 1; fi
 "$BRIDGE" session create --room "$DDG_ROOM_ID" --repo "$repo_id" --worktree "$WORKTREE" --name "Scoped alias" -- /bin/cat > "$OUT/child"
 "$BRIDGE" worktree rm --room "$DDG_ROOM_ID" --repo "$repo_id" "$WORKTREE" > "$OUT/removed"
 if "$BRIDGE" worktree ls --room "$DDG_ROOM_ID" --host another-host > "$OUT/invalid"; then exit 1; fi
@@ -228,7 +231,7 @@ echo ok > "$OUT/done"
 "#;
     let made: RoomCreateResult = host.call("host.room_create", json!({"cols":80,"rows":24,"space_cwd":repo,
         "executor":{"kind":"command","argv":["/bin/sh","-c",script],"env":{
-            "BRIDGE":env!("CARGO_BIN_EXE_ddg-host"),"OUT":root,"WORKTREE":worktree,
+            "BRIDGE":env!("CARGO_BIN_EXE_ddg-host"),"OUT":root,"REPO":repo,"WORKTREE":worktree,
         }}})).unwrap();
     let status = eventually(|| {
         fs::read_to_string(root.join("done"))
@@ -240,15 +243,27 @@ echo ok > "$OUT/done"
     assert!(stderr.contains("missing_env"));
     let read =
         |name| -> Value { serde_json::from_slice(&fs::read(root.join(name)).unwrap()).unwrap() };
-    assert_eq!(read("added")["worktree"]["path"], json!(worktree));
-    assert_eq!(read("added")["worktree"]["detached"], true);
-    assert_eq!(
-        read("list")["repos"][0]["status"]["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
+    for (file, message) in [
+        ("main-scope-error", "main worktree cannot be used as a worktree scope"),
+        ("main-remove-error", "main worktree cannot be removed"),
+    ] {
+        let raw = fs::read_to_string(root.join(file)).unwrap();
+        let error: Value = serde_json::from_str(raw.strip_prefix("ddg-host: ").unwrap()).unwrap();
+        assert_eq!(error["data"]["code"], "invalid_params");
+        assert_eq!(error["message"], message);
+    }
+    let added = read("added");
+    assert_eq!(added["worktree"]["path"], json!(worktree));
+    assert_eq!(added["worktree"]["detached"], true);
+    assert_eq!(added["worktree"]["is_main"], false);
+    let initial = read("initial");
+    let repo_id = initial["repo"]["repo_id"].as_str().unwrap();
+    let empty = json!({"repo_id":repo_id,"status":{"kind":"ok","items":[]}});
+    let linked = json!({"repo_id":repo_id,"status":{"kind":"ok","items":[added["worktree"]]}});
+    assert_eq!(initial, json!({"repo": empty}));
+    assert_eq!(added["repo_worktrees"], linked);
+    assert_eq!(read("list"), json!({"repo": linked}));
+    assert_eq!(read("removed")["repo_worktrees"], empty);
     let child = read("child");
     assert_eq!(child["session"]["parent_session_id"], made.room.tabs[0].id);
     assert_eq!(child["session"]["room_id"], made.room.id);
@@ -259,6 +274,7 @@ echo ok > "$OUT/done"
         json!([child["session"]["session_id"]])
     );
     let current = host.catalog().catalog.rooms.into_iter().find(|r| r.id == made.room.id).unwrap();
+    assert_eq!(current.tabs.len(), 2);
     let child_tab = current.tabs.iter().find(|t| t.id == child["session"]["session_id"]).unwrap();
     assert_eq!(json!(child_tab.space_cwd), json!(worktree));
     assert!(child_tab.worktree_scope.is_none());

@@ -7,7 +7,7 @@ const REPO_ID: &str = "repo_0123456789abcdef";
 fn scoped_catalog() -> Catalog {
     let mut catalog = Catalog::from_json_bytes(V2).unwrap();
     let room = &mut catalog.rooms[0];
-    room.repos.push(AttachedRepoRecord {
+    room.repo = Some(RoomRepoRecord {
         id: REPO_ID.into(),
         common_dir: r"\\?\C:\src\api\.git".into(),
         label: "api".into(),
@@ -104,55 +104,23 @@ fn catalog_validates_repo_records_and_registered_scope_identity() {
         "0123456789abcdef",
     ] {
         let mut cat = valid.clone();
-        cat.rooms[0].repos[0].id = id.into();
+        cat.rooms[0].repo.as_mut().unwrap().id = id.into();
         assert!(
             cat.validate()
                 .unwrap_err()
-                .contains("invalid or duplicate repo id")
+                .contains("invalid repo id")
         );
     }
     let mut cat = valid.clone();
-    let mut other = cat.rooms[0].repos[0].clone();
-    other.common_dir = "/src/web/.git".into();
-    cat.rooms[0].repos.push(other);
-    assert!(cat.validate().unwrap_err().contains("duplicate repo id"));
-    cat.rooms[0].repos[1].id = "repo_0000000000000002".into();
-    cat.rooms[0].repos[1].common_dir = cat.rooms[0].repos[0].common_dir.clone();
-    assert!(cat.validate().unwrap_err().contains("duplicate common_dir"));
+    cat.rooms[0].repo.as_mut().unwrap().id = "repo_0000000000000002".into();
+    assert!(cat.validate().unwrap_err().contains("invalid worktree scope"));
+    cat.rooms[0].repo = None;
+    assert!(cat.validate().unwrap_err().contains("invalid worktree scope"));
 
     let mut cat = valid.clone();
-    for n in 1..MAX_REPOS_PER_ROOM {
-        cat.rooms[0].repos.push(AttachedRepoRecord {
-            id: format!("repo_{n:016x}"),
-            common_dir: format!("/src/{n}/.git"),
-            label: n.to_string(),
-        });
-    }
-    assert!(cat.validate().is_ok());
-    cat.rooms[0].repos.push(valid.rooms[0].repos[0].clone());
-    assert!(cat.validate().unwrap_err().contains("repo limit"));
-
-    let mut cat = valid.clone();
-    let repo = cat.rooms[0].repos.pop().unwrap();
-    assert!(
-        cat.validate()
-            .unwrap_err()
-            .contains("invalid worktree scope")
-    );
-    cat.rooms[1].id = "rm_00000000000000000000000002".into();
-    cat.rooms[1].kind = RoomKind::Standard;
-    cat.rooms[1].visibility = RoomVisibility::Visible;
-    cat.rooms[1].repos.push(repo);
-    assert!(
-        cat.validate()
-            .unwrap_err()
-            .contains("invalid worktree scope")
-    );
-
-    let mut cat = valid.clone();
-    cat.rooms[1].repos = valid.rooms[0].repos.clone();
+    cat.rooms[1].repo = valid.rooms[0].repo.clone();
     assert!(cat.validate().unwrap_err().contains("background room"));
-    cat.rooms[1].repos.clear();
+    cat.rooms[1].repo = None;
     cat.rooms[1].tabs[0].worktree_scope = valid.rooms[0].tabs[0].worktree_scope.clone();
     assert!(cat.validate().unwrap_err().contains("background room"));
 }
@@ -183,15 +151,15 @@ fn validates_paths_without_using_the_clients_platform() {
     ] {
         let mut cat = scoped_catalog();
         let room = &mut cat.rooms[0];
-        room.repos[0].common_dir = path.into();
+        room.repo.as_mut().unwrap().common_dir = path.into();
         assert!(
             cat.validate()
                 .unwrap_err()
-                .contains("invalid or duplicate common_dir"),
+                .contains("invalid common_dir"),
             "{path:?}"
         );
         let room = &mut cat.rooms[0];
-        room.repos[0].common_dir = "/src/api/.git".into();
+        room.repo.as_mut().unwrap().common_dir = "/src/api/.git".into();
         for tab in &mut room.tabs {
             tab.worktree_scope.as_mut().unwrap().worktree_path = path.into();
         }
@@ -226,24 +194,31 @@ fn pane_groups_allow_different_scopes_only_in_separate_groups() {
 
 #[test]
 fn worktree_inventory_and_partial_remove_wire_contract() {
-    let report = json!({"repos": [
-        {"repo_id": REPO_ID, "status": {"kind": "ok", "items": []}},
-        {"repo_id": "repo_0000000000000000", "status": {
-            "kind": "error", "code": "not_a_git_repo", "message": "not a Git repository"
-        }}
-    ]});
+    let empty = json!({"repo_id": REPO_ID, "status": {"kind": "ok", "items": []}});
+    let error = json!({"repo_id": REPO_ID, "status": {
+        "kind": "error", "code": "not_a_git_repo", "message": "not a Git repository"
+    }});
+    let no_repo: WorktreeListResult = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(no_repo.repo, None);
+    assert_eq!(json!(no_repo), json!({}));
+
+    let report = json!({"repo": empty});
     let decoded: WorktreeListResult = serde_json::from_value(report.clone()).unwrap();
-    assert!(
-        matches!(&decoded.repos[0].status, RepoWorktreesStatus::Ok { items } if items.is_empty())
-    );
     assert!(matches!(
-        &decoded.repos[1].status,
-        RepoWorktreesStatus::Error {
-            code: RepoWorktreesErrorCode::NotAGitRepo,
-            ..
-        }
+        &decoded.repo.as_ref().unwrap().status,
+        RepoWorktreesStatus::Ok { items } if items.is_empty()
     ));
     assert_eq!(json!(decoded), report);
+
+    let report = json!({"repo": error});
+    let decoded: WorktreeListResult = serde_json::from_value(report.clone()).unwrap();
+    assert!(matches!(
+        &decoded.repo.as_ref().unwrap().status,
+        RepoWorktreesStatus::Error { code: RepoWorktreesErrorCode::NotAGitRepo, .. }
+    ));
+    assert_eq!(json!(decoded), report);
+    assert!(serde_json::from_value::<WorktreeListResult>(json!({"repos": []})).is_err());
+    assert!(serde_json::from_value::<WorktreeListResult>(json!({"repo": empty, "extra": true})).is_err());
     for status in [
         json!({"kind":"ok"}),
         json!({"kind":"ok","items":[],"code":"git_command_failed"}),
@@ -258,12 +233,28 @@ fn worktree_inventory_and_partial_remove_wire_contract() {
     );
     let partial = json!({
         "removed_path":"/worktree", "git_removed":true, "catalog_saved":false,
-        "catalog_save_error":"save failed", "reclassified_tabs":[], "repo_worktrees":report["repos"][0]
+        "catalog_save_error":"save failed", "reclassified_tabs":[], "repo_worktrees":empty
     });
     assert_eq!(
         json!(serde_json::from_value::<WorktreeRemoveResult>(partial.clone()).unwrap()),
         partial
     );
+}
+
+#[test]
+fn worktree_list_params_are_strict_on_both_routes() {
+    let mut params = json!({"room_id": "rm_00000000000000000000000001"});
+    let operator: WorktreeListParams = serde_json::from_value(params.clone()).unwrap();
+    assert_eq!(json!(operator), params);
+    assert!(serde_json::from_value::<SessionWorktreeListParams>(params.clone()).is_err());
+    params["session_token"] = json!("test-token");
+    let session: SessionWorktreeListParams = serde_json::from_value(params.clone()).unwrap();
+    assert_eq!(json!(session), params);
+    assert!(serde_json::from_value::<WorktreeListParams>(params.clone()).is_err());
+    params["repo_id"] = json!(REPO_ID);
+    assert!(serde_json::from_value::<SessionWorktreeListParams>(params.clone()).is_err());
+    params.as_object_mut().unwrap().remove("session_token");
+    assert!(serde_json::from_value::<WorktreeListParams>(params).is_err());
 }
 
 #[test]

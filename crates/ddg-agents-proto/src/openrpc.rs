@@ -83,11 +83,11 @@ pub fn agents_host_openrpc() -> Value {
             method::<host::AttachmentStageAbortParams, host::AttachmentStageAbortResult>("host.attachment_stage_abort", "Abort an uncommitted upload. A caller other than the owning operator connection is denied with permission_denied."),
             method::<host::TabRenameParams, host::TabRenameResult>("host.tab_rename", "Rename a tab (null reverts to the automatic tab name)."),
             method::<host::RoomSetLayoutParams, host::RoomSetLayoutResult>("host.room_set_layout", "Replace or reset a visible room's persisted pane layout as the operator."),
-            method::<host::WorktreeListParams, host::WorktreeListResult>("host.worktree_list", "List registered worktrees on this host with independent results per repository."),
-            method::<host::WorktreeCreateParams, host::WorktreeCreateResult>("host.worktree_create", "Create a worktree on this host."),
-            method::<host::WorktreeRemoveParams, host::WorktreeRemoveResult>("host.worktree_remove", "Remove a registered worktree; Git and catalog outcomes are reported separately."),
+            method::<host::WorktreeListParams, host::WorktreeListResult>("host.worktree_list", "List registered linked worktrees for the room's repository, excluding the primary worktree."),
+            method::<host::WorktreeCreateParams, host::WorktreeCreateResult>("host.worktree_create", "Create a linked worktree and return the updated linked-only inventory."),
+            method::<host::WorktreeRemoveParams, host::WorktreeRemoveResult>("host.worktree_remove", "Remove a registered linked worktree (not the primary worktree) and return the linked-only inventory. Git and catalog outcomes are reported separately."),
             method::<host::TabSplitParams, host::TabSplitResult>("host.tab_split", "Create a session alongside an anchor tab in a visible room as the operator, inheriting the anchor's worktree scope."),
-            method::<host::TabCreateParams, host::TabCreateResult>("host.tab_create", "Create a tab in the chosen room, or in the hidden background room when room_id is omitted."),
+            method::<host::TabCreateParams, host::TabCreateResult>("host.tab_create", "Create a tab in the chosen room, or in the hidden background room when room_id is omitted. Worktree scopes require a linked worktree."),
             method::<host::TabScreenParams, host::SessionScreenResult>("host.tab_screen", "Read bounded UTF-8 screen text from a local tab as the operator."),
             method::<host::TabMarkSeenParams, host::TabMarkSeenResult>("host.tab_mark_seen", "Mark tab activity as seen for the given run generation as the operator."),
             method::<host::TabWriteParams, host::SessionWriteResult>("host.tab_write", "Write to a local tab as the operator without taking control; check the generation if supplied."),
@@ -112,10 +112,10 @@ pub fn agents_host_openrpc() -> Value {
             method::<host::ResumeHooksUninstallParams, host::ResumeHooksUninstallResult>("host.resume_hooks_uninstall", "As the operator, remove only DDG-managed resume hooks for the connected host and OS user. Requires agent_resume_v1."),
             method::<host::SessionBindAgentParams, host::SessionBindAgentResult>("host.session_bind_agent", "Bind the existing provider conversation to the current run identified by the required session token on this host only; no operator fallback or relay. Requires agent_resume_v1."),
             method::<host::SessionUnbindAgentParams, host::SessionUnbindAgentResult>("host.session_unbind_agent", "Clear the binding of the current run identified by the required session token on this host only; no operator fallback or relay. Requires agent_resume_v1."),
-            method::<host::SessionCreateParams, host::SessionCreateResult>("host.session_create", "Create an authenticated session, using the hidden background room when room_id is omitted."),
-            method::<host::SessionWorktreeListParams, host::WorktreeListResult>("host.session_worktree_list", "List worktrees via the authenticated same-host bridge."),
-            method::<host::SessionWorktreeCreateParams, host::WorktreeCreateResult>("host.session_worktree_create", "Create a worktree via the authenticated same-host bridge."),
-            method::<host::SessionWorktreeRemoveParams, host::WorktreeRemoveResult>("host.session_worktree_remove", "Remove a worktree via the authenticated same-host bridge, reporting Git and catalog outcomes separately."),
+            method::<host::SessionCreateParams, host::SessionCreateResult>("host.session_create", "Create an authenticated session, using the hidden background room when room_id is omitted. Worktree scopes require a linked worktree."),
+            method::<host::SessionWorktreeListParams, host::WorktreeListResult>("host.session_worktree_list", "List registered linked worktrees for the room's repository, excluding the primary worktree, via the authenticated same-host bridge."),
+            method::<host::SessionWorktreeCreateParams, host::WorktreeCreateResult>("host.session_worktree_create", "Create a linked worktree via the authenticated same-host bridge and return the updated linked-only inventory."),
+            method::<host::SessionWorktreeRemoveParams, host::WorktreeRemoveResult>("host.session_worktree_remove", "Remove a registered linked worktree (not the primary worktree) via the authenticated same-host bridge and return the linked-only inventory. Git and catalog outcomes are reported separately."),
             method::<host::SessionListParams, host::SessionListResult>("host.session_list", "List sessions, optionally including hidden sessions; multi-host queries may return sessions and per-host errors together."),
             method::<host::SessionMoveParams, host::SessionMoveResult>("host.session_move", "Move a session into an existing or newly created room."),
             method::<host::SessionCloseParams, host::SessionCloseResult>("host.session_close", "Close a session by its stable ID."),
@@ -399,6 +399,17 @@ mod tests {
             assert!(operator["properties"].get("session_token").is_none());
             assert!(bridge["properties"].get("host_id").is_none());
             assert!(bridge["required"].as_array().unwrap().contains(&json!("session_token")));
+            for params in [operator, bridge] {
+                assert_eq!(params["properties"].get("repo_id").is_some(), suffix != "worktree_list");
+            }
+        }
+        for name in ["host.worktree_list", "host.session_worktree_list"] {
+            let method = methods.iter().find(|method| method["name"] == name).unwrap();
+            let result = &method["result"]["schema"];
+            assert_eq!(result["additionalProperties"], false);
+            assert!(result["properties"].get("repo").is_some());
+            assert!(result["properties"].get("repos").is_none());
+            assert!(!result["required"].as_array().is_some_and(|fields| fields.contains(&json!("repo"))));
         }
         for name in ["host.worktree_remove", "host.session_worktree_remove"] {
             let force = &schema(name)["properties"]["force_level"];

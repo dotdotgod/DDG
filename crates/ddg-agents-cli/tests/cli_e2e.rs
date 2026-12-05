@@ -549,40 +549,60 @@ fn operator_repo_worktree_workflow_uses_real_git_and_daemons() {
     let create = |repo: &Path| sb.json(&["room", "create", "--cwd", repo.to_str().unwrap(), "--", "/bin/cat"]);
     let room = create(&api);
     let web_room = create(&web);
+    let plain_room = create(&root);
+    let plain_room = plain_room["room"]["id"].as_str().unwrap();
+    assert_eq!(sb.json(&["worktree", "ls", plain_room]), json!({}));
+    assert_eq!(sb.checked(&["worktree", "ls", plain_room]), "No repository detected\n");
     let first_id = room["room"]["tabs"][0]["id"].as_str().unwrap();
     let room = room["room"]["id"].as_str().unwrap();
     let web_room = web_room["room"]["id"].as_str().unwrap();
     let list = |id| eventually(|| {
         let listing = sb.json(&["worktree", "ls", id, "-H", "local"]);
-        (!listing["repos"].as_array().unwrap().is_empty()).then_some(listing)
+        (listing["repo"].is_object()).then_some(listing)
     });
     let a = list(room);
     let b = list(web_room);
-    let a_id = a["repos"][0]["repo_id"].as_str().unwrap();
-    let b_id = b["repos"][0]["repo_id"].as_str().unwrap();
+    let a_id = a["repo"]["repo_id"].as_str().unwrap();
+    let b_id = b["repo"]["repo_id"].as_str().unwrap();
     assert_ne!(a_id, b_id);
-    for (listing, repo) in [(&a, &api), (&b, &web)] {
-        assert_eq!(listing["repos"].as_array().unwrap().len(), 1);
-        let listed = &listing["repos"][0];
-        assert!(
-            listed["status"]["items"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|item| item["path"] == repo.to_str().unwrap()
-                    && item["branch"].as_str().unwrap().ends_with("main")
-                    && item["is_main"] == true)
-        );
-    }
-    let filtered = sb.json(&["worktree", "ls", room, "--repo", a_id]);
-    assert_eq!(filtered["repos"].as_array().unwrap().len(), 1);
-    assert!(
-        filtered["repos"][0]["status"]["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["path"] == external_path && item["detached"] == true)
+    assert_eq!(a["repo"]["status"]["kind"], "ok");
+    let items = a["repo"]["status"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["path"], external_path);
+    assert_eq!(items[0]["is_main"], false);
+    assert_eq!(items[0]["detached"], true);
+    sb.error(&["worktree", "ls", room, "--repo", a_id], "invalid_params");
+
+    let plain = sb.checked(&["worktree", "ls", room]);
+    let mut lines = plain.lines();
+    assert_eq!(lines.next(), Some("REPO_ID\tPATH\tBRANCH\tHEAD\tFLAGS"));
+    let row: Vec<_> = lines.next().unwrap().split('\t').collect();
+    assert_eq!(row.len(), 5);
+    assert_eq!(&row[..3], &[a_id, external_path, "-"]);
+    assert_eq!(row[4], "detached");
+    assert_eq!(lines.next(), None);
+
+    assert_eq!(b["repo"]["status"], json!({"kind": "ok", "items": []}));
+    let plain = sb.checked(&["worktree", "ls", web_room]);
+    let discovered_id = plain.strip_suffix(": no linked worktrees\n").unwrap();
+    assert_eq!(discovered_id, b_id);
+    let web_linked = root.join("web linked");
+    let web_linked_path = web_linked.to_str().unwrap();
+    let created = sb.json(&[
+        "worktree",
+        "add",
+        web_room,
+        discovered_id,
+        web_linked_path,
+        "--detach",
+        "HEAD",
+    ]);
+    assert_eq!(created["worktree"]["path"], web_linked_path);
+    assert_eq!(
+        sb.json(&["worktree", "rm", web_room, discovered_id, web_linked_path])["git_removed"],
+        true
     );
+    assert_eq!(sb.checked(&["worktree", "ls", web_room]), plain);
 
     let agent_cwd = web.to_str().unwrap();
     sb.json(&[
@@ -718,7 +738,7 @@ fn operator_repo_worktree_workflow_uses_real_git_and_daemons() {
     assert!(!partial.exists());
     fs::remove_dir(&catalog).unwrap();
     fs::rename(&backup, &catalog).unwrap();
-    sb.json(&["worktree", "ls", room, "--repo", a_id]);
+    sb.json(&["worktree", "ls", room]);
 
     sb.json(&["worktree", "add", room, a_id, path, "--detach", "HEAD"]);
     git(&sb, &api, &["worktree", "lock", "--", path]);
@@ -738,15 +758,14 @@ fn operator_repo_worktree_workflow_uses_real_git_and_daemons() {
     sb.json(&["session", "close", first_id]);
     eventually(|| {
         let listing = sb.json(&["worktree", "ls", room]);
-        (listing["repos"][0]["repo_id"] == b_id).then_some(())
+        (listing["repo"]["repo_id"] == b_id).then_some(())
     });
     assert!(api.join(".git").exists());
 
     fs::rename(web.join(".git"), web.join("offline")).unwrap();
-    let unavailable = sb.json(&["worktree", "ls", web_room, "--repo", b_id]);
-    assert_eq!(unavailable["repos"][0]["status"]["kind"], "error");
-    assert_eq!(unavailable["repos"][0]["status"]["code"], "path_missing");
-    sb.error(&["worktree", "ls", room, "--repo", a_id], "not_found");
+    let unavailable = sb.json(&["worktree", "ls", web_room]);
+    assert_eq!(unavailable["repo"]["status"]["kind"], "error");
+    assert_eq!(unavailable["repo"]["status"]["code"], "path_missing");
     sb.error(
         &[
             "worktree",

@@ -303,7 +303,7 @@ mod tests {
     fn reconcile_marks_missing_ptys_stopped_after_reboot() {
         let mut cat = Catalog::empty("host-a");
         cat.rooms.push(RoomRecord {
-            repos: Vec::new(),
+            repo: None,
             id: ddg_agents_proto::id::generate_room_id().unwrap(),
             kind: RoomKind::Standard,
             visibility: ddg_agents_proto::host::RoomVisibility::Visible,

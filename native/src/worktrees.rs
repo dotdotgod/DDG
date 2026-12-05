@@ -51,14 +51,14 @@ pub(super) struct WorktreeState {
 
 struct Inventory {
     ticket: WorktreeTicket,
-    repos: Vec<String>,
-    result: Option<Result<Vec<RepoWorktreesResult>, String>>,
+    repo_id: String,
+    result: Option<Result<Option<RepoWorktreesResult>, String>>,
 }
 
 #[derive(Clone)]
 enum WorktreeAction {
-    Create(AttachedRepoRecord),
-    Remove(AttachedRepoRecord, WorktreeInfo),
+    Create(RoomRepoRecord),
+    Remove(RoomRepoRecord, WorktreeInfo),
 }
 
 pub(super) struct WorktreeModal {
@@ -147,6 +147,33 @@ fn worktree_label<'a>(path: &'a str, branch: Option<&'a str>) -> &'a str {
         .unwrap_or(path)
 }
 
+fn visible_worktree_rows<'a>(
+    room: &'a RoomView,
+    repo: &'a RoomRepoRecord,
+    status: Option<&'a RepoWorktreesStatus>,
+) -> impl Iterator<Item = (&'a str, Option<&'a WorktreeInfo>)> {
+    let items = match status {
+        Some(RepoWorktreesStatus::Ok { items }) => items.as_slice(),
+        _ => &[],
+    };
+    // Compare against all inventory items so an excluded path cannot become a saved row.
+    let saved = room
+        .tabs
+        .iter()
+        .filter_map(|t| t.worktree_scope.as_ref())
+        .filter(|scope| {
+            scope.repo_id == repo.id
+                && !items.iter().any(|item| item.path == scope.worktree_path)
+        })
+        .map(|s| s.worktree_path.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    items
+        .iter()
+        .filter(|item| !item.is_main)
+        .map(|item| (item.path.as_str(), Some(item)))
+        .chain(saved.into_iter().map(|path| (path, None)))
+}
+
 fn repo_error(code: RepoWorktreesErrorCode) -> &'static str {
     match code {
         RepoWorktreesErrorCode::GitNotInstalled => "git_not_installed",
@@ -163,6 +190,10 @@ impl Desktop {
             .rooms
             .iter()
             .find(|room| room.id == key.room_id)
+    }
+
+    fn worktree_repo(&self, key: &RoomKey) -> Option<&RoomRepoRecord> {
+        self.worktree_room(key)?.repo.as_ref()
     }
 
     pub(super) fn worktree_status(&self, host: &str) -> Option<&'static str> {
@@ -215,13 +246,13 @@ impl Desktop {
             let connected = self.worktree_status(&modal.key.host_id).is_none()
                 && self.bridge.worktree_connection(&modal.key.host_id).as_ref()
                     == Some(&modal.connection);
-            let target_exists =
-                self.worktree_room(&modal.key)
-                    .is_some_and(|room| match &modal.action {
-                        WorktreeAction::Create(repo) | WorktreeAction::Remove(repo, _) => {
-                            room.repos.iter().any(|r| r.id == repo.id)
-                        }
-                    });
+            let target_exists = self.worktree_repo(&modal.key).is_some_and(|current| {
+                match &modal.action {
+                    WorktreeAction::Create(repo) | WorktreeAction::Remove(repo, _) => {
+                        current.id == repo.id
+                    }
+                }
+            });
             if !connected || !target_exists {
                 if modal.pending.is_some() {
                     self.notice = Some("Stopped waiting for the Git action. Refresh worktrees to check the outcome before retrying.".into());
@@ -244,19 +275,13 @@ impl Desktop {
 
     pub(super) fn sync_worktree_inventory(&mut self) {
         let mut expanded = std::mem::take(&mut self.worktrees.expanded_rooms);
-        expanded.retain(|key| {
-            self.worktree_room(key)
-                .is_some_and(|room| !room.repos.is_empty())
-        });
+        expanded.retain(|key| self.worktree_repo(key).is_some());
         let mut inventory = std::mem::take(&mut self.worktrees.inventory);
         inventory.retain(|key, entry| {
             expanded.contains(key)
-                && self.worktree_status(&key.host_id).is_none()
                 && self.bridge.worktree_connection(&key.host_id).as_ref()
                     == Some(&entry.ticket.connection)
-                && self
-                    .worktree_room(key)
-                    .is_some_and(|room| room.repos.iter().map(|r| &r.id).eq(entry.repos.iter()))
+                && self.worktree_repo(key).is_some_and(|repo| repo.id == entry.repo_id)
         });
         for key in &expanded {
             if inventory.contains_key(key)
@@ -265,24 +290,17 @@ impl Desktop {
             {
                 continue;
             }
-            let repos = self
-                .worktree_room(key)
-                .unwrap()
-                .repos
-                .iter()
-                .map(|repo| repo.id.clone())
-                .collect();
+            let repo_id = self.worktree_repo(key).unwrap().id.clone();
             if let Some(ticket) = self.ticket(key.clone()) {
                 let command = WorktreeCommand::List(WorktreeListParams {
                     room_id: key.room_id.clone(),
-                    repo_id: None,
                 });
                 self.bridge.request_worktree(ticket.clone(), command);
                 inventory.insert(
                     key.clone(),
                     Inventory {
                         ticket,
-                        repos,
+                        repo_id,
                         result: None,
                     },
                 );
@@ -364,14 +382,14 @@ impl Desktop {
             .get(&ticket.key)
             .filter(|entry| entry.ticket == ticket && entry.result.is_none())
         {
-            if !self
-                .worktree_room(&ticket.key)
-                .is_some_and(|room| room.repos.iter().map(|r| &r.id).eq(entry.repos.iter()))
-            {
+            if !self.worktree_repo(&ticket.key).is_some_and(|repo| repo.id == entry.repo_id) {
                 return false;
             }
             let result = match result {
-                Ok(WorktreeReply::List(result)) => Ok(result.repos),
+                Ok(WorktreeReply::List(result)) => match result.repo {
+                    Some(repo) if repo.repo_id == entry.repo_id => Ok(Some(repo)),
+                    _ => Err("Host did not return inventory for this repository.".into()),
+                },
                 Err(error) => Err(error.message),
                 _ => unreachable!("inventory request returned a non-list response"),
             };
@@ -382,8 +400,9 @@ impl Desktop {
                 .is_some_and(|(key, _)| *key == ticket.key);
             let removed_scope = active_room && self.room().is_some_and(|room| room.active_scope.as_ref().is_some_and(|scope| {
                 !room.tabs.iter().any(|tab| tab.worktree_scope.as_ref() == Some(scope))
-                    && result.as_ref().ok().and_then(|repos| repos.iter().find(|r| r.repo_id == scope.repo_id)).is_some_and(|repo| {
-                        matches!(&repo.status, RepoWorktreesStatus::Ok { items } if !items.iter().any(|w| w.path == scope.worktree_path))
+                    && result.as_ref().ok().and_then(Option::as_ref).is_some_and(|repo| {
+                        repo.repo_id == scope.repo_id
+                            && matches!(&repo.status, RepoWorktreesStatus::Ok { items } if !items.iter().any(|w| w.path == scope.worktree_path))
                     })
             }));
             self.worktrees
@@ -493,9 +512,7 @@ impl Desktop {
         room: &RoomView,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        if room.repos.is_empty() {
-            return None;
-        }
+        room.repo.as_ref()?;
         let expanded = self.worktrees.expanded_rooms.contains(key);
         let glyph = if expanded {
             Icon::ChevronDown
@@ -521,6 +538,44 @@ impl Desktop {
         )
     }
 
+    fn worktree_inventory(
+        &self,
+        key: &RoomKey,
+    ) -> Option<&Result<Option<RepoWorktreesResult>, String>> {
+        let entry = self.worktrees.inventory.get(key)?;
+        let repo = self.worktree_repo(key)?;
+        if repo.id != entry.repo_id
+            || self.bridge.worktree_connection(&key.host_id).as_ref() != Some(&entry.ticket.connection)
+        {
+            return None;
+        }
+        entry.result.as_ref()
+    }
+
+    fn worktree_icon_button(
+        &self,
+        id: &'static str,
+        glyph: Icon,
+        tooltip: &'static str,
+        cx: &mut Context<Self>,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        icon_box(px(self.ui_scale.px(17.)))
+            .id(id)
+            .debug_selector(move || id.into())
+            .group(ICON_HOVER_GROUP)
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(0x262626)))
+            .child(hover_icon(glyph, self.ui_scale.px(12.), 0x9a9a9a))
+            .tooltip(move |_, cx| cx.new(|_| AgentTooltip(tooltip.into(), 180.)).into())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                action(this, window, cx);
+                cx.notify();
+            }))
+    }
+
     pub(super) fn render_room_tree(
         &self,
         machine: &MachineView,
@@ -535,16 +590,53 @@ impl Desktop {
             room_id: room.id.clone(),
         };
         let row = self.render_room_row(host, room, indented, compact, cx);
-        if room.repos.is_empty() || !self.worktrees.expanded_rooms.contains(&key) {
+        let Some(repo) = room.repo.as_ref() else {
+            return row.into_any_element();
+        };
+        if !self.worktrees.expanded_rooms.contains(&key) {
             return row.into_any_element();
         }
         let status = self.worktree_status(host);
-        let inventory = self.worktrees.inventory.get(&key).and_then(|entry| {
-            (self.bridge.worktree_connection(host).as_ref() == Some(&entry.ticket.connection))
-                .then_some(entry.result.as_ref())
-                .flatten()
-        });
-        let key_refresh = key.clone();
+        let online = status.is_none();
+        let inventory = self.worktree_inventory(&key);
+        let repo_status = inventory
+            .and_then(|result| result.as_ref().ok())
+            .and_then(Option::as_ref)
+            .map(|repo| &repo.status);
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(self.sidebar_label("worktrees-header", "Worktrees").flex_1().min_w_0())
+            .when(online, |header| {
+                let key_create = key.clone();
+                let create = repo.clone();
+                let key_refresh = key.clone();
+                header
+                    .child(self.worktree_icon_button(
+                        "new-worktree",
+                        Icon::Plus,
+                        "New Worktree…",
+                        cx,
+                        move |this, window, cx| {
+                            this.open_worktree_modal(
+                                key_create.clone(),
+                                WorktreeAction::Create(create.clone()),
+                                window,
+                                cx,
+                            );
+                        },
+                    ))
+                    .child(self.worktree_icon_button(
+                        "refresh-worktrees",
+                        Icon::Refresh,
+                        "Refresh worktrees",
+                        cx,
+                        move |this, _, _| {
+                            this.worktrees.inventory.remove(&key_refresh);
+                        },
+                    ))
+            });
         div()
             .id(stable_elem_id("room-worktrees", &[host, &room.id]))
             .flex()
@@ -558,6 +650,7 @@ impl Desktop {
                     .flex_col()
                     .gap_1()
                     .text_xs()
+                    .child(header)
                     .children(status.map(Self::worktree_badge))
                     .when(
                         self.worktrees.keyboard
@@ -568,30 +661,13 @@ impl Desktop {
                                 .is_some_and(|(active, _)| *active == key),
                         |d| d.child(Self::worktree_badge("↑/↓ Select · ← Collapse · Esc Exit")),
                     )
-                    .when(status.is_none(), |d| {
-                        d.child(
-                            Self::action_button(
-                                cx,
-                                "refresh-worktrees",
-                                "Refresh worktrees",
-                                move |this, _, _| {
-                                    this.worktrees.inventory.remove(&key_refresh);
-                                },
-                            )
-                            .debug_selector(|| "refresh-worktrees".into()),
-                        )
-                    })
                     .children(
-                        inventory
-                            .and_then(|r| r.as_ref().err())
-                            .map(|s| Self::worktree_badge(s)),
+                        Self::repo_worktree_summary(inventory, online)
+                            .as_deref()
+                            .map(Self::worktree_badge),
                     )
-                    .children(room.repos.iter().map(|repo| {
-                        let repo_status = inventory
-                            .and_then(|r| r.as_ref().ok())
-                            .and_then(|results| results.iter().find(|r| r.repo_id == repo.id))
-                            .map(|r| &r.status);
-                        self.render_repo_tree(&key, room, repo, repo_status, status.is_none(), cx)
+                    .children(visible_worktree_rows(room, repo, repo_status).map(|(path, item)| {
+                        self.render_worktree_row(&key, repo, path, item, online, cx)
                     })),
             )
             .into_any_element()
@@ -607,116 +683,25 @@ impl Desktop {
             .child(display)
     }
 
-    fn render_repo_tree(
-        &self,
-        key: &RoomKey,
-        room: &RoomView,
-        repo: &AttachedRepoRecord,
-        status: Option<&RepoWorktreesStatus>,
+    fn repo_worktree_summary(
+        inventory: Option<&Result<Option<RepoWorktreesResult>, String>>,
         online: bool,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let items = match status {
-            Some(RepoWorktreesStatus::Ok { items }) => items.as_slice(),
-            _ => &[],
-        };
-        let saved = room
-            .tabs
-            .iter()
-            .filter_map(|t| t.worktree_scope.as_ref())
-            .filter(|scope| {
-                scope.repo_id == repo.id
-                    && !items.iter().any(|item| item.path == scope.worktree_path)
-            })
-            .map(|s| s.worktree_path.as_str())
-            .collect::<std::collections::BTreeSet<_>>();
-        let label = sanitize_display_text(&repo.label, DISPLAY_TEXT_LIMIT);
-        let common_dir = sanitize_display_text(&repo.common_dir, 1024);
-        let summary = match status {
-            Some(RepoWorktreesStatus::Error { code, message }) => {
-                Some(format!("{}: {message}", repo_error(*code)))
-            }
-            Some(RepoWorktreesStatus::Ok { items }) if items.is_empty() => {
-                Some("No worktrees.".into())
-            }
-            None if online
-                && self
-                    .worktrees
-                    .inventory
-                    .get(key)
-                    .is_none_or(|entry| entry.result.is_none()) =>
-            {
-                Some("Loading worktrees…".into())
-            }
-            None if self
-                .worktrees
-                .inventory
-                .get(key)
-                .is_some_and(|entry| matches!(entry.result, Some(Ok(_)))) =>
-            {
-                Some("Host did not return inventory for this repository.".into())
-            }
+    ) -> Option<String> {
+        match inventory {
+            Some(Ok(Some(RepoWorktreesResult {
+                status: RepoWorktreesStatus::Error { code, message },
+                ..
+            }))) => Some(format!("{}: {message}", repo_error(*code))),
+            Some(Err(message)) => Some(message.clone()),
+            None if online => Some("Loading worktrees…".into()),
             _ => None,
-        };
-        let key_create = key.clone();
-        let create = repo.clone();
-        div()
-            .id(stable_elem_id("room-repo", &[&repo.id]))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .when(room.repos.len() > 1, |d| {
-                d.child(
-                    div()
-                        .id("repo-heading")
-                        .debug_selector(|| "repo-heading".into())
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(label)
-                        .tooltip(move |_, cx| {
-                            cx.new(|_| AgentTooltip(common_dir.clone(), 280.)).into()
-                        }),
-                )
-            })
-            .when(online, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .child(
-                            Self::action_button(
-                                cx,
-                                "new-worktree",
-                                "New Worktree…",
-                                move |this, window, cx| {
-                                    this.open_worktree_modal(
-                                        key_create.clone(),
-                                        WorktreeAction::Create(create.clone()),
-                                        window,
-                                        cx,
-                                    );
-                                },
-                            )
-                            .debug_selector(|| "new-worktree".into()),
-                        ),
-                )
-            })
-            .children(summary.as_deref().map(Self::worktree_badge))
-            .children(items.iter().map(|item| {
-                self.render_worktree_row(key, repo, &item.path, Some(item), online, cx)
-            }))
-            .children(
-                saved
-                    .into_iter()
-                    .map(|path| self.render_worktree_row(key, repo, path, None, false, cx)),
-            )
+        }
     }
 
     fn render_worktree_row(
         &self,
         key: &RoomKey,
-        repo: &AttachedRepoRecord,
+        repo: &RoomRepoRecord,
         path: &str,
         item: Option<&WorktreeInfo>,
         online: bool,
@@ -738,7 +723,6 @@ impl Desktop {
         let display_path = sanitize_display_text(path, 1024);
         let badges: Vec<_> = match item {
             Some(item) => [
-                (item.is_main, "main"),
                 (item.detached, "detached"),
                 (item.locked.is_some(), "locked"),
                 (item.prunable.is_some(), "prunable"),
@@ -839,7 +823,7 @@ impl Desktop {
         let available = self.is_active_connected() && self.active_scope_available();
         let room = self.room().unwrap();
         let full = room.tabs.len() >= MAX_TABS_PER_ROOM;
-        let scoped = !room.repos.is_empty();
+        let scoped = room.repo.is_some();
         let label = match &room.active_scope {
             Some(scope) => format!(
                 "No tabs in {}.",
@@ -1179,7 +1163,7 @@ impl Desktop {
         } else if key.key == "f6"
             && self.active_overlay.is_none()
             && self.peek.is_none()
-            && self.room().is_some_and(|room| !room.repos.is_empty())
+            && self.room().is_some_and(|room| room.repo.is_some())
         {
             self.worktrees.keyboard = !self.worktrees.keyboard;
         } else if self.worktrees.keyboard
@@ -1203,37 +1187,20 @@ impl Desktop {
                 }
                 "up" | "down" => {
                     let mut scopes = vec![None];
-                    if self.worktrees.expanded_rooms.contains(&target) {
-                        let room = self.room().unwrap();
-                        let results = self
-                            .worktrees
-                            .inventory
-                            .get(&target)
-                            .and_then(|entry| entry.result.as_ref())
-                            .and_then(|result| result.as_ref().ok());
-                        for repo in &room.repos {
-                            if let Some(RepoWorktreesStatus::Ok { items }) = results
-                                .and_then(|r| r.iter().find(|r| r.repo_id == repo.id))
-                                .map(|r| &r.status)
-                            {
-                                scopes.extend(items.iter().map(|w| {
-                                    Some(WorktreeScope {
-                                        repo_id: repo.id.clone(),
-                                        worktree_path: w.path.clone(),
-                                    })
-                                }));
-                            }
-                            for s in room
-                                .tabs
-                                .iter()
-                                .filter_map(|t| t.worktree_scope.as_ref())
-                                .filter(|s| s.repo_id == repo.id)
-                            {
-                                if !scopes.contains(&Some(s.clone())) {
-                                    scopes.push(Some(s.clone()));
-                                }
-                            }
-                        }
+                    if self.worktrees.expanded_rooms.contains(&target)
+                        && let Some(room) = self.room()
+                        && let Some(repo) = room.repo.as_ref()
+                    {
+                        let status = self.worktree_inventory(&target)
+                            .and_then(|result| result.as_ref().ok())
+                            .and_then(Option::as_ref)
+                            .map(|r| &r.status);
+                        scopes.extend(visible_worktree_rows(room, repo, status).map(|(path, _)| {
+                            Some(WorktreeScope {
+                                repo_id: repo.id.clone(),
+                                worktree_path: path.into(),
+                            })
+                        }));
                     }
                     let index = scopes
                         .iter()

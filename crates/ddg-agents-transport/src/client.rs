@@ -86,7 +86,7 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const CASCADE_CLOSE_RPC_TIMEOUT: Duration = Duration::from_secs(120);
 /// Transport-local error code: a destructive RPC never made it into the writer queue.
 pub const CLOSE_REQUEST_NOT_SENT: &str = "close_request_not_sent";
-// A list can query up to 16 repositories at 5 seconds each on the host.
+// Allow time for a Git mutation and the follow-up inventory.
 const WORKTREE_RPC_TIMEOUT: Duration = Duration::from_secs(90);
 const PRESET_DETECT_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_PRESET_DETECTION_ITEMS: usize = 32;
@@ -3386,7 +3386,7 @@ mod tests {
             let reply = if error {
                 Response::err(sent.id, RpcError::invalid_params("old host result"))
             } else {
-                Response::ok(sent.id, json!({"repos":[]}))
+                Response::ok(sent.id, json!({}))
             };
             peer.write_all(
                 &Frame::data(CONTROL_CHANNEL, serde_json::to_vec(&reply).unwrap())
@@ -3413,7 +3413,6 @@ mod tests {
             "host.worktree_list",
             client.worktree_list(WorktreeListParams {
                 room_id: WORKTREE_TEST_ROOM.into(),
-                repo_id: None,
             }),
             false,
         )
@@ -3435,6 +3434,28 @@ mod tests {
             false,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn worktree_list_uses_single_repo_results_on_both_routes() {
+        let (client, _events, mut peer) = mock_client();
+        let room_id = WORKTREE_TEST_ROOM.to_owned();
+        let report = json!({"repo":{"repo_id":WORKTREE_TEST_REPO,"status":{"kind":"ok","items":[]}}});
+        let (listed, _) = tokio::join!(
+            client.worktree_list(WorktreeListParams { room_id: room_id.clone() }),
+            rpc_reply(&mut peer, "host.worktree_list", json!({"room_id":room_id}), report.clone()),
+        );
+        assert_eq!(json!(listed.unwrap()), report);
+
+        let (listed, _) = tokio::join!(
+            client.session_worktree_list(SessionWorktreeListParams {
+                room_id: room_id.clone(),
+                session_token: "test-token".into(),
+            }),
+            rpc_reply(&mut peer, "host.session_worktree_list",
+                json!({"room_id":room_id,"session_token":"test-token"}), json!({})),
+        );
+        assert_eq!(listed.unwrap().repo, None);
     }
 
     #[tokio::test]

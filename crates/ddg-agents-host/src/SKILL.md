@@ -40,13 +40,13 @@ For operator scripts, migrate the old room-naming command `ddg run pi --new-room
 
 ## Git worktrees (same host only)
 
-Use the bridge's injected credentials. These commands require a visible standard room on the current host; do not use `--host` to relay them or retry failures through the operator CLI. Use absolute paths on this host and the repository ID returned by attach/list, not a branch or folder name.
+Use the bridge's injected credentials. These commands require a visible standard room on the current host; do not use `--host` to relay them or retry failures through the operator CLI. Use absolute paths on this host and the repository ID returned by `worktree ls`, not a branch or folder name.
 
 A visible room automatically follows the Git repository of its first tab, including after host startup. Use `worktree ls` to discover its `repo_id`.
-- `worktree ls --room <room_id> [--repo <repo_id>]`: list live Git registrations, including worktrees created outside DDG. Each repository has a `status.kind` of `ok` or `error`; an error is not an empty inventory.
-- `worktree add --room <room_id> --repo <repo_id> <path> (--branch <existing> | --new-branch <name> [--start-point <ref>] | --detach <ref>)`: create a worktree.
-- `session create --room <room_id> --repo <repo_id> --worktree <registered_path> [--cwd <dir>] [-- <cmd...>]`: start a scoped session. The worktree path is the default working directory.
-- `worktree rm --room <room_id> --repo <repo_id> <registered_path> [--force-level <0|1|2>]`: remove the worktree with Git, without deleting the branch or stopping sessions. Inspect the target and obtain authorization before removal. Use an explicit force level only when authorized; level 1 passes one `-f`, level 2 passes two. Use `worktree ls` to reconcile if `git_removed` is true but `catalog_saved` is false. Do not repeat the removal.
+- `worktree ls --room <room_id>`: list the room's registered linked worktrees, including those created outside DDG. The primary worktree is excluded. The result is `{}` when no repository is detected; otherwise, read `repo.repo_id` and `repo.status.kind`. A repository with no linked worktrees returns `status.kind: ok` and `items: []`; an inventory error is not an empty inventory.
+- `worktree add --room <room_id> --repo <repo_id> <path> (--branch <existing> | --new-branch <name> [--start-point <ref>] | --detach <ref>)`: create a linked worktree. The nested `repo_worktrees` lists only linked worktrees.
+- `session create --room <room_id> --repo <repo_id> --worktree <registered_path> [--cwd <dir>] [-- <cmd...>]`: start a session scoped to a linked worktree. The worktree path is the default working directory. The primary worktree cannot be scoped, but an unscoped Room General session can use it as `--cwd`.
+- `worktree rm --room <room_id> --repo <repo_id> <registered_path> [--force-level <0|1|2>]`: remove a linked worktree with Git, without deleting the branch or stopping sessions. The primary worktree cannot be removed, even with force. The nested `repo_worktrees` lists only linked worktrees. Inspect the target and obtain authorization before removal. Use an explicit force level only when authorized; level 1 passes one `-f`, level 2 passes two. Use `worktree ls` to reconcile if `git_removed` is true but `catalog_saved` is false. Do not repeat the removal.
 
 ## Inbox messages (not terminal input)
 

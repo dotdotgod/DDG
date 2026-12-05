@@ -35,12 +35,12 @@ fn visible_room(catalog: &Catalog, id: &str) -> Result<usize, RpcError> {
     Ok(position)
 }
 
-fn attached_repo(room: &RoomRecord, id: &str) -> Result<AttachedRepoRecord, RpcError> {
-    room.repos
-        .iter()
-        .find(|r| r.id == id)
+fn room_repo(room: &RoomRecord, id: &str) -> Result<RoomRepoRecord, RpcError> {
+    room.repo
+        .as_ref()
+        .filter(|r| r.id == id)
         .cloned()
-        .ok_or_else(|| RpcError::not_found("repository is not attached to this room"))
+        .ok_or_else(|| RpcError::not_found("repository does not match this room"))
 }
 
 fn reclassify<'a>(
@@ -59,10 +59,18 @@ fn reclassify<'a>(
     changed
 }
 
-fn registered<'a>(items: &'a [WorktreeInfo], path: &str) -> Result<&'a WorktreeInfo, RpcError> {
-    items.iter().find(|item| item.path == path).ok_or_else(|| {
+fn linked_registered<'a>(
+    items: &'a [WorktreeInfo],
+    path: &str,
+    main_error: &'static str,
+) -> Result<&'a WorktreeInfo, RpcError> {
+    let item = items.iter().find(|item| item.path == path).ok_or_else(|| {
         RpcError::invalid_params("path is not a registered worktree of this repository")
-    })
+    })?;
+    if item.is_main {
+        return Err(RpcError::invalid_params(main_error));
+    }
+    Ok(item)
 }
 
 fn first_tab(room: &RoomRecord) -> Option<&TabRecord> {
@@ -217,20 +225,17 @@ impl HostService {
         if st.auto_repo_dirty_set.contains(room_id) || snapshot(room) != expected {
             return;
         }
-        let repos: Vec<_> = target.into_iter().map(|target| {
-            room.repos.iter().find(|repo| repo.common_dir == target.common_dir)
-                .cloned().unwrap_or(target)
-        }).collect();
-        if room.repos == repos {
+        if room.repo == target {
             return;
         }
-        let removed: HashSet<_> = room.repos.iter()
-            .filter(|old| !repos.iter().any(|repo| repo.id == old.id))
-            .map(|repo| repo.id.clone()).collect();
         let mut catalog = st.catalog.clone();
         let room = &mut catalog.rooms[r];
-        room.repos = repos;
-        reclassify([room], |scope| removed.contains(&scope.repo_id));
+        let old = std::mem::replace(&mut room.repo, target);
+        if let Some(old) = old
+            && !room.repo.as_ref().is_some_and(|repo| repo.id == old.id)
+        {
+            reclassify([room], |scope| scope.repo_id == old.id);
+        }
         match self.commit(&mut st, catalog) {
             Ok(()) => self.audit("auto_repo_sync", room_id),
             Err(_) => self.audit("auto_repo_save_failed", room_id),
@@ -252,8 +257,8 @@ impl HostService {
         }
     }
 
-    /// Hold the worktree gate through creation so detach, remove and list reconciliation
-    /// cannot invalidate this scope while its PTY is being spawned.
+    /// Hold the worktree gate through creation so a repository switch, removal, or list
+    /// reconciliation cannot invalidate this scope while its PTY is being spawned.
     pub(super) async fn validate_scope(
         &self,
         target: &CreateTarget,
@@ -262,7 +267,11 @@ impl HostService {
         let repo = self.worktree_repo(target.id(), &scope.repo_id)?;
         let path = git::worktree_path(&scope.worktree_path)?;
         let items = git::inventory(&repo.common_dir).await?;
-        let item = registered(&items, &path)?;
+        let item = linked_registered(
+            &items,
+            &path,
+            "main worktree cannot be used as a worktree scope",
+        )?;
         if item.prunable.is_some() || !git::live_worktree(&item.path) {
             return Err(RpcError::invalid_params(
                 "worktree must be a live directory on this host",
@@ -272,10 +281,10 @@ impl HostService {
         Ok(())
     }
 
-    fn worktree_repo(&self, room_id: &str, repo_id: &str) -> Result<AttachedRepoRecord, RpcError> {
+    fn worktree_repo(&self, room_id: &str, repo_id: &str) -> Result<RoomRepoRecord, RpcError> {
         let st = self.lock();
         let position = visible_room(&st.catalog, room_id)?;
-        attached_repo(&st.catalog.rooms[position], repo_id)
+        room_repo(&st.catalog.rooms[position], repo_id)
     }
 
     pub(crate) async fn worktree_rpc(
@@ -293,28 +302,27 @@ impl HostService {
 
     async fn worktree_list(&self, p: WorktreeListParams) -> Result<WorktreeListResult, RpcError> {
         let _gate = self.worktrees.lock().await;
-        let attached = {
+        let repo = {
             let st = self.lock();
             let room = &st.catalog.rooms[visible_room(&st.catalog, &p.room_id)?];
-            match p.repo_id {
-                Some(id) => vec![attached_repo(room, &id)?],
-                None => room.repos.clone(),
-            }
+            room.repo.clone()
         };
-        let mut repos = Vec::with_capacity(attached.len());
-        for repo in &attached {
-            repos.push(git::status(repo).await);
+        let Some(repo) = repo else {
+            return Ok(WorktreeListResult { repo: None });
+        };
+        let result = git::status(&repo).await;
+        if let RepoWorktreesStatus::Ok { items } = &result.status {
+            let mut st = self.lock();
+            let mut catalog = st.catalog.clone();
+            let changed = reclassify(&mut catalog.rooms, |scope| {
+                result.repo_id == scope.repo_id
+                    && !items.iter().any(|item| item.path == scope.worktree_path)
+            });
+            if !changed.is_empty() {
+                self.commit(&mut st, catalog)?;
+            }
         }
-        let mut st = self.lock();
-        let mut catalog = st.catalog.clone();
-        let changed = reclassify(&mut catalog.rooms, |scope| {
-            repos.iter().any(|repo| repo.repo_id == scope.repo_id && matches!(&repo.status,
-                RepoWorktreesStatus::Ok { items } if !items.iter().any(|item| item.path == scope.worktree_path)))
-        });
-        if !changed.is_empty() {
-            self.commit(&mut st, catalog)?;
-        }
-        Ok(WorktreeListResult { repos })
+        Ok(WorktreeListResult { repo: Some(result) })
     }
 
     async fn worktree_create(
@@ -355,7 +363,7 @@ impl HostService {
         let repo = self.worktree_repo(&p.room_id, &p.repo_id)?;
         let path = git::worktree_path(&p.worktree_path)?;
         let items = git::inventory(&repo.common_dir).await?;
-        registered(&items, &path)?;
+        linked_registered(&items, &path, "main worktree cannot be removed")?;
         git::remove(&repo.common_dir, &path, p.force_level).await?;
         self.audit("worktree_remove", &p.room_id);
         let (reclassified_tabs, catalog_save_error) = {

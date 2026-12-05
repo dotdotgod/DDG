@@ -18,7 +18,6 @@ pub use resume::*;
 
 pub const FEATURE_AGENT_PRESETS_V1: &str = "agent_presets_v1";
 pub const FEATURE_AGENT_RESUME_V1: &str = "agent_resume_v1";
-pub const MAX_REPOS_PER_ROOM: usize = 16;
 pub const FEATURE_TAB_CREATE_NAME_V1: &str = "tab_create_name_v1";
 pub const FEATURE_PARENT_CLOSE_V1: &str = "parent_close_v1";
 pub const FEATURE_PARENT_CLOSE_CASCADE_V1: &str = "parent_close_cascade_v1";
@@ -399,13 +398,12 @@ pub struct RoomRecord {
     pub layout: Option<RoomLayout>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<RoomIconMeta>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(length(max = MAX_REPOS_PER_ROOM))]
-    pub repos: Vec<AttachedRepoRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<RoomRepoRecord>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct AttachedRepoRecord {
+pub struct RoomRepoRecord {
     #[schemars(regex(pattern = "^repo_[0-9a-f]{16}$"))]
     pub id: String,
     /// Canonical absolute path on the host owning the catalog.
@@ -529,37 +527,23 @@ impl Catalog {
                 ));
             }
             if room.kind == RoomKind::Background
-                && (!room.repos.is_empty()
-                    || room.tabs.iter().any(|tab| tab.worktree_scope.is_some()))
+                && (room.repo.is_some() || room.tabs.iter().any(|tab| tab.worktree_scope.is_some()))
             {
-                return Err("background room cannot have repos or worktree scopes".into());
+                return Err("background room cannot have a repository or worktree scopes".into());
             }
-            if room.repos.len() > MAX_REPOS_PER_ROOM {
-                return Err(format!(
-                    "room {} exceeds repo limit {MAX_REPOS_PER_ROOM}",
-                    room.id
-                ));
-            }
-            let mut repo_ids = HashSet::new();
-            let mut common_dirs = HashSet::new();
-            for repo in &room.repos {
+            if let Some(repo) = &room.repo {
                 if !repo.id.strip_prefix("repo_").is_some_and(|hex| {
                     hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                }) || !repo_ids.insert(repo.id.as_str())
-                {
-                    return Err(format!("invalid or duplicate repo id: {}", repo.id));
+                }) {
+                    return Err(format!("invalid repo id: {}", repo.id));
                 }
-                if !is_absolute_host_path(&repo.common_dir) || !common_dirs.insert(&repo.common_dir)
-                {
-                    return Err(format!(
-                        "repo {} has an invalid or duplicate common_dir",
-                        repo.id
-                    ));
+                if !is_absolute_host_path(&repo.common_dir) {
+                    return Err(format!("repo {} has an invalid common_dir", repo.id));
                 }
             }
             for tab in &room.tabs {
                 if let Some(scope) = &tab.worktree_scope
-                    && (!repo_ids.contains(scope.repo_id.as_str())
+                    && (!room.repo.as_ref().is_some_and(|repo| repo.id == scope.repo_id)
                         || !is_absolute_host_path(&scope.worktree_path))
                 {
                     return Err(format!("tab {} has an invalid worktree scope", tab.id));
@@ -987,10 +971,7 @@ macro_rules! worktree_params {
     };
 }
 
-worktree_params!(WorktreeListParams, SessionWorktreeListParams {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repo_id: Option<String>,
-});
+worktree_params!(WorktreeListParams, SessionWorktreeListParams {});
 
 worktree_params!(WorktreeCreateParams, SessionWorktreeCreateParams {
     pub repo_id: String,
@@ -1079,8 +1060,10 @@ pub struct RepoWorktreesResult {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WorktreeListResult {
-    pub repos: Vec<RepoWorktreesResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<RepoWorktreesResult>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2752,7 +2735,7 @@ mod tests {
     fn validates_catalog_constraints_and_rejects_corruption() {
         let mut cat = Catalog::empty("host-1");
         cat.rooms.push(RoomRecord {
-            repos: Vec::new(),
+            repo: None,
             id: "rm_00000000000000000000000001".into(),
             kind: RoomKind::Standard,
             visibility: RoomVisibility::Visible,

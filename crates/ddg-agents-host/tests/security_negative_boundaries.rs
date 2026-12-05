@@ -383,7 +383,7 @@ fn worktree_bridge_rejects_invalid_revoked_background_plugin_and_operator_reques
             .catalog
             .rooms
             .iter()
-            .all(|room| room.repos.is_empty())
+            .all(|room| room.repo.is_none())
     );
 }
 

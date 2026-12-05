@@ -442,7 +442,7 @@ mod tests {
             "private",
             "cwd",
             "tabs",
-            "repos",
+            "repo",
             "icon",
             "executor",
             "identity_file",

@@ -71,6 +71,7 @@ pub enum Icon {
     ChevronRight,
     Pencil,
     Plus,
+    Refresh,
     X,
     Server,
     Terminal,
@@ -86,6 +87,7 @@ impl Icon {
         Self::ChevronRight,
         Self::Pencil,
         Self::Plus,
+        Self::Refresh,
         Self::X,
         Self::Server,
         Self::Terminal,
@@ -116,6 +118,10 @@ impl Icon {
             Self::Plus => (
                 "icons/plus.svg",
                 include_bytes!("../../assets/icons/plus.svg"),
+            ),
+            Self::Refresh => (
+                "icons/refresh.svg",
+                include_bytes!("../../assets/icons/refresh.svg"),
             ),
             Self::X => ("icons/x.svg", include_bytes!("../../assets/icons/x.svg")),
             Self::Terminal => (

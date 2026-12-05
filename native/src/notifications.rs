@@ -484,7 +484,7 @@ mod tests {
             },
             name: None,
             icon: None,
-            repos: Vec::new(),
+            repo: None,
             auto_name: String::new(),
             layout: None,
             tabs: vec![TabRecord {

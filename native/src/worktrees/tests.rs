@@ -1,11 +1,12 @@
 use super::{
-    ActiveOverlay, AttachedRepoRecord, Catalog, ConnectionState, Desktop,
+    ActiveOverlay, Catalog, ConnectionState, Desktop,
     MachineView, NavDir, PaneNode, RepoWorktreesErrorCode, RepoWorktreesResult,
     RepoWorktreesStatus, RoomKey, RoomLayout,
-    RoomRecord, RpcError, SplitAxis, TabCreateParams, WorktreeBranchMode, WorktreeCommand,
+    RoomRecord, RoomRepoRecord, RpcError, SplitAxis, TabCreateParams, WorktreeBranchMode, WorktreeCommand,
     WorktreeCreateParams, WorktreeCreateResult, WorktreeInfo, WorktreeListParams,
     WorktreeListResult, WorktreeRemoveParams, WorktreeRemoveResult, WorktreeReply, WorktreeScope,
-    WorktreeTicket, is_absolute_host_path, layout_matches_tabs, next_force, worktree_label,
+    WorktreeTicket, is_absolute_host_path, layout_matches_tabs, next_force, visible_worktree_rows,
+    worktree_label,
 };
 use crate::host_bridge::TestWorktrees;
 use crate::tests::{
@@ -15,13 +16,14 @@ use crate::tests::{
 use ddg_agents_proto::rpc::ErrorKind;
 use gpui::{Bounds, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px, size};
 
-const A: &str = "/api/main";
-const B: &str = "/web/main";
+const A: &str = "/api/linked";
+const B: &str = "/web/linked";
+const MAIN: &str = "/api/main";
 const C: &str = "/api/work é";
 
-fn repo(index: usize) -> AttachedRepoRecord {
+fn repo(index: usize) -> RoomRepoRecord {
     let label = ["api", "web"][index];
-    AttachedRepoRecord {
+    RoomRepoRecord {
         id: format!("repo_{index:016x}"),
         label: label.into(),
         common_dir: format!("/{label}/.git"),
@@ -35,16 +37,23 @@ fn scope(index: usize, path: &str) -> WorktreeScope {
     }
 }
 
-fn info(path: &str) -> WorktreeInfo {
+fn linked_info(path: &str, branch: &str) -> WorktreeInfo {
     WorktreeInfo {
         path: path.into(),
         head_sha: None,
-        branch: Some("refs/heads/main".into()),
-        is_main: true,
+        branch: Some(format!("refs/heads/{branch}")),
+        is_main: false,
         detached: false,
         bare: false,
         locked: None,
         prunable: None,
+    }
+}
+
+fn main_info(path: &str) -> WorktreeInfo {
+    WorktreeInfo {
+        is_main: true,
+        ..linked_info(path, "trunk")
     }
 }
 
@@ -72,18 +81,35 @@ fn request(d: &Desktop) -> (WorktreeTicket, WorktreeCommand) {
         .remove(0)
 }
 
-fn respond(d: &mut Desktop, repos: Vec<RepoWorktreesResult>, cx: &mut gpui::Context<Desktop>) -> WorktreeTicket {
+fn reply(repo: Option<RepoWorktreesResult>) -> Result<WorktreeReply, RpcError> {
+    Ok(WorktreeReply::List(WorktreeListResult { repo }))
+}
+
+fn respond(
+    d: &mut Desktop,
+    repo: RepoWorktreesResult,
+    cx: &mut gpui::Context<Desktop>,
+) -> WorktreeTicket {
     let (ticket, command) = request(d);
     assert!(matches!(
         command,
-        WorktreeCommand::List(WorktreeListParams { repo_id: None, .. })
+        WorktreeCommand::List(WorktreeListParams { room_id }) if room_id == ticket.key.room_id
     ));
-    assert!(d.apply_worktree_reply(
-        ticket.clone(),
-        Ok(WorktreeReply::List(WorktreeListResult { repos })),
-        cx,
-    ));
+    assert!(d.apply_worktree_reply(ticket.clone(), reply(Some(repo)), cx));
     ticket
+}
+
+fn assert_silent_empty_repo(d: &Desktop, key: &RoomKey) {
+    // GPUI 0.2.2 retains debug bounds for removed elements. Check the values used to render now.
+    let room = d.worktree_room(key).unwrap();
+    let repo = room.repo.as_ref().unwrap();
+    let inventory = d.worktree_inventory(key);
+    let result = inventory.unwrap().as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(result.repo_id, repo.id);
+    let status = &result.status;
+    assert!(matches!(status, RepoWorktreesStatus::Ok { items } if items.is_empty()));
+    assert_eq!(Desktop::repo_worktree_summary(inventory, true), None);
+    assert!(visible_worktree_rows(room, repo, Some(status)).next().is_none());
 }
 
 fn mock(d: &mut Desktop) {
@@ -109,7 +135,7 @@ fn room_tree_projects_groups_and_restores_the_exact_leaf(cx: &mut TestAppContext
     });
     assert!(cx.debug_bounds("room-worktrees-chevron").is_none());
     let mut record = split_room_rec();
-    record.repos = vec![repo(0)];
+    record.repo = Some(repo(0));
     for tab in &mut record.tabs[1..] {
         tab.worktree_scope = Some(scope(0, A));
     }
@@ -123,12 +149,12 @@ fn room_tree_projects_groups_and_restores_the_exact_leaf(cx: &mut TestAppContext
     cx.update(|_, app| {
         view.update(app, |d, cx| {
             assert_eq!(active(d), None);
-            respond(d, vec![ok(0, vec![info(A)])], cx);
+            respond(d, ok(0, vec![linked_info(A, "main")]), cx);
             cx.notify();
         })
     });
     assert!(cx.debug_bounds("repo-heading").is_none());
-    click(cx, "worktree-/api/main");
+    click(cx, "worktree-/api/linked");
     cx.update(|_, app| {
         view.update(app, |d, cx| {
             assert_eq!(active(d), Some(&scope(0, A)));
@@ -149,9 +175,8 @@ fn room_tree_projects_groups_and_restores_the_exact_leaf(cx: &mut TestAppContext
             Some(record.tabs[2].id.as_str())
         );
     });
-    record.repos.push(repo(1));
     let mut b = tab_rec(4, true);
-    b.worktree_scope = Some(scope(1, B));
+    b.worktree_scope = Some(scope(0, C));
     record.tabs.push(b.clone());
     record.layout.as_mut().unwrap().append_tab(b.id.clone());
     cx.update(|_, app| {
@@ -164,33 +189,36 @@ fn room_tree_projects_groups_and_restores_the_exact_leaf(cx: &mut TestAppContext
     cx.update(|_, app| {
         view.update(app, |d, cx| {
             let c = WorktreeInfo {
-                is_main: false,
+                branch: None,
                 detached: true,
                 locked: Some(String::new()),
                 prunable: Some("missing".into()),
-                ..info(C)
+                ..linked_info(C, "feature")
             };
-            respond(d, vec![ok(0, vec![info(A), c]), ok(1, vec![info(B)])], cx);
+            respond(d, ok(0, vec![main_info(MAIN), linked_info(A, "main"), c]), cx);
             cx.notify();
         })
     });
-    assert!(cx.debug_bounds("repo-heading").is_some());
+    assert!(cx.debug_bounds("repo-heading").is_none());
+    assert!(cx.debug_bounds("worktree-/api/main").is_none());
+    assert!(cx.debug_bounds("remove-worktree-/api/main").is_none());
+    assert!(cx.debug_bounds("worktree-status:main").is_none());
+    assert!(cx.debug_bounds("remove-worktree-/api/linked").is_some());
     for badge in [
-        "worktree-status:main",
         "worktree-status:detached",
         "worktree-status:locked",
         "worktree-status:prunable",
     ] {
         assert!(cx.debug_bounds(badge).is_some());
     }
-    click(cx, "worktree-/web/main");
+    click(cx, "worktree-/api/work é");
     cx.update(|_, app| {
         assert_eq!(
             view.read(app).room().unwrap().focused_tab_id(),
             Some(b.id.as_str())
         )
     });
-    cx.simulate_keystrokes("f6 up up up");
+    cx.simulate_keystrokes("f6 up up");
     cx.update(|_, app| {
         assert_eq!(active(view.read(app)), None);
         assert_eq!(
@@ -216,7 +244,7 @@ fn room_tree_projects_groups_and_restores_the_exact_leaf(cx: &mut TestAppContext
 fn atomic_repo_replacement_keeps_sidebar_open_and_falls_back_to_general(cx: &mut TestAppContext) {
     let (view, cx) = desktop(cx);
     let mut record = split_room_rec();
-    record.repos = vec![repo(0)];
+    record.repo = Some(repo(0));
     for tab in &mut record.tabs[1..] {
         tab.worktree_scope = Some(scope(0, A));
     }
@@ -227,41 +255,121 @@ fn atomic_repo_replacement_keeps_sidebar_open_and_falls_back_to_general(cx: &mut
     }));
     click(cx, "room-worktrees-chevron");
     cx.update(|_, app| view.update(app, |d, cx| {
-        respond(d, vec![ok(0, vec![info(A)])], cx);
+        respond(d, ok(0, vec![linked_info(A, "main")]), cx);
         cx.notify();
     }));
-    click(cx, "worktree-/api/main");
+    click(cx, "worktree-/api/linked");
+    click(cx, "refresh-worktrees");
     cx.update(|_, app| view.update(app, |d, cx| {
         assert_eq!(active(d), Some(&scope(0, A)));
-        let key = RoomKey { host_id: "local".into(), room_id: record.id.clone() };
-        record.repos = vec![repo(1)];
+        let (stale, _) = request(d);
+        let key = stale.key.clone();
+        record.repo = Some(repo(1));
         for tab in &mut record.tabs {
             tab.worktree_scope = None;
         }
         catalog(d, &record, cx);
         assert_eq!(active(d), None);
         assert!(d.worktrees.expanded_rooms.contains(&key));
-        assert_eq!(d.room().unwrap().repos, [repo(1)]);
+        assert_eq!(d.room().unwrap().repo, Some(repo(1)));
         assert_eq!(d.room().unwrap().tabs[1].channel, Some(11));
+        assert!(!d.apply_worktree_reply(
+            stale,
+            reply(Some(ok(0, vec![linked_info("/api/late", "stale")]))),
+            cx,
+        ));
+        assert!(d.worktree_inventory(&key).is_none());
         cx.notify();
     }));
     cx.run_until_parked();
     cx.update(|_, app| view.update(app, |d, cx| {
-        let ticket = respond(d, vec![ok(1, vec![info(B)])], cx);
+        let ticket = respond(d, ok(1, vec![linked_info(B, "web")]), cx);
         let inventory = &d.worktrees.inventory[&ticket.key];
-        assert_eq!(inventory.repos, [repo(1).id]);
-        assert_eq!(inventory.result, Some(Ok(vec![ok(1, vec![info(B)])])));
+        assert_eq!(inventory.repo_id, repo(1).id);
+        assert_eq!(inventory.result, Some(Ok(Some(ok(1, vec![linked_info(B, "web")])))));
         cx.notify();
     }));
     cx.run_until_parked();
-    assert!(cx.debug_bounds("worktree-/web/main").is_some());
+    assert!(cx.debug_bounds("worktree-/web/linked").is_some());
+    assert!(cx.debug_bounds("worktree-/api/late").is_none());
+    assert!(cx.debug_bounds("repo-heading").is_none());
+    cx.simulate_keystrokes("f6 down escape");
+    cx.update(|_, app| assert_eq!(active(view.read(app)), Some(&scope(1, B))));
+}
+
+#[gpui::test]
+fn worktrees_header_aligns_actions_above_rows_at_normal_and_narrow_widths(cx: &mut TestAppContext) {
+    let (view, cx) = desktop(cx);
+    let button_px = cx.update(|_, app| px(view.read(app).ui_scale.px(17.)));
+    let mut record = split_room_rec();
+    record.repo = Some(repo(0));
+    cx.update(|_, app| view.update(app, |d, cx| {
+        mock(d);
+        catalog(d, &record, cx);
+        cx.notify();
+    }));
+    click(cx, "room-worktrees-chevron");
+    cx.update(|_, app| view.update(app, |d, cx| {
+        respond(d, ok(0, vec![linked_info(A, "feature"), linked_info(C, "fix")]), cx);
+        cx.notify();
+    }));
+
+    // Use the 55% viewport cap to hit exact rendered widths at the default UI scale.
+    for (viewport_width, sidebar_width) in [(346., 190.), (247., 136.)] {
+        cx.simulate_resize(size(px(viewport_width), px(600.)));
+        cx.run_until_parked();
+        let sidebar = cx.debug_bounds("sidebar").unwrap();
+        let label = cx.debug_bounds("worktrees-header").unwrap();
+        let add = cx.debug_bounds("new-worktree").unwrap();
+        let refresh = cx.debug_bounds("refresh-worktrees").unwrap();
+        assert_eq!(sidebar.size.width, px(sidebar_width));
+        assert_eq!(add.size, size(button_px, button_px));
+        assert_eq!(refresh.size, add.size);
+        assert_eq!(add.origin.y, refresh.origin.y);
+        assert!((label.center().y - add.center().y).abs() <= px(1.));
+        assert!(label.size.width > px(0.) && sidebar.left() <= label.left());
+        assert!(label.right() <= add.left() && add.right() <= refresh.left());
+        assert!(refresh.right() <= sidebar.right());
+        for id in ["worktree-/api/linked", "worktree-/api/work é"] {
+            assert!(cx.debug_bounds(id).unwrap().origin.y >= add.bottom().max(label.bottom()));
+        }
+        assert!(cx.debug_bounds("repo-heading").is_none());
+    }
+}
+
+#[gpui::test]
+fn offline_worktrees_keep_header_and_saved_tabs_without_actions(cx: &mut TestAppContext) {
+    let (view, cx) = desktop(cx);
+    let mut record = split_room_rec();
+    record.repo = Some(repo(0));
+    for tab in &mut record.tabs[1..] {
+        tab.worktree_scope = Some(scope(0, A));
+    }
+    cx.update(|_, app| view.update(app, |d, cx| {
+        mock(d);
+        catalog(d, &record, cx);
+        d.bridge.test_worktrees = None;
+        assert!(d.machines[0].has_live_catalog());
+        assert_eq!(d.worktree_status("local"), Some("offline"));
+        cx.notify();
+    }));
+    // Start offline: GPUI's debug bounds can retain selectors after removal.
+    click(cx, "room-worktrees-chevron");
+    for id in ["worktrees-header", "worktree-status:offline", "worktree-status:saved tabs"] {
+        assert!(cx.debug_bounds(id).is_some(), "missing {id}");
+    }
+    for id in ["new-worktree", "refresh-worktrees", "remove-worktree-/api/linked", "repo-heading"] {
+        assert!(cx.debug_bounds(id).is_none(), "unexpected {id}");
+    }
+    click(cx, "worktree-/api/linked");
+    cx.update(|_, app| assert_eq!(active(view.read(app)), Some(&scope(0, A))));
 }
 
 #[gpui::test]
 fn empty_scopes_create_exact_parameters_and_share_the_room_cap(cx: &mut TestAppContext) {
     let (view, cx) = desktop(cx);
     let mut record = split_room_rec();
-    record.repos = vec![repo(0)];
+    record.repo = Some(repo(0));
     for tab in &mut record.tabs {
         tab.worktree_scope = Some(scope(0, A));
     }
@@ -280,7 +388,7 @@ fn empty_scopes_create_exact_parameters_and_share_the_room_cap(cx: &mut TestAppC
     });
     click(cx, "room-worktrees-chevron");
     cx.update(|_, app| view.update(app, |d, cx| {
-        respond(d, vec![ok(0, vec![info(A), info(C)])], cx);
+        respond(d, ok(0, vec![linked_info(A, "main"), linked_info(C, "feature")]), cx);
         d.agents = serde_json::from_value(serde_json::json!({
             "schema_version": 1, "default_agent_id": "pi", "agents": [{"id": "pi", "label": "Pi", "argv": ["pi"], "default_cwd": "/default"}]
         })).unwrap();
@@ -333,7 +441,7 @@ fn empty_scopes_create_exact_parameters_and_share_the_room_cap(cx: &mut TestAppC
                 .is_empty()
         )
     });
-    click(cx, "worktree-/api/main");
+    click(cx, "worktree-/api/linked");
     cx.update(|window, app| {
         view.update(app, |d, cx| {
             d.room_mut().unwrap().select_tab_by_id(&record.tabs[2].id);
@@ -347,7 +455,7 @@ fn empty_scopes_create_exact_parameters_and_share_the_room_cap(cx: &mut TestAppC
 fn inventory_rejects_late_replies_and_distinguishes_errors_from_empty(cx: &mut TestAppContext) {
     let (view, cx) = desktop(cx);
     let mut record = split_room_rec();
-    record.repos = vec![repo(0)];
+    record.repo = Some(repo(0));
     cx.update(|_, app| {
         view.update(app, |d, cx| {
             mock(d);
@@ -371,9 +479,7 @@ fn inventory_rejects_late_replies_and_distinguishes_errors_from_empty(cx: &mut T
                 cx,
             ));
             assert!(!d.apply_worktree_reply(
-                stale,
-                Ok(WorktreeReply::List(WorktreeListResult { repos: vec![] })),
-                cx,
+                stale, reply(None), cx,
             ));
             d.sync_worktree_inventory();
             let (stale, _) = request(d);
@@ -390,13 +496,13 @@ fn inventory_rejects_late_replies_and_distinguishes_errors_from_empty(cx: &mut T
             d.sync_worktree_inventory();
             respond(
                 d,
-                vec![RepoWorktreesResult {
+                RepoWorktreesResult {
                     repo_id: repo(0).id,
                     status: RepoWorktreesStatus::Error {
                         code: RepoWorktreesErrorCode::GitNotInstalled,
                         message: "Git not found".into(),
                     },
-                }],
+                },
                 cx,
             );
             cx.notify();
@@ -407,14 +513,32 @@ fn inventory_rejects_late_replies_and_distinguishes_errors_from_empty(cx: &mut T
             .is_some()
     );
     assert!(cx.debug_bounds("worktree-status:No worktrees.").is_none());
+    let message = "Host did not return inventory for this repository.";
+    for unexpected in [None, Some(ok(1, vec![linked_info(B, "web")]))] {
+        click(cx, "refresh-worktrees");
+        cx.update(|_, app| view.update(app, |d, cx| {
+            let (ticket, _) = request(d);
+            let key = ticket.key.clone();
+            assert!(d.apply_worktree_reply(ticket, reply(unexpected), cx));
+            assert_eq!(d.worktree_inventory(&key), Some(&Err(message.into())));
+            cx.notify();
+        }));
+        assert!(cx.debug_bounds("worktree-status:Host did not return inventory for this repository.").is_some());
+        assert!(cx.debug_bounds("worktree-/web/linked").is_none());
+    }
     click(cx, "refresh-worktrees");
     cx.update(|_, app| {
         view.update(app, |d, cx| {
-            respond(d, vec![ok(0, vec![])], cx);
+            let ticket = respond(d, ok(0, vec![]), cx);
+            assert_silent_empty_repo(d, &ticket.key);
             cx.notify();
         })
     });
-    assert!(cx.debug_bounds("worktree-status:No worktrees.").is_some());
+    assert!(cx.debug_bounds("worktree-status:No worktrees.").is_none());
+    assert!(cx.debug_bounds("new-worktree").is_some());
+    assert!(cx.debug_bounds("refresh-worktrees").is_some());
+    cx.simulate_keystrokes("f6 down escape");
+    cx.update(|_, app| assert_eq!(active(view.read(app)), None));
     cx.update(|_, app| {
         view.update(app, |d, cx| {
             d.machines[0].conn_state = ConnectionState::Disconnected("test".into());
@@ -426,16 +550,77 @@ fn inventory_rejects_late_replies_and_distinguishes_errors_from_empty(cx: &mut T
 }
 
 #[gpui::test]
+fn saved_linked_rows_stay_clickable_and_keep_sidebar_order_on_inventory_failure(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = desktop(cx);
+    let mut record = split_room_rec();
+    record.repo = Some(repo(0));
+    // Catalog order differs from the sidebar's sorted saved paths.
+    for tab in &mut record.tabs[1..] {
+        tab.worktree_scope = Some(scope(0, C));
+    }
+    let mut a = tab_rec(4, true);
+    a.worktree_scope = Some(scope(0, A));
+    record.layout.as_mut().unwrap().append_tab(a.id.clone());
+    record.tabs.push(a);
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            mock(d);
+            catalog(d, &record, cx);
+            cx.notify();
+        })
+    });
+    click(cx, "room-worktrees-chevron");
+    assert!(cx.debug_bounds("worktree-status:Loading worktrees…").is_some());
+    assert!(cx.debug_bounds("worktree-status:saved tabs").is_some());
+    assert!(cx.debug_bounds("worktree-/api/linked").is_some());
+    assert!(cx.debug_bounds("worktree-/api/work é").is_some());
+    assert!(cx.debug_bounds("remove-worktree-/api/linked").is_none());
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            respond(
+                d,
+                RepoWorktreesResult {
+                    repo_id: repo(0).id,
+                    status: RepoWorktreesStatus::Error {
+                        code: RepoWorktreesErrorCode::GitCommandFailed,
+                        message: "try again".into(),
+                    },
+                },
+                cx,
+            );
+            cx.notify();
+        })
+    });
+    assert!(cx.debug_bounds("worktree-status:git_command_failed: try again").is_some());
+    assert!(cx.debug_bounds("worktree-status:saved tabs").is_some());
+    assert!(cx.debug_bounds("remove-worktree-/api/work é").is_none());
+    let first = cx.debug_bounds("worktree-/api/linked").unwrap();
+    let second = cx.debug_bounds("worktree-/api/work é").unwrap();
+    assert!(first.origin.y < second.origin.y);
+    click(cx, "worktree-/api/work é");
+    cx.update(|_, app| assert_eq!(active(view.read(app)), Some(&scope(0, C))));
+    cx.simulate_keystrokes("f6 up");
+    cx.update(|_, app| assert_eq!(active(view.read(app)), Some(&scope(0, A))));
+    cx.simulate_keystrokes("up");
+    cx.update(|_, app| assert_eq!(active(view.read(app)), None));
+    cx.simulate_keystrokes("escape");
+
+    click(cx, "refresh-worktrees");
+    assert!(cx.debug_bounds("worktree-status:Loading worktrees…").is_some());
+    cx.simulate_keystrokes("f6 down");
+    cx.update(|_, app| assert_eq!(active(view.read(app)), Some(&scope(0, A))));
+}
+
+#[gpui::test]
 fn actual_forms_use_typed_actions_and_force_requires_explicit_confirmation(
     cx: &mut TestAppContext,
 ) {
     let (view, cx) = desktop(cx);
     let mut record = split_room_rec();
-    record.repos = vec![repo(0)];
+    record.repo = Some(repo(0));
     let mut a = tab_rec(4, true);
-    a.worktree_scope = Some(scope(0, A));
-    record.tabs.push(a.clone());
-    record.layout.as_mut().unwrap().append_tab(a.id.clone());
     cx.update(|_, app| view.update(app, |d, cx| {
         mock(d);
         catalog(d, &record, cx);
@@ -444,10 +629,13 @@ fn actual_forms_use_typed_actions_and_force_requires_explicit_confirmation(
     click(cx, "room-worktrees-chevron");
     cx.update(|_, app| {
         view.update(app, |d, cx| {
-            respond(d, vec![ok(0, vec![info(A)])], cx);
+            respond(d, ok(0, vec![]), cx);
             cx.notify();
         })
     });
+    assert!(cx.debug_bounds("worktree-/api/linked").is_none());
+    assert!(cx.debug_bounds("worktree-status:No worktrees.").is_none());
+    assert!(cx.debug_bounds("refresh-worktrees").is_some());
     click(cx, "new-worktree");
     cx.simulate_keystrokes("alt-right alt-right");
     cx.update(|_, app| {
@@ -456,7 +644,7 @@ fn actual_forms_use_typed_actions_and_force_requires_explicit_confirmation(
                 panic!()
             };
             assert_eq!(modal.mode, 2);
-            for (input, value) in modal.inputs.iter().zip([C, "HEAD~2"]) {
+            for (input, value) in modal.inputs.iter().zip([A, "HEAD~2"]) {
                 input.update(cx, |input, _| input.set_worktree_value(value));
             }
             cx.notify();
@@ -465,16 +653,21 @@ fn actual_forms_use_typed_actions_and_force_requires_explicit_confirmation(
     click(cx, "submit-worktree");
     cx.update(|_, app| view.update(app, |d, cx| {
         let (ticket, command) = request(d);
-        assert!(matches!(command, WorktreeCommand::Create(WorktreeCreateParams { path, branch_mode: WorktreeBranchMode::Detached { target }, .. }) if path == C && target == "HEAD~2"));
+        assert!(matches!(command, WorktreeCommand::Create(WorktreeCreateParams { repo_id, path, branch_mode: WorktreeBranchMode::Detached { target }, .. }) if repo_id == repo(0).id && path == A && target == "HEAD~2"));
+        let created = WorktreeInfo { branch: None, detached: true, ..linked_info(A, "main") };
         assert!(d.apply_worktree_reply(ticket, Ok(WorktreeReply::Created(WorktreeCreateResult {
-            worktree: info(C), repo_worktrees: ok(0, vec![info(A), info(C)]),
+            worktree: created.clone(), repo_worktrees: ok(0, vec![created.clone()]),
         })), cx));
         d.sync_worktree_inventory();
-        respond(d, vec![ok(0, vec![info(A), info(C)])], cx);
+        respond(d, ok(0, vec![created]), cx);
+        a.worktree_scope = Some(scope(0, A));
+        record.tabs.push(a.clone());
+        record.layout.as_mut().unwrap().append_tab(a.id.clone());
+        catalog(d, &record, cx);
         cx.notify();
     }));
-    click(cx, "worktree-/api/main");
-    click(cx, "remove-worktree-/api/main");
+    click(cx, "worktree-/api/linked");
+    click(cx, "remove-worktree-/api/linked");
     assert!(cx.debug_bounds("worktree-form").is_some());
     click(cx, "submit-worktree");
     cx.update(|_, app| view.update(app, |d, cx| {
@@ -515,7 +708,7 @@ fn actual_forms_use_typed_actions_and_force_requires_explicit_confirmation(
         assert!(matches!(command, WorktreeCommand::Remove(WorktreeRemoveParams { force_level: 2, worktree_path, .. }) if worktree_path == A));
         assert!(d.apply_worktree_reply(ticket, Ok(WorktreeReply::Removed(WorktreeRemoveResult {
             removed_path: A.into(), git_removed: true, catalog_saved: false, catalog_save_error: Some("disk full".into()),
-            reclassified_tabs: vec![], repo_worktrees: ok(0, vec![info(C)]),
+            reclassified_tabs: vec![], repo_worktrees: ok(0, vec![]),
         })), cx));
         assert!(d.notice.as_deref().unwrap().contains("do not retry removal"));
         assert!(d.active_overlay.is_none());
@@ -523,8 +716,16 @@ fn actual_forms_use_typed_actions_and_force_requires_explicit_confirmation(
         catalog(d, &record, cx);
         assert_eq!(active(d), None);
         assert_eq!(d.room().unwrap().focused_tab_id(), Some(a.id.as_str()));
+        d.sync_worktree_inventory();
+        let ticket = respond(d, ok(0, vec![]), cx);
+        assert_silent_empty_repo(d, &ticket.key);
         cx.notify();
     }));
+    cx.simulate_keystrokes("f6 down escape");
+    cx.update(|_, app| assert_eq!(active(view.read(app)), None));
+    assert!(cx.debug_bounds("worktree-status:No worktrees.").is_none());
+    assert!(cx.debug_bounds("new-worktree").is_some());
+    assert!(cx.debug_bounds("refresh-worktrees").is_some());
     assert!(cx.debug_bounds("detach-repo").is_none());
 }
 
@@ -534,12 +735,12 @@ fn scoped_layout_edits_keep_inactive_trees_and_closing_a_scope_keeps_the_room(
 ) {
     let (view, cx) = desktop(cx);
     let mut record = split_room_rec();
-    record.repos = vec![repo(0), repo(1)];
+    record.repo = Some(repo(0));
     record.tabs[0].worktree_scope = Some(scope(0, A));
     let mut extra = tab_rec(4, true);
     extra.worktree_scope = Some(scope(0, A));
     let mut b = tab_rec(5, true);
-    b.worktree_scope = Some(scope(1, B));
+    b.worktree_scope = Some(scope(0, C));
     record.tabs.extend([extra.clone(), b.clone()]);
     let layout = record.layout.as_mut().unwrap();
     layout.append_tab(extra.id.clone());
@@ -573,11 +774,11 @@ fn scoped_layout_edits_keep_inactive_trees_and_closing_a_scope_keeps_the_room(
         assert!(layout_matches_tabs(&saved, &record.tabs));
         assert_eq!(d.room().unwrap().focused_tab_id(), Some(record.tabs[2].id.as_str()));
 
-        d.select_sidebar_scope(&key, Some(scope(1, B)), window, cx);
+        d.select_sidebar_scope(&key, Some(scope(0, C)), window, cx);
         assert!(!d.apply_worktree_reply(request_ticket, Err(RpcError::new(ErrorKind::Unavailable, "late split", None)), cx));
         d.close_focused_tab(window, cx);
         assert_eq!(d.active_room_id.as_ref(), Some(&record.id));
-        assert_eq!(active(d), Some(&scope(1, B)));
+        assert_eq!(active(d), Some(&scope(0, C)));
         assert_eq!(d.room().unwrap().focused_tab_id(), None);
         assert!(d.room().unwrap().tabs.iter().any(crate::TabView::is_selectable));
         assert!(d.room().unwrap().layout.groups.iter().any(|g| g.contains(&b.id)));
@@ -585,7 +786,7 @@ fn scoped_layout_edits_keep_inactive_trees_and_closing_a_scope_keeps_the_room(
         record.layout.as_mut().unwrap().remove_tab(&b.id);
         catalog(d, &record, cx);
         assert_eq!(d.active_room_id.as_ref(), Some(&record.id));
-        assert_eq!(active(d), Some(&scope(1, B)));
+        assert_eq!(active(d), Some(&scope(0, C)));
         assert_eq!(d.room().unwrap().focused_tab_id(), None);
     }));
 }
@@ -608,7 +809,7 @@ fn tab_drag_insertion_preserves_interleaved_raw_trees_and_focus(cx: &mut TestApp
     cx.update(|_, app| view.update(app, |d, cx| {
         mock(d);
         let mut record = split_room_rec();
-        record.repos = vec![repo(0)];
+        record.repo = Some(repo(0));
         record.tabs[1].worktree_scope = Some(scope(0, A));
         record.tabs[2].worktree_scope = Some(scope(0, A));
         record.tabs.extend((4..=8).map(|i| tab_rec(i, true)));
@@ -842,7 +1043,7 @@ fn tab_drag_close_click_outside_escape_and_blur(cx: &mut TestAppContext) {
 fn tab_drag_scope_switch_cancels_and_worktree_accepts_trailing_space(cx: &mut TestAppContext) {
     let (view, cx) = desktop(cx);
     let mut record = split_room_rec();
-    record.repos = vec![repo(0)];
+    record.repo = Some(repo(0));
     for i in 4..=5 {
         let mut tab = tab_rec(i, true);
         tab.worktree_scope = Some(scope(0, A));
@@ -1050,7 +1251,7 @@ fn refuses_force_on_unrelated_git_errors_and_layout_on_incomplete_or_mixed_tabs(
     assert_eq!(
         next_force(
             &error(
-                "fatal: '/api/main' contains modified or untracked files, use --force to delete it"
+                "fatal: '/api/linked' contains modified or untracked files, use --force to delete it"
             ),
             A,
             0
