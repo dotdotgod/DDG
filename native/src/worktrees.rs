@@ -49,6 +49,13 @@ pub(super) struct WorktreeState {
     keyboard: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoomWorktreeControl {
+    Toggle,
+    CreateOnHover,
+    None,
+}
+
 struct Inventory {
     ticket: WorktreeTicket,
     repo_id: String,
@@ -274,40 +281,54 @@ impl Desktop {
     }
 
     pub(super) fn sync_worktree_inventory(&mut self) {
-        let mut expanded = std::mem::take(&mut self.worktrees.expanded_rooms);
-        expanded.retain(|key| self.worktree_repo(key).is_some());
         let mut inventory = std::mem::take(&mut self.worktrees.inventory);
         inventory.retain(|key, entry| {
-            expanded.contains(key)
-                && self.bridge.worktree_connection(&key.host_id).as_ref()
-                    == Some(&entry.ticket.connection)
+            self.bridge.worktree_connection(&key.host_id).as_ref() == Some(&entry.ticket.connection)
                 && self.worktree_repo(key).is_some_and(|repo| repo.id == entry.repo_id)
         });
-        for key in &expanded {
-            if inventory.contains_key(key)
-                || self.worktree_status(&key.host_id).is_some()
-                || matches!(&self.active_overlay, Some(ActiveOverlay::Worktree(modal)) if modal.key == *key && modal.pending.is_some())
-            {
+        self.worktrees.inventory = inventory;
+
+        let mut expanded = std::mem::take(&mut self.worktrees.expanded_rooms);
+        expanded.retain(|key| {
+            let Some(room) = self.worktree_room(key) else {
+                return false;
+            };
+            let Some(repo) = room.repo.as_ref() else {
+                return false;
+            };
+            !self.is_confirmed_empty_worktrees(key, room)
+                && (self.worktree_status(&key.host_id).is_none()
+                    || visible_worktree_rows(room, repo, None).next().is_some())
+        });
+        self.worktrees.expanded_rooms = expanded;
+
+        let grouped = self.show_machine_sections();
+        let mut eligible = Vec::new();
+        for machine in &self.machines {
+            let host = &machine.profile.id;
+            if grouped && machine.collapsed || self.worktree_status(host).is_some() {
                 continue;
             }
-            let repo_id = self.worktree_repo(key).unwrap().id.clone();
-            if let Some(ticket) = self.ticket(key.clone()) {
-                let command = WorktreeCommand::List(WorktreeListParams {
-                    room_id: key.room_id.clone(),
-                });
-                self.bridge.request_worktree(ticket.clone(), command);
-                inventory.insert(
-                    key.clone(),
-                    Inventory {
-                        ticket,
-                        repo_id,
-                        result: None,
-                    },
-                );
+            for room in machine.rooms.iter().filter(|room| room.is_selectable()) {
+                let Some(repo) = room.repo.as_ref() else {
+                    continue;
+                };
+                let key = RoomKey { host_id: host.clone(), room_id: room.id.clone() };
+                if self.worktrees.inventory.contains_key(&key)
+                    || matches!(&self.active_overlay, Some(ActiveOverlay::Worktree(modal)) if modal.key == key && modal.pending.is_some())
+                {
+                    continue;
+                }
+                eligible.push((key, repo.id.clone()));
             }
         }
-        self.worktrees.inventory = inventory;
-        self.worktrees.expanded_rooms = expanded;
+        for (key, repo_id) in eligible {
+            if let Some(ticket) = self.ticket(key.clone()) {
+                let command = WorktreeCommand::List(WorktreeListParams { room_id: key.room_id.clone() });
+                self.bridge.request_worktree(ticket.clone(), command);
+                self.worktrees.inventory.insert(key, Inventory { ticket, repo_id, result: None });
+            }
+        }
     }
 
     pub(super) fn start_scoped_tab(&mut self, command: WorktreeCommand) {
@@ -415,6 +436,11 @@ impl Desktop {
                 self.sync_worktree_context();
                 self.ensure_selected_attached();
             }
+            if self.worktree_room(&ticket.key).is_some_and(|room| {
+                self.is_confirmed_empty_worktrees(&ticket.key, room)
+            }) {
+                self.worktrees.expanded_rooms.remove(&ticket.key);
+            }
             return true;
         }
         if let Some(ActiveOverlay::Worktree(modal)) = &mut self.active_overlay
@@ -437,11 +463,10 @@ impl Desktop {
                         ),
                     };
                     self.notice = Some(match reply {
-                        WorktreeReply::Created(result) => format!(
-                            "Created {}.{}",
-                            result.worktree.path,
-                            status(&result.repo_worktrees)
-                        ),
+                        WorktreeReply::Created(result) => {
+                            self.worktrees.expanded_rooms.insert(ticket.key.clone());
+                            format!("Created {}.{}", result.worktree.path, status(&result.repo_worktrees))
+                        }
                         WorktreeReply::Removed(result) if !result.git_removed => {
                             "Git did not remove the worktree. Refresh before retrying.".into()
                         }
@@ -498,44 +523,103 @@ impl Desktop {
         self.worktrees.keyboard = false;
     }
 
-    fn toggle_worktrees(&mut self, key: &RoomKey) {
-        if !self.worktrees.expanded_rooms.remove(key) {
-            self.worktrees.expanded_rooms.insert(key.clone());
+    fn is_confirmed_empty_worktrees(&self, key: &RoomKey, room: &RoomView) -> bool {
+        let (Some(repo), Some(Ok(Some(result)))) = (room.repo.as_ref(), self.worktree_inventory(key)) else {
+            return false;
+        };
+        matches!(result.status, RepoWorktreesStatus::Ok { .. })
+            && visible_worktree_rows(room, repo, Some(&result.status)).next().is_none()
+    }
+
+    fn room_worktree_control(&self, key: &RoomKey, room: &RoomView) -> RoomWorktreeControl {
+        let Some(repo) = room.repo.as_ref() else {
+            return RoomWorktreeControl::None;
+        };
+        let online = self.worktree_status(&key.host_id).is_none();
+        let inventory = self.worktree_inventory(key);
+        let repo_status = inventory
+            .and_then(|result| result.as_ref().ok())
+            .and_then(Option::as_ref)
+            .map(|repo| &repo.status);
+        let has_rows = visible_worktree_rows(room, repo, repo_status).next().is_some();
+        let confirmed_empty = matches!(repo_status, Some(RepoWorktreesStatus::Ok { .. })) && !has_rows;
+        let has_error = matches!(inventory, Some(Err(_)))
+            || matches!(repo_status, Some(RepoWorktreesStatus::Error { .. }));
+        if has_rows || has_error || (self.worktrees.expanded_rooms.contains(key) && !confirmed_empty) {
+            RoomWorktreeControl::Toggle
+        } else if confirmed_empty && online {
+            RoomWorktreeControl::CreateOnHover
         } else {
-            self.worktrees.inventory.remove(key);
+            RoomWorktreeControl::None
         }
     }
 
-    pub(super) fn room_worktree_chevron(
+    fn toggle_worktrees(&mut self, key: &RoomKey) {
+        if !self.worktrees.expanded_rooms.remove(key)
+            && self.worktree_room(key).is_some_and(|room| {
+                self.room_worktree_control(key, room) == RoomWorktreeControl::Toggle
+            })
+        {
+            self.worktrees.expanded_rooms.insert(key.clone());
+        }
+    }
+
+    pub(super) fn room_worktree_action(
         &self,
         key: &RoomKey,
         room: &RoomView,
+        is_hovered: bool,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        room.repo.as_ref()?;
-        let expanded = self.worktrees.expanded_rooms.contains(key);
-        let glyph = if expanded {
-            Icon::ChevronDown
-        } else {
-            Icon::ChevronRight
-        };
-        let key = key.clone();
-        Some(
-            icon_box(px(self.ui_scale.px(17.)))
-                .id("room-worktrees-chevron")
-                .debug_selector(|| "room-worktrees-chevron".into())
-                .cursor_pointer()
-                .tooltip(|_, cx| {
-                    cx.new(|_| AgentTooltip("Toggle worktrees (F6, then ←/→)".into(), 252.))
-                        .into()
-                })
-                .child(icon(glyph, self.ui_scale.px(10.), rgb(0xbcbcbc)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.toggle_worktrees(&key);
-                    cx.notify();
+        let parts = [&*key.host_id, &*key.room_id];
+        let slot = || icon_box(px(self.ui_scale.px(17.)));
+        match self.room_worktree_control(key, room) {
+            RoomWorktreeControl::None => None,
+            RoomWorktreeControl::Toggle => {
+                let glyph = if self.worktrees.expanded_rooms.contains(key) {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                };
+                let key_click = key.clone();
+                Some(slot()
+                    .id(stable_elem_id("room-worktrees-chevron", &parts))
+                    .debug_selector(|| format!("room-worktrees-chevron:{}:{}", parts[0], parts[1]))
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x505050)))
+                    .tooltip(|_, cx| {
+                        cx.new(|_| AgentTooltip("Toggle worktrees (F6, then ←/→)".into(), 252.))
+                            .into()
+                    })
+                    .child(icon(glyph, self.ui_scale.px(10.), rgb(0xbcbcbc)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_worktrees(&key_click);
+                        cx.notify();
+                    })))
+            }
+            RoomWorktreeControl::CreateOnHover => Some(slot()
+                .id(stable_elem_id("room-worktrees-add", &parts))
+                .when(is_hovered, |slot| {
+                    let key_add = key.clone();
+                    slot.debug_selector(|| format!("room-worktrees-add:{}:{}", parts[0], parts[1]))
+                        .group(ICON_HOVER_GROUP)
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(0x505050)))
+                        .tooltip(|_, cx| cx.new(|_| AgentTooltip("New Worktree…".into(), 180.)).into())
+                        .child(hover_icon(Icon::Plus, self.ui_scale.px(12.), 0x9a9a9a))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            let Some(repo) = this.worktree_repo(&key_add).cloned() else {
+                                return;
+                            };
+                            this.open_worktree_modal(key_add.clone(), WorktreeAction::Create(repo), window, cx);
+                            cx.notify();
+                        }))
                 })),
-        )
+        }
     }
 
     fn worktree_inventory(
@@ -1179,10 +1263,23 @@ impl Desktop {
             };
             match key.key.as_str() {
                 "escape" => self.worktrees.keyboard = false,
-                "left" | "right" => {
-                    let expanded = self.worktrees.expanded_rooms.contains(&target);
-                    if expanded != (key.key == "right") {
-                        self.toggle_worktrees(&target);
+                "left" => {
+                    self.worktrees.expanded_rooms.remove(&target);
+                }
+                "right" => {
+                    let control = self.worktree_room(&target).map_or(RoomWorktreeControl::None, |room| {
+                        self.room_worktree_control(&target, room)
+                    });
+                    match control {
+                        RoomWorktreeControl::Toggle => {
+                            self.worktrees.expanded_rooms.insert(target);
+                        }
+                        RoomWorktreeControl::CreateOnHover => {
+                            if let Some(repo) = self.worktree_repo(&target).cloned() {
+                                self.open_worktree_modal(target, WorktreeAction::Create(repo), window, cx);
+                            }
+                        }
+                        RoomWorktreeControl::None => {}
                     }
                 }
                 "up" | "down" => {
