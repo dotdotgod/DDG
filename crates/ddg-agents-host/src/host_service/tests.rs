@@ -178,6 +178,12 @@ fn auto_repo(f: &Fixture, name: &str) -> PathBuf {
     dir
 }
 
+fn auto_linked(f: &Fixture, repo: &Path, name: &str) -> PathBuf {
+    let path = f.root.join(name);
+    auto_git(repo, &["worktree", "add", "-q", "--detach", path.to_str().unwrap(), "HEAD"]);
+    path
+}
+
 fn auto_room(host: &HostService, id: &str) -> RoomRecord {
     host.lock().catalog.rooms.iter().find(|room| room.id == id).unwrap().clone()
 }
@@ -215,21 +221,15 @@ async fn auto_close(f: &mut Fixture, tab: &TabRecord) {
     close.await.unwrap();
 }
 
-fn auto_scope(repo: &AttachedRepoRecord, dir: &Path) -> WorktreeScope {
+fn auto_scope(repo: &RoomRepoRecord, dir: &Path) -> WorktreeScope {
     WorktreeScope { repo_id: repo.id.clone(), worktree_path: dir.canonicalize().unwrap().display().to_string() }
 }
 
-async fn legacy_repo(dir: &Path, label: &str) -> AttachedRepoRecord {
-    let git::AutoProbeOutcome::Repo(mut repo) = git::probe_auto_attach(dir.to_str().unwrap()).await else {
+async fn probe_repo(dir: &Path) -> RoomRepoRecord {
+    let git::AutoProbeOutcome::Repo(repo) = git::probe_auto_attach(dir.to_str().unwrap()).await else {
         panic!("fixture is not a Git repository: {dir:?}");
     };
-    repo.label = label.into();
     repo
-}
-
-fn seed_legacy_repo(host: &HostService, room_id: &str, repo: AttachedRepoRecord) {
-    let mut st = host.lock();
-    st.catalog.rooms.iter_mut().find(|room| room.id == room_id).unwrap().repos.push(repo);
 }
 
 #[tokio::test]
@@ -239,24 +239,23 @@ async fn auto_repo_creation_and_first_tab_replacement_are_atomic() {
     let b = auto_repo(&f, "b");
     let subdir = a.join("subdir");
     fs::create_dir(&subdir).unwrap();
-    let linked = f.root.join("linked");
-    auto_git(&a, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap(), "HEAD"]);
+    let linked = auto_linked(&f, &a, "linked");
     let worker = f.host.watch_auto_repos();
     let room = auto_create(&mut f, &subdir, 70).await;
     let no_git = f.root.clone();
     let plain = auto_create(&mut f, &no_git, 71).await;
     let linked_room = auto_create(&mut f, &linked, 72).await;
     auto_idle(&f.host).await;
-    let repo = auto_room(&f.host, &room.id).repos[0].clone();
+    let repo = auto_room(&f.host, &room.id).repo.unwrap();
     assert_eq!(repo.common_dir, a.join(".git").canonicalize().unwrap().to_str().unwrap());
-    assert!(auto_room(&f.host, &plain.id).repos.is_empty());
-    assert_eq!(auto_room(&f.host, &linked_room.id).repos, [repo.clone()]);
+    assert!(auto_room(&f.host, &plain.id).repo.is_none());
+    assert_eq!(auto_room(&f.host, &linked_room.id).repo, Some(repo.clone()));
 
     let next = auto_add(&mut f, Some(&room.id), &b, 73, None).await;
     let scope = auto_scope(&repo, &linked);
     let scoped = auto_add(&mut f, Some(&room.id), &linked, 74, Some(scope.clone())).await;
     auto_idle(&f.host).await;
-    assert_eq!(auto_room(&f.host, &room.id).repos, [repo.clone()]);
+    assert_eq!(auto_room(&f.host, &room.id).repo, Some(repo.clone()));
     let (tx, mut events) = mpsc::unbounded_channel();
     let sub = f.host.catalog_subscribe(1, 2, tx);
     auto_close(&mut f, &room.tabs[0]).await;
@@ -270,11 +269,10 @@ async fn auto_repo_creation_and_first_tab_replacement_are_atomic() {
         assert_eq!(room.tabs[1].id, scoped.id);
         assert_eq!(room.tabs[1].runtime, scoped.runtime);
         if revision == 1 {
-            assert_eq!(room.repos, [repo.clone()]);
+            assert_eq!(room.repo, Some(repo.clone()));
             assert_eq!(room.tabs[1].worktree_scope.as_ref(), Some(&scope));
         } else {
-            assert_eq!(room.repos.len(), 1);
-            assert_eq!(room.repos[0].common_dir, b.join(".git").canonicalize().unwrap().to_str().unwrap());
+            assert_eq!(room.repo.as_ref().unwrap().common_dir, b.join(".git").canonicalize().unwrap().to_str().unwrap());
             assert_eq!(room.tabs[1].worktree_scope, None);
         }
     }
@@ -285,49 +283,36 @@ async fn auto_repo_creation_and_first_tab_replacement_are_atomic() {
 }
 
 #[tokio::test]
-async fn auto_repo_manual_label_and_matching_scopes_survive_same_repo_and_unification() {
+async fn auto_repo_preserves_same_repo_scopes_and_clears_them_on_non_git() {
     let mut f = Fixture::new(Catalog::empty("test")).await;
-    let a = auto_repo(&f, "keep");
-    let b = auto_repo(&f, "remove");
+    let a = auto_repo(&f, "a");
+    let linked = auto_linked(&f, &a, "linked");
     let sub = a.join("subdir");
     fs::create_dir(&sub).unwrap();
     let plain = f.root.clone();
-    let room = auto_create(&mut f, &a, 70).await;
-    let retained = legacy_repo(&a, "Custom label").await;
-    seed_legacy_repo(&f.host, &room.id, retained.clone());
     f.host.watch_auto_repos();
+    let room = auto_create(&mut f, &a, 70).await;
     auto_idle(&f.host).await;
+    let repo = auto_room(&f.host, &room.id).repo.unwrap();
     let next = auto_add(&mut f, Some(&room.id), &sub, 71, None).await;
-    let keep_scope = auto_scope(&retained, &a);
-    let scoped = auto_add(&mut f, Some(&room.id), &a, 72, Some(keep_scope.clone())).await;
+    auto_add(&mut f, Some(&room.id), &plain, 72, None).await;
+    let scope = auto_scope(&repo, &linked);
+    let scoped = auto_add(&mut f, Some(&room.id), &linked, 73, Some(scope.clone())).await;
     let seq = f.host.lock().seq;
     auto_close(&mut f, &room.tabs[0]).await;
     auto_idle(&f.host).await;
     assert_eq!(f.host.lock().seq, seq + 1, "same repo must not publish again");
-    assert_eq!(auto_room(&f.host, &room.id).repos, [retained.clone()]);
-    assert_eq!(f.host.lookup_tab_any(&scoped.id).unwrap().worktree_scope, Some(keep_scope.clone()));
+    assert_eq!(auto_room(&f.host, &room.id).repo, Some(repo));
+    assert_eq!(f.host.lookup_tab_any(&scoped.id).unwrap().worktree_scope, Some(scope));
 
-    let removed = legacy_repo(&b, "Legacy second").await;
-    seed_legacy_repo(&f.host, &room.id, removed.clone());
-    let drop_scope = auto_scope(&removed, &b);
-    let other = auto_add(&mut f, Some(&room.id), &b, 73, Some(drop_scope)).await;
-    auto_add(&mut f, Some(&room.id), &plain, 74, None).await;
-    auto_add(&mut f, Some(&room.id), &a, 75, Some(keep_scope.clone())).await;
-    auto_idle(&f.host).await;
-    assert_eq!(auto_room(&f.host, &room.id).repos, [retained.clone(), removed]);
     auto_close(&mut f, &next).await;
     auto_idle(&f.host).await;
-    assert_eq!(auto_room(&f.host, &room.id).repos, [retained]);
-    assert_eq!(f.host.lookup_tab_any(&scoped.id).unwrap().worktree_scope, Some(keep_scope));
-    assert_eq!(f.host.lookup_tab_any(&other.id).unwrap().worktree_scope, None);
-    auto_close(&mut f, &scoped).await;
-    auto_idle(&f.host).await;
-    auto_close(&mut f, &other).await;
-    auto_idle(&f.host).await;
     let now = auto_room(&f.host, &room.id);
-    assert!(now.repos.is_empty());
-    assert!(now.tabs.iter().all(|t| t.worktree_scope.is_none()));
-    assert_eq!(now.tabs.last().unwrap().pty_id, Some(75));
+    assert!(now.repo.is_none());
+    assert_eq!(now.tabs[1].id, scoped.id);
+    assert_eq!(now.tabs[1].worktree_scope, None);
+    assert_eq!(now.tabs[1].pty_id, scoped.pty_id);
+    assert!(linked.join(".git").exists());
 }
 
 #[tokio::test]
@@ -338,7 +323,7 @@ async fn auto_repo_ignores_layout_osc7_split_and_background_then_handles_empty_a
     f.host.watch_auto_repos();
     let room = auto_create(&mut f, &a, 70).await;
     auto_idle(&f.host).await;
-    let repo = auto_room(&f.host, &room.id).repos[0].clone();
+    let repo = auto_room(&f.host, &room.id).repo.unwrap();
     let first = &room.tabs[0];
     let next = auto_add(&mut f, Some(&room.id), &b, 71, None).await;
     let layout = RoomLayout::default_for_tabs(&[next.clone(), first.clone()]);
@@ -358,25 +343,25 @@ async fn auto_repo_ignores_layout_osc7_split_and_background_then_handles_empty_a
     assert_eq!(live.tabs[0].id, first.id);
     assert_eq!(live.tabs[0].last_cwd.as_deref(), b.to_str());
     assert_eq!(live.tabs.last().unwrap().id, split.id);
-    assert_eq!(live.repos, [repo.clone()]);
-    assert!(find_tab(&f.host.lock().catalog, &background.id).unwrap().0.repos.is_empty());
+    assert_eq!(live.repo, Some(repo.clone()));
+    assert!(find_tab(&f.host.lock().catalog, &background.id).unwrap().0.repo.is_none());
 
     auto_close(&mut f, first).await;
     auto_idle(&f.host).await;
-    assert_eq!(auto_room(&f.host, &room.id).repos[0].label, "b");
+    assert_eq!(auto_room(&f.host, &room.id).repo.as_ref().unwrap().label, "b");
     auto_close(&mut f, &next).await;
     auto_close(&mut f, &split).await;
     auto_idle(&f.host).await;
     let empty = auto_room(&f.host, &room.id);
-    assert!(empty.tabs.is_empty() && empty.repos.is_empty());
+    assert!(empty.tabs.is_empty() && empty.repo.is_none());
     let added = auto_add(&mut f, Some(&room.id), &b, 74, None).await;
     auto_idle(&f.host).await;
-    assert_eq!(auto_room(&f.host, &room.id).repos[0].label, "b");
+    assert_eq!(auto_room(&f.host, &room.id).repo.as_ref().unwrap().label, "b");
     auto_close(&mut f, &added).await;
     auto_idle(&f.host).await;
     f.host.session_move(&background.id, SessionMoveTarget::ExistingRoom { room_id: room.id.clone() }).unwrap();
     auto_idle(&f.host).await;
-    assert_eq!(auto_room(&f.host, &room.id).repos, [repo]);
+    assert_eq!(auto_room(&f.host, &room.id).repo, Some(repo));
 }
 
 #[tokio::test]
@@ -384,8 +369,7 @@ async fn auto_repo_probe_failures_retain_previous_repo_and_audit_without_path() 
     let mut f = Fixture::new(Catalog::empty("test")).await;
     let a = auto_repo(&f, "a");
     let broken = auto_repo(&f, "broken");
-    let broken_linked = f.root.join("broken-linked");
-    auto_git(&broken, &["worktree", "add", "-q", "--detach", broken_linked.to_str().unwrap(), "HEAD"]);
+    let broken_linked = auto_linked(&f, &broken, "broken-linked");
     // Discovery from the linked checkout still works, but inventory at its
     // common directory reports the same NotAGitRepo code as a plain directory.
     fs::rename(broken.join(".git/HEAD"), broken.join(".git/head.backup")).unwrap();
@@ -409,12 +393,12 @@ async fn auto_repo_probe_failures_retain_previous_repo_and_audit_without_path() 
     f.reply(spawn, json!({"pty_id":73,"pid":173})).await;
     absent.await.unwrap();
     auto_idle(&f.host).await;
-    let retained = auto_room(&f.host, &room.id).repos;
-    assert_eq!(retained.len(), 1);
+    let retained = auto_room(&f.host, &room.id).repo;
+    assert!(retained.is_some());
     for first in [&room.tabs[0], &missing_tab, &broken_tab] {
         auto_close(&mut f, first).await;
         auto_idle(&f.host).await;
-        assert_eq!(auto_room(&f.host, &room.id).repos, retained);
+        assert_eq!(auto_room(&f.host, &room.id).repo, retained);
     }
     let audit = fs::read_to_string(f.root.join("host.log")).unwrap();
     for reason in ["PathMissing", "NotAGitRepo", "missing_cwd"] {
@@ -450,7 +434,7 @@ async fn auto_repo_stale_probe_cannot_publish_and_partial_delete_reconciles() {
     let mut labels = Vec::new();
     while let Ok(line) = updates.try_recv() {
         let note: Notification = serde_json::from_slice(&line).unwrap();
-        labels.push(note.params["catalog"]["rooms"][0]["repos"][0]["label"].as_str().unwrap().to_owned());
+        labels.push(note.params["catalog"]["rooms"][0]["repo"]["label"].as_str().unwrap().to_owned());
     }
     assert_eq!(labels, ["a", "a", "c"]);
 
@@ -463,7 +447,7 @@ async fn auto_repo_stale_probe_cannot_publish_and_partial_delete_reconciles() {
         f.reply(kill, json!({})).await;
     }
     let fail = cascade_kill(&mut f, 73).await;
-    assert_eq!(auto_room(&host, &room.id).repos[0].label, "c");
+    assert_eq!(auto_room(&host, &room.id).repo.as_ref().unwrap().label, "c");
     assert!(host.lock().auto_repo_dirty.is_empty());
     f.respond(Response::err(fail.id, internal("synthetic PTY failure"))).await;
     if third.id > survivor.id {
@@ -474,20 +458,21 @@ async fn auto_repo_stale_probe_cannot_publish_and_partial_delete_reconciles() {
     auto_idle(&host).await;
     let current = auto_room(&host, &room.id);
     assert_eq!(current.tabs[0].id, survivor.id);
-    assert_eq!(current.repos[0].label, "b");
+    assert_eq!(current.repo.as_ref().unwrap().label, "b");
 }
 
 #[tokio::test]
-async fn auto_repo_detach_while_restart_spawns_cannot_restore_scope() {
+async fn auto_repo_switch_while_restart_spawns_cannot_restore_scope() {
     let mut f = Fixture::new(Catalog::empty("test")).await;
     let a = auto_repo(&f, "a");
     let b = auto_repo(&f, "b");
     f.host.watch_auto_repos();
     let room = auto_create(&mut f, &a, 70).await;
     auto_idle(&f.host).await;
-    let old = auto_room(&f.host, &room.id).repos[0].clone();
+    let old = auto_room(&f.host, &room.id).repo.unwrap();
     auto_add(&mut f, Some(&room.id), &b, 71, None).await;
-    let scoped = auto_add(&mut f, Some(&room.id), &a, 72, Some(auto_scope(&old, &a))).await;
+    let linked = auto_linked(&f, &a, "a-linked");
+    let scoped = auto_add(&mut f, Some(&room.id), &linked, 72, Some(auto_scope(&old, &linked))).await;
     let host = f.host.clone();
     let p = restart_params(&scoped.id);
     let restart = tokio::spawn(async move { host.tab_restart_with_visibility(p, false).await.unwrap().tab });
@@ -497,7 +482,7 @@ async fn auto_repo_detach_while_restart_spawns_cannot_restore_scope() {
     auto_close(&mut f, &room.tabs[0]).await;
     auto_idle(&f.host).await;
     let current = auto_room(&f.host, &room.id);
-    assert_eq!(current.repos[0].label, "b");
+    assert_eq!(current.repo.as_ref().unwrap().label, "b");
     assert_eq!(current.tabs[1].worktree_scope, None);
     f.reply(spawn, json!({"pty_id":73,"pid":173})).await;
     let restarted = restart.await.unwrap();
@@ -522,55 +507,45 @@ async fn assert_startup_auto_repos(restored: Option<TokenStore>) {
     let mut f = Fixture::new(Catalog::empty("test")).await;
     let a = auto_repo(&f, "a");
     let b = auto_repo(&f, "b");
-    let matching = legacy_repo(&a, "Keep custom ID and label").await;
-    let old = legacy_repo(&b, "Previously selected").await;
+    let a_linked = auto_linked(&f, &a, "a-linked");
+    let b_linked = auto_linked(&f, &b, "b-linked");
+    let matching = probe_repo(&a).await;
+    let old = probe_repo(&b).await;
     let mut replace = auto_create(&mut f, &b, 70).await;
     replace.tabs[0].last_cwd = Some(a.to_str().unwrap().into());
-    let scope = auto_scope(&old, &b);
-    seed_legacy_repo(&f.host, &replace.id, old.clone());
-    let scoped = auto_add(&mut f, Some(&replace.id), &b, 71, Some(scope.clone())).await;
+    let mut scoped = auto_add(&mut f, Some(&replace.id), &b_linked, 71, None).await;
+    scoped.worktree_scope = Some(auto_scope(&old, &b_linked));
     replace.tabs.push(scoped.clone());
     replace.layout = Some(RoomLayout::default_for_tabs(&replace.tabs));
-    replace.repos = vec![old.clone()];
+    replace.repo = Some(old.clone());
 
-    let mut same = auto_create(&mut f, &a, 72).await;
-    let mut matching = matching;
-    matching.id = "repo_0000000000000aaa".into();
-    same.tabs[0].worktree_scope = Some(auto_scope(&matching, &a));
-    same.repos = vec![matching.clone()];
+    let mut same = auto_create(&mut f, &a_linked, 72).await;
+    same.tabs[0].worktree_scope = Some(auto_scope(&matching, &a_linked));
+    same.repo = Some(matching.clone());
 
-    let mut unify = auto_create(&mut f, &a, 73).await;
-    unify.repos = vec![matching.clone(), old.clone()];
-    for index in 0..14 {
-        unify.repos.push(AttachedRepoRecord {
-            id: format!("repo_{index:016x}"), label: format!("Legacy {index}"),
-            common_dir: f.root.join(format!("legacy-{index}/.git")).display().to_string(),
-        });
-    }
-    unify.tabs[0].worktree_scope = Some(auto_scope(&matching, &a));
     let plain_path = f.root.clone();
     let mut plain = auto_create(&mut f, &plain_path, 74).await;
-    plain.repos = vec![old.clone()];
+    plain.repo = Some(old.clone());
     let mut empty = auto_create(&mut f, &a, 75).await;
     empty.tabs.clear();
     empty.layout = None;
-    empty.repos = vec![old.clone()];
+    empty.repo = Some(old.clone());
     let mut missing = auto_create(&mut f, &a, 76).await;
     missing.tabs[0].last_cwd = Some(f.root.join("missing").display().to_string());
-    missing.repos = vec![old.clone()];
+    missing.repo = Some(old.clone());
     let not_a_directory = f.root.join("file");
     fs::write(&not_a_directory, "not a directory").unwrap();
     let mut transient = auto_create(&mut f, &a, 77).await;
     transient.tabs[0].last_cwd = Some(not_a_directory.display().to_string());
-    transient.repos = vec![old.clone()];
+    transient.repo = Some(old.clone());
     let mut no_cwd = auto_create(&mut f, &a, 78).await;
     no_cwd.tabs[0].space_cwd = None;
     no_cwd.tabs[0].last_cwd = None;
-    no_cwd.repos = vec![old.clone()];
+    no_cwd.repo = Some(old.clone());
 
     let paths = f.host.paths.clone();
     let mut catalog = Catalog::empty("test");
-    catalog.rooms = vec![replace.clone(), same.clone(), unify.clone(), plain.clone(), empty.clone(),
+    catalog.rooms = vec![replace.clone(), same.clone(), plain.clone(), empty.clone(),
         missing.clone(), transient.clone(), no_cwd.clone()];
     save_catalog(&paths.catalog_file, &catalog, None).unwrap();
     fs::remove_file(&paths.terminal_sock).unwrap();
@@ -591,26 +566,22 @@ async fn assert_startup_auto_repos(restored: Option<TokenStore>) {
     let host = host.unwrap();
     auto_idle(&host).await;
     let current = auto_room(&host, &replace.id);
-    assert_eq!(current.repos.len(), 1);
-    assert_eq!(current.repos[0].common_dir, matching.common_dir);
-    assert_ne!(current.repos[0].id, old.id);
+    assert_eq!(current.repo, Some(matching.clone()));
     assert_eq!(current.tabs[1].id, scoped.id);
     assert_eq!(current.tabs[1].worktree_scope, None);
     assert_eq!(current.tabs[1].space_cwd, scoped.space_cwd);
     assert_eq!(current.layout, replace.layout);
-    for room in [&same, &unify] {
-        let current = auto_room(&host, &room.id);
-        assert_eq!(current.repos, [matching.clone()]);
-        assert_eq!(current.tabs[0].worktree_scope, room.tabs[0].worktree_scope);
-    }
+    let current = auto_room(&host, &same.id);
+    assert_eq!(current.repo, Some(matching));
+    assert_eq!(current.tabs[0].worktree_scope, same.tabs[0].worktree_scope);
     for room in [&empty, &plain] {
-        assert!(auto_room(&host, &room.id).repos.is_empty());
+        assert!(auto_room(&host, &room.id).repo.is_none());
     }
     for room in [&missing, &transient, &no_cwd] {
-        assert_eq!(auto_room(&host, &room.id).repos, [old.clone()]);
+        assert_eq!(auto_room(&host, &room.id).repo, Some(old.clone()));
     }
     let st = host.lock();
-    assert_eq!(st.seq, 4, "only replace, unify, empty, and non-Git commit");
+    assert_eq!(st.seq, 3, "only replace, empty, and non-Git commit");
     assert_eq!(load_catalog(&paths.catalog_file, "test").unwrap().0, st.catalog);
     drop(st);
     host.stop.notify_waiters();
@@ -764,11 +735,12 @@ async fn worktree_bridge_rejects_a_valid_plugin_origin_pty_token() {
         f.host.session_rpc("host.session_create", p).await.unwrap_err().data.kind,
         ErrorKind::PermissionDenied,
     );
-    let list = f.host.session_rpc(
-        "host.session_worktree_list",
-        json!({"room_id": VISIBLE, "session_token": agent}),
-    ).await.unwrap();
-    assert_eq!(list, json!({"repos": []}));
+    let mut params = json!({"room_id": VISIBLE, "session_token": agent});
+    let list = f.host.session_rpc("host.session_worktree_list", params.clone()).await.unwrap();
+    assert_eq!(list, json!({}));
+    params["repo_id"] = json!("repo_0000000000000000");
+    let err = f.host.session_rpc("host.session_worktree_list", params).await.unwrap_err();
+    assert_eq!(err.data.code.as_deref(), Some("invalid_params"));
 }
 
 fn running_tab(id: &str, pty_id: u32, parent: Option<String>) -> TabRecord {
@@ -887,12 +859,12 @@ async fn room_delete_closes_scoped_roots_and_descendants_without_touching_worktr
     {
         let mut st = f.host.lock();
         let room = &mut st.catalog.rooms[0];
-        let repo = AttachedRepoRecord {
+        let repo = RoomRepoRecord {
             id: "repo_0000000000000001".into(), common_dir: f.root.join("common").display().to_string(), label: "Repo".into(),
         };
         let mut scoped = running_tab(SECOND, 12, None);
         scoped.worktree_scope = Some(WorktreeScope { repo_id: repo.id.clone(), worktree_path: worktree.display().to_string() });
-        room.repos.push(repo);
+        room.repo = Some(repo);
         room.tabs.push(scoped);
         st.catalog.rooms[1].tabs.extend([
             running_tab(GRANDCHILD, 13, Some(CHILD.into())),

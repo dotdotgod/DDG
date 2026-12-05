@@ -40,10 +40,10 @@ use agent_list::{
 use agent_modal::{AgentSettingsModal, PresetDetectionState};
 use ddg_agents_proto::frame::MAX_PENDING;
 use ddg_agents_proto::host::{
-    AttachedRepoRecord, Catalog, CascadeSkipReason, ChildCloseStatus, CloseTargetRef, ExecutorSpec,
+    Catalog, CascadeSkipReason, ChildCloseStatus, CloseTargetRef, ExecutorSpec,
     FEATURE_PARENT_CLOSE_CASCADE_V1, MAX_TABS_PER_ROOM, PaneNode, ResetNotice, RoomIconMeta, RoomId,
-    RoomKind, RoomLayout, RoomRecord, RoomVisibility, SessionMoveTarget, SplitAxis, TabActivity,
-    TabCreateParams, TabId, TabRecord, TabRuntimeState, TabSplitParams, WorktreeScope,
+    RoomKind, RoomLayout, RoomRecord, RoomRepoRecord, RoomVisibility, SessionMoveTarget, SplitAxis,
+    TabActivity, TabCreateParams, TabId, TabRecord, TabRuntimeState, TabSplitParams, WorktreeScope,
 };
 use ddg_agents_proto::id::{parse_session_id, sanitize_display_text};
 use ddg_agents_proto::process_name::strip_bare_backup_title;
@@ -542,7 +542,7 @@ fn accept_tab_attach(tab: Option<&mut TabView>, handle: &TabStreamHandle) -> Opt
 struct RoomView {
     id: RoomId,
     standard: bool,
-    repos: Vec<AttachedRepoRecord>,
+    repo: Option<RoomRepoRecord>,
     active_scope: Option<WorktreeScope>,
     last_focused_tab: Vec<(Option<WorktreeScope>, TabId)>,
     tabs: Vec<TabView>,
@@ -593,7 +593,7 @@ impl RoomView {
             id: rec.id.clone(),
             tabs,
             standard: rec.kind == RoomKind::Standard && rec.visibility == RoomVisibility::Visible,
-            repos: rec.repos.clone(),
+            repo: rec.repo.clone(),
             active_scope: None,
             last_focused_tab: Vec::new(),
             server_layout: layout.clone(),
@@ -764,7 +764,7 @@ impl RoomView {
             self.tabs.iter().any(|tab| tab.id == *id && tab.worktree_scope == *scope)
         }).cloned().collect();
         self.active_scope = previous.active_scope.clone().filter(|scope| {
-            self.repos.iter().any(|repo| repo.id == scope.repo_id)
+            self.repo.as_ref().is_some_and(|repo| repo.id == scope.repo_id)
         });
         if previous.active_scope.is_some()
             && focus.is_some_and(|id| self.tabs.iter().any(|tab| tab.id == id && tab.worktree_scope.is_none()))
@@ -3049,7 +3049,7 @@ impl Desktop {
             }
             let room_id = room.id.clone();
             let source_tab_id = room.focused_tab_id().map(str::to_owned);
-            let scoped = !room.repos.is_empty();
+            let scoped = room.repo.is_some();
             let scope = room.active_scope.clone();
             #[cfg(test)]
             self.test_launch_requests.push(TestLaunchRequest::ShellTab(
@@ -3245,7 +3245,7 @@ impl Desktop {
             font_h,
             self.ui_scale,
         );
-        if !room.repos.is_empty() {
+        if room.repo.is_some() {
             self.start_scoped_tab(WorktreeCommand::Split(TabSplitParams {
                 agent_profile: None,
                 request_id: None,
@@ -7178,7 +7178,7 @@ impl Desktop {
             return;
         };
         let remote = !matches!(machine.profile.transport, HostTransport::Local { .. });
-        let scoped_room = self.room().filter(|room| host == self.active_host_id && !room.repos.is_empty());
+        let scoped_room = self.room().filter(|room| host == self.active_host_id && room.repo.is_some());
         let scope = scoped_room.and_then(|room| room.active_scope.clone());
         let scoped = scoped_room.is_some();
         let cwd = scope.as_ref().filter(|_| matches!(target, LaunchTarget::Tab(_) | LaunchTarget::Split(_)))
@@ -7242,7 +7242,7 @@ impl Desktop {
         let host = self.active_host_id.clone();
         let location = if self.launch_target(&host, location).is_some() {
             location
-        } else if location == 0 && self.room().is_some_and(|room| !room.repos.is_empty()) {
+        } else if location == 0 && self.room().is_some_and(|room| room.repo.is_some()) {
             return;
         } else {
             2
@@ -12647,7 +12647,7 @@ mod tests {
 
     pub(crate) fn room_rec(id: u32, tabs: Vec<TabRecord>) -> RoomRecord {
         RoomRecord {
-            repos: Vec::new(),
+            repo: None,
             id: format!("rm_{id:026}"),
             kind: RoomKind::Standard,
             visibility: RoomVisibility::Visible,

@@ -43,7 +43,7 @@ fn parse(args: &[String]) -> Result<Command, RpcError> {
             &["room", "host", "cwd", "name", "repo", "worktree"],
             &[],
         ),
-        ("worktree", "ls") => ("host.session_worktree_list", &["room", "repo"], &[]),
+        ("worktree", "ls") => ("host.session_worktree_list", &["room"], &[]),
         ("worktree", "add") => (
             "host.session_worktree_create",
             &[
@@ -191,13 +191,8 @@ fn parse(args: &[String]) -> Result<Command, RpcError> {
         | "host.session_worktree_create"
         | "host.session_worktree_remove" => {
             params["room_id"] = json!(required("room")?);
-            match method {
-                "host.session_worktree_list" => {
-                    if let Some(repo) = flag("repo") {
-                        params["repo_id"] = json!(repo);
-                    }
-                }
-                _ => params["repo_id"] = json!(required("repo")?),
+            if method != "host.session_worktree_list" {
+                params["repo_id"] = json!(required("repo")?);
             }
             if method == "host.session_worktree_create" {
                 params["path"] = json!(

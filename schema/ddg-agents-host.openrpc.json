@@ -3,27 +3,6 @@
     "schemas": {
       "Catalog": {
         "$defs": {
-          "AttachedRepoRecord": {
-            "properties": {
-              "common_dir": {
-                "description": "Canonical absolute path on the host owning the catalog.",
-                "type": "string"
-              },
-              "id": {
-                "pattern": "^repo_[0-9a-f]{16}$",
-                "type": "string"
-              },
-              "label": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "id",
-              "common_dir",
-              "label"
-            ],
-            "type": "object"
-          },
           "ExecutorSpec": {
             "oneOf": [
               {
@@ -293,12 +272,15 @@
                   "null"
                 ]
               },
-              "repos": {
-                "items": {
-                  "$ref": "#/$defs/AttachedRepoRecord"
-                },
-                "maxItems": 16,
-                "type": "array"
+              "repo": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RoomRepoRecord"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "tabs": {
                 "items": {
@@ -316,6 +298,27 @@
               "visibility",
               "auto_name",
               "tabs"
+            ],
+            "type": "object"
+          },
+          "RoomRepoRecord": {
+            "properties": {
+              "common_dir": {
+                "description": "Canonical absolute path on the host owning the catalog.",
+                "type": "string"
+              },
+              "id": {
+                "pattern": "^repo_[0-9a-f]{16}$",
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "common_dir",
+              "label"
             ],
             "type": "object"
           },
@@ -2440,27 +2443,6 @@
               ],
               "type": "object"
             },
-            "AttachedRepoRecord": {
-              "properties": {
-                "common_dir": {
-                  "description": "Canonical absolute path on the host owning the catalog.",
-                  "type": "string"
-                },
-                "id": {
-                  "pattern": "^repo_[0-9a-f]{16}$",
-                  "type": "string"
-                },
-                "label": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "id",
-                "common_dir",
-                "label"
-              ],
-              "type": "object"
-            },
             "BlockedKind": {
               "enum": [
                 "permission",
@@ -2801,12 +2783,15 @@
                     "null"
                   ]
                 },
-                "repos": {
-                  "items": {
-                    "$ref": "#/$defs/AttachedRepoRecord"
-                  },
-                  "maxItems": 16,
-                  "type": "array"
+                "repo": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RoomRepoRecord"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "tabs": {
                   "items": {
@@ -2824,6 +2809,27 @@
                 "visibility",
                 "auto_name",
                 "tabs"
+              ],
+              "type": "object"
+            },
+            "RoomRepoRecord": {
+              "properties": {
+                "common_dir": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^repo_[0-9a-f]{16}$",
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "common_dir",
+                "label"
               ],
               "type": "object"
             },
@@ -3333,27 +3339,6 @@
         "name": "result",
         "schema": {
           "$defs": {
-            "AttachedRepoRecord": {
-              "properties": {
-                "common_dir": {
-                  "description": "Canonical absolute path on the host owning the catalog.",
-                  "type": "string"
-                },
-                "id": {
-                  "pattern": "^repo_[0-9a-f]{16}$",
-                  "type": "string"
-                },
-                "label": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "id",
-                "common_dir",
-                "label"
-              ],
-              "type": "object"
-            },
             "ExecutorSpec": {
               "oneOf": [
                 {
@@ -3623,12 +3608,15 @@
                     "null"
                   ]
                 },
-                "repos": {
-                  "items": {
-                    "$ref": "#/$defs/AttachedRepoRecord"
-                  },
-                  "maxItems": 16,
-                  "type": "array"
+                "repo": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RoomRepoRecord"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "tabs": {
                   "items": {
@@ -3646,6 +3634,27 @@
                 "visibility",
                 "auto_name",
                 "tabs"
+              ],
+              "type": "object"
+            },
+            "RoomRepoRecord": {
+              "properties": {
+                "common_dir": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^repo_[0-9a-f]{16}$",
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "common_dir",
+                "label"
               ],
               "type": "object"
             },
@@ -3928,27 +3937,6 @@
         "name": "result",
         "schema": {
           "$defs": {
-            "AttachedRepoRecord": {
-              "properties": {
-                "common_dir": {
-                  "description": "Canonical absolute path on the host owning the catalog.",
-                  "type": "string"
-                },
-                "id": {
-                  "pattern": "^repo_[0-9a-f]{16}$",
-                  "type": "string"
-                },
-                "label": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "id",
-                "common_dir",
-                "label"
-              ],
-              "type": "object"
-            },
             "ExecutorSpec": {
               "oneOf": [
                 {
@@ -4218,12 +4206,15 @@
                     "null"
                   ]
                 },
-                "repos": {
-                  "items": {
-                    "$ref": "#/$defs/AttachedRepoRecord"
-                  },
-                  "maxItems": 16,
-                  "type": "array"
+                "repo": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RoomRepoRecord"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "tabs": {
                   "items": {
@@ -4241,6 +4232,27 @@
                 "visibility",
                 "auto_name",
                 "tabs"
+              ],
+              "type": "object"
+            },
+            "RoomRepoRecord": {
+              "properties": {
+                "common_dir": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^repo_[0-9a-f]{16}$",
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "common_dir",
+                "label"
               ],
               "type": "object"
             },
@@ -4622,27 +4634,6 @@
         "name": "result",
         "schema": {
           "$defs": {
-            "AttachedRepoRecord": {
-              "properties": {
-                "common_dir": {
-                  "description": "Canonical absolute path on the host owning the catalog.",
-                  "type": "string"
-                },
-                "id": {
-                  "pattern": "^repo_[0-9a-f]{16}$",
-                  "type": "string"
-                },
-                "label": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "id",
-                "common_dir",
-                "label"
-              ],
-              "type": "object"
-            },
             "ExecutorSpec": {
               "oneOf": [
                 {
@@ -4912,12 +4903,15 @@
                     "null"
                   ]
                 },
-                "repos": {
-                  "items": {
-                    "$ref": "#/$defs/AttachedRepoRecord"
-                  },
-                  "maxItems": 16,
-                  "type": "array"
+                "repo": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RoomRepoRecord"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "tabs": {
                   "items": {
@@ -4935,6 +4929,27 @@
                 "visibility",
                 "auto_name",
                 "tabs"
+              ],
+              "type": "object"
+            },
+            "RoomRepoRecord": {
+              "properties": {
+                "common_dir": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^repo_[0-9a-f]{16}$",
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "common_dir",
+                "label"
               ],
               "type": "object"
             },
@@ -6353,27 +6368,6 @@
         "name": "result",
         "schema": {
           "$defs": {
-            "AttachedRepoRecord": {
-              "properties": {
-                "common_dir": {
-                  "description": "Canonical absolute path on the host owning the catalog.",
-                  "type": "string"
-                },
-                "id": {
-                  "pattern": "^repo_[0-9a-f]{16}$",
-                  "type": "string"
-                },
-                "label": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "id",
-                "common_dir",
-                "label"
-              ],
-              "type": "object"
-            },
             "ExecutorSpec": {
               "oneOf": [
                 {
@@ -6643,12 +6637,15 @@
                     "null"
                   ]
                 },
-                "repos": {
-                  "items": {
-                    "$ref": "#/$defs/AttachedRepoRecord"
-                  },
-                  "maxItems": 16,
-                  "type": "array"
+                "repo": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RoomRepoRecord"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "tabs": {
                   "items": {
@@ -6666,6 +6663,27 @@
                 "visibility",
                 "auto_name",
                 "tabs"
+              ],
+              "type": "object"
+            },
+            "RoomRepoRecord": {
+              "properties": {
+                "common_dir": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^repo_[0-9a-f]{16}$",
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "common_dir",
+                "label"
               ],
               "type": "object"
             },
@@ -6928,12 +6946,6 @@
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "additionalProperties": false,
             "properties": {
-              "repo_id": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
               "room_id": {
                 "type": "string"
               }
@@ -7071,22 +7083,24 @@
             }
           },
           "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
           "properties": {
-            "repos": {
-              "items": {
-                "$ref": "#/$defs/RepoWorktreesResult"
-              },
-              "type": "array"
+            "repo": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RepoWorktreesResult"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
-          "required": [
-            "repos"
-          ],
           "title": "WorktreeListResult",
           "type": "object"
         }
       },
-      "summary": "List registered worktrees on this host with independent results per repository."
+      "summary": "List registered linked worktrees for the room's repository, excluding the primary worktree."
     },
     {
       "name": "host.worktree_create",
@@ -7327,7 +7341,7 @@
           "type": "object"
         }
       },
-      "summary": "Create a worktree on this host."
+      "summary": "Create a linked worktree and return the updated linked-only inventory."
     },
     {
       "name": "host.worktree_remove",
@@ -7529,7 +7543,7 @@
           "type": "object"
         }
       },
-      "summary": "Remove a registered worktree; Git and catalog outcomes are reported separately."
+      "summary": "Remove a registered linked worktree (not the primary worktree) and return the linked-only inventory. Git and catalog outcomes are reported separately."
     },
     {
       "name": "host.tab_split",
@@ -7677,27 +7691,6 @@
         "name": "result",
         "schema": {
           "$defs": {
-            "AttachedRepoRecord": {
-              "properties": {
-                "common_dir": {
-                  "description": "Canonical absolute path on the host owning the catalog.",
-                  "type": "string"
-                },
-                "id": {
-                  "pattern": "^repo_[0-9a-f]{16}$",
-                  "type": "string"
-                },
-                "label": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "id",
-                "common_dir",
-                "label"
-              ],
-              "type": "object"
-            },
             "ExecutorSpec": {
               "oneOf": [
                 {
@@ -7967,12 +7960,15 @@
                     "null"
                   ]
                 },
-                "repos": {
-                  "items": {
-                    "$ref": "#/$defs/AttachedRepoRecord"
-                  },
-                  "maxItems": 16,
-                  "type": "array"
+                "repo": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RoomRepoRecord"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "tabs": {
                   "items": {
@@ -7990,6 +7986,27 @@
                 "visibility",
                 "auto_name",
                 "tabs"
+              ],
+              "type": "object"
+            },
+            "RoomRepoRecord": {
+              "properties": {
+                "common_dir": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^repo_[0-9a-f]{16}$",
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "common_dir",
+                "label"
               ],
               "type": "object"
             },
@@ -8760,7 +8777,7 @@
           "type": "object"
         }
       },
-      "summary": "Create a tab in the chosen room, or in the hidden background room when room_id is omitted."
+      "summary": "Create a tab in the chosen room, or in the hidden background room when room_id is omitted. Worktree scopes require a linked worktree."
     },
     {
       "name": "host.tab_screen",
@@ -12067,7 +12084,7 @@
           "type": "object"
         }
       },
-      "summary": "Create an authenticated session, using the hidden background room when room_id is omitted."
+      "summary": "Create an authenticated session, using the hidden background room when room_id is omitted. Worktree scopes require a linked worktree."
     },
     {
       "name": "host.session_worktree_list",
@@ -12080,12 +12097,6 @@
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "additionalProperties": false,
             "properties": {
-              "repo_id": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
               "room_id": {
                 "type": "string"
               },
@@ -12227,22 +12238,24 @@
             }
           },
           "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
           "properties": {
-            "repos": {
-              "items": {
-                "$ref": "#/$defs/RepoWorktreesResult"
-              },
-              "type": "array"
+            "repo": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RepoWorktreesResult"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
-          "required": [
-            "repos"
-          ],
           "title": "WorktreeListResult",
           "type": "object"
         }
       },
-      "summary": "List worktrees via the authenticated same-host bridge."
+      "summary": "List registered linked worktrees for the room's repository, excluding the primary worktree, via the authenticated same-host bridge."
     },
     {
       "name": "host.session_worktree_create",
@@ -12487,7 +12500,7 @@
           "type": "object"
         }
       },
-      "summary": "Create a worktree via the authenticated same-host bridge."
+      "summary": "Create a linked worktree via the authenticated same-host bridge and return the updated linked-only inventory."
     },
     {
       "name": "host.session_worktree_remove",
@@ -12693,7 +12706,7 @@
           "type": "object"
         }
       },
-      "summary": "Remove a worktree via the authenticated same-host bridge, reporting Git and catalog outcomes separately."
+      "summary": "Remove a registered linked worktree (not the primary worktree) via the authenticated same-host bridge and return the linked-only inventory. Git and catalog outcomes are reported separately."
     },
     {
       "name": "host.session_list",
@@ -17252,27 +17265,6 @@
               ],
               "type": "string"
             },
-            "AttachedRepoRecord": {
-              "properties": {
-                "common_dir": {
-                  "description": "Canonical absolute path on the host owning the catalog.",
-                  "type": "string"
-                },
-                "id": {
-                  "pattern": "^repo_[0-9a-f]{16}$",
-                  "type": "string"
-                },
-                "label": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "id",
-                "common_dir",
-                "label"
-              ],
-              "type": "object"
-            },
             "Catalog": {
               "properties": {
                 "host_id": {
@@ -17609,12 +17601,15 @@
                     "null"
                   ]
                 },
-                "repos": {
-                  "items": {
-                    "$ref": "#/$defs/AttachedRepoRecord"
-                  },
-                  "maxItems": 16,
-                  "type": "array"
+                "repo": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RoomRepoRecord"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "tabs": {
                   "items": {
@@ -17632,6 +17627,27 @@
                 "visibility",
                 "auto_name",
                 "tabs"
+              ],
+              "type": "object"
+            },
+            "RoomRepoRecord": {
+              "properties": {
+                "common_dir": {
+                  "description": "Canonical absolute path on the host owning the catalog.",
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^repo_[0-9a-f]{16}$",
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "common_dir",
+                "label"
               ],
               "type": "object"
             },

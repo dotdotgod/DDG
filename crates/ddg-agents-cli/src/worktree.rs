@@ -5,12 +5,10 @@ use crate::{
     selected,
 };
 use ddg_agents_proto::host::{
-    RepoWorktreesStatus, WorktreeBranchMode,
-    WorktreeCreateParams, WorktreeListParams, WorktreeListResult, WorktreeRemoveParams,
-    WorktreeRemoveResult,
+    RepoWorktreesStatus, WorktreeBranchMode, WorktreeCreateParams, WorktreeListParams,
+    WorktreeListResult, WorktreeRemoveParams, WorktreeRemoveResult,
 };
 use ddg_agents_transport::HostsConfig;
-use std::fmt::Write;
 
 pub async fn run(args: &Args<'_>, config: &HostsConfig, out: Output) -> Result {
     let host = selected(args, config)?;
@@ -21,10 +19,7 @@ pub async fn run(args: &Args<'_>, config: &HostsConfig, out: Output) -> Result {
     match args.action {
         WorktreeLs => {
             let result = client
-                .worktree_list(WorktreeListParams {
-                    room_id,
-                    repo_id: args.string("repo"),
-                })
+                .worktree_list(WorktreeListParams { room_id })
                 .await?;
             out.show(&result, || render_list(&result))
         }
@@ -81,53 +76,39 @@ fn force_level(args: &Args<'_>) -> u8 {
 }
 
 fn render_list(result: &WorktreeListResult) -> String {
-    if result.repos.is_empty() {
-        return "No attached repositories\n".into();
-    }
-    let mut text = table(
-        ["REPO_ID", "PATH", "BRANCH", "HEAD", "FLAGS"],
-        result
-            .repos
-            .iter()
-            .filter_map(|repo| match &repo.status {
-                RepoWorktreesStatus::Ok { items } => Some((&repo.repo_id, items)),
-                RepoWorktreesStatus::Error { .. } => None,
-            })
-            .flat_map(|(repo_id, items)| {
-                items.iter().map(move |item| {
-                    let flags = [
-                        (item.is_main, "main"),
-                        (item.detached, "detached"),
-                        (item.bare, "bare"),
-                        (item.locked.is_some(), "locked"),
-                        (item.prunable.is_some(), "prunable"),
-                    ];
-                    [
-                        repo_id.clone(),
-                        item.path.clone(),
-                        item.branch.as_deref().unwrap_or("-").into(),
-                        item.head_sha.as_deref().unwrap_or("-").into(),
-                        flags
-                            .into_iter()
-                            .filter_map(|(set, name)| set.then_some(name))
-                            .collect::<Vec<_>>()
-                            .join(","),
-                    ]
-                })
+    let Some(repo) = &result.repo else {
+        return "No repository detected\n".into();
+    };
+    match &repo.status {
+        RepoWorktreesStatus::Ok { items } if items.is_empty() => {
+            format!("{}: no linked worktrees\n", cell(&repo.repo_id))
+        }
+        RepoWorktreesStatus::Ok { items } => table(
+            ["REPO_ID", "PATH", "BRANCH", "HEAD", "FLAGS"],
+            items.iter().map(|item| {
+                let flags = [
+                    (item.detached, "detached"),
+                    (item.bare, "bare"),
+                    (item.locked.is_some(), "locked"),
+                    (item.prunable.is_some(), "prunable"),
+                ];
+                [
+                    repo.repo_id.clone(),
+                    item.path.clone(),
+                    item.branch.as_deref().unwrap_or("-").into(),
+                    item.head_sha.as_deref().unwrap_or("-").into(),
+                    flags
+                        .into_iter()
+                        .filter_map(|(set, name)| set.then_some(name))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ]
             }),
-    );
-    for repo in &result.repos {
-        if let RepoWorktreesStatus::Error { code, message } = &repo.status {
-            let _ = writeln!(
-                text,
-                "{}: {:?}: {}",
-                cell(&repo.repo_id),
-                code,
-                diagnostic(message)
-            );
+        ),
+        RepoWorktreesStatus::Error { code, message } => {
+            format!("{}: {code:?}: {}\n", cell(&repo.repo_id), diagnostic(message))
         }
     }
-    text
 }
 
 fn render_remove(result: &WorktreeRemoveResult) -> String {
@@ -162,6 +143,35 @@ mod tests {
             .map(str::to_owned)
             .collect::<Vec<_>>();
         map(&parse(&raw).unwrap())
+    }
+
+    #[test]
+    fn list_distinguishes_no_repo_empty_inventory_and_errors() {
+        let render = |value| {
+            let result = serde_json::from_value(value).unwrap();
+            render_list(&result)
+        };
+        let empty = serde_json::json!({ "repo_id": "empty", "status": { "kind": "ok", "items": [] } });
+        let error = serde_json::json!({
+            "repo_id": "offline", "status": { "kind": "error", "code": "path_missing", "message": "checkout missing" }
+        });
+        assert_eq!(render(serde_json::json!({})), "No repository detected\n");
+        assert_eq!(render(serde_json::json!({"repo": empty})), "empty: no linked worktrees\n");
+        assert_eq!(render(serde_json::json!({"repo": error})), "offline: PathMissing: checkout missing\n");
+
+        let linked = serde_json::json!({
+            "repo_id": "linked", "status": { "kind": "ok", "items": [{
+                "path": "/linked", "branch": "refs/heads/main", "is_main": false,
+                "detached": false, "bare": false, "locked": "in use"
+            }] }
+        });
+        assert_eq!(
+            render(serde_json::json!({"repo": linked})),
+            concat!(
+                "REPO_ID\tPATH\tBRANCH\tHEAD\tFLAGS\n",
+                "linked\t/linked\trefs/heads/main\t-\tlocked\n",
+            )
+        );
     }
 
     #[test]

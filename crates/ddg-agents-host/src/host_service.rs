@@ -481,7 +481,7 @@ impl CreateTarget {
             Self::Existing(_) | Self::Split { .. } => Err(room_not_found()),
             Self::Standard { id, name } => Ok(standard_room(id, name, cwd)),
             Self::Background(id) => Ok(RoomRecord {
-                repos: Vec::new(),
+                repo: None,
                 id,
                 kind: RoomKind::Background,
                 visibility: RoomVisibility::Hidden,
@@ -4233,7 +4233,7 @@ fn new_tab(
 
 fn standard_room(id: String, name: Option<String>, cwd: Option<&str>) -> RoomRecord {
     RoomRecord {
-        repos: Vec::new(),
+        repo: None,
         id,
         kind: RoomKind::Standard,
         visibility: RoomVisibility::Visible,

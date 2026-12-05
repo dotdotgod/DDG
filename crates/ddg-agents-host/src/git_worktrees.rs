@@ -1,5 +1,5 @@
 use ddg_agents_proto::host::{
-    AttachedRepoRecord, RepoWorktreesErrorCode as Code, RepoWorktreesResult, RepoWorktreesStatus,
+    RepoWorktreesErrorCode as Code, RepoWorktreesResult, RepoWorktreesStatus, RoomRepoRecord,
     WorktreeBranchMode, WorktreeInfo,
 };
 use ddg_agents_proto::id::sanitize_display_text;
@@ -16,7 +16,7 @@ use tokio::time::timeout;
 
 const READ: Duration = Duration::from_secs(5);
 const WRITE: Duration = Duration::from_secs(30);
-// Leave room for JSON escaping when a list contains up to 16 repositories.
+// Leave room for JSON escaping in worktree replies.
 const STDOUT_LIMIT: usize = 128 * 1024;
 const STDERR_LIMIT: usize = 16 * 1024;
 
@@ -229,7 +229,7 @@ fn path_text(path: &Path) -> GitResult<String> {
 }
 
 pub(super) enum AutoProbeOutcome {
-    Repo(AttachedRepoRecord),
+    Repo(RoomRepoRecord),
     NotGitRepo,
     TransientError(Code, String),
 }
@@ -259,7 +259,7 @@ impl From<Failure> for ResolveError {
     }
 }
 
-async fn resolve_repo(path: &Path) -> Result<AttachedRepoRecord, ResolveError> {
+async fn resolve_repo(path: &Path) -> Result<RoomRepoRecord, ResolveError> {
     directory(path)?;
     let output = run(
         path,
@@ -288,7 +288,7 @@ async fn resolve_repo(path: &Path) -> Result<AttachedRepoRecord, ResolveError> {
         .unwrap_or("Git repository");
     let label = sanitize_display_text(default, 80);
     let digest = format!("{:x}", Sha256::digest(common_dir.as_bytes()));
-    Ok(AttachedRepoRecord {
+    Ok(RoomRepoRecord {
         id: format!("repo_{}", &digest[..16]),
         common_dir,
         label,
@@ -333,9 +333,11 @@ pub(super) async fn inventory(common_dir: &str) -> GitResult<Vec<WorktreeInfo>> 
     Ok(items)
 }
 
-pub(super) async fn status(repo: &AttachedRepoRecord) -> RepoWorktreesResult {
+pub(super) async fn status(repo: &RoomRepoRecord) -> RepoWorktreesResult {
     let status = match inventory(&repo.common_dir).await {
-        Ok(items) => RepoWorktreesStatus::Ok { items },
+        Ok(items) => RepoWorktreesStatus::Ok {
+            items: items.into_iter().filter(|item| !item.is_main).collect(),
+        },
         Err(Failure(code, message)) => RepoWorktreesStatus::Error { code, message },
     };
     RepoWorktreesResult {

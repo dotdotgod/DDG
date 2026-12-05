@@ -146,7 +146,7 @@ fn plugin_backend_direct_peer_cannot_use_worktree_routes() {
     })).unwrap();
     let room = created.room;
     let repo_id = common::eventually(|| ui.catalog().catalog.rooms.into_iter()
-        .find(|r| r.id == room.id).unwrap().repos.into_iter().next().map(|repo| repo.id));
+        .find(|r| r.id == room.id).unwrap().repo.map(|repo| repo.id));
     let query = json!({"room_id":room.id});
     let scoped = json!({"room_id":room.id,"cols":80,"rows":24,
         "worktree_scope":{"repo_id":repo_id,"worktree_path":repo}});
