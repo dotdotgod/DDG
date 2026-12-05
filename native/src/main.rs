@@ -5899,8 +5899,7 @@ impl Desktop {
         let parts = [host_id, room.id.as_str()];
         let key_hover = key.clone();
         let key_edit = key.clone();
-        let chevron = self.room_worktree_chevron(&key, room, cx);
-        let key_click = key;
+        let key_click = key.clone();
 
         div()
             .id(stable_elem_id("room", &parts))
@@ -5926,7 +5925,6 @@ impl Desktop {
             .cursor_pointer()
             .when(is_active, |row| row.bg(rgb(0x373737)))
             .hover(|s| s.bg(rgb(if is_active { 0x373737 } else { 0x262626 })))
-            .children(chevron)
             .child(room_badge(scale, room.id.as_str(), &room.label(), self.room_badge_image(host_id, room), false)
                 .debug_selector(|| format!("room-icon:{}:{}", parts[0], parts[1])))
             .child(div().flex_1().min_w_0().truncate().child(room.label()))
@@ -5957,6 +5955,7 @@ impl Desktop {
                             }))
                     }),
             )
+            .children(self.room_worktree_action(&key, room, is_hovered, cx))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.leave_worktree_keyboard();
                 this.select_sidebar_scope(&key_click, None, window, cx);
