@@ -17,6 +17,7 @@ mod room_list_cache;
 mod runner_attach;
 mod notifications;
 mod platform_clipboard;
+mod platform_file_drop;
 mod platform_ime;
 mod platform_notify;
 mod settings_modal;
@@ -83,6 +84,7 @@ use notifications::{
     InAppNotifications, NotificationEffect, NotificationTab, NotificationTarget, NotificationTracker,
     catalog_is_newer, route_notification, status_label, toast_duration,
 };
+use platform_file_drop::PlatformDropEvent;
 use platform_notify::{
     AlertSoundSink, OsNotificationSink, OsPermissionState, PlatformAlertSound, PlatformEvent,
     PlatformNotifications,
@@ -1556,6 +1558,13 @@ struct FindSession {
 
 type FindFrame = Rc<Cell<Option<tokio::sync::oneshot::Sender<()>>>>;
 
+struct PendingDropTarget {
+    host_id: String,
+    room_id: RoomId,
+    tab_id: TabId,
+    run_generation: u64,
+}
+
 struct Desktop {
     #[cfg(test)]
     test_launch_requests: Vec<TestLaunchRequest>,
@@ -1575,6 +1584,9 @@ struct Desktop {
     os_permission_requested: bool,
     request_on_permission_refresh: bool,
     _platform_notification_task: Option<Task<()>>,
+    _platform_file_drop_task: Option<Task<()>>,
+    platform_drag_hover_tab: Option<TabId>,
+    pending_platform_drops: HashMap<u64, PendingDropTarget>,
     notification_tracker: NotificationTracker,
     in_app_notifications: InAppNotifications,
     assets: AppAssets,
@@ -2190,6 +2202,9 @@ impl Desktop {
             os_permission_requested: false,
             request_on_permission_refresh: false,
             _platform_notification_task: None,
+            _platform_file_drop_task: None,
+            platform_drag_hover_tab: None,
+            pending_platform_drops: HashMap::new(),
             notification_tracker: NotificationTracker::default(),
             in_app_notifications: InAppNotifications::default(),
             ui_prefs_path,
@@ -2631,6 +2646,33 @@ impl Desktop {
                     })),
                     Ok(Ok(()))
                 ) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn start_platform_file_drops(
+        &mut self,
+        mut events: tokio::sync::mpsc::UnboundedReceiver<PlatformDropEvent>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self._platform_file_drop_task = Some(cx.spawn_in(window, async move |desktop, cx| {
+            while let Some(event) = events.recv().await {
+                let staged = match &event {
+                    PlatformDropEvent::Completed { staged_dir, .. } => staged_dir.clone(),
+                    _ => None,
+                };
+                if !matches!(
+                    cx.update(|window, app| desktop.update(app, |this, cx| {
+                        this.on_platform_file_drop(event, window, cx);
+                    })),
+                    Ok(Ok(()))
+                ) {
+                    if let Some(dir) = staged {
+                        platform_file_drop::cleanup(&dir);
+                    }
                     break;
                 }
             }
@@ -3506,24 +3548,99 @@ impl Desktop {
         true
     }
 
+    fn pane_at_window_point(&self, x: f32, y: f32) -> Option<TabId> {
+        if !self.viewport_measured || self.file_drop_blocked() {
+            return None;
+        }
+        let (x, y) = (x - self.canvas.x, y - self.canvas.y);
+        let contains = |r: PaneRect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+        if !contains(self.canvas_bounds()) {
+            return None;
+        }
+        self.pane_geometry().0.into_iter().find_map(|(id, rect)| contains(rect).then_some(id))
+    }
+
+    fn set_platform_drop_hover(&mut self, tab: Option<TabId>, cx: &mut Context<Self>) {
+        if self.platform_drag_hover_tab != tab {
+            self.platform_drag_hover_tab = tab;
+            cx.notify();
+        }
+    }
+
+    fn on_platform_file_drop(
+        &mut self,
+        event: PlatformDropEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            PlatformDropEvent::Hover { x, y } => {
+                self.set_platform_drop_hover(self.pane_at_window_point(x, y), cx);
+            }
+            PlatformDropEvent::Exited => self.set_platform_drop_hover(None, cx),
+            PlatformDropEvent::Started { drop_id, x, y } => {
+                self.set_platform_drop_hover(None, cx);
+                let Some(tab_id) = self.pane_at_window_point(x, y) else { return };
+                let Some(room_id) = self.active_room_id.clone() else { return };
+                let Some(tab) = self.machine(&self.active_host_id)
+                    .and_then(|m| m.rooms.iter().find(|r| r.id == room_id))
+                    .and_then(|r| r.tabs.iter().find(|t| t.id == tab_id && t.is_running() && !t.closing))
+                else { return };
+                let target = PendingDropTarget {
+                    host_id: self.active_host_id.clone(), room_id, tab_id,
+                    run_generation: tab.run_generation,
+                };
+                if self.pending_platform_drops.len() == 16
+                    && let Some(oldest) = self.pending_platform_drops.keys().min().copied()
+                {
+                    self.pending_platform_drops.remove(&oldest);
+                }
+                self.pending_platform_drops.insert(drop_id, target);
+            }
+            PlatformDropEvent::Completed { drop_id, paths, staged_dir } => {
+                let target = self.pending_platform_drops.remove(&drop_id).filter(|target| {
+                    self.active_host_id == target.host_id
+                        && self.active_room_id.as_ref() == Some(&target.room_id)
+                        && self.machine(&target.host_id)
+                            .and_then(|m| m.rooms.iter().find(|r| r.id == target.room_id))
+                            .and_then(|r| r.tabs.iter().find(|t| t.id == target.tab_id))
+                            .is_some_and(|t| t.run_generation == target.run_generation)
+                        && self.pane_geometry().0.iter().any(|(id, _)| *id == target.tab_id)
+                });
+                let delivered = target.is_some_and(|target| {
+                    paths.iter().all(|p| platform_file_drop::is_safe_custom_drop_path(p))
+                        && self.handle_file_drop(&target.tab_id, &paths, window, cx)
+                });
+                if delivered {
+                    cx.background_executor().spawn(async { platform_file_drop::prune() }).detach();
+                } else if let Some(dir) = staged_dir {
+                    platform_file_drop::cleanup(&dir);
+                }
+            }
+            PlatformDropEvent::Cancelled { drop_id } => {
+                self.pending_platform_drops.remove(&drop_id);
+            }
+        }
+    }
+
     fn handle_file_drop(
         &mut self,
         tab_id: &str,
         paths: &[PathBuf],
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        if !self.window_active || !window.is_window_active()
+    ) -> bool {
+        if paths.is_empty() || !self.window_active || !window.is_window_active()
             || self.find.as_ref().is_some_and(|find| find.target.tab == tab_id)
             || self.file_drop_blocked()
             || !self.focus_pane(tab_id, window)
         {
-            return;
+            return false;
         }
-        if let Some(target) = self.drop_target(tab_id) {
+        self.drop_target(tab_id).is_some_and(|target| {
             let formatted = format_dropped_paths(paths);
-            self.send_terminal_text(&target, formatted.as_bytes(), cx);
-        }
+            self.send_terminal_text(&target, formatted.as_bytes(), cx)
+        })
     }
 
     fn begin_pane_drag(&mut self, hit: &DividerHit, position: Point<Pixels>) {
@@ -9632,6 +9749,8 @@ impl Desktop {
             let drop_id = tab_id.clone();
             let button_id = tab_id.clone();
             let button_host = host_id.clone();
+            let platform_hover = self.platform_drag_hover_tab.as_ref() == Some(&tab_id)
+                && !self.file_drop_blocked();
             let pane = pane_box(rect)
                 .debug_selector(|| format!("pane-{tab_id}"))
                 .id(stable_elem_id("terminal-pane", &[&host_id, &tab_id]))
@@ -9640,7 +9759,8 @@ impl Desktop {
                     d.border(inset)
                         .border_color(rgb(if is_focused { 0x5c8aff } else { 0x2b2b2b }))
                 })
-                .when(!is_split, |d| d.p(inset))
+                .when(!is_split && !platform_hover, |d| d.p(inset))
+                .when(platform_hover, |d| d.border(inset).border_color(rgb(0x6b9fff)))
                 .font_family(family)
                 .text_size(px(scale.term_font_px()))
                 .line_height(px(height))
@@ -12397,12 +12517,14 @@ fn main() {
     let app = Application::new().with_assets(assets.clone());
     app.run(move |cx: &mut App| {
         let _ = platform_ime::install();
+        let (_, file_drop_events) = platform_file_drop::install();
         let _main_window = cx
             .open_window(Default::default(), move |window, cx| {
                 window.set_window_title("Ddg");
                 let desktop = cx.new(|cx| {
                     let mut this = Desktop::new(hosts_path, hosts, assets, window, cx);
                     this.start_platform_notifications(window, cx);
+                    this.start_platform_file_drops(file_drop_events, window, cx);
                     match this.update.load() {
                         Ok(()) => this.check_updates(true),
                         Err(error) => {
@@ -20826,6 +20948,184 @@ mod tests {
             cx.simulate_event(wheel);
             cx.simulate_keystrokes("ctrl-c");
             assert_eq!(*sent.borrow(), [b"\x1b[A".as_slice(), b"\x03"]);
+        }
+
+        mod platform_drop_tests {
+            use super::{connected_terminals, desktop, observe_input};
+            use crate::{
+                ActiveOverlay, ControlMode, Desktop, PaneRect, PeekState, PlatformDropEvent,
+                SettingsModal, SettingsTab, TabId,
+            };
+            #[cfg(target_os = "macos")]
+            use crate::{RoomView, platform_file_drop};
+            use gpui::TestAppContext;
+
+            fn setup(d: &mut Desktop) -> (TabId, TabId, TabId) {
+                connected_terminals(d);
+                d.window_active = true;
+                d.canvas = PaneRect { x: 100., y: 50., w: 400., h: 200. };
+                d.viewport_measured = true;
+                let tabs = &mut d.room_mut().unwrap().tabs;
+                tabs[1].mode = ControlMode::Control;
+                (tabs[0].id.clone(), tabs[1].id.clone(), tabs[2].id.clone())
+            }
+
+            fn overlay() -> ActiveOverlay {
+                ActiveOverlay::SettingsModal(Box::new(SettingsModal::new(SettingsTab::Version)))
+            }
+
+            fn peek(d: &Desktop) -> PeekState {
+                PeekState {
+                    host: "local".into(),
+                    room: d.active_room_id.clone().unwrap(),
+                    tab: d.room().unwrap().focused_tab().unwrap().metadata_copy(),
+                    claim: None,
+                }
+            }
+
+            #[gpui::test]
+            fn hits_visible_panes_and_updates_hover(cx: &mut TestAppContext) {
+                check_pane_hits(cx);
+            }
+
+            fn check_pane_hits(cx: &mut TestAppContext) {
+                let (view, cx) = desktop(cx);
+                cx.update(|window, app| view.update(app, |d, cx| {
+                    let (single, left, right) = setup(d);
+                    assert_eq!(d.pane_at_window_point(110., 60.), Some(left.clone()));
+                    assert_eq!(d.pane_at_window_point(490., 60.), Some(right.clone()));
+                    for (x, y) in [(99., 60.), (110., 49.), (500., 60.), (110., 250.), (300., 60.)] {
+                        assert_eq!(d.pane_at_window_point(x, y), None);
+                    }
+                    d.viewport_measured = false;
+                    assert_eq!(d.pane_at_window_point(110., 60.), None);
+                    d.viewport_measured = true;
+                    d.on_platform_file_drop(PlatformDropEvent::Hover { x: 110., y: 60. }, window, cx);
+                    assert_eq!(d.platform_drag_hover_tab, Some(left));
+                    d.on_platform_file_drop(PlatformDropEvent::Exited, window, cx);
+                    assert_eq!(d.platform_drag_hover_tab, None);
+                    d.room_mut().unwrap().zoomed_tab_id = Some(right.clone());
+                    assert_eq!(d.pane_at_window_point(110., 60.), Some(right));
+                    d.room_mut().unwrap().zoomed_tab_id = None;
+                    assert!(d.room_mut().unwrap().select_tab_by_id(&single));
+                    assert_eq!(d.pane_at_window_point(490., 60.), Some(single));
+                    d.active_overlay = Some(overlay());
+                    assert_eq!(d.pane_at_window_point(110., 60.), None);
+                    d.active_overlay = None;
+                    d.peek = Some(peek(d));
+                    assert_eq!(d.pane_at_window_point(110., 60.), None);
+                }));
+            }
+
+            #[gpui::test]
+            fn pins_visible_split_pane_and_bounds_pending_drops(cx: &mut TestAppContext) {
+                check_split_delivery(cx);
+            }
+
+            fn check_split_delivery(cx: &mut TestAppContext) {
+                let (view, cx) = desktop(cx);
+                cx.deactivate_window();
+                cx.run_until_parked();
+                cx.update(|window, _| window.activate_window());
+                cx.run_until_parked();
+                cx.update(|window, _| window.activate_window());
+                cx.update(|window, app| view.update(app, |d, cx| {
+                    let (_, left, right) = setup(d);
+                    assert!(d.room_mut().unwrap().select_tab_by_id(&right));
+                    let sent = observe_input(d);
+                    for drop_id in 1..=17 {
+                        d.on_platform_file_drop(PlatformDropEvent::Started { drop_id, x: 110., y: 60. }, window, cx);
+                    }
+                    assert_eq!(d.pending_platform_drops.len(), 16);
+                    assert!(!d.pending_platform_drops.contains_key(&1));
+                    d.on_platform_file_drop(PlatformDropEvent::Cancelled { drop_id: 2 }, window, cx);
+                    assert!(!d.pending_platform_drops.contains_key(&2));
+                    #[cfg(target_os = "macos")]
+                    let batch = platform_file_drop::test_batch();
+                    #[cfg(target_os = "macos")]
+                    let staged_dir = Some(batch.path().to_path_buf());
+                    #[cfg(not(target_os = "macos"))]
+                    let staged_dir = None;
+                    d.on_platform_file_drop(PlatformDropEvent::Completed {
+                        drop_id: 17,
+                        paths: vec!["/tmp/Screen Shot (1).png".into()],
+                        staged_dir,
+                    }, window, cx);
+                    assert_eq!(sent.borrow().as_slice(), &[b"/tmp/Screen\\ Shot\\ \\(1\\).png".to_vec()]);
+                    assert_eq!(d.room().unwrap().focused_tab_id(), Some(left.as_str()));
+                    assert!(!d.pending_platform_drops.contains_key(&17));
+                    #[cfg(target_os = "macos")]
+                    assert!(batch.path().is_dir());
+                }));
+            }
+
+            #[cfg(target_os = "macos")]
+            #[gpui::test]
+            fn rejects_and_cleans_blocked_stale_cancelled_and_unsafe_drops(cx: &mut TestAppContext) {
+                check_rejected_drops(cx);
+            }
+
+            #[cfg(target_os = "macos")]
+            fn check_rejected_drops(cx: &mut TestAppContext) {
+                let (view, cx) = desktop(cx);
+                cx.deactivate_window();
+                cx.run_until_parked();
+                cx.update(|window, _| window.activate_window());
+                cx.run_until_parked();
+                cx.update(|window, _| window.activate_window());
+                cx.update(|window, app| view.update(app, |d, cx| {
+                    let (single, left, right) = setup(d);
+                    let room_id = d.active_room_id.clone();
+                    let mut other = d.machines[0].rooms.last().unwrap().id.clone();
+                    other.push_str("-other");
+                    let record = crate::tests::room_rec(99, vec![]);
+                    let mut room = RoomView::from_record(&record, vec![]);
+                    room.id = other.clone();
+                    d.machines[0].rooms.push(room);
+                    let sent = observe_input(d);
+                    for (i, blocker) in ["inactive", "modal", "peek", "sidebar", "readonly", "room", "hide", "zoom", "generation", "cancelled", "LF", "CR", "TAB", "ESC", "DEL", "C1"].into_iter().enumerate() {
+                        let drop_id = i as u64 + 1;
+                        let batch = platform_file_drop::test_batch();
+                        let valid = batch.path().join("valid.png");
+                        std::fs::write(&valid, b"fixture").unwrap();
+                        let mut paths = vec![valid];
+                        d.on_platform_file_drop(PlatformDropEvent::Started {
+                            drop_id, x: if blocker == "sidebar" { 99. } else { 110. }, y: 60.,
+                        }, window, cx);
+                        assert_eq!(d.pending_platform_drops.contains_key(&drop_id), blocker != "sidebar");
+                        match blocker {
+                            "inactive" => d.window_active = false,
+                            "modal" => d.active_overlay = Some(overlay()),
+                            "peek" => d.peek = Some(peek(d)),
+                            "sidebar" => {},
+                            "readonly" => d.room_mut().unwrap().tabs[1].mode = ControlMode::Readonly,
+                            "room" => d.active_room_id = Some(other.clone()),
+                            "hide" => assert!(d.room_mut().unwrap().select_tab_by_id(&single)),
+                            "zoom" => d.room_mut().unwrap().zoomed_tab_id = Some(right.clone()),
+                            "generation" => d.room_mut().unwrap().tabs[1].run_generation += 1,
+                            "cancelled" => d.on_platform_file_drop(PlatformDropEvent::Cancelled { drop_id }, window, cx),
+                            _ => paths.push(batch.path().join(format!("bad{}.png", match blocker {
+                                "LF" => '\n', "CR" => '\r', "TAB" => '\t', "ESC" => '\x1b', "DEL" => '\x7f', "C1" => '\u{85}',
+                                _ => unreachable!(),
+                            }))),
+                        }
+                        d.on_platform_file_drop(PlatformDropEvent::Completed {
+                            drop_id, paths, staged_dir: Some(batch.path().to_path_buf()),
+                        }, window, cx);
+                        assert!(sent.borrow().is_empty(), "{blocker}");
+                        assert!(!batch.path().exists(), "{blocker}");
+                        assert!(!d.pending_platform_drops.contains_key(&drop_id), "{blocker}");
+                        d.window_active = true;
+                        d.active_overlay = None;
+                        d.peek = None;
+                        d.active_room_id = room_id.clone();
+                        let room = d.room_mut().unwrap();
+                        room.zoomed_tab_id = None;
+                        room.select_tab_by_id(&left);
+                        room.tabs[1].mode = ControlMode::Control;
+                    }
+                }));
+            }
         }
 
         #[gpui::test]
