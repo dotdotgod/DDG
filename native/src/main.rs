@@ -41,7 +41,7 @@ use agent_modal::{AgentSettingsModal, PresetDetectionState};
 use ddg_agents_proto::frame::MAX_PENDING;
 use ddg_agents_proto::host::{
     Catalog, CascadeSkipReason, ChildCloseStatus, CloseTargetRef, ExecutorSpec,
-    FEATURE_PARENT_CLOSE_CASCADE_V1, MAX_TABS_PER_ROOM, PaneNode, ResetNotice, RoomIconMeta, RoomId,
+    MAX_TABS_PER_ROOM, PaneNode, ResetNotice, RoomIconMeta, RoomId,
     RoomKind, RoomLayout, RoomRecord, RoomRepoRecord, RoomVisibility, SessionMoveTarget, SplitAxis,
     TabActivity, TabCreateParams, TabId, TabRecord, TabRuntimeState, TabSplitParams, WorktreeScope,
 };
@@ -65,7 +65,8 @@ use find_input::{FindTarget, FindTextInput};
 use gpui::{prelude::*, *};
 use vt::terminal::{SearchHighlight, SearchStatus};
 use host_bridge::{
-    BridgeEvent, BridgeInbox, BridgeMessage, HostBridge, PresetConnection, QueuedMessage, TabFrame,
+    BridgeEvent, BridgeInbox, BridgeMessage, HostBridge, PresetConnection, QueuedMessage,
+    TabCloseCascadeOutcome, TabFrame,
 };
 use icons::{AppAssets, Icon, icon};
 use tab_drag::{TabDrag, TabDragPreview, TabDragState};
@@ -2871,15 +2872,23 @@ impl Desktop {
             })
     }
 
-    fn has_known_background_child(&self, host: &str, parent_id: &str) -> bool {
-        let Some(machine) = self.machine(host).filter(|m| m.has_live_catalog()) else { return false; };
-        let ConnectionState::Connected { host_id, .. } = &machine.conn_state else { return false; };
-        machine.background.iter().any(|(_, tab)| {
-            !tab.plugin_owned && !tab.closing && tab.is_running()
-                && tab.parent.as_ref().is_some_and(|(host, id)| {
-                    id == parent_id && host.as_deref().is_none_or(|host| host == host_id)
-                })
-        })
+    fn can_fallback_single_close(&self, close: &PendingClose) -> bool {
+        let Some(machine) = self.machine(&close.host).filter(|machine| machine.has_live_catalog()) else { return false; };
+        let ConnectionState::Connected { host_id, conn_id, .. } = &machine.conn_state else { return false; };
+        if *host_id != close.identity || *conn_id != close.conn_id {
+            return false;
+        }
+        let matches = |tab: &TabView| {
+            tab.id == close.tab_id && tab.run_generation == close.run_generation
+                && tab.is_running() && !tab.plugin_owned
+        };
+        if close.peek {
+            machine.background.iter().any(|(room, tab)| *room == close.room && matches(tab) && !tab.closing)
+        } else {
+            machine.rooms.iter().find(|room| room.id == close.room).is_some_and(|room| {
+                room.tabs.iter().any(|tab| matches(tab) && tab.closing)
+            })
+        }
     }
 
     fn has_pending_close(&self, host: &str, tab_id: &str, run_generation: u64) -> bool {
@@ -2903,12 +2912,8 @@ impl Desktop {
             return false;
         }
         let Some(machine) = self.machine(&host).filter(|machine| machine.has_live_catalog()) else { return false; };
-        let ConnectionState::Connected { host_id: identity, conn_id, features } = &machine.conn_state else { return false; };
-        let cascade = ordinary_running && features.iter().any(|feature| feature == FEATURE_PARENT_CLOSE_CASCADE_V1);
-        if ordinary_running && !cascade && self.has_known_background_child(&host, &parent.tab_id) {
-            self.notice = Some("This host version cannot recursively close background child sessions. Update the host or end background sessions individually from Peek.".into());
-            return false;
-        }
+        let ConnectionState::Connected { host_id: identity, conn_id, .. } = &machine.conn_state else { return false; };
+        let cascade = ordinary_running;
         let (identity, conn_id) = (identity.clone(), *conn_id);
         let request = if cascade {
             self.bridge.close_tab_cascade(&host, &identity, conn_id, parent.clone(), peek)
@@ -4391,14 +4396,14 @@ impl Desktop {
                     }
                 }
             }
-            BridgeEvent::TabCloseCascadeFinished { request_id, parent_tab_id, peek, result } => {
+            BridgeEvent::TabCloseCascadeFinished { request_id, parent_tab_id, peek, outcome } => {
                 if !self.pending_closes.get(&request_id).is_some_and(|close| {
                     close.mode == PendingCloseMode::Cascade && close.host == host_id
                         && close.tab_id == parent_tab_id && close.peek == peek && close.phase == PendingClosePhase::Requested
                 }) { return; }
                 let mut close = self.pending_closes.remove(&request_id).unwrap();
-                match result {
-                    Ok(result) => {
+                match outcome {
+                    TabCloseCascadeOutcome::Completed(result) => {
                         if peek && self.peek.as_ref().is_some_and(|peek| close.matches_peek(peek)) {
                             self.close_peek(false);
                         }
@@ -4413,7 +4418,30 @@ impl Desktop {
                             self.notice = Some(format!("Session ended. Background sessions: {ended} ended, {already_ended} already ended, {failed} failed, {busy} busy, {ancestor} skipped after an ancestor failed. Inspect remaining sessions in Peek."));
                         }
                     }
-                    Err(error) => {
+                    TabCloseCascadeOutcome::Unsupported => {
+                        if !self.can_fallback_single_close(&close) {
+                            if !peek { self.restore_close_projection(&close); }
+                            return;
+                        }
+                        // Legacy single close identifies the tab, not its run. The live
+                        // catalog recheck cannot guard a restart after dispatch.
+                        if let Some(fallback_request) = self.bridge.close_tab(
+                            &close.host, &close.identity, close.conn_id, close.tab_id.clone(), peek,
+                        ) {
+                            #[cfg(test)]
+                            self.test_tab_requests.push(TestTabRequest::Close(close.host.clone(), close.tab_id.clone()));
+                            if peek {
+                                self.pending_closes.insert(fallback_request, PendingClose {
+                                    mode: PendingCloseMode::LegacyPeek, ..close
+                                });
+                            }
+                        } else {
+                            self.notice = Some("Could not queue the close request. No close was sent.".into());
+                            if !peek { self.restore_close_projection(&close); }
+                        }
+                        return;
+                    }
+                    TabCloseCascadeOutcome::Failed(error) => {
                         self.notice = Some(sanitize_display_text(&error.message, 240));
                         if !error.uncertain {
                             if !peek { self.restore_close_projection(&close); }
@@ -13012,10 +13040,10 @@ mod tests {
             use crate::tests::{room_rec, tab_rec};
             use crate::{
                 BridgeEvent, BridgeInbox, BridgeMessage, CascadeSkipReason, Catalog, ChildCloseStatus,
-                CloseTargetRef, ConnectionState, Desktop, FEATURE_PARENT_CLOSE_CASCADE_V1, HostBridge,
+                CloseTargetRef, ConnectionState, Desktop, HostBridge, PendingCloseMode, PendingClosePhase,
                 QueuedMessage, RoomKind, RoomVisibility, TabRecord, TabRuntimeState, TestTabRequest,
             };
-            use crate::host_bridge::TabCloseCascadeError;
+            use crate::host_bridge::{TabCloseCascadeError, TabCloseCascadeOutcome};
             use ddg_agents_proto::host::{CascadeCloseOutcome, FEATURE_PARENT_CLOSE_V1, TabCloseCascadeResult};
             use ddg_agents_proto::plugin::{PluginTabOrigin, PluginTuiMode};
             use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
@@ -13107,7 +13135,7 @@ mod tests {
 
             fn finished(request_id: String, parent: &CloseTargetRef, peek: bool, reason: Option<CascadeSkipReason>) -> BridgeEvent {
                 BridgeEvent::TabCloseCascadeFinished { request_id, parent_tab_id: parent.tab_id.clone(), peek,
-                    result: Ok(TabCloseCascadeResult { removed_room: false, descendants: reason.into_iter().map(|reason|
+                    outcome: TabCloseCascadeOutcome::Completed(TabCloseCascadeResult { removed_room: false, descendants: reason.into_iter().map(|reason|
                         CascadeCloseOutcome { tab_id: "descendant".into(), run_generation: 1,
                             status: ChildCloseStatus::Skipped, skip_reason: Some(reason), error: None }).collect() }),
                 }
@@ -13115,7 +13143,7 @@ mod tests {
 
             #[gpui::test]
             fn focused_close_is_immediate_and_independent_of_local_children(cx: &mut TestAppContext) {
-                let (view, cx, mut catalog, parent, _) = batch_fixture(cx, false, Some(FEATURE_PARENT_CLOSE_CASCADE_V1), false);
+                let (view, cx, mut catalog, parent, _) = batch_fixture(cx, false, None, false);
                 click(cx, "close-tab");
                 let (first, second) = cx.update(|window, app| view.update(app, |d, cx| {
                     assert!(d.active_overlay.is_none());
@@ -13142,22 +13170,60 @@ mod tests {
                 cx.update(|_, app| assert!(view.read(app).pending_closes.is_empty()));
             }
 
+            fn unsupported(request_id: String, parent: &CloseTargetRef, peek: bool) -> BridgeEvent {
+                BridgeEvent::TabCloseCascadeFinished { request_id, parent_tab_id: parent.tab_id.clone(), peek,
+                    outcome: TabCloseCascadeOutcome::Unsupported,
+                }
+            }
+
             #[gpui::test]
-            fn old_hosts_fail_closed_only_for_running_ordinary_children(cx: &mut TestAppContext) {
+            fn old_hosts_close_only_the_selected_session(cx: &mut TestAppContext) {
                 for feature in [None, Some(FEATURE_PARENT_CLOSE_V1)] {
-                    for peek in [false, true] {
-                        for children in [false, true] {
-                            let (view, cx, _, parent, _) = batch_fixture(cx, peek, feature, children);
-                            click(cx, if peek { "peek-end" } else { "close-tab" });
+                    for action in ["close-tab", "shortcut", "peek-end"] {
+                        for has_children in [false, true] {
+                            let peek = action == "peek-end";
+                            let (view, cx, mut catalog, parent, children) = batch_fixture(cx, peek, feature, has_children);
+                            if action == "shortcut" {
+                                cx.update(|window, app| view.update(app, |d, cx| d.close_focused_tab(window, cx)));
+                            } else {
+                                click(cx, action);
+                            }
+                            let cascade = TestTabRequest::CloseCascade {
+                                host: "local".into(), identity: "daemon-local".into(), parent: parent.clone(), peek,
+                            };
+                            let id = cx.update(|_, app| {
+                                let d = view.read(app);
+                                assert_eq!(closes(d), vec![&cascade]);
+                                d.pending_closes.keys().next().unwrap().clone()
+                            });
+                            let mut inbox = HostBridge::new(&[]).take_inbox();
+                            for _ in 0..2 {
+                                inject(&view, cx, &mut inbox, unsupported(id.clone(), &parent, peek));
+                            }
+                            cx.update(|_, app| view.update(app, |d, _| {
+                                assert!(d.active_overlay.is_none());
+                                assert!(d.notice.is_none());
+                                assert_eq!(closes(d), vec![&cascade, &TestTabRequest::Close("local".into(), parent.tab_id.clone())]);
+                                assert!(!d.pending_closes.contains_key(&id));
+                                assert_eq!(d.pending_closes.len(), usize::from(peek));
+                                if peek {
+                                    let close = d.pending_closes.values().next().unwrap();
+                                    assert!(close.mode == PendingCloseMode::LegacyPeek && close.phase == PendingClosePhase::Requested);
+                                    assert!(close.matches_peek(d.peek.as_ref().unwrap()));
+                                } else {
+                                    assert!(d.find_tab_mut("local", &parent.tab_id).unwrap().closing);
+                                }
+                            }));
+                            catalog.rooms[usize::from(peek)].tabs.retain(|tab| tab.id != parent.tab_id);
+                            inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { conn_id: 1, seq: 2, catalog });
                             cx.update(|_, app| {
                                 let d = view.read(app);
-                                assert!(d.active_overlay.is_none());
-                                if children {
-                                    assert!(closes(d).is_empty());
-                                    assert!(d.notice.as_ref().unwrap().contains("Update the host"));
-                                } else {
-                                    assert_eq!(closes(d), vec![&TestTabRequest::Close("local".into(), parent.tab_id)]);
-                                    assert_eq!(d.pending_closes.len(), usize::from(peek));
+                                assert!(d.pending_closes.is_empty());
+                                assert!(d.peek.is_none());
+                                if has_children {
+                                    for child in children {
+                                        assert!(d.machines[0].background.iter().any(|(_, tab)| tab.id == child.tab_id && tab.is_running()));
+                                    }
                                 }
                             });
                         }
@@ -13166,9 +13232,53 @@ mod tests {
             }
 
             #[gpui::test]
+            fn historical_advertisement_does_not_change_cascade_dispatch(cx: &mut TestAppContext) {
+                let (view, cx, _, parent, _) = batch_fixture(cx, false, Some(concat!("parent_close_", "cascade_v1")), true);
+                click(cx, "close-tab");
+                cx.update(|_, app| assert_eq!(closes(view.read(app)), vec![&TestTabRequest::CloseCascade {
+                    host: "local".into(), identity: "daemon-local".into(), parent, peek: false,
+                }]));
+            }
+
+            #[gpui::test]
+            fn unsupported_cascade_does_not_close_a_stale_target(cx: &mut TestAppContext) {
+                for peek in [false, true] {
+                    for change in ["restarted", "exited", "removed", "promoted", "reconnected"] {
+                        if change == "promoted" && !peek { continue; }
+                        let (view, cx, mut catalog, parent, _) = batch_fixture(cx, peek, None, false);
+                        click(cx, if peek { "peek-end" } else { "close-tab" });
+                        let id = cx.update(|_, app| view.read(app).pending_closes.keys().next().unwrap().clone());
+                        let room = &mut catalog.rooms[usize::from(peek)];
+                        let index = room.tabs.iter().position(|tab| tab.id == parent.tab_id).unwrap();
+                        let mut inbox = HostBridge::new(&[]).take_inbox();
+                        match change {
+                            "restarted" => room.tabs[index].run_generation += 1,
+                            "exited" => room.tabs[index].runtime = TabRuntimeState::Exited { status: "done".into() },
+                            "removed" => { room.tabs.remove(index); }
+                            "promoted" => {
+                                let tab = room.tabs.remove(index);
+                                catalog.rooms[0].tabs.push(tab);
+                            }
+                            _ => inject(&view, cx, &mut inbox, BridgeEvent::StateChanged(ConnectionState::Connected {
+                                host_id: "daemon-local".into(), conn_id: 2, features: vec![],
+                            })),
+                        }
+                        let (conn_id, seq) = if change == "reconnected" { (2, 1) } else { (1, 2) };
+                        inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { conn_id, seq, catalog });
+                        inject(&view, cx, &mut inbox, unsupported(id, &parent, peek));
+                        cx.update(|_, app| {
+                            let d = view.read(app);
+                            assert_eq!(closes(d).len(), 1, "{change}, peek={peek}");
+                            assert!(d.pending_closes.is_empty());
+                        });
+                    }
+                }
+            }
+
+            #[gpui::test]
             fn plugin_owned_and_exited_roots_keep_single_close(cx: &mut TestAppContext) {
                 for exited in [false, true] {
-                    let (view, cx, mut catalog, parent, _) = batch_fixture(cx, false, Some(FEATURE_PARENT_CLOSE_CASCADE_V1), true);
+                    let (view, cx, mut catalog, parent, _) = batch_fixture(cx, false, None, true);
                     let plugin = catalog.rooms[1].tabs.iter().find_map(|tab| tab.plugin_origin.clone()).unwrap();
                     let root = &mut catalog.rooms[0].tabs[0];
                     if exited {
@@ -13185,7 +13295,7 @@ mod tests {
 
             #[gpui::test]
             fn peek_pending_allows_detach_and_late_reply_does_not_close_new_preview(cx: &mut TestAppContext) {
-                let (view, cx, mut catalog, parent, children) = batch_fixture(cx, true, Some(FEATURE_PARENT_CLOSE_CASCADE_V1), true);
+                let (view, cx, mut catalog, parent, children) = batch_fixture(cx, true, None, true);
                 click(cx, "peek-end");
                 click(cx, "peek-end");
                 let id = cx.update(|_, app| {
@@ -13216,6 +13326,9 @@ mod tests {
                 for change in ["removed", "promoted", "restarted"] {
                     let (view, cx, mut catalog, parent, _) = batch_fixture(cx, true, None, false);
                     click(cx, "peek-end");
+                    let cascade = cx.update(|_, app| view.read(app).pending_closes.keys().next().unwrap().clone());
+                    let mut inbox = HostBridge::new(&[]).take_inbox();
+                    inject(&view, cx, &mut inbox, unsupported(cascade, &parent, true));
                     let request = cx.update(|_, app| view.read(app).pending_closes.keys().next().unwrap().clone());
                     let index = catalog.rooms[1].tabs.iter().position(|tab| tab.id == parent.tab_id).unwrap();
                     match change {
@@ -13226,7 +13339,6 @@ mod tests {
                         }
                         _ => { catalog.rooms[1].tabs.remove(index); }
                     }
-                    let mut inbox = HostBridge::new(&[]).take_inbox();
                     inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { conn_id: 1, seq: 2, catalog });
                     inject(&view, cx, &mut inbox, BridgeEvent::TabCloseFailed {
                         tab_id: parent.tab_id, peek_request: Some(request), message: "stale result".into(),
@@ -13236,21 +13348,21 @@ mod tests {
                         assert!(d.pending_closes.is_empty());
                         assert_eq!(d.peek.is_some(), change == "restarted");
                         assert!(d.notice.is_none());
-                        assert_eq!(closes(d).len(), 1);
+                        assert_eq!(closes(d).len(), 2);
                     });
                 }
             }
 
             #[gpui::test]
             fn failed_close_refresh_settles_on_fresh_catalog(cx: &mut TestAppContext) {
-                let (view, cx, mut catalog, parent, _) = batch_fixture(cx, false, Some(FEATURE_PARENT_CLOSE_CASCADE_V1), false);
+                let (view, cx, mut catalog, parent, _) = batch_fixture(cx, false, None, false);
                 let other = catalog.rooms[0].tabs[1].id.clone();
                 click(cx, "close-tab");
                 let id = cx.update(|_, app| view.read(app).pending_closes.keys().next().unwrap().clone());
                 let mut inbox = HostBridge::new(&[]).take_inbox();
                 inject(&view, cx, &mut inbox, BridgeEvent::TabCloseCascadeFinished {
                     request_id: id.clone(), parent_tab_id: parent.tab_id.clone(), peek: false,
-                    result: Err(TabCloseCascadeError { message: "Close not confirmed".into(), uncertain: true }),
+                    outcome: TabCloseCascadeOutcome::Failed(TabCloseCascadeError { message: "Close not confirmed".into(), uncertain: true }),
                 });
                 cx.update(|_, app| view.update(app, |d, _| {
                     d.find_tab_mut("local", &other).unwrap().channel = Some(42);
@@ -13285,15 +13397,16 @@ mod tests {
             #[gpui::test]
             fn uncertain_close_waits_for_snapshot_and_disconnect_discards_late_replies(cx: &mut TestAppContext) {
                 for uncertain in [false, true] {
-                    let (view, cx, catalog, parent, _) = batch_fixture(cx, false, Some(FEATURE_PARENT_CLOSE_CASCADE_V1), false);
+                    let (view, cx, catalog, parent, _) = batch_fixture(cx, false, None, false);
                     click(cx, "close-tab");
                     let id = cx.update(|_, app| view.read(app).pending_closes.keys().next().unwrap().clone());
                     let mut inbox = HostBridge::new(&[]).take_inbox();
                     inject(&view, cx, &mut inbox, BridgeEvent::TabCloseCascadeFinished {
                         request_id: id.clone(), parent_tab_id: parent.tab_id.clone(), peek: false,
-                        result: Err(TabCloseCascadeError { message: "Close not confirmed".into(), uncertain }),
+                        outcome: TabCloseCascadeOutcome::Failed(TabCloseCascadeError { message: "Close not confirmed".into(), uncertain }),
                     });
                     cx.update(|_, app| view.update(app, |d, _| {
+                        assert_eq!(closes(d).len(), 1);
                         assert_eq!(d.pending_closes.contains_key(&id), uncertain);
                         assert_eq!(d.find_tab_mut("local", &parent.tab_id).unwrap().closing, uncertain);
                     }));
@@ -13306,7 +13419,7 @@ mod tests {
                         }));
                         let next = cx.update(|_, app| view.read(app).pending_closes.keys().next().unwrap().clone());
                         inject(&view, cx, &mut inbox, BridgeEvent::StateChanged(ConnectionState::Connected {
-                            host_id: "daemon-local".into(), conn_id: 2, features: vec![FEATURE_PARENT_CLOSE_CASCADE_V1.into()],
+                            host_id: "daemon-local".into(), conn_id: 2, features: vec![],
                         }));
                         inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { conn_id: 2, seq: 1, catalog });
                         inject(&view, cx, &mut inbox, finished(next, &parent, false, Some(CascadeSkipReason::AncestorFailed)));
@@ -14004,7 +14117,8 @@ mod tests {
                 let d = view.read(app);
                 assert!(d.active_overlay.is_none() && d.rename_input.is_none());
                 assert!(d.test_tab_requests.iter().any(|req| matches!(req,
-                    TestTabRequest::Close(host, tab) if host == "local" && *tab == record.tabs[1].id
+                    TestTabRequest::CloseCascade { host, parent, peek: false, .. }
+                        if host == "local" && parent.tab_id == record.tabs[1].id
                 )));
             });
         }
@@ -16428,10 +16542,11 @@ mod tests {
             use super::{TestAppContext, VisualTestContext, desktop};
             use crate::tests::{room_rec, split_room_rec, tab_rec};
             use crate::{
-                BridgeEvent, BridgeInbox, Catalog, ConnectionState, ControlMode, Desktop,
+                BridgeEvent, BridgeInbox, Catalog, CloseTargetRef, ConnectionState, ControlMode, Desktop,
                 HostBridge, HostProfile, MachineView, NavDir, RoomLayout, RoomRecord, RoomView,
                 SplitAxis, TestLaunchRequest, TestTabRequest, Vt, first_leaf,
             };
+            use crate::host_bridge::{TabCloseCascadeError, TabCloseCascadeOutcome};
             use gpui::{Context, Entity, KeyDownEvent, Keystroke, Modifiers, MouseButton};
 
             fn fixture<'a>(
@@ -16518,16 +16633,21 @@ mod tests {
                 BridgeEvent::CatalogUpdated { conn_id: 1, seq, catalog }
             }
 
-            fn failed(tab_id: &str) -> BridgeEvent {
-                BridgeEvent::TabCloseFailed {
-                    tab_id: tab_id.into(),
-                    peek_request: None,
-                    message: "Close failed".into(),
+            fn failed(d: &Desktop, tab_id: &str) -> BridgeEvent {
+                let (id, _) = d.pending_closes.iter().find(|(_, close)| close.tab_id == tab_id).unwrap();
+                BridgeEvent::TabCloseCascadeFinished {
+                    request_id: id.clone(), parent_tab_id: tab_id.into(), peek: false,
+                    outcome: TabCloseCascadeOutcome::Failed(TabCloseCascadeError {
+                        message: "Close failed".into(), uncertain: false,
+                    }),
                 }
             }
 
             fn close(tab_id: &str) -> TestTabRequest {
-                TestTabRequest::Close("local".into(), tab_id.into())
+                TestTabRequest::CloseCascade {
+                    host: "local".into(), identity: "local".into(), peek: false,
+                    parent: CloseTargetRef { tab_id: tab_id.into(), run_generation: 1 },
+                }
             }
 
             fn attach(room: &RoomRecord, index: usize) -> TestTabRequest {
@@ -16638,7 +16758,7 @@ mod tests {
                 cx.update(|_, app| view.update(app, |d, cx| {
                     d.focus_direction(NavDir::Left);
                     assert_eq!(d.room().unwrap().focused_tab_id(), Some(record.tabs[1].id.as_str()));
-                    inject(d, cx, &mut inbox, failed(&target));
+                    inject(d, cx, &mut inbox, failed(d, &target));
                     assert_eq!(d.pane_geometry().1.len(), 2);
                 }));
                 frame(cx);
@@ -16678,7 +16798,7 @@ mod tests {
                     assert_eq!(d.navigable_rooms()[0].room_id, first.id);
                     assert_eq!(d.machines[0].rooms.len(), 2);
                     assert_eq!(d.test_tab_requests, [close(&second.tabs[0].id), attach(&first, 0)]);
-                    inject(d, cx, &mut inbox, failed(&second.tabs[0].id));
+                    inject(d, cx, &mut inbox, failed(d, &second.tabs[0].id));
                     assert_eq!(d.active_room_id.as_ref(), Some(&first.id));
                     assert_eq!(d.navigable_rooms().len(), 2);
                 }));
@@ -16722,7 +16842,7 @@ mod tests {
                     assert!(d.control_target().is_none());
                     assert_eq!(d.test_tab_requests, [close(id)]);
                     d.room_mut().unwrap().tabs[0].channel = None;
-                    inject(d, cx, &mut inbox, failed(id));
+                    inject(d, cx, &mut inbox, failed(d, id));
                     assert!(!d.room().unwrap().tabs[0].closing);
                     assert_eq!(d.room().unwrap().focused_tab_id(), Some(id.as_str()));
                     assert_eq!(d.notice.as_deref(), Some("Close failed"));
@@ -16832,7 +16952,7 @@ mod tests {
                     inject(d, cx, &mut inbox, catalog(3, vec![removed.clone()]));
                     inject(d, cx, &mut inbox, catalog(2, vec![record.clone()]));
                     inject(d, cx, &mut inbox, catalog(4, vec![removed]));
-                    inject(d, cx, &mut inbox, failed(b));
+                    inject(d, cx, &mut inbox, failed(d, b));
                     assert_eq!(d.room().unwrap().focused_tab_id(), Some(c.as_str()));
                     assert_eq!(d.room().unwrap().tabs.len(), 2);
                     assert_eq!(d.notice.as_deref(), Some("Close failed"));
@@ -16858,9 +16978,9 @@ mod tests {
                         room_id: record.id.clone(), tab_id: b.clone(),
                     });
                     assert!(d.pending_select.is_none());
-                    inject(d, cx, &mut inbox, failed(b));
+                    inject(d, cx, &mut inbox, failed(d, b));
                     assert_eq!(d.notice.as_deref(), Some("Close failed"));
-                    assert_eq!(d.room().unwrap().tabs[1].status, "Close failed");
+                    assert!(!d.room().unwrap().is_tab_closing(b));
                     assert_eq!(projected(d).len(), 3);
                     inject(d, cx, &mut inbox, catalog(2, vec![record.clone()]));
                     assert_eq!(d.room().unwrap().focused_tab_id(), Some(c.as_str()));

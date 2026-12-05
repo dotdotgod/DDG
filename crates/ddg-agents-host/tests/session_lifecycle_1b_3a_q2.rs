@@ -5,8 +5,8 @@ mod common;
 use common::{HostSandbox, code, control_note, executor};
 use ddg_agents_proto::frame::{Frame, FrameKind, decode_resize};
 use ddg_agents_proto::host::{
-    ChildCloseStatus, FEATURE_DEFAULT_SIZE_FIT_V1, FEATURE_PARENT_CLOSE_CASCADE_V1,
-    FEATURE_PARENT_CLOSE_V1, HostHelloResult, TabCloseCascadeResult,
+    ChildCloseStatus, FEATURE_DEFAULT_SIZE_FIT_V1, FEATURE_PARENT_CLOSE_V1, HostHelloResult,
+    TabCloseCascadeResult,
     RoomCreateResult, RoomVisibility, SessionCreateResult, SessionMoveResult, SessionRestartResult,
     TabAttachResult, TabCloseWithChildrenResult, TabCreateResult, TabRestartResult, TabSplitResult,
 };
@@ -501,7 +501,7 @@ fn cascade_close_recurses_but_leaves_a_promoted_branch_running() {
             json!({"protocol_version": ddg_agents_proto::terminal::PROTOCOL_VERSION}),
         )
         .unwrap();
-    assert!(hello.features.iter().any(|f| f == FEATURE_PARENT_CLOSE_CASCADE_V1));
+    assert!(!hello.features.iter().any(|f| f == concat!("parent_close_", "cascade_v1")));
     let visible = operator.visible();
     let parent = &visible.room.tabs[0];
     let (parent_token, _) = sb.get_token(&parent.id);

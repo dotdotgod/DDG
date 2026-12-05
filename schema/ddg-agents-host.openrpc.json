@@ -9850,7 +9850,7 @@
           "type": "object"
         }
       },
-      "summary": "Operator-only: close a parent run first, then recursively close eligible published same-host hidden ordinary descendants in breadth-first (BFS) order. Requires parent_close_cascade_v1."
+      "summary": "Operator-only: close a parent run first, then recursively close eligible published same-host hidden ordinary descendants in breadth-first (BFS) order."
     },
     {
       "name": "host.tab_restart",

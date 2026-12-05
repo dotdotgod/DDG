@@ -1034,7 +1034,7 @@ fn tab_drag_close_click_outside_escape_and_blur(cx: &mut TestAppContext) {
     click(cx, "close-tab");
     cx.update(|_, app| {
         let d = view.read(app);
-        assert!(d.test_tab_requests.iter().any(|request| matches!(request, crate::TestTabRequest::Close(_, id) if *id == split_room_rec().tabs[0].id)));
+        assert!(d.test_tab_requests.iter().any(|request| matches!(request, crate::TestTabRequest::CloseCascade { parent, peek: false, .. } if parent.tab_id == split_room_rec().tabs[0].id)));
         assert_eq!(layout_writes(d), 0);
     });
 }

@@ -239,13 +239,41 @@ pub enum BridgeEvent {
         request_id: String,
         parent_tab_id: TabId,
         peek: bool,
-        result: Result<TabCloseCascadeResult, TabCloseCascadeError>,
+        outcome: TabCloseCascadeOutcome,
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TabCloseCascadeOutcome {
+    Completed(TabCloseCascadeResult),
+    Unsupported,
+    Failed(TabCloseCascadeError),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabCloseCascadeError {
     pub message: String,
     pub uncertain: bool,
+}
+
+impl TabCloseCascadeOutcome {
+    fn from_rpc(result: Result<TabCloseCascadeResult, ddg_agents_proto::rpc::RpcError>) -> Self {
+        use ddg_agents_transport::client::{CLOSE_REQUEST_NOT_SENT, is_unsupported_tab_close_cascade};
+
+        match result {
+            Ok(result) => Self::Completed(result),
+            Err(error) if is_unsupported_tab_close_cascade(&error) => Self::Unsupported,
+            Err(error) => {
+                let uncertain = error.data.code.as_deref() != Some(CLOSE_REQUEST_NOT_SENT);
+                let message = if uncertain {
+                    format!("The end request was not confirmed: {}. Inspect current sessions before trying again.", error.message)
+                } else {
+                    error.message
+                };
+                Self::Failed(TabCloseCascadeError { message, uncertain })
+            }
+        }
+    }
 }
 
 pub enum TabFrame {
@@ -2444,21 +2472,11 @@ impl HostBridge {
             host_id: identity.to_owned(), parent, request_id: request_id.clone(),
         };
         self.rt.spawn(async move {
-            use ddg_agents_transport::client::CLOSE_REQUEST_NOT_SENT;
-
             let request_id = params.request_id.clone();
             let parent_tab_id = params.parent.tab_id.clone();
-            let result = client.tab_close_cascade_on_conn(conn_id, params).await.map_err(|error| {
-                let uncertain = !matches!(error.data.code.as_deref(), Some(CLOSE_REQUEST_NOT_SENT | "host_update_required"));
-                let message = if uncertain {
-                    format!("The end request was not confirmed: {}. Inspect current sessions before trying again.", error.message)
-                } else {
-                    error.message
-                };
-                TabCloseCascadeError { message, uncertain }
-            });
+            let outcome = TabCloseCascadeOutcome::from_rpc(client.tab_close_cascade_on_conn(conn_id, params).await);
             let _ = tx.send(BridgeMessage::Host(host, generation,
-                BridgeEvent::TabCloseCascadeFinished { request_id, parent_tab_id, peek, result }));
+                BridgeEvent::TabCloseCascadeFinished { request_id, parent_tab_id, peek, outcome }));
         });
         Some(request_id)
     }
@@ -2808,12 +2826,29 @@ async fn ut08_managed_bridge_refresh_reuses_subscription_and_old_connection_cann
     }).await.expect("isolated bridge fixture timed out");
 }
 
+#[cfg(test)]
+#[test]
+fn cascade_close_ambiguous_errors_are_uncertain() {
+    use ddg_agents_proto::rpc::{ErrorKind, RpcError};
+
+    for error in [
+        RpcError::new(ErrorKind::Unavailable, "request timed out", None),
+        RpcError::new(ErrorKind::Unavailable, "broken pipe", None),
+        RpcError::session_not_found("session missing"),
+        RpcError::generation_mismatch("session restarted"),
+        RpcError::permission_denied("denied"),
+        RpcError::not_found("not found"),
+    ] {
+        assert!(matches!(TabCloseCascadeOutcome::from_rpc(Err(error)),
+            TabCloseCascadeOutcome::Failed(TabCloseCascadeError { uncertain: true, .. })));
+    }
+}
+
 #[cfg(all(test, unix))]
 #[tokio::test]
 async fn cascade_close_bridge_pins_connection_and_classifies_delivery() {
     use ddg_agents_proto::frame::{CONTROL_CHANNEL, Frame, FrameKind, HEADER_LEN, decode_header};
-    use ddg_agents_proto::host::FEATURE_PARENT_CLOSE_CASCADE_V1;
-    use ddg_agents_proto::rpc::{Request, Response};
+    use ddg_agents_proto::rpc::{Request, Response, RpcError};
     use ddg_agents_proto::terminal::PROTOCOL_VERSION;
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -2836,16 +2871,16 @@ async fn cascade_close_bridge_pins_connection_and_classifies_delivery() {
     }
 
     async fn finished(inbox: &mut BridgeInbox, expected_id: &str, expected_peek: bool)
-        -> Result<TabCloseCascadeResult, TabCloseCascadeError>
+        -> TabCloseCascadeOutcome
     {
         loop {
             let event = inbox.recv().await.unwrap().message;
             if let BridgeMessage::Host(profile, Some(_), BridgeEvent::TabCloseCascadeFinished {
-                request_id, parent_tab_id, peek, result,
+                request_id, parent_tab_id, peek, outcome,
             }) = event {
                 assert_eq!((profile.as_str(), request_id.as_str(), parent_tab_id.as_str(), peek),
                     ("local", expected_id, "parent", expected_peek));
-                return result;
+                return outcome;
             }
         }
     }
@@ -2867,7 +2902,7 @@ async fn cascade_close_bridge_pins_connection_and_classifies_delivery() {
         assert_eq!(hello.method, "hello");
         let response = Response::ok(hello.id, json!({
             "protocol_version": PROTOCOL_VERSION, "host_id": "fixture", "conn_id": 7,
-            "boot_generation": 1, "features": [FEATURE_PARENT_CLOSE_CASCADE_V1],
+            "boot_generation": 1, "features": [],
         }));
         peer.get_mut().write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes()).await.unwrap();
         let req = request(&mut peer).await;
@@ -2877,11 +2912,19 @@ async fn cascade_close_bridge_pins_connection_and_classifies_delivery() {
         let parent = CloseTargetRef { tab_id: "parent".into(), run_generation: 3 };
         for (identity, conn_id) in [("wrong-identity", 7), ("fixture", 6)] {
             let id = bridge.close_tab_cascade("local", identity, conn_id, parent.clone(), true).unwrap();
-            let error = finished(&mut inbox, &id, true).await.err().expect("stale close rejected");
-            assert!(!error.uncertain);
-            assert_eq!(error.message, "Connection changed before the session could be ended.");
+            assert_eq!(finished(&mut inbox, &id, true).await, TabCloseCascadeOutcome::Failed(TabCloseCascadeError {
+                uncertain: false, message: "Connection changed before the session could be ended.".into(),
+            }));
         }
-        let mut previous = None;
+        let id = bridge.close_tab_cascade("local", "fixture", 7, parent.clone(), false).unwrap();
+        let req = request(&mut peer).await;
+        assert_eq!(req.method, "host.tab_close_cascade");
+        let error = RpcError::not_found(r#"unknown method "host.tab_close_cascade""#);
+        let payload = serde_json::to_vec(&Response::err(req.id, error)).unwrap();
+        peer.get_mut().write_all(&Frame::data(CONTROL_CHANNEL, payload).encode().unwrap()).await.unwrap();
+        assert_eq!(finished(&mut inbox, &id, false).await, TabCloseCascadeOutcome::Unsupported);
+
+        let mut previous = Some(id);
         for peek in [false, true] {
             let id = bridge.close_tab_cascade("local", "fixture", 7, parent.clone(), peek).unwrap();
             assert_ne!(previous.as_ref(), Some(&id));
@@ -2894,13 +2937,15 @@ async fn cascade_close_bridge_pins_connection_and_classifies_delivery() {
             if peek {
                 // Disconnect after reading the request, before sending any result.
                 drop(peer);
-                let error = finished(&mut inbox, &id, peek).await.err().expect("lost reply is uncertain");
-                assert!(error.uncertain);
+                assert!(matches!(finished(&mut inbox, &id, peek).await,
+                    TabCloseCascadeOutcome::Failed(TabCloseCascadeError { uncertain: true, .. })));
                 return;
             }
             let outcome = json!({"removed_room": true, "descendants": []});
             reply(&mut peer, req.id, outcome.clone()).await;
-            let result = finished(&mut inbox, &id, peek).await.ok().expect("reply delivered");
+            let TabCloseCascadeOutcome::Completed(result) = finished(&mut inbox, &id, peek).await else {
+                panic!("expected completed cascade");
+            };
             assert_eq!(serde_json::to_value(result).unwrap(), outcome);
         }
     }).await.expect("isolated cascade-close bridge fixture timed out");
