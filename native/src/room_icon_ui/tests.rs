@@ -819,6 +819,38 @@ fn repo(index: usize) -> AttachedRepoRecord {
     }
 }
 
+#[test]
+fn room_icon_hint_copy_and_precedence() {
+    use super::room_icon_hint;
+
+    assert_eq!(room_icon_hint(true, true), None);
+    assert_eq!(
+        room_icon_hint(true, false),
+        Some("This host daemon does not support room icons yet. You can still rename the room.")
+    );
+    for supported in [true, false] {
+        assert_eq!(room_icon_hint(false, supported), Some("Host is disconnected."));
+    }
+}
+
+#[gpui::test]
+fn edit_room_renders_icon_hint_only_for_warnings(cx: &mut TestAppContext) {
+    for supported in [true, false] {
+        let (view, cx, _) = fixture(cx, supported);
+        open_inactive(cx);
+        assert!(cx.debug_bounds("room-icon-preview").is_some());
+        assert_eq!(cx.debug_bounds("room-icon-hint").is_some(), !supported);
+        if supported {
+            cx.update(|_, app| view.update(app, |d, cx| {
+                d.bridge.test_room_icons.as_mut().unwrap().connections.remove("local");
+                cx.notify();
+            }));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("room-icon-hint").is_some(), "disconnected");
+        }
+    }
+}
+
 #[gpui::test]
 fn edit_room_stays_single_input_and_preserves_drafts_on_auto_repo_update(cx: &mut TestAppContext) {
     let (view, cx, _) = fixture(cx, true);

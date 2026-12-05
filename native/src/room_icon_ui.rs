@@ -27,6 +27,16 @@ const DELETE_SENT: &str = "Room delete was already sent to the host; waiting for
 const DELETE_LOST: &str = "Connection lost while deleting room. Check the room after reconnecting.";
 const MEMBERSHIP_CHANGED: &str = "Room sessions changed. Click Delete again to confirm.";
 
+fn room_icon_hint(connected: bool, supported: bool) -> Option<&'static str> {
+    if !connected {
+        Some("Host is disconnected.")
+    } else if !supported {
+        Some("This host daemon does not support room icons yet. You can still rename the room.")
+    } else {
+        None
+    }
+}
+
 #[derive(Default)]
 pub(crate) enum RoomIconDraft {
     #[default]
@@ -832,13 +842,6 @@ impl Desktop {
         } else {
             text
         };
-        let hint = if !connected {
-            "Host is disconnected."
-        } else if !edit.supported() {
-            "This host daemon does not support room icons yet. You can still rename the room."
-        } else {
-            "PNG, JPEG, WebP, SVG, or ICO · Synced on host"
-        };
         Some(
             div()
                 .flex()
@@ -898,7 +901,15 @@ impl Desktop {
                                     .child("Reset to Initial"),
                                 ),
                         )
-                        .child(div().text_xs().text_color(rgb(0xbcbcbc)).child(hint)),
+                        .when_some(room_icon_hint(connected, edit.supported()), |controls, hint| {
+                            controls.child(
+                                div()
+                                    .debug_selector(|| "room-icon-hint".into())
+                                    .text_xs()
+                                    .text_color(rgb(0xbcbcbc))
+                                    .child(hint),
+                            )
+                        }),
                 ),
         )
     }
