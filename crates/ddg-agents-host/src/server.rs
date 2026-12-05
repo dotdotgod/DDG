@@ -14,7 +14,7 @@ use ddg_agents_proto::frame::{
 };
 use ddg_agents_proto::host::{
     FEATURE_AGENT_RESUME_V1, FEATURE_AGENT_PRESETS_V1, FEATURE_DEFAULT_SIZE_FIT_V1,
-    FEATURE_PARENT_CLOSE_CASCADE_V1, FEATURE_PARENT_CLOSE_V1, FEATURE_PLUGINS_V1, FEATURE_ROOM_DELETE_V1, RoomDeleteParams,
+    FEATURE_PARENT_CLOSE_V1, FEATURE_PLUGINS_V1, FEATURE_ROOM_DELETE_V1, RoomDeleteParams,
     FEATURE_ROOM_ICONS_V1, FEATURE_TAB_CREATE_NAME_V1,
     HostAgentPresetsDetectParams, HostHelloResult,
     MsgRecvParams, PluginActionRunParams, PluginBadgesGetParams, PluginInspectParams,
@@ -541,7 +541,6 @@ async fn dispatch_rpc(
                     FEATURE_AGENT_PRESETS_V1.into(),
                     FEATURE_AGENT_RESUME_V1.into(),
                     FEATURE_PARENT_CLOSE_V1.into(),
-                    FEATURE_PARENT_CLOSE_CASCADE_V1.into(),
                     FEATURE_ROOM_DELETE_V1.into(),
                     FEATURE_TAB_CREATE_NAME_V1.into(),
                     FEATURE_PLUGINS_V1.into(),

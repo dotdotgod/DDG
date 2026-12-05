@@ -19,7 +19,7 @@ use ddg_agents_proto::host::{
     HostAgentPresetsDetectParams, HostAgentPresetsDetectResult, PresetDetectStatus,
 };
 use ddg_agents_proto::host::{
-    Catalog, CatalogSubscribeResult, ExecutorSpec, FEATURE_PARENT_CLOSE_CASCADE_V1,
+    Catalog, CatalogSubscribeResult, ExecutorSpec,
     FEATURE_PARENT_CLOSE_V1, FEATURE_ROOM_DELETE_V1, RoomDeleteParams, RoomDeleteResult,
     HostEvent as WireHostEvent, HostHelloResult,
     ListHostsParams, ListHostsResult, MsgRecvParams, MsgRecvResult, MsgSendParams, MsgSendResult,
@@ -90,6 +90,14 @@ pub const CLOSE_REQUEST_NOT_SENT: &str = "close_request_not_sent";
 const WORKTREE_RPC_TIMEOUT: Duration = Duration::from_secs(90);
 const PRESET_DETECT_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_PRESET_DETECTION_ITEMS: usize = 32;
+
+/// Only a method-not-found reply makes it safe to attempt a single close instead.
+pub fn is_unsupported_tab_close_cascade(error: &RpcError) -> bool {
+    error.data.code.is_none()
+        && ((error.data.kind == ErrorKind::NotFound
+            && error.message == r#"unknown method "host.tab_close_cascade""#)
+            || error.code == -32601)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PresetDetectOutcome {
@@ -1846,12 +1854,6 @@ impl HostClient {
         timeout: Duration,
     ) -> Result<TabCloseCascadeResult, RpcError> {
         let conn = self.close_connection(&params.host_id, expected_conn_id)?;
-        if !conn.supports_feature(FEATURE_PARENT_CLOSE_CASCADE_V1) {
-            return Err(RpcError::with_code(
-                ErrorKind::Unavailable, "host_update_required",
-                "host does not advertise parent_close_cascade_v1", None,
-            ));
-        }
         self.close_call_on(conn, "host.tab_close_cascade", json!(params), timeout).await
     }
 
@@ -1895,6 +1897,10 @@ impl HostClient {
             } else if matches!(error.data.code.as_deref(), Some(CLOSE_REQUEST_NOT_SENT | "host_update_required")) {
                 // A remote code is not evidence that the writer never queued the request.
                 error.data.code = None;
+                // Stripping a reserved code must not make an ambiguous reply eligible for fallback.
+                if method == "host.tab_close_cascade" && is_unsupported_tab_close_cascade(&error) {
+                    return RpcError::new(ErrorKind::Unavailable, error.message, error.data.hint);
+                }
             }
             error
         });
@@ -3134,7 +3140,7 @@ mod tests {
 
     #[tokio::test]
     async fn room_delete_rejects_unsupported_and_stale_before_enqueue() {
-        let (client, _, mut peer) = mock_client_with_features(vec![FEATURE_PARENT_CLOSE_CASCADE_V1.into()]);
+        let (client, _, mut peer) = mock_client_with_features(vec![FEATURE_PARENT_CLOSE_V1.into()]);
         assert!(!client.supports_room_delete());
         for (id, code) in [(1, "host_update_required"), (2, CLOSE_REQUEST_NOT_SENT)] {
             let err = client.room_delete_on_conn(id, room_delete_params()).await.unwrap_err();
@@ -3183,12 +3189,67 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cascade_unsupported_requires_definitive_method_not_found() {
+        let legacy = RpcError::not_found(r#"unknown method "host.tab_close_cascade""#);
+        let standard = RpcError { code: -32601, message: "Method not found".into(), ..legacy.clone() };
+        assert!(is_unsupported_tab_close_cascade(&legacy));
+        assert!(is_unsupported_tab_close_cascade(&standard));
+        for error in [
+            RpcError::with_code(ErrorKind::NotFound, CLOSE_REQUEST_NOT_SENT, &legacy.message, None),
+            RpcError::session_not_found(&legacy.message),
+            RpcError::room_not_found(&legacy.message),
+            RpcError::host_not_found(&legacy.message),
+            RpcError::generation_mismatch(&legacy.message),
+            RpcError::session_not_running(&legacy.message),
+            RpcError::permission_denied(&legacy.message),
+            RpcError::not_found("not found"),
+            RpcError::not_found(r#"unknown method "host.tab_close""#),
+            RpcError::new(ErrorKind::Unavailable, "request timed out", None),
+            RpcError::new(ErrorKind::Unavailable, "broken pipe", None),
+            RpcError::new(ErrorKind::Unavailable, "host connection changed during close request", None),
+            RpcError { code: -32601, ..RpcError::permission_denied("denied") },
+        ] {
+            assert!(!is_unsupported_tab_close_cascade(&error), "{error:?}");
+        }
+    }
+
     #[tokio::test]
-    async fn cascade_requires_capability_and_pinned_connection() {
-        let (client, _, mut peer) = mock_client_with_features(vec![FEATURE_PARENT_CLOSE_V1.into()]);
+    async fn cascade_sends_with_or_without_historical_advertisement() {
+        for features in [vec![], vec![concat!("parent_close_", "cascade_v1").into()]] {
+            let (client, _, mut peer) = mock_client_with_features(features);
+            let params = cascade_params();
+            let (result, _) = tokio::join!(client.tab_close_cascade_on_conn(1, params.clone()),
+                rpc_reply(&mut peer, "host.tab_close_cascade", json!(params), json!({"removed_room": true, "descendants": []})));
+            assert!(result.unwrap().removed_room);
+        }
+    }
+
+    #[tokio::test]
+    async fn cascade_reserved_remote_codes_do_not_become_unsupported() {
+        for code in [CLOSE_REQUEST_NOT_SENT, "host_update_required"] {
+            for (number, message) in [(-32001, r#"unknown method "host.tab_close_cascade""#), (-32601, "Method not found")] {
+                let (client, _, mut peer) = mock_client_with_features(vec![]);
+                let mut close = Box::pin(client.tab_close_cascade_on_conn(1, cascade_params()));
+                let frame = tokio::select! {
+                    frame = read_frame(&mut peer) => frame,
+                    result = &mut close => panic!("returned before enqueue: {result:?}"),
+                };
+                let request: Request = serde_json::from_slice(&frame.payload).unwrap();
+                let error = RpcError { code: number, ..RpcError::with_code(ErrorKind::NotFound, code, message, None) };
+                let reply = Response::err(request.id, error);
+                peer.write_all(&Frame::data(CONTROL_CHANNEL, serde_json::to_vec(&reply).unwrap()).encode().unwrap()).await.unwrap();
+                let error = close.await.unwrap_err();
+                assert!(error.data.code.is_none());
+                assert!(!is_unsupported_tab_close_cascade(&error));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cascade_requires_pinned_connection() {
+        let (client, _, mut peer) = mock_client_with_features(vec![]);
         let params = cascade_params();
-        let unsupported = client.tab_close_cascade_on_conn(1, params.clone()).await.unwrap_err();
-        assert_eq!(unsupported.data.code.as_deref(), Some("host_update_required"));
         let mut wrong = params.clone();
         wrong.host_id = "other".into();
         for (conn_id, params) in [(1, wrong), (7, params)] {
@@ -3201,8 +3262,7 @@ mod tests {
 
     #[tokio::test]
     async fn cascade_rejects_old_request_and_reply_on_same_host_replacement() {
-        let features = vec![FEATURE_PARENT_CLOSE_CASCADE_V1.into()];
-        let (client, _, mut peer) = mock_client_with_features(features.clone());
+        let (client, _, mut peer) = mock_client_with_features(vec![]);
         let old = client.require_connection().unwrap();
         let params = cascade_params();
         let mut close = Box::pin(client.tab_close_cascade_on_conn(1, params.clone()));
@@ -3214,11 +3274,12 @@ mod tests {
         assert_eq!(request.method, "host.tab_close_cascade");
         assert_eq!(request.params, json!(params));
         let (reply, _) = old.pending.lock().unwrap().remove(&request.id.as_u64().unwrap()).unwrap();
-        reply.send(Response::ok(request.id, json!({"removed_room": true, "descendants": []}))).unwrap();
+        reply.send(Response::err(request.id, RpcError::not_found(r#"unknown method "host.tab_close_cascade""#))).unwrap();
         client.clear_active();
-        let mut replacement = install_mock_connection_with_id(&client, features, 2);
+        let mut replacement = install_mock_connection_with_id(&client, vec![], 2);
         let stale_reply = close.await.unwrap_err();
         assert!(stale_reply.message.contains("connection changed"));
+        assert!(!is_unsupported_tab_close_cascade(&stale_reply));
         assert_ne!(stale_reply.data.code.as_deref(), Some(CLOSE_REQUEST_NOT_SENT));
         let stale_request = client.tab_close_cascade_on_conn(1, params).await.unwrap_err();
         assert_eq!(stale_request.data.code.as_deref(), Some(CLOSE_REQUEST_NOT_SENT));
@@ -3228,7 +3289,7 @@ mod tests {
 
     #[tokio::test]
     async fn cascade_closed_writer_is_known_unsent() {
-        let (client, _, peer) = mock_client_with_features(vec![FEATURE_PARENT_CLOSE_CASCADE_V1.into()]);
+        let (client, _, peer) = mock_client_with_features(vec![]);
         let conn = client.require_connection().unwrap();
         drop(peer);
         tokio::time::timeout(Duration::from_secs(2), conn.tx.closed()).await.unwrap();
@@ -3240,7 +3301,7 @@ mod tests {
     #[tokio::test]
     async fn cascade_mock_timeout_after_enqueue_is_uncertain_and_cleans_pending() {
         assert_eq!(CASCADE_CLOSE_RPC_TIMEOUT, Duration::from_secs(120));
-        let (client, _, mut peer) = mock_client_with_features(vec![FEATURE_PARENT_CLOSE_CASCADE_V1.into()]);
+        let (client, _, mut peer) = mock_client_with_features(vec![]);
         let params = cascade_params();
         let (result, frame) = tokio::join!(
             client.tab_close_cascade_on_conn_with_timeout(1, params.clone(), Duration::from_millis(20)),
@@ -3251,6 +3312,7 @@ mod tests {
         assert_eq!(request.params, json!(params));
         let error = result.unwrap_err();
         assert!(error.message.contains("timed out"));
+        assert!(!is_unsupported_tab_close_cascade(&error));
         assert_ne!(error.data.code.as_deref(), Some(CLOSE_REQUEST_NOT_SENT));
         assert!(client.require_connection().unwrap().pending.lock().unwrap().is_empty());
     }

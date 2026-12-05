@@ -20,7 +20,6 @@ pub const FEATURE_AGENT_PRESETS_V1: &str = "agent_presets_v1";
 pub const FEATURE_AGENT_RESUME_V1: &str = "agent_resume_v1";
 pub const FEATURE_TAB_CREATE_NAME_V1: &str = "tab_create_name_v1";
 pub const FEATURE_PARENT_CLOSE_V1: &str = "parent_close_v1";
-pub const FEATURE_PARENT_CLOSE_CASCADE_V1: &str = "parent_close_cascade_v1";
 pub const FEATURE_ROOM_DELETE_V1: &str = "room_delete_v1";
 pub const FEATURE_ROOM_ICONS_V1: &str = "room_icons_v1";
 pub const MAX_ROOM_ICON_BYTES: usize = 128 * 1024;
