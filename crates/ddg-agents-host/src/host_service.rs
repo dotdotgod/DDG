@@ -1,9 +1,11 @@
 //! Room/session lifecycle, catalog transactions, and terminal event handling.
 
 use crate::catalog_store::{
-    SESSION_ENV_KEYS, catalog_bytes, display_name, folder_basename, has_visible_room,
-    is_reserved_env, load_catalog, reconcile_with_live_ptys, save_catalog,
+    SESSION_ENV_KEYS, catalog_bytes, classify_for_startup, display_name, folder_basename,
+    has_visible_room, is_reserved_env, load_snapshot, reconcile_with_live_ptys, save_catalog,
 };
+#[cfg(all(test, unix))]
+use crate::catalog_store::load_catalog;
 use crate::hub::{Caller, Relay};
 use crate::paths::{self, Paths};
 use crate::plugin_host::{PluginHost, PluginOutbox, origin_parts};
@@ -507,12 +509,13 @@ impl HostService {
         relay: Relay,
         restored: Option<TokenStore>,
     ) -> io::Result<Arc<Self>> {
+        let snapshot = classify_for_startup(&paths.catalog_file)?;
         paths.create_dirs()?;
         let audit = open_audit(&paths.state_dir.join("host.log"))?;
         let restoring = restored.is_some();
         let (term, ptys, ch, rx) = Self::connect_terminal(&paths, !restoring).await?;
         let host_id = term.hello.server_id.clone();
-        let (mut catalog, reset_notice) = load_catalog(&paths.catalog_file, &host_id)?;
+        let (mut catalog, reset_notice) = load_snapshot(&paths.catalog_file, &host_id, snapshot)?;
         if !restoring {
             Self::kill_legacy_ptys(&term, &ptys).await?;
         }

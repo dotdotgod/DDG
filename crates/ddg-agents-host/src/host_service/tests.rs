@@ -492,6 +492,30 @@ async fn auto_repo_switch_while_restart_spawns_cannot_restore_scope() {
 }
 
 #[tokio::test]
+async fn legacy_catalog_rejects_cold_and_restored_start_before_terminal_connect() {
+    let f = Fixture::new(Catalog::empty("test")).await;
+    let paths = &f.host.paths;
+    fs::remove_file(&paths.terminal_sock).unwrap();
+    let listener = UnixListener::bind(&paths.terminal_sock).unwrap();
+    let legacy = br#"{"schema_version":2,"rooms":[{"id":-1}]}"#;
+    fs::write(&paths.catalog_file, legacy).unwrap();
+    let audit = paths.state_dir.join("host.log");
+    fs::remove_file(&audit).unwrap();
+    for restored in [None, Some(TokenStore::default())] {
+        tokio::select! {
+            biased;
+            connected = listener.accept() => panic!("unexpected terminal connection: {connected:?}"),
+            result = HostService::start(paths.clone(), Relay::default(), restored) => {
+                let error = result.err().expect("legacy startup must fail");
+                assert!(error.get_ref().unwrap().is::<crate::catalog_store::LegacyCatalog>());
+            }
+        }
+        assert_eq!(fs::read(&paths.catalog_file).unwrap(), legacy);
+        assert!(!audit.exists());
+    }
+}
+
+#[tokio::test]
 async fn auto_repo_reconciles_persisted_rooms_on_cold_start() {
     assert_startup_auto_repos(None).await;
 }
