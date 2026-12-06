@@ -68,7 +68,6 @@ struct Operations {
     in_flight_closes: HashSet<String>,
     spawning: HashMap<(String, u64), watch::Sender<()>>,
     idempotency: HashMap<IdempotencyKey, Option<Value>>,
-    close_batch_requests: HashMap<String, CloseBatchRequestState>,
     close_cascade_requests: CloseCascadeCache,
     in_flight_room_deletes: HashSet<RoomId>,
     room_delete_requests: HashMap<String, (RoomDeleteParams, RoomDeleteState)>,
@@ -130,12 +129,6 @@ impl Guard<'_> {
                 .insert(key.clone(), Some(result));
         }
     }
-}
-
-enum CloseBatchRequestState {
-    InFlight(TabCloseWithChildrenParams),
-    Completed(TabCloseWithChildrenParams, TabCloseWithChildrenResult),
-    Uncertain(TabCloseWithChildrenParams, String),
 }
 
 const CLOSE_CASCADE_CACHE_LIMIT: usize = 256;
@@ -228,7 +221,6 @@ impl Operations {
 }
 
 enum CloseRequestNamespace {
-    Batch,
     Cascade,
     RoomDelete(RoomId),
 }
@@ -289,16 +281,6 @@ impl Drop for CloseBatchGuard {
     fn drop(&mut self) {
         let mut st = self.host.lock();
         match self.namespace {
-            CloseRequestNamespace::Batch => {
-                if let Some(state @ CloseBatchRequestState::InFlight(_)) =
-                    st.ops.close_batch_requests.get_mut(&self.request_id)
-                {
-                    let CloseBatchRequestState::InFlight(params) = state else {
-                        unreachable!()
-                    };
-                    *state = CloseBatchRequestState::Uncertain(params.clone(), "request cancelled".into());
-                }
-            }
             CloseRequestNamespace::Cascade => {
                 if let Some((_, state @ CloseCascadeState::InFlight)) =
                     st.ops.close_cascade_requests.requests.get_mut(&self.request_id)
@@ -2277,173 +2259,6 @@ impl HostService {
         self.close_reserved(&tab).await
     }
 
-    pub async fn tab_close_with_children(
-        self: &Arc<Self>,
-        params: TabCloseWithChildrenParams,
-    ) -> Result<TabCloseWithChildrenResult, RpcError> {
-        if params.request_id.trim().is_empty() || params.request_id.len() > 256 {
-            return Err(RpcError::invalid_params(
-                "request_id must be non-empty and at most 256 bytes",
-            ));
-        }
-        if params.host_id != self.host_id {
-            return Err(conflict("host identity mismatch"));
-        }
-        if params.parent.run_generation == 0 {
-            return Err(RpcError::invalid_params(
-                "parent run_generation must be >= 1",
-            ));
-        }
-        if params.children.len() > MAX_CLOSE_CHILDREN {
-            return Err(RpcError::invalid_params("too many child targets"));
-        }
-        let mut ids = HashSet::new();
-        for child in &params.children {
-            if child.run_generation == 0 {
-                return Err(RpcError::invalid_params(
-                    "child run_generation must be >= 1",
-                ));
-            }
-            if child.tab_id == params.parent.tab_id {
-                return Err(RpcError::invalid_params("parent cannot appear in children"));
-            }
-            if !ids.insert(child.tab_id.as_str()) {
-                return Err(RpcError::invalid_params("duplicate child tab_id"));
-            }
-        }
-
-        let (mut batch, parent, mut outcomes, children) = {
-            let mut st = self.lock();
-            if let Some(request) = st.ops.close_batch_requests.get(&params.request_id) {
-                use CloseBatchRequestState::*;
-                let stored = match request {
-                    InFlight(stored) | Completed(stored, _) | Uncertain(stored, _) => stored,
-                };
-                if stored != &params {
-                    return Err(conflict(
-                        "request_id already used with different parameters",
-                    ));
-                }
-                return match request {
-                    InFlight(_) => Err(conflict("idempotent request is already in flight")),
-                    Completed(_, result) => Ok(result.clone()),
-                    Uncertain(_, message) => Err(conflict(&format!(
-                        "previous request outcome uncertain: {message}"
-                    ))),
-                };
-            }
-            let (_, parent) = find_tab(&st.catalog, &params.parent.tab_id)?;
-            if is_overlay(parent) {
-                return Err(conflict("use plugin_overlay_close to terminate an overlay"));
-            }
-            if close_batch_busy(&st.ops, parent) {
-                return Err(conflict("session lifecycle operation in flight"));
-            }
-            if parent.run_generation != params.parent.run_generation {
-                return Err(RpcError::generation_mismatch(
-                    "parent run generation changed",
-                ));
-            }
-            if !running_close_target(parent) {
-                return Err(conflict("parent session is no longer running"));
-            }
-            let parent = parent.clone();
-            let mut outcomes = Vec::with_capacity(params.children.len());
-            let mut children = Vec::new();
-            for (index, child) in params.children.iter().enumerate() {
-                let skip_reason = match close_batch_child(&st, &params, child) {
-                    Ok(tab) => {
-                        let tab = tab.clone();
-                        st.ops.in_flight_closes.insert(tab.id.clone());
-                        children.push((index, tab));
-                        None
-                    }
-                    Err(reason) => Some(reason),
-                };
-                outcomes.push(ChildCloseOutcome {
-                    tab_id: child.tab_id.clone(),
-                    run_generation: child.run_generation,
-                    status: if skip_reason.is_some() {
-                        ChildCloseStatus::Skipped
-                    } else {
-                        ChildCloseStatus::Ended
-                    },
-                    skip_reason,
-                    error: None,
-                });
-            }
-            st.ops.in_flight_closes.insert(parent.id.clone());
-            st.ops.close_batch_requests.insert(
-                params.request_id.clone(),
-                CloseBatchRequestState::InFlight(params.clone()),
-            );
-            let batch = CloseBatchGuard {
-                host: self.clone(),
-                term: st.term.clone(),
-                request_id: params.request_id.clone(),
-                namespace: CloseRequestNamespace::Batch,
-                remaining: children
-                    .iter()
-                    .map(|(_, tab)| tab)
-                    .chain(std::iter::once(&parent))
-                    .map(|tab| (tab.id.clone(), tab.clone()))
-                    .collect(),
-            };
-            (batch, parent, outcomes, children)
-        };
-
-        let removed_room = match self.close_reserved_on(&batch.term, &parent).await {
-            Ok(result) => {
-                batch.release(&parent);
-                result.removed_room
-            }
-            Err(error) => {
-                let _ = batch.drain_exit(&parent).await;
-                for (_, child) in &children {
-                    let _ = batch.drain_exit(child).await;
-                }
-                self.lock().ops.close_batch_requests.insert(
-                    params.request_id.clone(),
-                    CloseBatchRequestState::Uncertain(params, error.message.clone()),
-                );
-                return Err(error);
-            }
-        };
-        for (index, child) in children {
-            let exit = self
-                .lock()
-                .ops
-                .deferred_exits
-                .get(&(child.id.clone(), child.run_generation))
-                .cloned();
-            let result = if let Some(exit) = exit {
-                outcomes[index].status = ChildCloseStatus::Skipped;
-                outcomes[index].skip_reason = Some(ChildCloseSkipReason::AlreadyEnded);
-                self.finish_exit(&batch.term, &child, exit, false).await
-            } else {
-                self.close_reserved_on(&batch.term, &child).await
-            };
-            match result {
-                Ok(_) => batch.release(&child),
-                Err(error) => {
-                    let _ = batch.drain_exit(&child).await;
-                    outcomes[index].status = ChildCloseStatus::Failed;
-                    outcomes[index].skip_reason = None;
-                    outcomes[index].error = Some(error.message);
-                }
-            }
-        }
-        let result = TabCloseWithChildrenResult {
-            removed_room,
-            children: outcomes,
-        };
-        self.lock().ops.close_batch_requests.insert(
-            params.request_id.clone(),
-            CloseBatchRequestState::Completed(params, result.clone()),
-        );
-        Ok(result)
-    }
-
     pub async fn tab_close_cascade(
         self: &Arc<Self>,
         params: TabCloseCascadeParams,
@@ -4357,34 +4172,6 @@ fn cascade_descendants<'a>(
         }
     }
     Ok((outcomes, reserved))
-}
-
-fn close_batch_child<'a>(
-    st: &'a HostState,
-    params: &TabCloseWithChildrenParams,
-    child: &CloseTargetRef,
-) -> Result<&'a TabRecord, ChildCloseSkipReason> {
-    use ChildCloseSkipReason::*;
-    let (room, tab) = find_tab(&st.catalog, &child.tab_id).map_err(|_| AlreadyEnded)?;
-    if is_overlay(tab)
-        || tab.parent_session_id.as_deref() != Some(params.parent.tab_id.as_str())
-        || tab
-            .parent_host_id
-            .as_ref()
-            .is_some_and(|host| host != &params.host_id)
-    {
-        Err(NotEligible)
-    } else if room.kind != RoomKind::Background {
-        Err(Promoted)
-    } else if tab.run_generation != child.run_generation {
-        Err(GenerationChanged)
-    } else if !running_close_target(tab) {
-        Err(AlreadyEnded)
-    } else if close_batch_busy(&st.ops, tab) {
-        Err(Busy)
-    } else {
-        Ok(tab)
-    }
 }
 
 fn icon_room(catalog: &Catalog, id: &str) -> Result<usize, RpcError> {
