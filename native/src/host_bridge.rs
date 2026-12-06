@@ -5,7 +5,7 @@ use crate::agent_launcher::LaunchTarget;
 use crate::config_watch::{ConfigReloadState, auto_seed_detected_presets, spawn_config_watcher};
 use crate::ui_scale::UiPrefs;
 use crate::worktrees::{WorktreeCommand, WorktreeConnection, WorktreeReply, WorktreeTicket};
-use crate::plugin_ui::{PluginCall, PluginReply};
+use crate::plugin_overlay::{PluginCall, PluginReply};
 use ddg_agents_proto::host::{FEATURE_AGENT_RESUME_V1, FEATURE_PLUGINS_V1, PluginStreamEvent};
 use ddg_agents_proto::host::{
     RecoveryCancelParams, RecoveryCancelResult, RecoverySnapshotParams, RecoverySnapshotResult,
@@ -143,7 +143,7 @@ pub enum BridgeEvent {
         connection: Option<PresetConnection>,
         result: Result<PresetDetectOutcome, String>,
     },
-    VersionInfo(crate::update_controller::VersionInfo),
+    VersionInfo(crate::update::VersionInfo),
     CatalogSubscribed {
         conn_id: u64,
         seq: u64,
@@ -323,7 +323,7 @@ pub enum BridgeMessage {
     UpdateResult {
         req_id: u64,
         machine_id: Option<String>,
-        result: crate::update_controller::UpdateResult,
+        result: crate::update::UpdateResult,
     },
     RoomIcon(RoomRpcTarget, RoomRpcReply),
     TabRenamed {
@@ -1036,7 +1036,7 @@ impl HostBridge {
                         active_pty_count,
                         rollback_version,
                         ..
-                    } => BridgeEvent::VersionInfo(crate::update_controller::VersionInfo {
+                    } => BridgeEvent::VersionInfo(crate::update::VersionInfo {
                         app_version,
                         platform,
                         terminal_server_version,
@@ -1632,7 +1632,7 @@ impl HostBridge {
         });
     }
 
-    pub fn run_update<F: std::future::Future<Output = crate::update_controller::UpdateResult>>(
+    pub fn run_update<F: std::future::Future<Output = crate::update::UpdateResult>>(
         &self,
         machine_id: Option<String>,
         work: impl FnOnce() -> F + Send + 'static,

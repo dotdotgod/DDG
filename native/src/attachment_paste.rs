@@ -144,7 +144,7 @@ impl Desktop {
     fn attachment_destination(&self, window: &Window) -> Option<PasteDestination> {
         // The headless GPUI platform never reports activation; fixtures drive window_active.
         if !(window.is_window_active() || cfg!(test))
-            || self.plugin_tui_overlay.is_some()
+            || self.plugins.overlay.is_some()
             || self.active_overlay.is_some()
         {
             return None;
@@ -167,7 +167,7 @@ impl Desktop {
             input,
             host_id: host_id.clone(),
             conn_id: *conn_id,
-            focus_seq: self.focus_seq,
+            focus_seq: self.focus_ctl.focus_seq,
             window_id: window.window_handle().window_id().as_u64(),
             pane_id: tab.surface.id,
         })
@@ -637,7 +637,7 @@ mod tests {
         cx.update(|window, app| {
             view.update(app, |d, cx| {
                 connected_terminals(d);
-                d.window_active = true;
+                d.focus_ctl.window_active = true;
                 d.focus.focus(window);
                 let forbidden = || panic!("ungated clipboard read");
                 d.paste_clipboard(window, cx, forbidden);
@@ -651,9 +651,9 @@ mod tests {
                     .unwrap()
                     .control
                     .epoch = 1;
-                d.window_active = false;
+                d.focus_ctl.window_active = false;
                 d.paste_clipboard(window, cx, forbidden);
-                d.window_active = true;
+                d.focus_ctl.window_active = true;
                 assert!(d.open_find(window, cx));
                 d.paste_clipboard(window, cx, forbidden);
                 d.close_find(window);
@@ -847,9 +847,9 @@ mod tests {
             view.update(app, |d, _| {
                 connected_terminals(d);
                 d.bridge = bridge;
-                d.window_active = true;
+                d.focus_ctl.window_active = true;
                 d.focus.focus(window);
-                d.startup_focus = false;
+                d.focus_ctl.startup_focus = false;
                 d.machines[0].conn_state = ConnectionState::Connected {
                     host_id: "fixture".into(),
                     conn_id: 7,

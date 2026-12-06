@@ -4,24 +4,24 @@ fn main() {
     // The build script runs on the host, but this framework links into the target.
     #[cfg(target_os = "macos")]
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        println!("cargo:rerun-if-changed=src/macos_notify.m");
+        println!("cargo:rerun-if-changed=src/platform/macos/macos_notify.m");
         cc::Build::new()
-            .file("src/macos_notify.m")
+            .file("src/platform/macos/macos_notify.m")
             .flag("-fobjc-arc")
             .compile("ddg_macos_notify");
-        println!("cargo:rerun-if-changed=src/macos_ime.m");
+        println!("cargo:rerun-if-changed=src/platform/macos/macos_ime.m");
         cc::Build::new()
-            .file("src/macos_ime.m")
+            .file("src/platform/macos/macos_ime.m")
             .flag("-fobjc-arc")
             .compile("ddg_macos_ime");
-        println!("cargo:rerun-if-changed=src/macos_file_drop.m");
+        println!("cargo:rerun-if-changed=src/platform/macos/macos_file_drop.m");
         cc::Build::new()
-            .file("src/macos_file_drop.m")
+            .file("src/platform/macos/macos_file_drop.m")
             .flag("-fobjc-arc")
             .compile("ddg_macos_file_drop");
-        println!("cargo:rerun-if-changed=src/macos_clipboard.m");
+        println!("cargo:rerun-if-changed=src/platform/macos/macos_clipboard.m");
         cc::Build::new()
-            .file("src/macos_clipboard.m")
+            .file("src/platform/macos/macos_clipboard.m")
             .flag("-fobjc-arc")
             .compile("ddg_macos_clipboard");
         for framework in ["UserNotifications", "AppKit", "Foundation", "Carbon"] {
