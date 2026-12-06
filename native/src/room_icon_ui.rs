@@ -848,7 +848,7 @@ impl Desktop {
                 .gap_2()
                 .items_center()
                 .child(
-                    room_badge(self.ui_scale, room.id.as_str(), text, image, true)
+                    room_badge(self.scale.current, room.id.as_str(), text, image, true)
                         .debug_selector(|| "room-icon-preview".into()),
                 )
                 .child(

@@ -1,20 +1,29 @@
 use super::{
-    ActiveOverlay, Catalog, ConnectionState, Desktop,
-    MachineView, NavDir, PaneNode, RepoWorktreesErrorCode, RepoWorktreesResult,
-    RepoWorktreesStatus, RoomKey, RoomLayout, RoomRecord, RoomRepoRecord, RoomWorktreeControl,
-    RpcError, SplitAxis, TabCreateParams, WorktreeAction, WorktreeBranchMode, WorktreeCommand,
-    WorktreeCreateParams, WorktreeCreateResult, WorktreeInfo, WorktreeListParams,
-    WorktreeListResult, WorktreeRemoveParams, WorktreeRemoveResult, WorktreeReply, WorktreeScope,
-    WorktreeTicket, is_absolute_host_path, layout_matches_tabs, next_force, visible_worktree_rows,
-    worktree_label,
+    RoomWorktreeControl, WorktreeCommand, WorktreeReply, WorktreeTicket, layout_matches_tabs,
+    model::{
+        WorktreeAction, is_absolute_host_path, next_force, visible_worktree_rows, worktree_label,
+    },
 };
 use crate::host_bridge::TestWorktrees;
 use crate::tests::{
     headless::{click_settings_control as click, connected_terminals, desktop},
     room_rec, split_room_rec, tab_rec,
 };
+use crate::{ActiveOverlay, Catalog, ConnectionState, Desktop, MachineView, NavDir, RoomKey};
 use ddg_agents_proto::rpc::ErrorKind;
-use gpui::{Bounds, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px, size};
+use ddg_agents_proto::{
+    host::{
+        PaneNode, RepoWorktreesErrorCode, RepoWorktreesResult, RepoWorktreesStatus, RoomLayout,
+        RoomRecord, RoomRepoRecord, SplitAxis, TabCreateParams, WorktreeBranchMode,
+        WorktreeCreateParams, WorktreeCreateResult, WorktreeInfo, WorktreeListParams,
+        WorktreeListResult, WorktreeRemoveParams, WorktreeRemoveResult, WorktreeScope,
+    },
+    rpc::RpcError,
+};
+use gpui::{
+    Bounds, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px,
+    size,
+};
 
 const A: &str = "/api/linked";
 const B: &str = "/web/linked";
@@ -112,13 +121,23 @@ fn room_selector(part: &str, host: &str, room_id: &str) -> &'static str {
 }
 
 fn hover_room(cx: &mut VisualTestContext, host: &str, room_id: &str) {
-    let bounds = cx.debug_bounds(room_selector("row", host, room_id)).unwrap();
+    let bounds = cx
+        .debug_bounds(room_selector("row", host, room_id))
+        .unwrap();
     cx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
     cx.run_until_parked();
 }
 
 fn assert_no_requests(d: &Desktop) {
-    assert!(d.bridge.test_worktrees.as_ref().unwrap().requests.borrow().is_empty());
+    assert!(
+        d.bridge
+            .test_worktrees
+            .as_ref()
+            .unwrap()
+            .requests
+            .borrow()
+            .is_empty()
+    );
 }
 
 fn assert_silent_empty_repo(d: &Desktop, key: &RoomKey) {
@@ -131,10 +150,17 @@ fn assert_silent_empty_repo(d: &Desktop, key: &RoomKey) {
     let status = &result.status;
     assert!(matches!(status, RepoWorktreesStatus::Ok { items } if items.is_empty()));
     assert_eq!(Desktop::repo_worktree_summary(inventory, true), None);
-    assert!(visible_worktree_rows(room, repo, Some(status)).next().is_none());
+    assert!(
+        visible_worktree_rows(room, repo, Some(status))
+            .next()
+            .is_none()
+    );
     assert!(!d.worktrees.expanded_rooms.contains(key));
     assert!(d.active_overlay.is_none());
-    assert_eq!(d.room_worktree_control(key, room), RoomWorktreeControl::CreateOnHover);
+    assert_eq!(
+        d.room_worktree_control(key, room),
+        RoomWorktreeControl::CreateOnHover
+    );
 }
 
 fn mock(d: &mut Desktop) {
@@ -178,7 +204,12 @@ fn room_tree_projects_groups_and_restores_the_exact_leaf(cx: &mut TestAppContext
         })
     });
     let control = cx.debug_bounds(chevron).unwrap();
-    assert!(cx.debug_bounds(room_selector("icon", "local", &record.id)).unwrap().right() < control.left());
+    assert!(
+        cx.debug_bounds(room_selector("icon", "local", &record.id))
+            .unwrap()
+            .right()
+            < control.left()
+    );
     click(cx, chevron);
     assert!(cx.debug_bounds("repo-heading").is_none());
     click(cx, "worktree-/api/linked");
@@ -228,7 +259,11 @@ fn room_tree_projects_groups_and_restores_the_exact_leaf(cx: &mut TestAppContext
                 prunable: Some("missing".into()),
                 ..linked_info(C, "feature")
             };
-            respond(d, ok(0, vec![main_info(MAIN), linked_info(A, "main"), c]), cx);
+            respond(
+                d,
+                ok(0, vec![main_info(MAIN), linked_info(A, "main"), c]),
+                cx,
+            );
             cx.notify();
         })
     });
@@ -282,47 +317,58 @@ fn atomic_repo_replacement_keeps_sidebar_open_and_falls_back_to_general(cx: &mut
     for tab in &mut record.tabs[1..] {
         tab.worktree_scope = Some(scope(0, A));
     }
-    cx.update(|_, app| view.update(app, |d, cx| {
-        mock(d);
-        catalog(d, &record, cx);
-        cx.notify();
-    }));
-    cx.update(|_, app| view.update(app, |d, cx| {
-        respond(d, ok(0, vec![linked_info(A, "main")]), cx);
-        cx.notify();
-    }));
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            mock(d);
+            catalog(d, &record, cx);
+            cx.notify();
+        })
+    });
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            respond(d, ok(0, vec![linked_info(A, "main")]), cx);
+            cx.notify();
+        })
+    });
     click(cx, chevron);
     click(cx, "worktree-/api/linked");
     click(cx, "refresh-worktrees");
-    cx.update(|_, app| view.update(app, |d, cx| {
-        assert_eq!(active(d), Some(&scope(0, A)));
-        let (stale, _) = request(d);
-        let key = stale.key.clone();
-        record.repo = Some(repo(1));
-        for tab in &mut record.tabs {
-            tab.worktree_scope = None;
-        }
-        catalog(d, &record, cx);
-        assert_eq!(active(d), None);
-        assert!(d.worktrees.expanded_rooms.contains(&key));
-        assert_eq!(d.room().unwrap().repo, Some(repo(1)));
-        assert_eq!(d.room().unwrap().tabs[1].channel, Some(11));
-        assert!(!d.apply_worktree_reply(
-            stale,
-            reply(Some(ok(0, vec![linked_info("/api/late", "stale")]))),
-            cx,
-        ));
-        assert!(d.worktree_inventory(&key).is_none());
-        cx.notify();
-    }));
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            assert_eq!(active(d), Some(&scope(0, A)));
+            let (stale, _) = request(d);
+            let key = stale.key.clone();
+            record.repo = Some(repo(1));
+            for tab in &mut record.tabs {
+                tab.worktree_scope = None;
+            }
+            catalog(d, &record, cx);
+            assert_eq!(active(d), None);
+            assert!(d.worktrees.expanded_rooms.contains(&key));
+            assert_eq!(d.room().unwrap().repo, Some(repo(1)));
+            assert_eq!(d.room().unwrap().tabs[1].channel, Some(11));
+            assert!(!d.apply_worktree_reply(
+                stale,
+                reply(Some(ok(0, vec![linked_info("/api/late", "stale")]))),
+                cx,
+            ));
+            assert!(d.worktree_inventory(&key).is_none());
+            cx.notify();
+        })
+    });
     cx.run_until_parked();
-    cx.update(|_, app| view.update(app, |d, cx| {
-        let ticket = respond(d, ok(1, vec![linked_info(B, "web")]), cx);
-        let inventory = &d.worktrees.inventory[&ticket.key];
-        assert_eq!(inventory.repo_id, repo(1).id);
-        assert_eq!(inventory.result, Some(Ok(Some(ok(1, vec![linked_info(B, "web")])))));
-        cx.notify();
-    }));
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            let ticket = respond(d, ok(1, vec![linked_info(B, "web")]), cx);
+            let inventory = &d.worktrees.inventory[&ticket.key];
+            assert_eq!(inventory.repo_id, repo(1).id);
+            assert_eq!(
+                inventory.result,
+                Some(Ok(Some(ok(1, vec![linked_info(B, "web")]))))
+            );
+            cx.notify();
+        })
+    });
     cx.run_until_parked();
     assert!(cx.debug_bounds("worktree-/web/linked").is_some());
     assert!(cx.debug_bounds("worktree-/api/late").is_none());
@@ -334,19 +380,27 @@ fn atomic_repo_replacement_keeps_sidebar_open_and_falls_back_to_general(cx: &mut
 #[gpui::test]
 fn worktrees_header_aligns_actions_above_rows_at_normal_and_narrow_widths(cx: &mut TestAppContext) {
     let (view, cx) = desktop(cx);
-    let button_px = cx.update(|_, app| px(view.read(app).ui_scale.px(17.)));
+    let button_px = cx.update(|_, app| px(view.read(app).scale.current.px(17.)));
     let mut record = split_room_rec();
     record.repo = Some(repo(0));
     let chevron = chevron_selector("local", &record.id);
-    cx.update(|_, app| view.update(app, |d, cx| {
-        mock(d);
-        catalog(d, &record, cx);
-        cx.notify();
-    }));
-    cx.update(|_, app| view.update(app, |d, cx| {
-        respond(d, ok(0, vec![linked_info(A, "feature"), linked_info(C, "fix")]), cx);
-        cx.notify();
-    }));
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            mock(d);
+            catalog(d, &record, cx);
+            cx.notify();
+        })
+    });
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            respond(
+                d,
+                ok(0, vec![linked_info(A, "feature"), linked_info(C, "fix")]),
+                cx,
+            );
+            cx.notify();
+        })
+    });
 
     click(cx, chevron);
 
@@ -367,7 +421,9 @@ fn worktrees_header_aligns_actions_above_rows_at_normal_and_narrow_widths(cx: &m
         assert!(label.right() <= add.left() && add.right() <= refresh.left());
         assert!(refresh.right() <= sidebar.right());
         let control = cx.debug_bounds(chevron).unwrap();
-        let edit = cx.debug_bounds(room_selector("edit", "local", &record.id)).unwrap();
+        let edit = cx
+            .debug_bounds(room_selector("edit", "local", &record.id))
+            .unwrap();
         assert!(edit.right() <= control.left() && control.right() <= sidebar.right());
         for id in ["worktree-/api/linked", "worktree-/api/work é"] {
             assert!(cx.debug_bounds(id).unwrap().origin.y >= add.bottom().max(label.bottom()));
@@ -384,20 +440,32 @@ fn offline_worktrees_keep_header_and_saved_tabs_without_actions(cx: &mut TestApp
     for tab in &mut record.tabs[1..] {
         tab.worktree_scope = Some(scope(0, A));
     }
-    cx.update(|_, app| view.update(app, |d, cx| {
-        mock(d);
-        catalog(d, &record, cx);
-        d.bridge.test_worktrees = None;
-        assert!(d.machines[0].has_live_catalog());
-        assert_eq!(d.worktree_status("local"), Some("offline"));
-        cx.notify();
-    }));
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            mock(d);
+            catalog(d, &record, cx);
+            d.bridge.test_worktrees = None;
+            assert!(d.machines[0].has_live_catalog());
+            assert_eq!(d.worktree_status("local"), Some("offline"));
+            cx.notify();
+        })
+    });
     // Start offline: GPUI's debug bounds can retain selectors after removal.
     click(cx, chevron_selector("local", &record.id));
-    for id in ["worktrees-header", "worktree-status:offline", "worktree-status:saved tabs"] {
+    for id in [
+        "worktrees-header",
+        "worktree-status:offline",
+        "worktree-status:saved tabs",
+    ] {
         assert!(cx.debug_bounds(id).is_some(), "missing {id}");
     }
-    for id in ["new-worktree", "refresh-worktrees", "remove-worktree-/api/linked", "repo-heading", add_selector("local", &record.id)] {
+    for id in [
+        "new-worktree",
+        "refresh-worktrees",
+        "remove-worktree-/api/linked",
+        "repo-heading",
+        add_selector("local", &record.id),
+    ] {
         assert!(cx.debug_bounds(id).is_none(), "unexpected {id}");
     }
     click(cx, "worktree-/api/linked");
@@ -516,9 +584,7 @@ fn inventory_rejects_late_replies_and_distinguishes_errors_from_empty(cx: &mut T
                 Err(RpcError::new(ErrorKind::Unavailable, "late failure", None)),
                 cx,
             ));
-            assert!(!d.apply_worktree_reply(
-                stale, reply(None), cx,
-            ));
+            assert!(!d.apply_worktree_reply(stale, reply(None), cx,));
             d.sync_worktree_inventory();
             let (stale, _) = request(d);
             d.bridge.test_worktrees.as_mut().unwrap().generation += 1;
@@ -555,14 +621,19 @@ fn inventory_rejects_late_replies_and_distinguishes_errors_from_empty(cx: &mut T
     let message = "Host did not return inventory for this repository.";
     for unexpected in [None, Some(ok(1, vec![linked_info(B, "web")]))] {
         click(cx, "refresh-worktrees");
-        cx.update(|_, app| view.update(app, |d, cx| {
-            let (ticket, _) = request(d);
-            let key = ticket.key.clone();
-            assert!(d.apply_worktree_reply(ticket, reply(unexpected), cx));
-            assert_eq!(d.worktree_inventory(&key), Some(&Err(message.into())));
-            cx.notify();
-        }));
-        assert!(cx.debug_bounds("worktree-status:Host did not return inventory for this repository.").is_some());
+        cx.update(|_, app| {
+            view.update(app, |d, cx| {
+                let (ticket, _) = request(d);
+                let key = ticket.key.clone();
+                assert!(d.apply_worktree_reply(ticket, reply(unexpected), cx));
+                assert_eq!(d.worktree_inventory(&key), Some(&Err(message.into())));
+                cx.notify();
+            })
+        });
+        assert!(
+            cx.debug_bounds("worktree-status:Host did not return inventory for this repository.")
+                .is_some()
+        );
         assert!(cx.debug_bounds("worktree-/web/linked").is_none());
     }
     click(cx, "refresh-worktrees");
@@ -610,7 +681,10 @@ fn saved_linked_rows_stay_clickable_and_keep_sidebar_order_on_inventory_failure(
     });
     let chevron = chevron_selector("local", &record.id);
     click(cx, chevron);
-    assert!(cx.debug_bounds("worktree-status:Loading worktrees…").is_some());
+    assert!(
+        cx.debug_bounds("worktree-status:Loading worktrees…")
+            .is_some()
+    );
     assert!(cx.debug_bounds("worktree-status:saved tabs").is_some());
     assert!(cx.debug_bounds("worktree-/api/linked").is_some());
     assert!(cx.debug_bounds("worktree-/api/work é").is_some());
@@ -631,7 +705,10 @@ fn saved_linked_rows_stay_clickable_and_keep_sidebar_order_on_inventory_failure(
             cx.notify();
         })
     });
-    assert!(cx.debug_bounds("worktree-status:git_command_failed: try again").is_some());
+    assert!(
+        cx.debug_bounds("worktree-status:git_command_failed: try again")
+            .is_some()
+    );
     assert!(cx.debug_bounds(chevron).is_some());
     assert!(cx.debug_bounds("worktree-status:saved tabs").is_some());
     assert!(cx.debug_bounds("remove-worktree-/api/work é").is_none());
@@ -647,7 +724,10 @@ fn saved_linked_rows_stay_clickable_and_keep_sidebar_order_on_inventory_failure(
     cx.simulate_keystrokes("escape");
 
     click(cx, "refresh-worktrees");
-    assert!(cx.debug_bounds("worktree-status:Loading worktrees…").is_some());
+    assert!(
+        cx.debug_bounds("worktree-status:Loading worktrees…")
+            .is_some()
+    );
     cx.simulate_keystrokes("f6 down");
     cx.update(|_, app| assert_eq!(active(view.read(app)), Some(&scope(0, A))));
 }
@@ -660,11 +740,13 @@ fn actual_forms_use_typed_actions_and_force_requires_explicit_confirmation(
     let mut record = split_room_rec();
     record.repo = Some(repo(0));
     let mut a = tab_rec(4, true);
-    cx.update(|_, app| view.update(app, |d, cx| {
-        mock(d);
-        catalog(d, &record, cx);
-        cx.notify();
-    }));
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            mock(d);
+            catalog(d, &record, cx);
+            cx.notify();
+        })
+    });
     cx.update(|_, app| {
         view.update(app, |d, cx| {
             respond(d, ok(0, vec![]), cx);
@@ -773,31 +855,46 @@ fn actual_forms_use_typed_actions_and_force_requires_explicit_confirmation(
 #[gpui::test]
 fn room_row_worktree_controls_align_icons_and_separate_selection(cx: &mut TestAppContext) {
     let (view, cx) = desktop(cx);
-    let rooms = [room_rec(1, vec![tab_rec(1, true)]), RoomRecord {
-        repo: Some(repo(0)),
-        ..room_rec(2, vec![tab_rec(2, true)])
-    }, RoomRecord {
-        repo: Some(repo(1)),
-        ..room_rec(3, vec![tab_rec(3, true)])
-    }];
+    let rooms = [
+        room_rec(1, vec![tab_rec(1, true)]),
+        RoomRecord {
+            repo: Some(repo(0)),
+            ..room_rec(2, vec![tab_rec(2, true)])
+        },
+        RoomRecord {
+            repo: Some(repo(1)),
+            ..room_rec(3, vec![tab_rec(3, true)])
+        },
+    ];
     let [plain, empty, linked] = rooms.each_ref().map(|r| r.id.as_str());
-    cx.update(|_, app| view.update(app, |d, cx| {
-        mock(d);
-        let mut catalog = Catalog::empty("local");
-        catalog.rooms = rooms.to_vec();
-        d.apply_catalog("local", 1, 1, catalog, cx);
-        cx.notify();
-    }));
-    cx.update(|_, app| view.update(app, |d, cx| {
-        assert_eq!(respond(d, ok(0, vec![main_info(MAIN)]), cx).key.room_id, empty);
-        assert_eq!(respond(d, ok(1, vec![linked_info(B, "web")]), cx).key.room_id, linked);
-        assert_no_requests(d);
-        cx.notify();
-    }));
-
-    let icon_bounds = [plain, empty, linked].map(|id| {
-        cx.debug_bounds(room_selector("icon", "local", id)).unwrap()
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            mock(d);
+            let mut catalog = Catalog::empty("local");
+            catalog.rooms = rooms.to_vec();
+            d.apply_catalog("local", 1, 1, catalog, cx);
+            cx.notify();
+        })
     });
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            assert_eq!(
+                respond(d, ok(0, vec![main_info(MAIN)]), cx).key.room_id,
+                empty
+            );
+            assert_eq!(
+                respond(d, ok(1, vec![linked_info(B, "web")]), cx)
+                    .key
+                    .room_id,
+                linked
+            );
+            assert_no_requests(d);
+            cx.notify();
+        })
+    });
+
+    let icon_bounds = [plain, empty, linked]
+        .map(|id| cx.debug_bounds(room_selector("icon", "local", id)).unwrap());
     assert_eq!(icon_bounds.map(|b| b.left()), [icon_bounds[0].left(); 3]);
     let empty_edit = room_selector("edit", "local", empty);
     let edit_before_hover = cx.debug_bounds(empty_edit).unwrap();
@@ -834,8 +931,10 @@ fn room_row_worktree_controls_align_icons_and_separate_selection(cx: &mut TestAp
     assert!(cx.debug_bounds("worktree-form").is_some());
     cx.update(|_, app| {
         let d = view.read(app);
-        assert!(matches!(&d.active_overlay, Some(ActiveOverlay::Worktree(modal))
-            if modal.key.room_id == empty && matches!(modal.action, WorktreeAction::Create(_))));
+        assert!(
+            matches!(&d.active_overlay, Some(ActiveOverlay::Worktree(modal))
+            if modal.key.room_id == empty && matches!(modal.action, WorktreeAction::Create(_)))
+        );
         assert!(d.worktrees.expanded_rooms.is_empty());
     });
     cx.simulate_keystrokes("escape");
@@ -848,13 +947,25 @@ fn room_row_worktree_controls_align_icons_and_separate_selection(cx: &mut TestAp
 
     let chevron = chevron_selector("local", linked);
     let control = cx.debug_bounds(chevron).unwrap();
-    assert!(control.left() >= cx.debug_bounds(room_selector("edit", "local", linked)).unwrap().right());
+    assert!(
+        control.left()
+            >= cx
+                .debug_bounds(room_selector("edit", "local", linked))
+                .unwrap()
+                .right()
+    );
     assert!(control.left() > icon_bounds[2].right());
     for expanded in [true, false] {
         click(cx, chevron);
         cx.update(|_, app| {
             let d = view.read(app);
-            assert_eq!(d.worktrees.expanded_rooms.iter().any(|key| key.room_id == linked), expanded);
+            assert_eq!(
+                d.worktrees
+                    .expanded_rooms
+                    .iter()
+                    .any(|key| key.room_id == linked),
+                expanded
+            );
             assert_eq!(d.active_room_id.as_deref(), Some(empty));
             assert_eq!(active(d), None);
             assert!(d.active_overlay.is_none());
@@ -868,11 +979,13 @@ fn loading_and_offline_empty_repo_hide_both_chevron_and_add(cx: &mut TestAppCont
     let (view, cx) = desktop(cx);
     let mut record = split_room_rec();
     record.repo = Some(repo(0));
-    cx.update(|_, app| view.update(app, |d, cx| {
-        mock(d);
-        catalog(d, &record, cx);
-        cx.notify();
-    }));
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            mock(d);
+            catalog(d, &record, cx);
+            cx.notify();
+        })
+    });
     let key = cx.update(|_, app| {
         let d = view.read(app);
         let (ticket, cmd) = request(d);
@@ -882,14 +995,19 @@ fn loading_and_offline_empty_repo_hide_both_chevron_and_add(cx: &mut TestAppCont
     });
     for offline in [false, true] {
         if offline {
-            cx.update(|_, app| view.update(app, |d, cx| {
-                d.bridge.test_worktrees = None;
-                assert_eq!(d.worktree_status("local"), Some("offline"));
-                cx.notify();
-            }));
+            cx.update(|_, app| {
+                view.update(app, |d, cx| {
+                    d.bridge.test_worktrees = None;
+                    assert_eq!(d.worktree_status("local"), Some("offline"));
+                    cx.notify();
+                })
+            });
         }
         hover_room(cx, "local", &record.id);
-        assert!(cx.debug_bounds(chevron_selector("local", &record.id)).is_none());
+        assert!(
+            cx.debug_bounds(chevron_selector("local", &record.id))
+                .is_none()
+        );
         assert!(cx.debug_bounds(add_selector("local", &record.id)).is_none());
         cx.simulate_keystrokes("f6 right");
         cx.update(|_, app| {
@@ -907,22 +1025,28 @@ fn keyboard_right_on_empty_repo_opens_create_modal(cx: &mut TestAppContext) {
     let (view, cx) = desktop(cx);
     let mut record = split_room_rec();
     record.repo = Some(repo(0));
-    cx.update(|_, app| view.update(app, |d, cx| {
-        mock(d);
-        catalog(d, &record, cx);
-        cx.notify();
-    }));
-    let key = cx.update(|_, app| view.update(app, |d, cx| {
-        let ticket = respond(d, ok(0, vec![]), cx);
-        assert_silent_empty_repo(d, &ticket.key);
-        cx.notify();
-        ticket.key
-    }));
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            mock(d);
+            catalog(d, &record, cx);
+            cx.notify();
+        })
+    });
+    let key = cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            let ticket = respond(d, ok(0, vec![]), cx);
+            assert_silent_empty_repo(d, &ticket.key);
+            cx.notify();
+            ticket.key
+        })
+    });
     cx.simulate_keystrokes("f6 right");
     cx.update(|_, app| {
         let d = view.read(app);
-        assert!(matches!(&d.active_overlay, Some(ActiveOverlay::Worktree(modal))
-            if modal.key == key && matches!(modal.action, WorktreeAction::Create(_))));
+        assert!(
+            matches!(&d.active_overlay, Some(ActiveOverlay::Worktree(modal))
+            if modal.key == key && matches!(modal.action, WorktreeAction::Create(_)))
+        );
         assert!(!d.worktrees.expanded_rooms.contains(&key));
         assert_no_requests(d);
     });
@@ -933,30 +1057,34 @@ fn collapsed_machine_defers_worktree_inventory_probe(cx: &mut TestAppContext) {
     let (view, cx) = desktop(cx);
     let mut record = room_rec(2, vec![tab_rec(2, true)]);
     record.repo = Some(repo(0));
-    cx.update(|_, app| view.update(app, |d, cx| {
-        mock(d);
-        let mut profile = d.machines[0].profile.clone();
-        profile.id = "remote".into();
-        let mut machine = MachineView::new(profile);
-        machine.conn_state = ConnectionState::Connected {
-            host_id: "remote".into(),
-            conn_id: 1,
-            features: vec![],
-        };
-        d.machines.push(machine);
-        let mut catalog = Catalog::empty("remote");
-        catalog.rooms.push(record.clone());
-        d.apply_catalog("remote", 1, 1, catalog, cx);
-        assert!(d.machines[1].has_live_catalog());
-        // The first nonempty catalog opens the section; collapse it before rendering.
-        d.machines[1].collapsed = true;
-        cx.notify();
-    }));
-    cx.update(|_, app| view.update(app, |d, cx| {
-        assert_no_requests(d);
-        d.machines[1].collapsed = false;
-        cx.notify();
-    }));
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            mock(d);
+            let mut profile = d.machines[0].profile.clone();
+            profile.id = "remote".into();
+            let mut machine = MachineView::new(profile);
+            machine.conn_state = ConnectionState::Connected {
+                host_id: "remote".into(),
+                conn_id: 1,
+                features: vec![],
+            };
+            d.machines.push(machine);
+            let mut catalog = Catalog::empty("remote");
+            catalog.rooms.push(record.clone());
+            d.apply_catalog("remote", 1, 1, catalog, cx);
+            assert!(d.machines[1].has_live_catalog());
+            // The first nonempty catalog opens the section; collapse it before rendering.
+            d.machines[1].collapsed = true;
+            cx.notify();
+        })
+    });
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            assert_no_requests(d);
+            d.machines[1].collapsed = false;
+            cx.notify();
+        })
+    });
     cx.update(|_, app| view.update(app, |d, cx| {
         let (ticket, command) = request(d);
         assert_eq!(ticket.key.host_id, "remote");
@@ -1043,103 +1171,161 @@ fn tab_drag(d: &Desktop, id: &str) -> crate::TabDrag {
 #[gpui::test]
 fn tab_drag_insertion_preserves_interleaved_raw_trees_and_focus(cx: &mut TestAppContext) {
     let (view, cx) = desktop(cx);
-    cx.update(|_, app| view.update(app, |d, cx| {
-        mock(d);
-        let mut record = split_room_rec();
-        record.repo = Some(repo(0));
-        record.tabs[1].worktree_scope = Some(scope(0, A));
-        record.tabs[2].worktree_scope = Some(scope(0, A));
-        record.tabs.extend((4..=8).map(|i| tab_rec(i, true)));
-        let [a, _, _, b, c, closing, b_focused, b_closing] =
-            std::array::from_fn::<_, 8, _>(|i| record.tabs[i].id.clone());
-        let layout = record.layout.as_mut().unwrap();
-        for id in [&b, &c, &closing] {
-            layout.append_tab(id.clone());
-        }
-        assert!(layout.split_leaf(&b, SplitAxis::Vertical, b_focused.clone(), 6100).unwrap());
-        assert!(layout.split_leaf(&b_focused, SplitAxis::Horizontal, b_closing.clone(), 4200).unwrap());
-        catalog(d, &record, cx);
-        let original = record.layout.as_ref().unwrap().groups.clone();
-        let room = d.room_mut().unwrap();
-        for tab in &mut room.tabs {
-            tab.closing = tab.id == closing || tab.id == b_closing;
-        }
-        assert!(room.select_tab_in_scope(&b_focused));
-        room.zoomed_tab_id = Some(b_focused.clone());
-        for (step, (source, before, order, selected)) in [
-            (&a, 3, [2, 1, 3, 0, 4], 0), // A after C: [B, X, C, A, closing]
-            (&a, 0, [0, 1, 2, 3, 4], 2),
-            (&c, 0, [3, 1, 0, 2, 4], 3), // C before A: [C, X, A, B, closing]
-            (&a, 3, [3, 1, 2, 0, 4], 2),
-            (&a, 1, [3, 1, 0, 2, 4], 3),
-        ].into_iter().enumerate() {
-            let drag = tab_drag(d, source);
-            assert!(d.insert_tab_group(&drag, before));
-            let room = d.room().unwrap();
-            assert_eq!(room.layout.groups, order.map(|i| original[i].clone()));
-            assert_eq!(room.selected_group, selected);
-            assert_eq!(room.focused_tab_id(), Some(b_focused.as_str()));
-            assert_eq!(room.zoomed_tab_id.as_ref(), Some(&b_focused));
-            assert_eq!(room.tabs.iter().filter(|t| t.closing).count(), 2);
-            assert!(layout_matches_tabs(&room.layout, &record.tabs));
-            let writes = d.bridge.test_worktrees.as_ref().unwrap().layouts.borrow();
-            assert_eq!(writes.len(), step + 1);
-            assert_eq!(writes[step], ("local".into(), record.id.clone(), Some(1), room.layout.clone()));
-        }
-    }));
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            mock(d);
+            let mut record = split_room_rec();
+            record.repo = Some(repo(0));
+            record.tabs[1].worktree_scope = Some(scope(0, A));
+            record.tabs[2].worktree_scope = Some(scope(0, A));
+            record.tabs.extend((4..=8).map(|i| tab_rec(i, true)));
+            let [a, _, _, b, c, closing, b_focused, b_closing] =
+                std::array::from_fn::<_, 8, _>(|i| record.tabs[i].id.clone());
+            let layout = record.layout.as_mut().unwrap();
+            for id in [&b, &c, &closing] {
+                layout.append_tab(id.clone());
+            }
+            assert!(
+                layout
+                    .split_leaf(&b, SplitAxis::Vertical, b_focused.clone(), 6100)
+                    .unwrap()
+            );
+            assert!(
+                layout
+                    .split_leaf(&b_focused, SplitAxis::Horizontal, b_closing.clone(), 4200)
+                    .unwrap()
+            );
+            catalog(d, &record, cx);
+            let original = record.layout.as_ref().unwrap().groups.clone();
+            let room = d.room_mut().unwrap();
+            for tab in &mut room.tabs {
+                tab.closing = tab.id == closing || tab.id == b_closing;
+            }
+            assert!(room.select_tab_in_scope(&b_focused));
+            room.zoomed_tab_id = Some(b_focused.clone());
+            for (step, (source, before, order, selected)) in [
+                (&a, 3, [2, 1, 3, 0, 4], 0), // A after C: [B, X, C, A, closing]
+                (&a, 0, [0, 1, 2, 3, 4], 2),
+                (&c, 0, [3, 1, 0, 2, 4], 3), // C before A: [C, X, A, B, closing]
+                (&a, 3, [3, 1, 2, 0, 4], 2),
+                (&a, 1, [3, 1, 0, 2, 4], 3),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let drag = tab_drag(d, source);
+                assert!(d.insert_tab_group(&drag, before));
+                let room = d.room().unwrap();
+                assert_eq!(room.layout.groups, order.map(|i| original[i].clone()));
+                assert_eq!(room.selected_group, selected);
+                assert_eq!(room.focused_tab_id(), Some(b_focused.as_str()));
+                assert_eq!(room.zoomed_tab_id.as_ref(), Some(&b_focused));
+                assert_eq!(room.tabs.iter().filter(|t| t.closing).count(), 2);
+                assert!(layout_matches_tabs(&room.layout, &record.tabs));
+                let writes = d.bridge.test_worktrees.as_ref().unwrap().layouts.borrow();
+                assert_eq!(writes.len(), step + 1);
+                assert_eq!(
+                    writes[step],
+                    (
+                        "local".into(),
+                        record.id.clone(),
+                        Some(1),
+                        room.layout.clone()
+                    )
+                );
+            }
+        })
+    });
 }
 
 #[gpui::test]
 fn tab_drag_rejects_ineligible_and_stale_drops_without_mutation(cx: &mut TestAppContext) {
     let (view, cx) = desktop(cx);
-    cx.update(|_, app| view.update(app, |d, _| {
-        mock(d);
-        let a = split_room_rec().tabs[0].id.clone();
-        let drag = tab_drag(d, &a);
-        let layout = d.room().unwrap().layout.clone();
-        let assert_unchanged = |d: &Desktop| {
-            assert_eq!(d.room().unwrap().layout, layout);
-            assert!(d.bridge.test_worktrees.as_ref().unwrap().layouts.borrow().is_empty());
-        };
-        for slot in [0, 1, 3] {
-            assert!(!d.insert_tab_group(&drag, slot));
-        }
-        for stale in [
-            crate::TabDrag { host_id: "other-host".into(), ..drag.clone() },
-            crate::TabDrag { conn_id: drag.conn_id + 1, ..drag.clone() },
-            crate::TabDrag { room_id: "other-room".into(), ..drag.clone() },
-            crate::TabDrag { scope: Some(scope(0, A)), ..drag.clone() },
-            crate::TabDrag { primary_tab_id: "missing".into(), ..drag.clone() },
-        ] {
-            assert!(!d.insert_tab_group(&stale, 2));
-        }
-        let seq = d.machines[0].catalog_seq.take();
-        assert!(!d.insert_tab_group(&drag, 2));
-        d.machines[0].catalog_seq = seq;
-        d.pane_drag = Some(crate::PaneDrag {
-            host_id: drag.host_id.clone(), room_id: drag.room_id.clone(), group_idx: 1,
-            path: Default::default(), axis: SplitAxis::Horizontal,
-            parent_origin: 0., parent_extent: 100., canvas_origin: 0., grab_offset: 0.,
-            dirty: false,
-        });
-        assert!(!d.insert_tab_group(&drag, 2));
-        d.pane_drag = None;
-        d.room_mut().unwrap().tabs[0].closing = true;
-        assert!(!d.insert_tab_group(&drag, 2));
-        let b = tab_drag(d, &split_room_rec().tabs[1].id);
-        assert!(!d.insert_tab_group(&b, 1)); // one remaining visible group
-        let sc = Some(scope(0, A));
-        d.room_mut().unwrap().active_scope = sc.clone();
-        assert!(!d.insert_tab_group(&crate::TabDrag { scope: sc.clone(), ..b.clone() }, 1)); // zero
-        for tab in &mut d.room_mut().unwrap().tabs {
-            tab.worktree_scope = sc.clone();
-            tab.closing = false;
-        }
-        let wt = d.bridge.test_worktrees.take();
-        assert!(!d.insert_tab_group(&crate::TabDrag { scope: sc, ..drag }, 2));
-        d.bridge.test_worktrees = wt;
-        assert_unchanged(d);
-    }));
+    cx.update(|_, app| {
+        view.update(app, |d, _| {
+            mock(d);
+            let a = split_room_rec().tabs[0].id.clone();
+            let drag = tab_drag(d, &a);
+            let layout = d.room().unwrap().layout.clone();
+            let assert_unchanged = |d: &Desktop| {
+                assert_eq!(d.room().unwrap().layout, layout);
+                assert!(
+                    d.bridge
+                        .test_worktrees
+                        .as_ref()
+                        .unwrap()
+                        .layouts
+                        .borrow()
+                        .is_empty()
+                );
+            };
+            for slot in [0, 1, 3] {
+                assert!(!d.insert_tab_group(&drag, slot));
+            }
+            for stale in [
+                crate::TabDrag {
+                    host_id: "other-host".into(),
+                    ..drag.clone()
+                },
+                crate::TabDrag {
+                    conn_id: drag.conn_id + 1,
+                    ..drag.clone()
+                },
+                crate::TabDrag {
+                    room_id: "other-room".into(),
+                    ..drag.clone()
+                },
+                crate::TabDrag {
+                    scope: Some(scope(0, A)),
+                    ..drag.clone()
+                },
+                crate::TabDrag {
+                    primary_tab_id: "missing".into(),
+                    ..drag.clone()
+                },
+            ] {
+                assert!(!d.insert_tab_group(&stale, 2));
+            }
+            let seq = d.machines[0].catalog_seq.take();
+            assert!(!d.insert_tab_group(&drag, 2));
+            d.machines[0].catalog_seq = seq;
+            d.layout.pane_drag = Some(crate::PaneDrag {
+                host_id: drag.host_id.clone(),
+                room_id: drag.room_id.clone(),
+                group_idx: 1,
+                path: Default::default(),
+                axis: SplitAxis::Horizontal,
+                parent_origin: 0.,
+                parent_extent: 100.,
+                canvas_origin: 0.,
+                grab_offset: 0.,
+                dirty: false,
+            });
+            assert!(!d.insert_tab_group(&drag, 2));
+            d.layout.pane_drag = None;
+            d.room_mut().unwrap().tabs[0].closing = true;
+            assert!(!d.insert_tab_group(&drag, 2));
+            let b = tab_drag(d, &split_room_rec().tabs[1].id);
+            assert!(!d.insert_tab_group(&b, 1)); // one remaining visible group
+            let sc = Some(scope(0, A));
+            d.room_mut().unwrap().active_scope = sc.clone();
+            assert!(!d.insert_tab_group(
+                &crate::TabDrag {
+                    scope: sc.clone(),
+                    ..b.clone()
+                },
+                1
+            )); // zero
+            for tab in &mut d.room_mut().unwrap().tabs {
+                tab.worktree_scope = sc.clone();
+                tab.closing = false;
+            }
+            let wt = d.bridge.test_worktrees.take();
+            assert!(!d.insert_tab_group(&crate::TabDrag { scope: sc, ..drag }, 2));
+            d.bridge.test_worktrees = wt;
+            assert_unchanged(d);
+        })
+    });
 }
 
 const FIRST_TAB: &str = "terminal-tab-ses_00000000000000000000000001";
@@ -1147,7 +1333,8 @@ const SPLIT_TAB: &str = "terminal-tab-ses_00000000000000000000000002";
 const THIRD_GROUP: &str = "terminal-tab-ses_00000000000000000000000004";
 
 fn tab_bounds(cx: &mut VisualTestContext, id: &'static str) -> Bounds<Pixels> {
-    cx.debug_bounds(id).unwrap_or_else(|| panic!("missing {id}"))
+    cx.debug_bounds(id)
+        .unwrap_or_else(|| panic!("missing {id}"))
 }
 
 fn drag_to(cx: &mut VisualTestContext, from: Point<Pixels>, to: Point<Pixels>) {
@@ -1162,7 +1349,13 @@ fn drop_at(cx: &mut VisualTestContext, at: Point<Pixels>) {
 }
 
 fn layout_writes(d: &Desktop) -> usize {
-    d.bridge.test_worktrees.as_ref().unwrap().layouts.borrow().len()
+    d.bridge
+        .test_worktrees
+        .as_ref()
+        .unwrap()
+        .layouts
+        .borrow()
+        .len()
 }
 
 #[gpui::test]
@@ -1170,51 +1363,78 @@ fn tab_drag_active_and_inactive_commit_only_on_drop_and_roll_back(cx: &mut TestA
     let (view, cx) = desktop(cx);
     let record = split_room_rec();
     let original = record.layout.unwrap();
-    cx.update(|window, app| view.update(app, |d, cx| {
-        mock(d);
-        d.focus.focus(window);
-        cx.notify();
-    }));
+    cx.update(|window, app| {
+        view.update(app, |d, cx| {
+            mock(d);
+            d.focus.focus(window);
+            cx.notify();
+        })
+    });
     for (step, (source, destination, original_at_end)) in [
         (FIRST_TAB, SPLIT_TAB, 0), // first attempt will be rejected
         (FIRST_TAB, SPLIT_TAB, 0),
         (SPLIT_TAB, FIRST_TAB, 1),
-    ].into_iter().enumerate() {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let from = tab_bounds(cx, source).center();
         let dest = tab_bounds(cx, destination);
         let to = point(dest.right() - px(2.), dest.center().y);
-        let focus_seq = cx.update(|_, app| view.read(app).focus_seq);
+        let focus_seq = cx.update(|_, app| view.read(app).focus_ctl.focus_seq);
         drag_to(cx, from, to);
         cx.update(|_, app| {
             let d = view.read(app);
             assert_eq!(layout_writes(d), step);
-            assert_eq!(d.tab_drag.as_ref().unwrap().insert_before_vis, Some(2));
+            assert_eq!(
+                d.layout.tab_drag.as_ref().unwrap().insert_before_vis,
+                Some(2)
+            );
         });
         assert!(cx.debug_bounds("tab-insertion-cue").is_some());
         assert_eq!(tab_bounds(cx, destination), dest);
         drop_at(cx, to);
-        cx.update(|window, app| view.update(app, |d, cx| {
-            assert_eq!(layout_writes(d), step + 1);
-            assert!(d.tab_drag.is_none() && d.active_overlay.is_none());
-            assert_eq!(d.focus_seq, focus_seq);
-            assert!(d.focus.is_focused(window));
-            assert!(d.test_tab_requests.is_empty());
-            let room = d.room().unwrap();
-            assert_eq!(room.layout.groups[1], original.groups[original_at_end]);
-            assert_eq!(room.focused_tab_id(), Some(record.tabs[1].id.as_str()));
-            if step == 0 {
-                let layout = d.bridge.test_worktrees.as_ref().unwrap().layouts.borrow()[0].3.clone();
-                assert_eq!(room.layout, layout);
-                d.handle_host_event("local", None, crate::BridgeEvent::LayoutSaveFailed {
-                    room_id: record.id.clone(), attempted: layout, connection: None, message: "test rejection".into(),
-                }, &mut crate::HostBridge::new(&[]).take_inbox(), cx);
-                assert_eq!(d.room().unwrap().layout, original);
-                assert_eq!(d.room().unwrap().focused_tab_id(), Some(record.tabs[1].id.as_str()));
-                assert_eq!(d.notice.as_deref(), Some("Failed to save layout: test rejection"));
-                assert_eq!(layout_writes(d), 1);
-                cx.notify();
-            }
-        }));
+        cx.update(|window, app| {
+            view.update(app, |d, cx| {
+                assert_eq!(layout_writes(d), step + 1);
+                assert!(d.layout.tab_drag.is_none() && d.active_overlay.is_none());
+                assert_eq!(d.focus_ctl.focus_seq, focus_seq);
+                assert!(d.focus.is_focused(window));
+                assert!(d.test_tab_requests.is_empty());
+                let room = d.room().unwrap();
+                assert_eq!(room.layout.groups[1], original.groups[original_at_end]);
+                assert_eq!(room.focused_tab_id(), Some(record.tabs[1].id.as_str()));
+                if step == 0 {
+                    let layout = d.bridge.test_worktrees.as_ref().unwrap().layouts.borrow()[0]
+                        .3
+                        .clone();
+                    assert_eq!(room.layout, layout);
+                    d.handle_host_event(
+                        "local",
+                        None,
+                        crate::BridgeEvent::LayoutSaveFailed {
+                            room_id: record.id.clone(),
+                            attempted: layout,
+                            connection: None,
+                            message: "test rejection".into(),
+                        },
+                        &mut crate::HostBridge::new(&[]).take_inbox(),
+                        cx,
+                    );
+                    assert_eq!(d.room().unwrap().layout, original);
+                    assert_eq!(
+                        d.room().unwrap().focused_tab_id(),
+                        Some(record.tabs[1].id.as_str())
+                    );
+                    assert_eq!(
+                        d.notice.as_deref(),
+                        Some("Failed to save layout: test rejection")
+                    );
+                    assert_eq!(layout_writes(d), 1);
+                    cx.notify();
+                }
+            })
+        });
     }
 }
 
@@ -1223,15 +1443,19 @@ fn tab_drag_close_click_outside_escape_and_blur(cx: &mut TestAppContext) {
     let (view, cx) = desktop(cx);
     let layout = split_room_rec().layout.unwrap();
     let pty_bytes = std::rc::Rc::new(std::cell::Cell::new(0));
-    cx.update(|window, app| view.update(app, |d, cx| {
-        mock(d);
-        d.focus.focus(window);
-        d.room_mut().unwrap().focused_tab_mut().unwrap().mode = crate::ControlMode::Control;
-        window.activate_window();
-        let bytes = pty_bytes.clone();
-        d.test_input_sink = Some(Box::new(move |_, _, packet| bytes.set(bytes.get() + packet.len())));
-        cx.notify();
-    }));
+    cx.update(|window, app| {
+        view.update(app, |d, cx| {
+            mock(d);
+            d.focus.focus(window);
+            d.room_mut().unwrap().focused_tab_mut().unwrap().mode = crate::ControlMode::Control;
+            window.activate_window();
+            let bytes = pty_bytes.clone();
+            d.test_input_sink = Some(Box::new(move |_, _, packet| {
+                bytes.set(bytes.get() + packet.len())
+            }));
+            cx.notify();
+        })
+    });
     let first = tab_bounds(cx, FIRST_TAB);
     let before_first = point(first.left() + px(2.), first.center().y);
     let split = tab_bounds(cx, SPLIT_TAB).center();
@@ -1255,7 +1479,9 @@ fn tab_drag_close_click_outside_escape_and_blur(cx: &mut TestAppContext) {
         assert!(d.test_tab_requests.is_empty());
         assert_eq!(d.room().unwrap().layout, layout);
         assert_eq!(layout_writes(d), 0);
-        assert!(d.active_overlay.is_none() && d.tab_drag.is_none() && !app.has_active_drag());
+        assert!(
+            d.active_overlay.is_none() && d.layout.tab_drag.is_none() && !app.has_active_drag()
+        );
     });
     cx.update(|window, _| assert!(window.is_window_active()));
     drag_to(cx, split, before_first);
@@ -1266,7 +1492,12 @@ fn tab_drag_close_click_outside_escape_and_blur(cx: &mut TestAppContext) {
     click(cx, FIRST_TAB);
     cx.update(|_, app| assert_eq!(view.read(app).room().unwrap().selected_group, 0));
     click(cx, FIRST_TAB);
-    cx.update(|_, app| assert!(matches!(view.read(app).active_overlay, Some(ActiveOverlay::RenameModal(_)))));
+    cx.update(|_, app| {
+        assert!(matches!(
+            view.read(app).active_overlay,
+            Some(ActiveOverlay::RenameModal(_))
+        ))
+    });
     click(cx, "rename-cancel");
     click(cx, "close-tab");
     cx.update(|_, app| {
@@ -1287,21 +1518,28 @@ fn tab_drag_scope_switch_cancels_and_worktree_accepts_trailing_space(cx: &mut Te
         record.layout.as_mut().unwrap().append_tab(tab.id.clone());
         record.tabs.push(tab);
     }
-    cx.update(|_, app| view.update(app, |d, cx| {
-        mock(d);
-        catalog(d, &record, cx);
-        cx.notify();
-    }));
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            mock(d);
+            catalog(d, &record, cx);
+            cx.notify();
+        })
+    });
     cx.run_until_parked();
     let from = tab_bounds(cx, FIRST_TAB).center();
     let target = tab_bounds(cx, SPLIT_TAB);
     drag_to(cx, from, point(target.right() - px(2.), target.center().y));
-    cx.update(|window, app| view.update(app, |d, cx| {
-        assert!(cx.has_active_drag());
-        let key = RoomKey { host_id: "local".into(), room_id: record.id.clone() };
-        d.select_sidebar_scope(&key, Some(scope(0, A)), window, cx);
-        cx.notify();
-    }));
+    cx.update(|window, app| {
+        view.update(app, |d, cx| {
+            assert!(cx.has_active_drag());
+            let key = RoomKey {
+                host_id: "local".into(),
+                room_id: record.id.clone(),
+            };
+            d.select_sidebar_scope(&key, Some(scope(0, A)), window, cx);
+            cx.notify();
+        })
+    });
     cx.run_until_parked();
     let last = tab_bounds(cx, "terminal-tab-ses_00000000000000000000000005");
     let trailing = point(last.right() + px(12.), last.center().y);
@@ -1319,7 +1557,15 @@ fn tab_drag_scope_switch_cancels_and_worktree_accepts_trailing_space(cx: &mut Te
         let d = view.read(app);
         let original = &record.layout.as_ref().unwrap().groups;
         let groups = &d.room().unwrap().layout.groups;
-        assert_eq!(groups, &[original[0].clone(), original[1].clone(), original[3].clone(), original[2].clone()]);
+        assert_eq!(
+            groups,
+            &[
+                original[0].clone(),
+                original[1].clone(),
+                original[3].clone(),
+                original[2].clone()
+            ]
+        );
         assert_eq!(layout_writes(d), 1);
     });
 }
@@ -1327,11 +1573,13 @@ fn tab_drag_scope_switch_cancels_and_worktree_accepts_trailing_space(cx: &mut Te
 #[gpui::test]
 fn tab_drag_palette_shortcut_cancels_before_mouse_up(cx: &mut TestAppContext) {
     let (view, cx) = desktop(cx);
-    cx.update(|window, app| view.update(app, |d, cx| {
-        mock(d);
-        d.focus.focus(window);
-        cx.notify();
-    }));
+    cx.update(|window, app| {
+        view.update(app, |d, cx| {
+            mock(d);
+            d.focus.focus(window);
+            cx.notify();
+        })
+    });
     let from = tab_bounds(cx, FIRST_TAB).center();
     let target = tab_bounds(cx, SPLIT_TAB);
     let to = point(target.right() - px(2.), target.center().y);
@@ -1342,8 +1590,11 @@ fn tab_drag_palette_shortcut_cancels_before_mouse_up(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update(|_, app| {
         let d = view.read(app);
-        assert!(matches!(d.active_overlay, Some(ActiveOverlay::PluginCommandPalette(_))));
-        assert!(d.tab_drag.is_none() && !app.has_active_drag());
+        assert!(matches!(
+            d.active_overlay,
+            Some(ActiveOverlay::PluginCommandPalette(_))
+        ));
+        assert!(d.layout.tab_drag.is_none() && !app.has_active_drag());
     });
     assert!(cx.debug_bounds("tab-insertion-cue").is_none());
     cx.simulate_keystrokes("escape"); // Remove occlusion before trying the original drop.
@@ -1359,42 +1610,57 @@ fn tab_drag_palette_shortcut_cancels_before_mouse_up(cx: &mut TestAppContext) {
 #[gpui::test]
 fn tab_drag_rejects_connection_replaced_before_render(cx: &mut TestAppContext) {
     let (view, cx) = desktop(cx);
-    cx.update(|_, app| view.update(app, |d, cx| {
-        mock(d);
-        cx.notify();
-    }));
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            mock(d);
+            cx.notify();
+        })
+    });
     let from = tab_bounds(cx, FIRST_TAB).center();
     let target = tab_bounds(cx, SPLIT_TAB);
     let to = point(target.right() - px(2.), target.center().y);
     drag_to(cx, from, to);
     let record = split_room_rec();
-    cx.update(|_, app| view.update(app, |d, cx| {
-        assert!(cx.has_active_drag());
-        let drag = d.tab_drag.as_ref().unwrap().source.clone();
-        assert_eq!(drag.conn_id, 1);
-        let mut inbox = crate::HostBridge::new(&[]).take_inbox();
-        for state in [ConnectionState::Disconnected("test".into()), ConnectionState::Connected {
-            host_id: "local".into(), conn_id: 2, features: vec![],
-        }] {
-            d.handle_host_event("local", None, crate::BridgeEvent::StateChanged(state), &mut inbox, cx);
-        }
-        let mut replacement = Catalog::empty("local");
-        replacement.rooms.push(record.clone());
-        d.apply_catalog("local", 2, 1, replacement, cx);
-        assert!(d.tab_drag_allowed());
-        assert_eq!(d.active_room_id.as_ref(), Some(&drag.room_id));
-        assert_eq!(active(d), drag.scope.as_ref());
-        // The old payload fails even though the strip is eligible again before the next frame.
-        assert!(!d.insert_tab_group(&drag, 2));
-        assert_eq!(layout_writes(d), 0);
-        cx.notify();
-    }));
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            assert!(cx.has_active_drag());
+            let drag = d.layout.tab_drag.as_ref().unwrap().source.clone();
+            assert_eq!(drag.conn_id, 1);
+            let mut inbox = crate::HostBridge::new(&[]).take_inbox();
+            for state in [
+                ConnectionState::Disconnected("test".into()),
+                ConnectionState::Connected {
+                    host_id: "local".into(),
+                    conn_id: 2,
+                    features: vec![],
+                },
+            ] {
+                d.handle_host_event(
+                    "local",
+                    None,
+                    crate::BridgeEvent::StateChanged(state),
+                    &mut inbox,
+                    cx,
+                );
+            }
+            let mut replacement = Catalog::empty("local");
+            replacement.rooms.push(record.clone());
+            d.apply_catalog("local", 2, 1, replacement, cx);
+            assert!(d.tab_drag_allowed());
+            assert_eq!(d.active_room_id.as_ref(), Some(&drag.room_id));
+            assert_eq!(active(d), drag.scope.as_ref());
+            // The old payload fails even though the strip is eligible again before the next frame.
+            assert!(!d.insert_tab_group(&drag, 2));
+            assert_eq!(layout_writes(d), 0);
+            cx.notify();
+        })
+    });
     cx.run_until_parked();
     cx.update(|_, app| assert!(!app.has_active_drag()));
     drop_at(cx, to);
     cx.update(|_, app| {
         let d = view.read(app);
-        assert!(d.tab_drag.is_none());
+        assert!(d.layout.tab_drag.is_none());
         assert_eq!(layout_writes(d), 0);
         assert_eq!(d.room().unwrap().layout, record.layout.unwrap());
     });
@@ -1404,34 +1670,44 @@ fn tab_drag_rejects_connection_replaced_before_render(cx: &mut TestAppContext) {
 fn tab_drag_scrolled_strip_uses_painted_midpoints(cx: &mut TestAppContext) {
     let (view, cx) = desktop(cx);
     cx.simulate_resize(size(px(460.), px(560.)));
-    cx.update(|_, app| view.update(app, |d, cx| {
-        mock(d);
-        let mut record = split_room_rec();
-        record.tabs.extend((4..=7).map(|i| tab_rec(i, true)));
-        for tab in &mut record.tabs {
-            tab.name = Some("A long fixed tab title to overflow the strip".into());
-        }
-        for tab in &record.tabs[3..] {
-            record.layout.as_mut().unwrap().append_tab(tab.id.clone());
-        }
-        catalog(d, &record, cx);
-        d.room_mut().unwrap().select_tab_in_scope(&record.tabs[0].id);
-        cx.notify();
-    }));
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            mock(d);
+            let mut record = split_room_rec();
+            record.tabs.extend((4..=7).map(|i| tab_rec(i, true)));
+            for tab in &mut record.tabs {
+                tab.name = Some("A long fixed tab title to overflow the strip".into());
+            }
+            for tab in &record.tabs[3..] {
+                record.layout.as_mut().unwrap().append_tab(tab.id.clone());
+            }
+            catalog(d, &record, cx);
+            d.room_mut()
+                .unwrap()
+                .select_tab_in_scope(&record.tabs[0].id);
+            cx.notify();
+        })
+    });
     cx.run_until_parked();
-    cx.update(|window, app| view.update(app, |d, cx| {
-        let offset = d.tab_scroll.bounds_for_item(1).unwrap().left() - d.tab_scroll.bounds().left();
-        assert!(offset > px(0.) && d.tab_scroll.max_offset().width > offset);
-        d.tab_scroll.set_offset(point(-offset, px(0.)));
-        window.refresh();
-        cx.notify();
-    }));
+    cx.update(|window, app| {
+        view.update(app, |d, cx| {
+            let offset = d.layout.tab_scroll.bounds_for_item(1).unwrap().left()
+                - d.layout.tab_scroll.bounds().left();
+            assert!(offset > px(0.) && d.layout.tab_scroll.max_offset().width > offset);
+            d.layout.tab_scroll.set_offset(point(-offset, px(0.)));
+            window.refresh();
+            cx.notify();
+        })
+    });
     cx.run_until_parked();
     let source = tab_bounds(cx, SPLIT_TAB);
     let destination = tab_bounds(cx, THIRD_GROUP);
     let viewport = tab_bounds(cx, "tab-scroll");
     let to = point(destination.center().x + px(2.), destination.center().y);
-    assert!(viewport.contains(&source.center()) && viewport.contains(&to), "{viewport:?} {source:?} {destination:?}");
+    assert!(
+        viewport.contains(&source.center()) && viewport.contains(&to),
+        "{viewport:?} {source:?} {destination:?}"
+    );
     drag_to(cx, source.center(), to);
     drop_at(cx, to);
     cx.update(|_, app| {
@@ -1439,7 +1715,10 @@ fn tab_drag_scrolled_strip_uses_painted_midpoints(cx: &mut TestAppContext) {
         assert_eq!(layout_writes(d), 1);
         let room = d.room().unwrap();
         assert_eq!(room.layout.groups[1], PaneNode::leaf(tab_rec(4, true).id));
-        assert_eq!(room.layout.groups[2], split_room_rec().layout.unwrap().groups[1]);
+        assert_eq!(
+            room.layout.groups[2],
+            split_room_rec().layout.unwrap().groups[1]
+        );
     });
 }
 
@@ -1520,4 +1799,195 @@ fn refuses_force_on_unrelated_git_errors_and_layout_on_incomplete_or_mixed_tabs(
     ));
     room.tabs[2].worktree_scope = Some(scope(0, A));
     assert!(!layout_matches_tabs(layout, &room.tabs));
+}
+
+mod scope_transition {
+    use super::super::{
+        WorktreeCommand, WorktreeConnection, WorktreeHost, WorktreeModal, WorktreeState,
+        WorktreeTicket, controller::sync_worktree_context,
+    };
+    use crate::{
+        MachineView, RoomKey, RoomView, layout::TabDrag, modal_input::ModalTextInput,
+        ui_scale::UiScale,
+    };
+    use ddg_agents_proto::host::{PaneNode, RoomId, RoomLayout};
+    use gpui::{AnyElement, Context, Div, Entity, FocusHandle, Stateful, Window};
+    #[derive(Default)]
+    struct MockWorktreeHost {
+        state: WorktreeState,
+        room: Option<RoomView>,
+        invalidated: usize,
+        dismissals: Vec<bool>,
+    }
+    impl WorktreeHost for MockWorktreeHost {
+        fn worktree_state(&self) -> &WorktreeState {
+            &self.state
+        }
+        fn worktree_state_mut(&mut self) -> &mut WorktreeState {
+            &mut self.state
+        }
+        fn machine(&self, _host: &str) -> Option<&MachineView> {
+            unreachable!()
+        }
+        fn machines(&self) -> &[MachineView] {
+            unreachable!()
+        }
+        fn active_host_id(&self) -> &str {
+            "local"
+        }
+        fn room(&self) -> Option<&RoomView> {
+            self.room.as_ref()
+        }
+        fn room_mut(&mut self) -> Option<&mut RoomView> {
+            unreachable!()
+        }
+        fn worktree_connection(&self, _host: &str) -> Option<WorktreeConnection> {
+            unreachable!()
+        }
+        fn request_worktree(&self, _ticket: WorktreeTicket, _command: WorktreeCommand) {
+            unreachable!()
+        }
+        fn has_overlay(&self) -> bool {
+            unreachable!()
+        }
+        fn has_peek(&self) -> bool {
+            unreachable!()
+        }
+        fn worktree_modal(&self) -> Option<&WorktreeModal> {
+            None
+        }
+        fn worktree_modal_mut(&mut self) -> Option<&mut WorktreeModal> {
+            unreachable!()
+        }
+        fn set_worktree_modal(&mut self, _modal: WorktreeModal) {
+            unreachable!()
+        }
+        fn clear_overlay(&mut self) {
+            unreachable!()
+        }
+        fn dismiss_scope_overlay(&mut self, changed_room: bool) {
+            self.dismissals.push(changed_room)
+        }
+        fn set_worktree_notice(&mut self, _notice: String) {
+            unreachable!()
+        }
+        fn invalidate_tab_drag(&mut self) {
+            self.invalidated += 1
+        }
+        fn is_active_connected(&self) -> bool {
+            true
+        }
+        fn show_machine_sections(&self) -> bool {
+            unreachable!()
+        }
+        fn ensure_selected_attached(&mut self) {
+            unreachable!()
+        }
+        fn prepare_scope_switch(
+            &mut self,
+            _key: &RoomKey,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) {
+            unreachable!()
+        }
+        fn is_pane_dragging(&self) -> bool {
+            unreachable!()
+        }
+        fn schedule_room_icons(&mut self) {
+            unreachable!()
+        }
+        fn root_focus(&self) -> FocusHandle {
+            unreachable!()
+        }
+        fn new_worktree_input(&self, _cx: &mut Context<Self>) -> Entity<ModalTextInput> {
+            unreachable!()
+        }
+        fn sync_terminal_interaction(
+            &mut self,
+            _window: Option<&mut Window>,
+            _cx: &mut Context<Self>,
+        ) {
+            unreachable!()
+        }
+        fn tab_drag_source(&self, _drag: &TabDrag) -> Option<(Vec<(usize, PaneNode)>, usize)> {
+            unreachable!()
+        }
+        fn set_room_layout(
+            &self,
+            _host: &str,
+            _room: RoomId,
+            _seq: Option<u64>,
+            _layout: RoomLayout,
+        ) {
+            unreachable!()
+        }
+        fn ui_scale(&self) -> UiScale {
+            unreachable!()
+        }
+        fn render_room_row(
+            &self,
+            _host: &str,
+            _room: &RoomView,
+            _indented: bool,
+            _compact: bool,
+            _cx: &mut Context<Self>,
+        ) -> Stateful<Div> {
+            unreachable!()
+        }
+        fn sidebar_label(&self, _id: &'static str, _label: &'static str) -> Div {
+            unreachable!()
+        }
+        fn overlay_panel(
+            &self,
+            _label: &'static str,
+            _width: f32,
+            _content: AnyElement,
+            _cx: &mut Context<Self>,
+        ) -> Div {
+            unreachable!()
+        }
+        fn add_tab(&mut self) {
+            unreachable!()
+        }
+        fn launch_default(&mut self, _location: usize) {
+            unreachable!()
+        }
+    }
+    #[test]
+    fn scope_transition_preserves_keyboard_only_within_the_same_room() {
+        let key = RoomKey {
+            host_id: "local".into(),
+            room_id: "room".into(),
+        };
+        let mut state = WorktreeState::default();
+        assert!(
+            state
+                .update_context(Some((key.clone(), None)))
+                .unwrap()
+                .changed_room
+        );
+        state.keyboard = true;
+        let scope = super::scope(0, super::A);
+        assert!(
+            !state
+                .update_context(Some((key.clone(), Some(scope.clone()))))
+                .unwrap()
+                .changed_room
+        );
+        assert!(state.keyboard);
+        assert!(state.update_context(Some((key, Some(scope)))).is_none());
+        assert!(state.update_context(None).unwrap().changed_room);
+        assert!(!state.keyboard);
+    }
+    #[test]
+    fn worktree_controller_only_invalidates_drag_on_context_change() {
+        let mut host = MockWorktreeHost::default();
+        let record = crate::tests::room_rec(7, vec![]);
+        host.room = Some(RoomView::from_record(&record, vec![]));
+        sync_worktree_context(&mut host);
+        sync_worktree_context(&mut host);
+        assert_eq!(host.invalidated, 1);
+        assert_eq!(host.dismissals, [true]);
+    }
 }

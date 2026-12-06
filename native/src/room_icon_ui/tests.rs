@@ -108,7 +108,7 @@ fn fixture(
             d.bridge.test_room_icons = Some(TestRoomIcons::default());
             install(&mut d, "local", "daemon-a", &records, supported);
             d.active_room_id = Some(records[0].id.clone());
-            d.window_active = true;
+            d.focus_ctl.window_active = true;
             d.test_input_sink = Some(Box::new(move |_, _, packet| {
                 captured.borrow_mut().push(packet.to_vec())
             }));
@@ -873,7 +873,7 @@ fn edit_room_stays_single_input_and_preserves_drafts_on_auto_repo_update(cx: &mu
         }));
         cx.run_until_parked();
     }
-    let expected = cx.update(|_, app| px(view.read(app).ui_scale.px(340.)));
+    let expected = cx.update(|_, app| px(view.read(app).scale.current.px(340.)));
     assert!((f32::from(cx.debug_bounds("rename-modal-panel").unwrap().size.width - expected)).abs() <= 1.);
     for selector in ["room-edit-repositories", "room-repo-path-input", "room-repo-choose", "room-repo-attach"] {
         assert!(cx.debug_bounds(selector).is_none(), "{selector}");
@@ -894,7 +894,7 @@ fn rename_tab_retains_306_pixel_panel_and_single_input(cx: &mut TestAppContext) 
     let (view, cx, _) = fixture(cx, true);
     cx.update(|window, app| view.update(app, |d, cx| d.open_tab_rename(window, cx)));
     cx.run_until_parked();
-    let expected = cx.update(|_, app| px(view.read(app).ui_scale.px(306.)));
+    let expected = cx.update(|_, app| px(view.read(app).scale.current.px(306.)));
     assert!((f32::from(cx.debug_bounds("rename-modal-panel").unwrap().size.width - expected)).abs() <= 1.);
     cx.simulate_keystrokes("t a b");
     cx.update(|_, app| {
@@ -961,7 +961,7 @@ fn fetch_budget_prioritizes_active_daemon_and_respects_section_collapse(cx: &mut
             install(d, "remote", "daemon-b", &remote, true);
             d.active_host_id = "remote".into();
             d.active_room_id = Some(remote[0].id.clone());
-            d.ui_prefs.collapsed_sections.insert("section:rooms".into()); // Legacy heading preference is inert.
+            d.scale.ui_prefs.collapsed_sections.insert("section:rooms".into()); // Legacy heading preference is inert.
             for machine in &mut d.machines {
                 machine.collapsed = true;
             }
