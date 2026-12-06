@@ -1857,7 +1857,7 @@ fn plugin_approval_reviews_full_fields_cas_and_replacement() {
     let dir = sb.root.join("mutable\n\u{202e}");
     fs::create_dir(&dir).unwrap();
     let backend = include_str!("../../ddg-agents-host/examples/demo_plugin.py");
-    let spec = json!({"name":"demo", "version":"0.1.0", "command":["python3", "./demo.py", "bad\n\u{202e}\x1b[31m"], "capabilities":["host_read"]});
+    let spec = json!({"name":"demo", "version":"0.1.0", "protocol_version":2, "methods":["ext.demo.echo","ext.demo.room_count","ext.demo.try_forbidden_write","ext.demo.crash"], "command":["python3", "./demo.py", "bad\n\u{202e}\x1b[31m"], "capabilities":["host_read"]});
     fs::write(dir.join("demo.py"), backend).unwrap();
     let manifest_path = dir.join("plugin.json");
     let spec_bytes = serde_json::to_vec(&spec).unwrap();
@@ -1996,7 +1996,8 @@ fn plugin_trust_freezes_approved_bytes_and_aborts_rejected_stage() {
     fs::write(&script, backend).unwrap();
     fs::write(
         dir.join("plugin.toml"),
-        "name='demo'\nversion='0.1.0'\ncommand=['python3', './demo.py']\n",
+        concat!("name='demo'\nversion='0.1.0'\nprotocol_version=2\ncommand=['python3', './demo.py']\n",
+            "methods=['ext.demo.echo','ext.demo.room_count','ext.demo.try_forbidden_write','ext.demo.crash']\n"),
     )
     .unwrap();
     let args = ["plugin", "trust", "demo"];
@@ -2202,6 +2203,52 @@ exit 1
 }
 
 #[test]
+fn old_host_prepare_is_aborted_without_showing_the_approval_prompt() {
+    use std::os::unix::net::UnixListener;
+    let sb = Sandbox::new();
+    let run = sb.root.join("run");
+    fs::create_dir_all(&run).unwrap();
+    let socket = UnixListener::bind(run.join("host-admin.sock")).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    for protocol in [None, Some(1)] {
+        std::thread::scope(|scope| {
+            let fixture = scope.spawn(|| {
+                for method in ["admin.plugin_trust_prepare", "admin.plugin_stage_abort"] {
+                    let stream = eventually(|| match socket.accept() {
+                        Ok((stream, _)) => Some(stream),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
+                        Err(e) => panic!("{e}"),
+                    });
+                    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(request["method"], method);
+                    let result = if method.ends_with("trust_prepare") {
+                        let mut manifest = json!({"name":"legacy","version":"1","command":["./legacy"]});
+                        if let Some(version) = protocol {
+                            manifest["protocol_version"] = json!(version);
+                        }
+                        json!({"stage_id":"stg_fixture","manifest":manifest,"package_tree_sha256":"a".repeat(64),
+                               "old_state":{"kind":"absent"}})
+                    } else {
+                        assert_eq!(request["params"]["stage_id"], "stg_fixture");
+                        json!({"ok":true})
+                    };
+                    writeln!(reader.get_mut(), "{}", json!({"jsonrpc":"2.0","id":request["id"],"result":result})).unwrap();
+                }
+            });
+            let (text, output) = plugin_tty(&sb, &["plugin", "trust", "legacy"], "", "", || {});
+            fixture.join().unwrap();
+            assert!(!output.status.success());
+            assert!(text.contains("unsupported_plugin_protocol"), "{text}");
+            assert!(!text.contains("Approve and activate?"), "{text}");
+        });
+    }
+}
+
+#[test]
 fn ut07_fixed_plugin_admin_home_is_bound_before_mutation() {
     let intended = Sandbox::start();
     let other = Sandbox::start();
@@ -2216,7 +2263,8 @@ fn ut07_fixed_plugin_admin_home_is_bound_before_mutation() {
     let source = other.root.join("linked");
     fs::create_dir(&source).unwrap();
     fs::write(source.join("demo.py"), include_str!("../../ddg-agents-host/examples/demo_plugin.py")).unwrap();
-    fs::write(source.join("plugin.json"), r#"{"name":"demo","version":"1","command":["python3","./demo.py"]}"#).unwrap();
+    fs::write(source.join("plugin.json"), json!({"name":"demo","version":"0.1.0","protocol_version":2,
+        "command":["python3","./demo.py"], "methods":["ext.demo.echo","ext.demo.room_count","ext.demo.try_forbidden_write","ext.demo.crash"]}).to_string()).unwrap();
     let (text, linked) = plugin_tty(&other, &["plugin", "link", source.to_str().unwrap()], "Approve and activate?", "y\n", || {});
     assert!(linked.status.success(), "{text}");
 

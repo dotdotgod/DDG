@@ -23,10 +23,14 @@
     <CustomAction Id="CheckOsVersion" BinaryRef="InstallerChecks" DllEntry="CheckOsVersion" Execute="immediate" Return="check" />
     <CustomAction Id="CheckFiles" BinaryRef="InstallerChecks" DllEntry="CheckFiles" Execute="immediate" Return="check" />
     <CustomAction Id="SelectPath" BinaryRef="InstallerChecks" DllEntry="SelectPath" Execute="immediate" Return="check" />
+    <CustomAction Id="CheckLegacyInstall" BinaryRef="InstallerChecks" DllEntry="CheckLegacyInstall" Execute="immediate" Return="check" />
+    <!-- Run before LaunchConditions so equal/newer legacy products get migration guidance too. -->
     <InstallUISequence>
+      <Custom Action="CheckLegacyInstall" After="FindRelatedProducts" Condition="NOT Installed" />
       <Custom Action="CheckOsVersion" Before="LaunchConditions" Condition="NOT Installed" />
     </InstallUISequence>
     <InstallExecuteSequence>
+      <Custom Action="CheckLegacyInstall" After="FindRelatedProducts" Condition="NOT Installed" />
       <Custom Action="CheckOsVersion" Before="CheckFiles" Condition="NOT Installed" />
       <Custom Action="CheckFiles" After="CostFinalize" />
       <Custom Action="SelectPath" After="CheckFiles" Condition="NOT Installed" />

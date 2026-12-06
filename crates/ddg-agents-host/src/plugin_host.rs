@@ -2,15 +2,16 @@
 //! controls which plugin processes can start.
 
 use crate::host_service::HostService;
-use crate::plugin_store::{Entry, Stage, Store, io_error, read_manifest, sha256};
+use crate::plugin_store::{Entry, Stage, Store, discover_manifest, io_error, read_manifest, sha256};
 use ddg_agents_proto::host::{
     RoomCreateParams, RoomRenameParams, TabCloseParams, TabCreateParams, TabRestartParams,
 };
 use ddg_agents_proto::plugin::{
-    ExpectedOldState, PluginCapability, PluginHelloParams, PluginHelloResult, PluginManifest,
-    PluginInfo, PluginMethodSpec, PluginSource, PluginStatus, PluginTabOrigin, admin,
-    PluginBadgeClearParams, PluginBadgeSetParams, PluginEvent, PluginResyncReason,
-    PluginActionSpec, PluginVisibleStateGetParams, is_valid_ext_method, is_valid_plugin_name,
+    ExpectedOldState, ManifestDiscovery, PluginActionSpec, PluginBadgeClearParams, PluginBadgeSetParams,
+    PluginCapability, PluginEvent, PluginHelloParams, PluginHelloResult, PluginInfo, PluginManifest,
+    PluginMethodSpec, PluginResyncReason, PluginSource, PluginStatus, PluginTabOrigin,
+    PluginVisibleStateGetParams, UNSUPPORTED_PLUGIN_PROTOCOL, admin, is_valid_ext_method,
+    is_valid_plugin_name, require_plugin_protocol,
 };
 use ddg_agents_proto::rpc::{ErrorKind, Notification, Request, Response, RpcError};
 use ddg_agents_proto::terminal::{PtyKillParams, PtyListResult};
@@ -246,7 +247,6 @@ impl PluginInstance {
                 None,
             )
         };
-        let v1 = self.manifest.protocol_version == 1;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -254,14 +254,10 @@ impl PluginInstance {
             if !self.alive.load(Ordering::Acquire) {
                 return Err(unavailable());
             }
-            if pending.len() >= if v1 { 1 } else { 32 } {
+            if pending.len() >= 32 {
                 return Err(RpcError::with_code(
                     ErrorKind::Unavailable,
-                    if v1 {
-                        "plugin_busy"
-                    } else {
-                        "plugin_overloaded"
-                    },
+                    "plugin_overloaded",
                     "plugin has too many in-flight calls",
                     None,
                 ));
@@ -271,7 +267,6 @@ impl PluginInstance {
         let _pending = PendingCall {
             instance: self,
             id,
-            v1,
         };
         if !self
             .outbox
@@ -297,21 +292,11 @@ impl PluginInstance {
 struct PendingCall<'a> {
     instance: &'a PluginInstance,
     id: u64,
-    v1: bool,
 }
 
 impl Drop for PendingCall<'_> {
     fn drop(&mut self) {
-        let mut pending = self
-            .instance
-            .pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if pending.remove(&self.id).is_some() && self.v1 {
-            // The sync v1 backend may still be processing the canceled request.
-            self.instance.alive.store(false, Ordering::Release);
-            self.instance.request_stop();
-        }
+        self.instance.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.id);
     }
 }
 
@@ -385,7 +370,7 @@ impl PluginHost {
         };
         let mut startups = tokio::task::JoinSet::new();
         for (name, entry) in trust.entries {
-            if !entry.revoked {
+            if !entry.revoked && require_plugin_protocol(entry.protocol_version).is_ok() {
                 let plugins = self.clone();
                 let host = host.clone();
                 startups.spawn(async move {
@@ -403,16 +388,19 @@ impl PluginHost {
     }
 
     fn inventory_for(&self, manual_dir: &Path, trust: crate::plugin_store::Trust) -> Result<Vec<PluginInfo>, String> {
-        let mut found = self.manual_plugins(manual_dir)?.into_iter().map(|(dir, m)| PluginInfo {
-            name: m.name,
-            version: m.version,
-            source: PluginSource::Manual { dir: dir.to_string_lossy().into_owned() },
-            status: PluginStatus::Unapproved,
-            capabilities: m.capabilities,
-            methods: Vec::new(),
-            actions: m.actions,
-            action_rev: None,
-            error: None,
+        let mut found = self.manual_plugins(manual_dir)?.into_iter().filter_map(|(dir, manifest)| {
+            let ManifestDiscovery::Supported(m) = manifest else { return None; };
+            Some(PluginInfo {
+                name: m.name,
+                version: m.version,
+                source: PluginSource::Manual { dir: dir.to_string_lossy().into_owned() },
+                status: PluginStatus::Unapproved,
+                capabilities: m.capabilities,
+                methods: Vec::new(),
+                actions: m.actions,
+                action_rev: None,
+                error: None,
+            })
         }).collect::<Vec<_>>();
         let running = self.plugins.lock().unwrap_or_else(|p| p.into_inner());
         found.extend(trust.entries.into_values().map(|entry| {
@@ -462,11 +450,10 @@ impl PluginHost {
         lock
     }
 
-    #[allow(dead_code)]
     pub(crate) fn manual_plugins(
         &self,
         dir: &Path,
-    ) -> Result<Vec<(PathBuf, PluginManifest)>, String> {
+    ) -> Result<Vec<(PathBuf, ManifestDiscovery)>, String> {
         let store = self.store()?;
         store.check_manual_root(dir)?;
         let dirs = match fs::read_dir(dir) {
@@ -479,7 +466,7 @@ impl PluginHost {
             let dir = dir.map_err(io_error)?;
             if dir.file_type().map_err(io_error)?.is_dir() {
                 store.check_manual_root(&dir.path())?;
-                match read_manifest(&dir.path()) {
+                match discover_manifest(&dir.path()) {
                     Ok(Some((manifest, _))) => found.push((dir.path(), manifest)),
                     Ok(None) => {}
                     Err(e) => eprintln!(
@@ -493,7 +480,6 @@ impl PluginHost {
         Ok(found)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn trust_prepare(
         &self,
         manual_dir: &Path,
@@ -503,10 +489,16 @@ impl PluginHost {
         let mut matches = self
             .manual_plugins(manual_dir)?
             .into_iter()
-            .filter(|(_, m)| m.name == name);
-        let (dir, _) = matches.next().ok_or("plugin_not_found")?;
+            .filter(|(_, m)| match m {
+                ManifestDiscovery::Supported(m) => m.name == name,
+                ManifestDiscovery::Unsupported { name: declared, .. } => declared.as_deref() == Some(name),
+            });
+        let (dir, manifest) = matches.next().ok_or("plugin_not_found")?;
         if matches.next().is_some() {
             return Err("ambiguous_manual_plugin".into());
+        }
+        if let ManifestDiscovery::Unsupported { error, .. } = manifest {
+            return Err(error);
         }
         store.check_manual_root(&dir)?;
         let old_state = store.read()?.state(name);
@@ -538,7 +530,6 @@ impl PluginHost {
         Ok(result)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn stage_abort(&self, stage_id: &str) {
         self.stages
             .lock()
@@ -546,7 +537,6 @@ impl PluginHost {
             .remove(stage_id);
     }
 
-    #[allow(dead_code)]
     pub(crate) async fn trust_commit(
         self: &Arc<Self>,
         params: admin::TrustCommitParams,
@@ -580,7 +570,6 @@ impl PluginHost {
         .await
     }
 
-    #[allow(dead_code)]
     pub(crate) fn link_prepare(&self, dir: &Path) -> Result<admin::LinkPrepareResult, String> {
         let dir = dir.canonicalize().map_err(io_error)?;
         let (manifest, manifest_sha256) = read_manifest(&dir)?.ok_or("missing manifest")?;
@@ -596,7 +585,6 @@ impl PluginHost {
         })
     }
 
-    #[allow(dead_code)]
     pub(crate) async fn link_commit(
         self: &Arc<Self>,
         params: admin::LinkCommitParams,
@@ -605,16 +593,18 @@ impl PluginHost {
         let read_approved = || {
             let dir = Path::new(&params.canonical_dir);
             if dir.canonicalize().ok().as_deref() != Some(dir) {
-                return Err("manifest_changed");
+                return Err("manifest_changed".into());
             }
             let (manifest, digest) = read_manifest(dir)
-                .ok()
-                .flatten()
+                .map_err(|error| {
+                    if error.starts_with(UNSUPPORTED_PLUGIN_PROTOCOL) { error }
+                    else { "manifest_changed".into() }
+                })?
                 .ok_or("manifest_changed")?;
             if digest != params.expected_manifest_sha256 {
-                return Err("manifest_changed");
+                return Err("manifest_changed".into());
             }
-            Ok(manifest)
+            Ok::<_, String>(manifest)
         };
         let first = read_approved()?;
         let lock = self.name_lock(&first.name);
@@ -639,7 +629,6 @@ impl PluginHost {
         .await
     }
 
-    #[allow(dead_code)]
     pub(crate) async fn release_install(
         self: &Arc<Self>,
         params: admin::ReleaseInstallParams,
@@ -747,7 +736,6 @@ impl PluginHost {
         .await
     }
 
-    #[allow(dead_code)]
     pub(crate) async fn revoke(&self, name: &str) -> Result<(), String> {
         let lock = self.name_lock(name);
         let _name = lock.lock().await;
@@ -758,12 +746,10 @@ impl PluginHost {
             .await
     }
 
-    #[allow(dead_code)]
     pub(crate) async fn uninstall(&self, name: &str) -> Result<(), String> {
         self.remove(name, false).await
     }
 
-    #[allow(dead_code)]
     pub(crate) async fn unlink(&self, name: &str) -> Result<(), String> {
         self.remove(name, true).await
     }
@@ -950,6 +936,7 @@ impl PluginHost {
         let trust = self.store().and_then(Store::read).map_err(crate::admin::plugin_error)?;
         let entry = trust.entries.get(&p.plugin).filter(|entry| !entry.revoked)
             .ok_or_else(|| RpcError::permission_denied("plugin is not approved"))?;
+        require_plugin_protocol(entry.protocol_version).map_err(crate::admin::plugin_error)?;
         if p.expected_action_rev != entry.entry_revision {
             return Err(RpcError::new(ErrorKind::Conflict, "plugin action revision changed", None));
         }
@@ -1000,14 +987,19 @@ impl PluginHost {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(plugin_name)
-            .cloned()
-            .ok_or_else(|| {
-                RpcError::new(
-                    ErrorKind::PluginUnavailable,
-                    format!("plugin {plugin_name:?} is not loaded"),
-                    None,
-                )
-            })?;
+            .cloned();
+        let Some(inst) = inst else {
+            if let Ok(trust) = self.store().and_then(Store::read)
+                && let Some(entry) = trust.entries.get(plugin_name).filter(|entry| !entry.revoked)
+            {
+                require_plugin_protocol(entry.protocol_version).map_err(crate::admin::plugin_error)?;
+            }
+            return Err(RpcError::new(
+                ErrorKind::PluginUnavailable,
+                format!("plugin {plugin_name:?} is not loaded"),
+                None,
+            ));
+        };
         if !inst.alive.load(Ordering::Acquire) {
             return Err(RpcError::new(
                 ErrorKind::PluginUnavailable,
@@ -1031,6 +1023,8 @@ impl PluginHost {
 }
 
 fn approved_info(entry: Entry, instance: Option<&PluginInstance>) -> PluginInfo {
+    let error = require_plugin_protocol(entry.protocol_version).err();
+    let instance = instance.filter(|_| error.is_none());
     let alive = instance.is_some_and(|i| i.alive.load(Ordering::Acquire));
     PluginInfo {
         name: entry.name,
@@ -1045,7 +1039,7 @@ fn approved_info(entry: Entry, instance: Option<&PluginInstance>) -> PluginInfo 
             .map(|i| i.methods.iter().map(|m| m.name.clone()).collect()).unwrap_or_default(),
         actions: entry.approved_actions,
         action_rev: Some(entry.entry_revision),
-        error: None,
+        error: if entry.revoked { None } else { error },
     }
 }
 
@@ -1311,17 +1305,14 @@ async fn hello(
     reply: oneshot::Receiver<Response>,
 ) -> Result<Vec<PluginMethodSpec>, String> {
     let manifest = &inst.manifest;
-    let v2 = manifest.protocol_version == 2;
     let mut params = json!(PluginHelloParams {
         protocol_version: manifest.protocol_version,
         plugin: manifest.name.clone(),
         capabilities: manifest.capabilities.clone(),
-        instance_gen: v2.then_some(inst.instance_gen),
+        instance_gen: Some(inst.instance_gen),
         subscribed_topics: manifest.subscriptions.clone(),
     });
-    if v2 {
-        params["subscribed_topics"] = json!(manifest.subscriptions);
-    }
+    params["subscribed_topics"] = json!(manifest.subscriptions);
     let req = Request::new(1, "plugin.hello", params);
     if !inst.outbox.priority(&req, false) {
         return Err("plugin closed before handshake".into());
@@ -1342,32 +1333,30 @@ async fn hello(
     {
         return Err("plugin tried to register a forbidden method".into());
     }
-    if v2 {
-        let mut expected_methods = manifest
-            .methods
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        let mut methods = hello
-            .methods
-            .iter()
-            .map(|m| m.name.as_str())
-            .collect::<Vec<_>>();
-        expected_methods.sort_unstable();
-        methods.sort_unstable();
-        let mut events = hello.events;
-        events.sort_unstable();
-        let mut expected_events: Vec<String> =
-            serde_json::from_value(json!(manifest.subscriptions))
-                .expect("plugin topics serialize as strings");
-        expected_events.sort_unstable();
-        if hello.name != manifest.name
-            || hello.version != manifest.version
-            || methods != expected_methods
-            || events != expected_events
-        {
-            return Err("plugin.hello differs from approved manifest".into());
-        }
+    let mut expected_methods = manifest
+        .methods
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let mut methods = hello
+        .methods
+        .iter()
+        .map(|m| m.name.as_str())
+        .collect::<Vec<_>>();
+    expected_methods.sort_unstable();
+    methods.sort_unstable();
+    let mut events = hello.events;
+    events.sort_unstable();
+    let mut expected_events: Vec<String> =
+        serde_json::from_value(json!(manifest.subscriptions))
+            .expect("plugin topics serialize as strings");
+    expected_events.sort_unstable();
+    if hello.name != manifest.name
+        || hello.version != manifest.version
+        || methods != expected_methods
+        || events != expected_events
+    {
+        return Err("plugin.hello differs from approved manifest".into());
     }
     Ok(hello.methods)
 }
@@ -1672,12 +1661,12 @@ for i, raw in enumerate(sys.stdin, 1):
     pathlib.Path(path).write_text(str(i))
 "#;
 
-    fn stdio_fixture(f: &Fixture, mode: &str, version: u32) -> (PluginManifest, PathBuf) {
+    fn stdio_fixture(f: &Fixture, mode: &str) -> (PluginManifest, PathBuf) {
         let marker = f.host.paths.state_dir.join(mode);
         let manifest = serde_json::from_value(json!({
-            "name": "limit", "version": "1", "protocol_version": version,
+            "name": "limit", "version": "1", "protocol_version": 2,
             "command": ["python3", "-c", STDIO_PROBE, mode, marker],
-            "methods": if version == 2 { vec!["ext.limit.probe"] } else { vec![] },
+            "methods": ["ext.limit.probe"],
             "capabilities": ["pty_observe"],
             "timeout_ms": 15000
         }))
@@ -1697,56 +1686,55 @@ for i, raw in enumerate(sys.stdin, 1):
 
     #[tokio::test]
     async fn ut05_admission_bounds_a_reader_that_never_replies() {
-        for (version, limit, code) in [(1, 1, "plugin_busy"), (2, 32, "plugin_overloaded")] {
-            let f = Fixture::new(fixture_catalog()).await;
-            let (manifest, marker) = stdio_fixture(&f, "count", version);
-            let owner = &f.host.plugins;
-            let inst = spawn_plugin(
-                manifest,
-                &f.host.paths.state_dir,
-                Arc::downgrade(&f.host),
-                Arc::downgrade(owner),
-                1,
-                String::new(),
-            )
-            .await
+        let limit = 32;
+        let f = Fixture::new(fixture_catalog()).await;
+        let (manifest, marker) = stdio_fixture(&f, "count");
+        let owner = &f.host.plugins;
+        let inst = spawn_plugin(
+            manifest,
+            &f.host.paths.state_dir,
+            Arc::downgrade(&f.host),
+            Arc::downgrade(owner),
+            1,
+            String::new(),
+        )
+        .await
+        .unwrap();
+        let mut calls = tokio::task::JoinSet::new();
+        for _ in 0..limit {
+            let inst = inst.clone();
+            calls.spawn(async move { inst.call("ext.limit.probe", json!({})).await });
+        }
+        wait_for(|| {
+            fs::read_to_string(&marker)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                == Some(limit)
+        })
+        .await;
+        for _ in 0..100 {
+            let error = inst.call("ext.limit.probe", json!({})).await.unwrap_err();
+            assert_eq!(error.data.code.as_deref(), Some("plugin_overloaded"));
+        }
+        let pid = fs::read_to_string(marker.with_extension("pid"))
+            .unwrap()
+            .parse()
             .unwrap();
-            let mut calls = tokio::task::JoinSet::new();
-            for _ in 0..limit {
-                let inst = inst.clone();
-                calls.spawn(async move { inst.call("ext.limit.probe", json!({})).await });
-            }
-            wait_for(|| {
-                fs::read_to_string(&marker)
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    == Some(limit)
-            })
-            .await;
-            for _ in 0..100 {
-                let error = inst.call("ext.limit.probe", json!({})).await.unwrap_err();
-                assert_eq!(error.data.code.as_deref(), Some(code));
-            }
-            let pid = fs::read_to_string(marker.with_extension("pid"))
-                .unwrap()
-                .parse()
-                .unwrap();
-            assert!(owner.owns_pid(pid));
-            assert_eq!(inst.pending.lock().unwrap().len(), limit);
-            inst.stop().await;
-            assert!(!owner.owns_pid(pid));
-            assert!(inst.pending.lock().unwrap().is_empty());
-            while let Some(result) = calls.join_next().await {
-                assert_eq!(
-                    result.unwrap().unwrap_err().data.kind,
-                    ErrorKind::PluginUnavailable
-                );
-            }
+        assert!(owner.owns_pid(pid));
+        assert_eq!(inst.pending.lock().unwrap().len(), limit);
+        inst.stop().await;
+        assert!(!owner.owns_pid(pid));
+        assert!(inst.pending.lock().unwrap().is_empty());
+        while let Some(result) = calls.join_next().await {
+            assert_eq!(
+                result.unwrap().unwrap_err().data.kind,
+                ErrorKind::PluginUnavailable
+            );
         }
     }
 
     async fn assert_stdio_failure(f: &Fixture, mode: &str, generation: u64) {
-        let (manifest, marker) = stdio_fixture(f, mode, 2);
+        let (manifest, marker) = stdio_fixture(f, mode);
         let owner = &f.host.plugins;
         let instance = spawn_plugin(
             manifest,
@@ -1793,7 +1781,7 @@ for i, raw in enumerate(sys.stdin, 1):
     #[tokio::test]
     async fn ut05_reverse_requests_above_sixteen_stop_only_the_offending_generation() {
         let mut f = Fixture::new(fixture_catalog()).await;
-        let (manifest, marker) = stdio_fixture(&f, "reverse", 2);
+        let (manifest, marker) = stdio_fixture(&f, "reverse");
         let owner = f.host.plugins.clone();
         let inst = spawn_plugin(
             manifest,
@@ -1805,7 +1793,7 @@ for i, raw in enumerate(sys.stdin, 1):
         )
         .await
         .unwrap();
-        let (safe_manifest, _) = stdio_fixture(&f, "count", 2);
+        let (safe_manifest, _) = stdio_fixture(&f, "count");
         let safe = spawn_plugin(
             safe_manifest,
             &f.host.paths.state_dir,
@@ -2302,13 +2290,11 @@ marker, gate, name = sys.argv[1:4]
 req = json.loads(sys.stdin.readline())
 assert req['method'] == 'plugin.hello'
 params = req['params']
-version = params['protocol_version']
-assert ('instance_gen' in params) == (version == 2)
-assert ('subscribed_topics' in params) == (version == 2)
+assert params['protocol_version'] == 2
+assert 'instance_gen' in params and 'subscribed_topics' in params
 assert not any(k.startswith('DDG_') for k in os.environ)
-if version == 2:
-    print(json.dumps(dict(jsonrpc='2.0', id=99, method='host.catalog_get', params={})), flush=True)
-    assert json.loads(sys.stdin.readline())['error']
+print(json.dumps(dict(jsonrpc='2.0', id=99, method='host.catalog_get', params={})), flush=True)
+assert json.loads(sys.stdin.readline())['error']
 with open(marker, 'a') as fp:
     print(json.dumps(dict(pid=os.getpid(), params=params)), file=fp)
 if gate:
@@ -2331,19 +2317,19 @@ for line in sys.stdin:
     }
 
     impl Probe {
-        fn new(fixture: &Fixture, name: &str, v2: bool, held: bool) -> Self {
+        fn new(fixture: &Fixture, name: &str, actions: bool, held: bool) -> Self {
             let root = &fixture.host.paths.state_dir;
             let dir = root.join("manual").join(name);
             let marker = root.join(format!("{name}.hello"));
             let gate = root.join(format!("{name}.continue"));
             fs::create_dir_all(&dir).unwrap();
             let mut manifest = json!({
-                "name": name, "version": "1", "protocol_version": if v2 { 2 } else { 1 },
+                "name": name, "version": "1", "protocol_version": 2,
+                "methods": [format!("ext.{name}.probe")],
                 "command": ["python3", "./probe.py", marker, if held { gate.to_str().unwrap() } else { "" }, name],
                 "capabilities": ["host_read"]
             });
-            if v2 {
-                manifest["methods"] = json!([format!("ext.{name}.probe")]);
+            if actions {
                 manifest["subscriptions"] = json!(["room"]);
                 manifest["actions"] = json!([
                     {"kind":"rpc","id":"read","label":"Read","scope":"host",
@@ -2419,6 +2405,125 @@ for line in sys.stdin:
             expected_tree_sha256: p.package_tree_sha256,
             expected_old_state: p.old_state,
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_approvals_survive_cold_start_but_cannot_execute_or_be_reapproved() {
+        let f = Fixture::new(fixture_catalog()).await;
+        let linked = Probe::new(&f, "legacy", false, false);
+        let current = Probe::new(&f, "current", false, false);
+        let manual = linked.dir.parent().unwrap();
+        let root = f.host.paths.plugin_store_dir();
+        let journal = root.join("trust.json");
+        let store = Store::open(root.clone(), manual, f.host.host_id.clone()).unwrap();
+        let (modern, _) = read_manifest(&current.dir).unwrap().unwrap();
+        let modern = Entry::approved(modern, PluginSource::LocalLink {
+            canonical_dir: current.dir.to_str().unwrap().into(),
+        });
+        let legacy_path = linked.dir.join("plugin.json");
+        let spawn_marker = f.host.paths.state_dir.join("legacy-spawned");
+        fs::write(linked.dir.join("probe.py"), format!("from pathlib import Path
+Path({:?}).touch()
+", spawn_marker.to_str().unwrap())).unwrap();
+        let (mut legacy, _) = read_manifest(&linked.dir).unwrap().unwrap();
+        legacy.protocol_version = 1;
+        legacy.methods.clear();
+        fs::write(&legacy_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let mut legacy_link = Entry::approved(legacy.clone(), PluginSource::LocalLink {
+            canonical_dir: linked.dir.to_str().unwrap().into(),
+        });
+        let unsupported = require_plugin_protocol(1).unwrap_err();
+        assert_eq!(store.commit("legacy", &store.read().unwrap().state("legacy"), Some(legacy_link.clone())).unwrap_err(), unsupported);
+        legacy_link.entry_revision = 1;
+        let stage = store.stage().unwrap();
+        let frozen = store.freeze_manual(&linked.dir, &stage).unwrap();
+        let mut legacy_snapshot = Entry::approved(legacy, PluginSource::ManualSnapshot {
+            package_tree_sha256: frozen.package_tree_sha256.clone(),
+        });
+        store.install(&stage, &legacy_snapshot, frozen).unwrap();
+        drop(stage);
+        let mut saved = json!({"schema_version":1,"host_id":f.host.host_id,"next_revision":3,
+            "entries":{"legacy":legacy_link},"tombstones":{"removed":2}});
+        let bytes = |value: &Value| serde_json::to_vec_pretty(value).unwrap();
+        let initial = bytes(&saved);
+        fs::write(&journal, &initial).unwrap();
+        let only = PluginHost::empty();
+        let host = Arc::downgrade(&f.host);
+        only.load_dir(manual, host.clone()).await;
+        assert!(only.discover_methods().is_empty());
+        assert_eq!(fs::read(&journal).unwrap(), initial);
+        drop(only);
+
+        saved["entries"]["current"] = serde_json::to_value(modern.clone()).unwrap();
+        saved["entries"]["current"]["entry_revision"] = json!(3);
+        saved["next_revision"] = json!(4);
+        let mixed = bytes(&saved);
+        fs::write(&journal, &mixed).unwrap();
+        let (plugins, _) = fixture_plugins(&f).await;
+        let (seed, _) = f.host.plugin_subscribe(1);
+        let stopped = seed.plugins.iter().find(|p| p.name == "legacy").unwrap();
+        assert_eq!(stopped.status, PluginStatus::Stopped);
+        assert_eq!(stopped.error.as_deref(), Some(unsupported.as_str()));
+        assert!(stopped.methods.is_empty() && stopped.actions.is_empty());
+        assert_eq!(plugins.discover_methods().len(), 1);
+        assert_eq!(plugins.call_ext("ext.current.probe", Value::Null).await.unwrap(), "first");
+        assert_eq!(plugins.reload("legacy", host.clone()).await.unwrap_err(), unsupported);
+        assert_eq!(plugins.call_ext("ext.legacy.probe", Value::Null).await.unwrap_err().data.code.as_deref(), Some(UNSUPPORTED_PLUGIN_PROTOCOL));
+        let action = serde_json::from_value(json!({"plugin":"legacy","action_id":"read","expected_action_rev":1})).unwrap();
+        assert_eq!(plugins.action_run(&f.host, action, || true).await.unwrap_err().data.code.as_deref(), Some(UNSUPPORTED_PLUGIN_PROTOCOL));
+        let origin = PluginTabOrigin::ReverseRpc { plugin_name: "legacy".into(), source_digest: source_digest(&legacy_link) };
+        assert_eq!(plugins.execution_root(&origin).unwrap_err(), unsupported);
+        assert_eq!(plugins.trust_prepare(manual, "legacy").unwrap_err(), unsupported);
+        assert_eq!(plugins.link_prepare(&linked.dir).unwrap_err(), unsupported);
+        assert_eq!(plugins.link_commit(admin::LinkCommitParams {
+            canonical_dir: linked.dir.to_str().unwrap().into(),
+            expected_manifest_sha256: sha256(&fs::read(&legacy_path).unwrap()),
+            expected_old_state: plugins.store().unwrap().read().unwrap().state("legacy"),
+        }, host.clone()).await.unwrap_err(), unsupported);
+        let omitted = fs::read_to_string(&legacy_path).unwrap().replace("\"protocol_version\":1,", "");
+        fs::write(&legacy_path, omitted).unwrap();
+        assert_eq!(plugins.trust_prepare(manual, "legacy").unwrap_err(), unsupported);
+        let second = manual.join("same-name");
+        fs::create_dir(&second).unwrap();
+        let mut duplicate = modern.manifest();
+        duplicate.name = "legacy".into();
+        duplicate.methods.clear();
+        fs::write(second.join("plugin.json"), serde_json::to_vec(&duplicate).unwrap()).unwrap();
+        assert_eq!(plugins.trust_prepare(manual, "legacy").unwrap_err(), "ambiguous_manual_plugin");
+        assert!(!spawn_marker.exists());
+        assert_eq!(fs::read(&journal).unwrap(), mixed);
+
+        plugins.link_commit(current.prepared(plugins), host.clone()).await.unwrap();
+        let after: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        assert_eq!(after["entries"]["legacy"], saved["entries"]["legacy"]);
+        assert_eq!(after["entries"]["current"]["entry_revision"], 4);
+        assert_eq!(after["tombstones"], saved["tombstones"]);
+        let current_path = current.dir.join("plugin.json");
+        let approved_manifest = fs::read_to_string(&current_path).unwrap();
+        fs::write(&current_path, approved_manifest.replace("\"protocol_version\":2", "\"protocol_version\":1")).unwrap();
+        assert_eq!(plugins.reload("current", host.clone()).await.unwrap_err(), unsupported);
+        assert_eq!(current.hellos().len(), 2);
+        fs::write(&current_path, approved_manifest).unwrap();
+        assert_eq!(plugins.uninstall("legacy").await.unwrap_err(), "plugin_source_mismatch");
+        plugins.revoke("legacy").await.unwrap();
+        assert_eq!(plugins.reload("legacy", host).await.unwrap_err(), "plugin_revoked");
+        plugins.unlink("legacy").await.unwrap();
+        assert!(legacy_path.exists());
+
+        // Seed an old frozen approval, then exercise its supported cleanup route.
+        let mut after: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        legacy_snapshot.entry_revision = after["next_revision"].as_u64().unwrap();
+        after["next_revision"] = json!(legacy_snapshot.entry_revision + 1);
+        after["entries"]["legacy"] = serde_json::to_value(&legacy_snapshot).unwrap();
+        fs::write(&journal, bytes(&after)).unwrap();
+        assert_eq!(plugins.unlink("legacy").await.unwrap_err(), "plugin_source_mismatch");
+        plugins.revoke("legacy").await.unwrap();
+        plugins.uninstall("legacy").await.unwrap();
+        let final_trust: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        assert_eq!(final_trust["entries"]["current"], after["entries"]["current"]);
+        assert_eq!(final_trust["tombstones"]["removed"], 2);
+        assert!(final_trust["tombstones"]["legacy"].as_u64().unwrap() > legacy_snapshot.entry_revision);
+        assert!(!spawn_marker.exists());
     }
 
     #[tokio::test]
@@ -3053,7 +3158,10 @@ for line in sys.stdin:
         );
         assert_eq!(fs::read(&trust).unwrap(), actual);
         assert!(orphan.exists());
-        fs::write(&trust, b"corrupt trust fixture").unwrap();
+        let mut corrupt: Value = serde_json::from_slice(&actual).unwrap();
+        corrupt["entries"]["package"]["source"]["package_tree_sha256"] = json!("not-a-digest");
+        let malformed_digest = serde_json::to_vec(&corrupt).unwrap();
+        fs::write(&trust, &malformed_digest).unwrap();
         let recovered = PluginHost::empty();
         recovered.load_dir(manual_root, host).await;
         assert!(recovered.discover_methods().is_empty());
@@ -3080,7 +3188,7 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(
             fs::read(backed_up.path()).unwrap(),
-            b"corrupt trust fixture"
+            malformed_digest
         );
         assert_eq!(probe.hellos().len(), 2);
     }
@@ -3091,6 +3199,7 @@ for line in sys.stdin:
             # Sample backend plugin
             name = "demo"
             version = "0.1.0"
+            protocol_version = 2
             command = ["python3", "./demo_plugin.py"]
             capabilities = ["host_read"]
             timeout_ms = 5000

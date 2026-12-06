@@ -645,7 +645,8 @@ async fn ut_host_02_plugin_reverse_calls_cannot_detect_presets() {
     std::fs::write(
         dir.join("plugin.json"),
         json!({
-            "name": "boundary", "version": "1", "command": ["sh", "probe.sh"],
+            "name": "boundary", "version": "1", "protocol_version": 2,
+            "command": ["sh", "probe.sh"], "methods": ["ext.boundary.check"],
             "capabilities": ["host_read", "host_write", "pty_observe", "pty_control"],
             "timeout_ms": 1500,
         })
@@ -654,7 +655,8 @@ async fn ut_host_02_plugin_reverse_calls_cannot_detect_presets() {
     .unwrap();
     std::fs::write(dir.join("probe.sh"), r#"
 IFS= read -r hello || exit 1
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"name":"boundary","version":"1","methods":[{"name":"ext.boundary.check"}]}}'
+case "$hello" in *'"protocol_version":2'*) ;; *) exit 1 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"name":"boundary","version":"1","methods":[{"name":"ext.boundary.check"}],"events":[]}}'
 IFS= read -r check || exit 1
 for method in host.agent_presets_detect pty.probe_bins; do
     printf '{"jsonrpc":"2.0","id":9,"method":"%s","params":{}}\n' "$method"

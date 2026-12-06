@@ -1432,10 +1432,9 @@
             "type": "string"
           },
           "protocol_version": {
-            "default": 1,
             "format": "uint32",
             "maximum": 2,
-            "minimum": 1,
+            "minimum": 2,
             "type": "integer"
           },
           "subscriptions": {
@@ -1457,6 +1456,7 @@
         "required": [
           "name",
           "version",
+          "protocol_version",
           "command"
         ],
         "title": "PluginManifest",
@@ -16369,10 +16369,9 @@
                   "type": "string"
                 },
                 "protocol_version": {
-                  "default": 1,
                   "format": "uint32",
                   "maximum": 2,
-                  "minimum": 1,
+                  "minimum": 2,
                   "type": "integer"
                 },
                 "subscriptions": {
@@ -16394,6 +16393,7 @@
               "required": [
                 "name",
                 "version",
+                "protocol_version",
                 "command"
               ],
               "type": "object"
@@ -16742,10 +16742,9 @@
                   "type": "string"
                 },
                 "protocol_version": {
-                  "default": 1,
                   "format": "uint32",
                   "maximum": 2,
-                  "minimum": 1,
+                  "minimum": 2,
                   "type": "integer"
                 },
                 "subscriptions": {
@@ -16767,6 +16766,7 @@
               "required": [
                 "name",
                 "version",
+                "protocol_version",
                 "command"
               ],
               "type": "object"
@@ -17159,7 +17159,7 @@
               "protocol_version": {
                 "format": "uint32",
                 "maximum": 2,
-                "minimum": 1,
+                "minimum": 2,
                 "type": "integer"
               },
               "subscribed_topics": {
