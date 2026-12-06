@@ -1,6 +1,7 @@
 //! Private operator socket. Token snapshots only travel over the spawned child's pipes.
 
 use crate::{
+    catalog_store::{LegacyCatalog, classify_for_startup},
     host_service::HostService,
     paths::Paths,
     term_conn::TermConn,
@@ -369,6 +370,18 @@ async fn prepare_reload(
     state.take();
     let drain = timeout(TIMEOUT, host.reload_gate.clone().write_owned())
         .await.map_err(|_| RpcError::new(ErrorKind::Unavailable, "host operations did not drain", None))?;
+    classify_for_startup(&host.paths.catalog_file).map_err(|error| {
+        if error.get_ref().is_some_and(|cause| cause.is::<LegacyCatalog>()) {
+            RpcError::with_code(
+                ErrorKind::Conflict,
+                "legacy_migration_required",
+                error.to_string(),
+                None,
+            )
+        } else {
+            internal(error)
+        }
+    })?;
     host.flush_catalog().map_err(internal)?;
     let deadline = Instant::now() + WATCHDOG;
     *state = Some(Prepared { _drain: drain, deadline });

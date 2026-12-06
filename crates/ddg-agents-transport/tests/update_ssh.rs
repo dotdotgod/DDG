@@ -38,7 +38,19 @@ case "$2" in
     *) exit 34 ;;
 esac
 export HOME="$DDG_TEST_REMOTE"
+export DDG_RUN_DIR="$HOME/run"
+export DDG_STATE_DIR="$HOME/state"
 printf '%s\n' "$2" >> "$HOME/ssh.log"
+case "$3" in
+    *DDG_INSTALL_ABSENT*) step=probe ;;
+    *DDG_HOST_NOT_INSTALLED*) step=connect ;;
+    *'.ddg-'*'.tmp.'*) step=upload ;;
+    *'expected_host='*)
+        if [ -f "$HOME/late-race" ]; then mkdir -p "$DDG_RUN_DIR"; echo 42 > "$DDG_RUN_DIR/core.pid"; fi
+        step=restart ;;
+    *) step=other ;;
+esac
+printf '%s\n' "$step" >> "$HOME/steps"
 exec /bin/sh -c "$3"
 "#;
 
@@ -121,6 +133,17 @@ async fn ssh_update_and_container_bootstrap() {
         &root.join("uname"),
         &format!("#!/bin/sh\ncase $1 in -s) echo Linux;; -m) echo {arch};; *) exit 1;; esac\n"),
     );
+    executable(&root.join("ps"), r#"#!/bin/sh
+if [ -f "$HOME/processes" ]; then /bin/cat "$HOME/processes"; fi
+"#);
+    // A real signal must never be issued in this fake-SSH test, even on regression.
+    executable(&root.join("sh"), r#"#!/bin/sh
+case "$2" in
+    *'kill -TERM'*) exec /bin/sh -c "kill() { echo signal >> \"\$HOME/steps\"; return 1; }
+$2" ;;
+    *) exec /bin/sh "$@" ;;
+esac
+"#);
     let child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -158,7 +181,7 @@ async fn exercise(root: &Path) {
     let log = remote.join("ssh.log");
     let stage = root.join("verified release");
     let remote_stages = remote.join(".local/state/ddg/update/staging");
-    let terminal = "#!/bin/sh\nexit 0\n";
+    let terminal = "#!/bin/sh\n[ \"$1\" = --version ] || exit 1\necho 'ddg-terminal-server 0.1.0'\n";
     let host = "ddg-host";
     let term = "ddg-terminal-server";
     let container = HostProfile {
@@ -257,13 +280,14 @@ async fn exercise(root: &Path) {
     .unwrap();
     fs::write(remote.join("host-id"), "pinned\n").unwrap();
     fs::write(remote.join("version"), "1.0.0\n").unwrap();
-    assert!(
-        install_remote_host(&container, None)
-            .await
-            .unwrap_err()
-            .message
-            .contains("SHA-256 does not match")
-    );
+    let mut pinned = container.clone();
+    pinned.expected_host_id = Some("pinned".into());
+    let steps = remote.join("steps");
+    let error = install_remote_host(&pinned, None).await.unwrap_err();
+    assert_eq!(error.kind, ddg_agents_transport::DialErrorKind::SecurityBlocked);
+    assert_eq!(fs::read_to_string(&steps).unwrap(), "probe\n");
+    let error = install_remote_host(&container, None).await.unwrap_err();
+    assert!(error.message.contains("SHA-256 does not match"), "{error:?}");
     assert!(!remote.join(".local/bin").exists());
     fs::write(cache.join(format!("{host}.sha256")), sha(HOST.as_bytes())).unwrap();
     let installed = install_remote_host(&container, None).await.unwrap();
@@ -282,6 +306,77 @@ async fn exercise(root: &Path) {
         fs::read_to_string(remote.join(".local/bin").join(term)).unwrap(),
         terminal
     );
+
+    let installed_host = remote.join(".local/bin/ddg-host");
+    let installed_core = remote.join(".local/bin/ddg-terminal-server");
+    let unsafe_cases = [
+        ("unpinned existing", &container, HOST, terminal, ""),
+        ("stopped old", &pinned, "#!/bin/sh
+exit 1
+", terminal, ""),
+        ("unknown core", &pinned, HOST, "#!/bin/sh
+echo 'ddg-terminal-server 0.1.0 extra'
+", ""),
+        ("PID-less host", &pinned, HOST, terminal, "42 0 ddg-host serve
+"),
+        ("PID-less core", &pinned, HOST, terminal, "43 0 ddg-terminal-server core
+"),
+    ];
+    for (case, profile, host, core, processes) in unsafe_cases {
+        executable(&installed_host, host);
+        executable(&installed_core, core);
+        fs::write(remote.join("processes"), processes).unwrap();
+        fs::write(&steps, "").unwrap();
+        let error = install_remote_host(profile, None).await.unwrap_err();
+        assert_eq!(error.kind, ddg_agents_transport::DialErrorKind::SecurityBlocked, "{case}: {error:?}");
+        assert_eq!(fs::read_to_string(&steps).unwrap(), "probe
+", "{case}");
+        assert_eq!(sha(&fs::read(&installed_host).unwrap()), sha(host.as_bytes()), "{case}");
+        assert_eq!(sha(&fs::read(&installed_core).unwrap()), sha(core.as_bytes()), "{case}");
+    }
+    fs::remove_file(remote.join("processes")).unwrap();
+    fs::create_dir_all(remote.join("run")).unwrap();
+    // Keep the fixture under TMPDIR with a short pathname for macOS Unix sockets.
+    let run = root.join("r");
+    fs::create_dir(&run).unwrap();
+    let stale = run.join("host.sock");
+    drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+    fs::rename(&stale, remote.join("run/host.sock")).unwrap();
+    fs::write(&steps, "").unwrap();
+    let error = install_remote_host(&pinned, None).await.unwrap_err();
+    assert_eq!(error.kind, ddg_agents_transport::DialErrorKind::SecurityBlocked);
+    assert_eq!(fs::read_to_string(&steps).unwrap(), "probe\n");
+    assert_eq!(sha(&fs::read(&installed_host).unwrap()), sha(HOST.as_bytes()));
+    assert_eq!(sha(&fs::read(&installed_core).unwrap()), sha(terminal.as_bytes()));
+    fs::remove_file(remote.join("run/host.sock")).unwrap();
+    // No daemon fixture is listening: a checked modern stopped install may dial.
+    fs::write(&steps, "").unwrap();
+    assert_eq!(install_remote_host(&pinned, None).await.unwrap().host_id, "pinned");
+    assert_eq!(fs::read_to_string(&steps).unwrap(), "probe
+connect
+other
+probe
+upload
+upload
+restart
+connect
+");
+
+    fs::write(&steps, "").unwrap();
+    fs::write(remote.join("late-race"), "").unwrap();
+    let error = install_remote_host(&pinned, None).await.unwrap_err();
+    assert!(error.message.contains("publication began"), "{error:?}");
+    assert!(!error.message.contains("No binaries were uploaded"));
+    assert_eq!(fs::read_to_string(&steps).unwrap(), "probe
+connect
+other
+probe
+upload
+upload
+restart
+");
+    fs::remove_file(remote.join("late-race")).unwrap();
+    fs::remove_dir_all(remote.join("run")).unwrap();
 
     fs::create_dir_all(stage.join("bin")).unwrap();
     fs::write(stage.join("bin").join(host), HOST).unwrap();

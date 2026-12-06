@@ -22,7 +22,18 @@ use tokio::process::{Child, Command};
 
 const MAX_BANNER_LINES: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
-const REMOTE_CONNECT_COMMAND: &str = r#"sh -c 'PATH="$HOME/.local/bin:$PATH"; p=$(command -v ddg-host 2>/dev/null) || p="$HOME/.local/bin/ddg-host"; [ -x "$p" ] || { echo "DDG_HOST_NOT_INSTALLED" >&2; exit 127; }; exec "$p" connect'"#;
+macro_rules! remote_host_lookup {
+    () => {
+        r#"PATH="$HOME/.local/bin:$PATH"; p=$(command -v ddg-host 2>/dev/null) || p="$HOME/.local/bin/ddg-host";"#
+    };
+}
+pub(crate) use remote_host_lookup;
+
+const REMOTE_CONNECT_COMMAND: &str = concat!(
+    "sh -c '",
+    remote_host_lookup!(),
+    r#" [ -x "$p" ] || { echo "DDG_HOST_NOT_INSTALLED" >&2; exit 127; }; exec "$p" connect'"#,
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialPolicy {

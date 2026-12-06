@@ -10,7 +10,10 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    os::unix::{fs::PermissionsExt, net::UnixStream},
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        net::UnixStream,
+    },
     path::Path,
     process::Command,
     time::Duration,
@@ -90,6 +93,70 @@ fn detach_releases_core_lock_and_direct_reload_preserves_live_tokens() {
         .call::<Value>("host.session_list", json!({"session_token":dead_token}))
         .unwrap_err();
     assert_eq!(code(denied), "token_revoked");
+}
+
+#[test]
+fn legacy_catalog_blocks_reload_before_flush_and_restored_child_before_handoff() {
+    let mut sb = HostSandbox::new("legacy-handoff");
+    sb.start_host();
+    let mut client = sb.connect();
+    let live = client.visible().room.tabs[0].id.clone();
+    let token = sb.get_token(&live).0;
+    let pid_file = sb.run.join("host.pid");
+    let pid = fs::read(&pid_file).unwrap();
+    let public = sb.run.join("host.sock");
+    let admin = sb.run.join("host-admin.sock");
+    let socket_ids = || [&public, &admin].map(|p| fs::metadata(p).unwrap().ino());
+    let sockets = socket_ids();
+    let list = || {
+        sb.terminal()
+            .call::<ddg_agents_proto::terminal::PtyListResult>("pty.list", json!({}))
+            .unwrap()
+            .ptys
+            .into_iter()
+            .map(|pty| (pty.session_id, pty.run_generation, pty.pty_id, pty.pid))
+            .collect::<Vec<_>>()
+    };
+    let ptys = list();
+    assert_eq!(ptys.len(), 1);
+    assert_eq!(ptys[0].0, live);
+
+    let catalog = sb.state.join("catalog.json");
+    let original = fs::read(&catalog).unwrap();
+    let backup = sb.state.join("catalog.json.v1.bak.42");
+    fs::write(&backup, b"existing backup").unwrap();
+    let legacy = br#"{"schema_version":1,"rooms":[{"id":1}]}"#;
+    let assert_unchanged = |client: &mut common::HostClient| {
+        assert_eq!(fs::read(&catalog).unwrap(), legacy);
+        assert_eq!(fs::read(&backup).unwrap(), b"existing backup");
+        let mut catalogs: Vec<_> = fs::read_dir(&sb.state).unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("catalog.json"))
+            .collect();
+        catalogs.sort();
+        assert_eq!(catalogs, ["catalog.json", "catalog.json.v1.bak.42"]);
+        assert_eq!(fs::read(&pid_file).unwrap(), pid);
+        assert_eq!(socket_ids(), sockets);
+        for conn in [client, &mut sb.connect()] {
+            assert!(conn.call::<Value>("host.session_list", json!({"session_token":token})).is_ok());
+        }
+        assert_eq!(list(), ptys);
+    };
+
+    fs::write(&catalog, legacy).unwrap();
+    let err = plain_rpc(&admin, "prepare_reload", json!({})).error.unwrap();
+    assert_eq!(err.data.code.as_deref(), Some("legacy_migration_required"));
+    assert!(err.message.contains(catalog.to_str().unwrap()));
+    assert_unchanged(&mut client);
+
+    fs::write(&catalog, original).unwrap();
+    prep(&sb);
+    // Isolate the successor's guard by introducing v1 only after the parent flush.
+    fs::write(&catalog, legacy).unwrap();
+    let host = Path::new(HOST).canonicalize().unwrap();
+    let reply = plain_rpc(&admin, "execute_reload", json!({"bin_path":host}));
+    assert!(reply.error.is_some());
+    assert_unchanged(&mut client);
 }
 
 #[test]
