@@ -61,7 +61,12 @@ connect)
     read -r hello
     version=$(cat "$HOME/version")
     id=$(cat "$HOME/host-id")
-    printf '{"jsonrpc":"2.0","id":1,"result":{"protocol_version":%s,"host_id":"%s","boot_generation":1,"conn_id":1,"features":["agent_activity_v1"],"app_version":"%s","rollback_version":"1.0.0"}}\n' "$DDG_TEST_PROTOCOL" "$id" "$version"
+    fields=''
+    [ ! -f "$HOME/no-version" ] && fields="$fields,\"app_version\":\"$version\""
+    [ ! -f "$HOME/no-platform" ] && fields="$fields,\"platform\":\"$DDG_TEST_PLATFORM\""
+    [ ! -f "$HOME/legacy-core" ] || fields="$fields,\"active_pty_count\":0"
+    [ -f "$HOME/no-rollback" ] || fields="$fields,\"rollback_version\":\"1.0.0\""
+    printf '{"jsonrpc":"2.0","id":1,"result":{"protocol_version":%s,"host_id":"%s","boot_generation":1,"conn_id":1,"features":["agent_activity_v1"]%s}}\n' "$DDG_TEST_PROTOCOL" "$id" "$fields"
     ;;
 --version)
     if [ "$(cat "$HOME/post")" = bad-smoke ]; then
@@ -402,6 +407,57 @@ restart
         )
         .await
     };
+    fs::write(remote.join("post"), "ok").unwrap();
+    ssh.expected_host_id = Some("pinned".into());
+    let state = remote.join("state/update-state.json");
+    let prev = remote.join("state/rollback/prev");
+    fs::create_dir_all(&prev).unwrap();
+    let marker = prev.join("legacy-host");
+    let modern = ddg_agents_update::rollback::RollbackRecord {
+        archive_rel_path: "ddg-host".into(),
+        ..Default::default()
+    };
+    let legacy = ddg_agents_update::rollback::RollbackRecord {
+        archive_rel_path: "legacy-host".into(),
+        ..modern.clone()
+    };
+    for (mode, expected_steps) in [
+        ("old-binary", "probe\n"), ("pidless", "probe\n"),
+        ("no-version", "probe\nconnect\n"), ("no-platform", "probe\nconnect\n"),
+        ("legacy-core", "probe\nconnect\n"),
+        ("marker-only", "probe\nconnect\nother\n"),
+        ("record-only", "probe\nconnect\nother\n"),
+        ("inconsistent", "probe\nconnect\nother\n"),
+    ] {
+        if mode == "old-binary" { executable(&installed_host, "#!/bin/sh\nexit 1\n"); }
+        if mode == "pidless" { fs::write(remote.join("processes"), "42 0 ddg-host serve\n").unwrap(); }
+        if matches!(mode, "no-version" | "no-platform" | "legacy-core") { fs::write(remote.join(mode), "").unwrap(); }
+        if matches!(mode, "marker-only" | "inconsistent") { fs::write(&marker, b"keep marker").unwrap(); }
+        let record = match mode { "record-only" => Some(&legacy), "inconsistent" => Some(&modern), _ => None };
+        let bytes = serde_json::to_vec(&json!({"rollback": record, "pending_holder_restart": "keep"})).unwrap();
+        fs::write(&state, &bytes).unwrap();
+        let installed = fs::read(&installed_host).unwrap();
+        for rollback in [false, true] {
+            fs::write(&steps, "").unwrap();
+            let error = if rollback { rollback_remote_update(&ssh, true).await } else { apply(&ssh).await }.unwrap_err();
+            assert_eq!(error.code, UpdateErrorCode::LegacyMigrationRequired, "{mode}: {error:?}");
+            assert_eq!(fs::read_to_string(&steps).unwrap(), expected_steps, "{mode}");
+            assert_eq!(fs::read(&state).unwrap(), bytes);
+            assert_eq!(fs::read(&installed_host).unwrap(), installed);
+            assert_eq!(fs::read_to_string(remote.join("host-id")).unwrap(), "pinned\n");
+            assert!(!remote_stages.exists() && !remote.join("swaps").exists());
+            if marker.exists() { assert_eq!(fs::read(&marker).unwrap(), b"keep marker"); }
+        }
+        executable(&installed_host, HOST);
+        for path in [remote.join("processes"), remote.join(mode), marker.clone()] {
+            if path.exists() { fs::remove_file(path).unwrap(); }
+        }
+    }
+    fs::remove_file(state).unwrap();
+    fs::write(remote.join("no-rollback"), "").unwrap();
+    assert_eq!(rollback_remote_update(&ssh, true).await.unwrap_err().code, UpdateErrorCode::RollbackUnavailable);
+    assert!(!remote.join("swaps").exists());
+    fs::remove_file(remote.join("no-rollback")).unwrap();
     ssh.expected_host_id = Some("wrong".into());
     assert_eq!(
         apply(&ssh).await.unwrap_err().code,

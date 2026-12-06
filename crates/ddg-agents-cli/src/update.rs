@@ -12,8 +12,8 @@ use ddg_agents_proto::{host::HostHelloResult, terminal::PROTOCOL_VERSION};
 use ddg_agents_transport::{
     HostProfile, HostTransport, HostsConfig,
     dial::{DialPolicy, dial_with_policy},
-    install::{RemotePlatform, parse_uname_output},
-    remote_update::{RemoteUpdateOptions, apply_remote_update, rollback_remote_update},
+    install::RemotePlatform,
+    remote_update::{RemoteUpdateOptions, apply_remote_update, check_remote_rollback_set, preflight_local_update, preflight_remote_update, rollback_remote_update},
 };
 use ddg_agents_update::{
     ApplyOutcome, UpdateErrorCode as Code,
@@ -25,6 +25,7 @@ use ddg_agents_update::{
     manager::{CheckOutcome, UpdateManager, UpdatePaths},
     manifest::{ReleaseArtifact, ReleaseManifest},
     release::GitHubRelease,
+    rollback::reject_legacy_rollback,
     state::{ReleaseSummary, UpdateState},
     version::{ReleaseTag, validate_apply_consent},
 };
@@ -43,7 +44,6 @@ const CORE: &str = "ddg-terminal-server";
 #[cfg(target_os = "macos")]
 const CLI: &str = "ddg";
 const STAGING_PREFIX: &str = ".ddg-cli-";
-const LEGACY: &str = "0.1.0";
 const CONTAINER_GUIDE: &str = "Update the container image in its original Docker or Compose configuration, then recreate the container.";
 
 pub async fn run(args: &Args<'_>, out: Output) -> Result {
@@ -219,9 +219,12 @@ async fn status(
 ) -> Result<Value> {
     let local = matches!(target.transport, HostTransport::Local { sock_path: None });
     let (current, platform, rollback, active, holder) = if local {
-        let rollback = state.rollback.as_ref().map(|record| record.version.clone());
+        let state_dir = ddg_agents_os::paths::state_dir()?;
+        let supported = reject_legacy_rollback(&state_dir.join("rollback/prev"), state.rollback.as_ref(), "local", "DDG").is_ok();
+        let rollback = state.rollback.as_ref().filter(|_| supported).map(|record| record.version.clone());
         #[cfg(target_os = "macos")]
         let rollback = rollback.or_else(|| {
+            if !supported { return None; }
             let dir = ddg_agents_os::paths::state_dir().ok()?;
             app::rollback_version(&dir)
         });
@@ -236,7 +239,18 @@ async fn status(
             None,
         )
     } else {
-        let hello = hello(target, false).await?;
+        let mut hello = hello(target, false).await?;
+        if matches!(target.transport, HostTransport::Ssh { .. }) && hello.rollback_version.is_some() {
+            if target.expected_host_id.is_some() {
+                match check_remote_rollback_set(target).await {
+                    Ok(()) => (),
+                    Err(error) if error.code == Code::LegacyMigrationRequired => hello.rollback_version = None,
+                    Err(error) => return Err(error.into()),
+                }
+            } else {
+                hello.rollback_version = None;
+            }
+        }
         (
             hello.app_version,
             hello.platform,
@@ -375,10 +389,14 @@ async fn change(
         ));
     }
     let restart = args.has("restart-sessions");
-    let state = if local {
-        Some(manager.load_state()?)
+    confirm(args)?;
+    let (state, info) = if let Some(install) = &install {
+        let (state, hello) = preflight_local_update(manager.paths(), install).await?;
+        (Some(state), hello)
+    } else if args.action == Action::UpdateApply {
+        (None, Some(preflight_remote_update(target).await?))
     } else {
-        None
+        (None, None)
     };
     require_restart(
         restart,
@@ -386,7 +404,6 @@ async fn change(
             .as_ref()
             .is_some_and(|state| state.pending_holder_restart.is_some()),
     )?;
-    confirm(args)?;
 
     if args.action == Action::UpdateRollback {
         let outcome = if let Some(install) = &install {
@@ -403,25 +420,15 @@ async fn change(
         return show_outcome(out, &target.id, None, outcome);
     }
 
-    let info = if local {
-        local_hello(target).await?
-    } else {
-        Some(hello(target, true).await?)
-    };
-    let current = info
-        .as_ref()
-        .map(|h| h.app_version.as_deref().unwrap_or(LEGACY))
+    let current = info.as_ref().and_then(|h| h.app_version.as_deref())
         .or_else(|| state.as_ref().map(|s| s.current_version.as_str()))
-        .unwrap_or(LEGACY);
+        .expect("preflight checked current version");
     let platform = if local {
         local_platform()
             .ok_or_else(|| Error::update(Code::AssetNotFound, "Unsupported local platform"))?
             .to_owned()
     } else {
-        match info.as_ref().and_then(|h| h.platform.as_deref()) {
-            Some(platform) => platform.to_owned(),
-            None => probe_legacy_platform(target).await?,
-        }
+        info.as_ref().and_then(|h| h.platform.clone()).expect("preflight checked platform")
     };
     let (repo, origin) = config.effective_repo()?;
     let channel = channel(args).unwrap_or(config.channel);
@@ -540,25 +547,6 @@ async fn change(
     show_outcome(out, &target.id, Some((&repo, origin)), outcome)
 }
 
-async fn local_hello(profile: &HostProfile) -> Result<Option<HostHelloResult>> {
-    let socket = ddg_agents_os::paths::run_dir()?.join("host.sock");
-    #[cfg(unix)]
-    let present = socket.symlink_metadata().map(drop);
-    #[cfg(windows)]
-    let present = ddg_agents_os::ipc::connect_async(&socket).await.map(drop);
-    match present {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-        Ok(_) => {
-            let mut profile = profile.clone();
-            profile.transport = HostTransport::Local {
-                sock_path: Some(socket.to_string_lossy().into_owned()),
-            };
-            hello(&profile, false).await.map(Some)
-        }
-    }
-}
-
 async fn hello(profile: &HostProfile, pinned: bool) -> Result<HostHelloResult> {
     let policy = if pinned {
         DialPolicy::RequirePinnedHostId
@@ -592,60 +580,6 @@ fn local_platform() -> Option<&'static str> {
         return Some("windows-x86_64");
     }
     RemotePlatform::current().map(|platform| platform.slug())
-}
-
-async fn probe_legacy_platform(target: &HostProfile) -> Result<String> {
-    let HostTransport::Ssh {
-        target,
-        port,
-        known_hosts_file,
-        identity_file,
-    } = &target.transport
-    else {
-        unreachable!()
-    };
-    // The pinned DDG handshake has already succeeded. Legacy hellos omit platform.
-    let mut cmd = Command::new("ssh");
-    cmd.env_remove("GITHUB_TOKEN")
-        .env_remove("GH_TOKEN")
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .args([
-            "-T",
-            "-oBatchMode=yes",
-            "-oStrictHostKeyChecking=yes",
-            "-oControlPath=none",
-            "-oClearAllForwardings=yes",
-        ]);
-    if let Some(port) = port {
-        cmd.arg("-p").arg(port.to_string());
-    }
-    if let Some(file) = known_hosts_file {
-        cmd.arg("-o").arg(format!("UserKnownHostsFile={file}"));
-    }
-    if let Some(file) = identity_file {
-        cmd.arg("-i").arg(file).arg("-oIdentitiesOnly=yes");
-    }
-    let output = timeout(
-        crate::CONNECT_TIMEOUT,
-        cmd.args([
-            "--",
-            target,
-            r#"printf 'DDG_UNAME:%s:%s\n' "$(uname -s)" "$(uname -m)""#,
-        ])
-        .output(),
-    )
-    .await
-    .map_err(|_| Error::update(Code::NetworkError, "Remote platform probe timed out"))??;
-    if !output.status.success() {
-        return Err(Error::update(
-            Code::HostSecurityBlocked,
-            "Pinned SSH platform probe failed",
-        ));
-    }
-    parse_uname_output(&String::from_utf8_lossy(&output.stdout))
-        .map(|platform| platform.slug().to_owned())
-        .map_err(|err| Error::update(Code::AssetNotFound, err))
 }
 
 async fn latest_tag(repo: &RepoSlug, channel: UpdateChannel) -> Result<Option<ReleaseTag>> {

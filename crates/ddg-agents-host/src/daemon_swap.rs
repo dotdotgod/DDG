@@ -17,7 +17,7 @@ use ddg_agents_update::{
     integrity::{RELEASE_PUBKEYS, verify_sha256},
     managed::{DAEMON_TARGETS, check_managed_target},
     manifest::ReleaseManifest,
-    rollback::{RollbackRecord, verify_rollback_set},
+    rollback::{RollbackRecord, reject_legacy_rollback, verify_rollback_set},
     state::{
         AutoRolledBackNotice, FailedVersionRecord, InProgressSwap, PendingHolderRestart,
         UpdateState, UpdateStateStore,
@@ -55,7 +55,6 @@ const CORE: &str = "ddg-terminal-server.exe";
 const CLI: &str = "ddg";
 #[cfg(windows)]
 const CLI: &str = "ddg.exe";
-const LEGACY: &str = "0.1.0";
 const WAIT: Duration = Duration::from_secs(5);
 
 pub fn platform() -> String {
@@ -163,31 +162,37 @@ fn transaction(
             "an interrupted daemon swap needs recovery before another update",
         ));
     }
-    #[cfg(windows)]
-    let _ = ddg_agents_os::replace::gc_stale_tombstones(&opts.install);
     let prev = paths.state_dir.join("rollback/prev");
+    let install = opts.install.to_string_lossy();
+    let legacy = |reason| UpdateError::legacy_migration("local", &install, reason);
+    reject_legacy_rollback(&prev, state.rollback.as_ref(), "local", &install)?;
     let mode = host_mode(paths).map_err(failed)?;
-    let host_socket = &paths.host_sock;
-    let terminal = probe_terminal(paths).map_err(failed)?;
     let current = match mode {
         HostMode::Legacy(_) => {
-            if hello(host_socket).map_err(failed)?["app_version"].is_string() {
-                return Err(failed(
-                    "a versioned Host is missing its admin socket; refusing legacy replacement",
-                ));
+            if hello(&paths.host_sock).map_err(failed)?["app_version"].is_string() {
+                return Err(failed("a versioned Host is missing its admin socket"));
             }
-            ReleaseTag::parse(LEGACY)?
+            return Err(legacy("Running Host does not support daemon handoff"));
         }
         HostMode::Direct => {
-            let hello = hello(host_socket).map_err(failed)?;
-            ReleaseTag::parse(
-                hello["app_version"]
-                    .as_str()
-                    .ok_or_else(|| failed("current Host version missing"))?,
-            )?
+            let hello = hello(&paths.host_sock).map_err(failed)?;
+            let version = hello["app_version"].as_str().filter(|_| hello["platform"].is_string())
+                .ok_or_else(|| legacy("Running Host omitted version or platform metadata"))?;
+            ReleaseTag::parse(version)?
         }
-        HostMode::Stopped => ReleaseTag::parse(&state.current_version)?,
+        HostMode::Stopped => {
+            let recorded = ddg_agents_update::manager::recorded_state(&paths.state_dir)?
+                .ok_or_else(|| legacy("Stopped Host has no recorded version"))?;
+            ReleaseTag::parse(&recorded.current_version)
+                .map_err(|_| legacy("Stopped Host has no valid recorded version"))?
+        }
     };
+    let terminal = probe_terminal(paths).map_err(failed)?;
+    if terminal.as_ref().is_some_and(|term| term.app_version.is_none()) {
+        return Err(legacy("Running Core omitted version metadata"));
+    }
+    #[cfg(windows)]
+    let _ = ddg_agents_os::replace::gc_stale_tombstones(&opts.install);
     let from = current.version().to_string();
     let old_holder = terminal
         .as_ref()
@@ -203,7 +208,6 @@ fn transaction(
         .len() as u32,
         None => 0,
     };
-    let mut rollback_legacy = false;
     let mut installed_record = None;
     let target = if let Some(tag) = &opts.tag {
         state.should_attempt(tag.as_str(), opts.force)?;
@@ -279,7 +283,6 @@ fn transaction(
                 "rollback set is not for these daemons",
             ));
         }
-        rollback_legacy = record.archive_rel_path == "legacy-host";
         let bins = record
             .binary_sha256s
             .iter()
@@ -332,7 +335,6 @@ fn transaction(
             "Holder is live without a Core; cannot verify active sessions",
         ));
     }
-    let old_core_legacy = terminal.as_ref().is_some_and(|t| t.app_version.is_none());
     let names: Vec<_> = target
         .bins
         .iter()
@@ -344,7 +346,6 @@ fn transaction(
         &names,
         &from,
         old_holder,
-        matches!(mode, HostMode::Legacy(_)),
     )?;
     // Manual rollback sources must remain available when the current N is put in prev.
     let mut backup = backup;
@@ -384,10 +385,9 @@ fn transaction(
                 &to,
                 target.holder_protocol,
                 expected_holder,
-                rollback_legacy,
             )
             .map_err(failed)?;
-            swap.replace_host(rollback_legacy, &to)?;
+            swap.replace_host(&to)?;
             Ok(())
         })();
         match result {
@@ -402,7 +402,6 @@ fn transaction(
                     from_version: from.clone(),
                     to_version: to.clone(),
                     tokens_preserved: mode == HostMode::Direct
-                        && !rollback_legacy
                         && !target.restart_holder,
                 })
             }
@@ -419,7 +418,7 @@ fn transaction(
                             )?;
                         }
                     }
-                    swap.recover(&from, old_holder, old_core_legacy, old_instance, holder_pid)?;
+                    swap.recover(&from, old_holder, old_instance, holder_pid)?;
                     backup.restore_prior()?;
                     Ok(())
                 })();
@@ -610,7 +609,6 @@ impl Backup {
         names: &[&str],
         version: &str,
         holder_protocol: u32,
-        legacy: bool,
     ) -> Result<Self> {
         let parent = prev.parent().expect("rollback parent");
         ensure_private_dir(parent).map_err(storage)?;
@@ -630,17 +628,9 @@ impl Backup {
         backup.record.version = version.into();
         backup.record.platform = platform();
         backup.record.recorded_at = paths::unix_secs();
-        // Standalone installed daemons have no release archive. Verify the backup's
-        // legacy marker as part of the rollback set, just like a binary.
-        if legacy {
-            let bytes = b"v0.1.0\n";
-            write_atomic(&backup.next.join("legacy-host"), bytes).map_err(storage)?;
-            backup.record.archive_rel_path = "legacy-host".into();
-            backup.record.archive_sha256 = format!("{:x}", Sha256::digest(bytes));
-        } else {
-            backup.record.archive_rel_path = HOST.into();
-            backup.record.archive_sha256 = backup.record.binary_sha256s[HOST].clone();
-        }
+        // Standalone daemons have no release archive; use the backed-up Host as the anchor.
+        backup.record.archive_rel_path = HOST.into();
+        backup.record.archive_sha256 = backup.record.binary_sha256s[HOST].clone();
         backup.record.catalog_schema_version = 1;
         backup.record.hosts_schema_version = 1;
         backup.record.holder_protocol_version = holder_protocol;
@@ -759,7 +749,7 @@ impl<'a> Swap<'a> {
     fn prepare(&mut self) -> Result<()> {
         match self.mode {
             HostMode::Direct => self.host_admin("prepare_reload", json!({})).map_err(failed),
-            HostMode::Legacy(pid) => self.stop_host(pid).map_err(failed),
+            HostMode::Legacy(_) => unreachable!("legacy mode is rejected before swap"),
             HostMode::Stopped => Ok(()),
         }
     }
@@ -786,8 +776,8 @@ impl<'a> Swap<'a> {
         start_core(self.paths, self.install).map_err(failed)
     }
 
-    fn replace_host(&mut self, legacy_target: bool, _version: &str) -> Result<()> {
-        if self.mode == HostMode::Direct && !legacy_target {
+    fn replace_host(&mut self, _version: &str) -> Result<()> {
+        if self.mode == HostMode::Direct {
             let host = self.install.join(HOST);
             #[cfg(windows)]
             let old_pid = socket_pid(&self.paths.host_sock).map_err(failed)?;
@@ -816,12 +806,6 @@ impl<'a> Swap<'a> {
             }
             return Ok(());
         }
-        if self.mode == HostMode::Direct {
-            let pid = socket_pid(&self.paths.host_sock)
-                .map_err(failed)?
-                .ok_or_else(|| failed("old Host is absent"))?;
-            self.stop_host(pid).map_err(failed)?;
-        }
         start_host(self.paths, self.install).map_err(failed)
     }
 
@@ -829,7 +813,6 @@ impl<'a> Swap<'a> {
         &mut self,
         version: &str,
         old_protocol: u32,
-        old_core_legacy: bool,
         instance: Option<&str>,
         holder_pid: Option<u32>,
     ) -> Result<()> {
@@ -846,7 +829,6 @@ impl<'a> Swap<'a> {
                 version,
                 old_protocol,
                 (!self.holder_changed).then_some((instance, holder_pid)),
-                old_core_legacy,
             )
             .map_err(failed)?;
         }
@@ -1002,21 +984,19 @@ fn core_health(
     version: &str,
     protocol: u32,
     holder: Option<(Option<&str>, Option<u32>)>,
-    legacy: bool,
 ) -> io::Result<()> {
     let hello = wait_until(|| Ok(probe_terminal(paths).ok().flatten()))?;
     ok(rpc(&paths.terminal_sock, "ping", json!({}))?)?;
-    if (!legacy || hello.app_version.is_some())
-        && (hello.app_version.as_deref() != Some(version)
-            || hello.holder_protocol_version != Some(protocol)
-            || hello.holder_instance.is_none())
+    if hello.app_version.as_deref() != Some(version)
+        || hello.holder_protocol_version != Some(protocol)
+        || hello.holder_instance.is_none()
     {
         return Err(io::Error::other(
             "Core version or Holder metadata did not match the release",
         ));
     }
     if let Some((instance, pid)) = holder
-        && ((instance.is_some() && instance != hello.holder_instance.as_deref() && !legacy)
+        && ((instance.is_some() && instance != hello.holder_instance.as_deref())
             || (pid.is_some() && pid != socket_pid(&paths.run_dir.join("holder.sock"))?))
     {
         return Err(io::Error::other("Holder changed during Core detach"));
