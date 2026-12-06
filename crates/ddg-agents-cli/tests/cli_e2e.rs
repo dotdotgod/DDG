@@ -22,6 +22,44 @@ use std::{
 
 const DDG: &str = env!("CARGO_BIN_EXE_ddg");
 
+#[test]
+fn update_legacy_backup_and_unrecorded_stopped_host_are_non_mutating() {
+    use ddg_agents_update::{rollback::RollbackRecord, state::{PendingHolderRestart, UpdateStateStore}};
+    let sandbox = Sandbox::new();
+    let state = sandbox.root.join("state");
+    let prev = state.join("rollback/prev");
+    let marker = prev.join("legacy-host");
+    for action in ["apply", "rollback"] {
+        let answer = sandbox.cli(&["--json", "update", action, "--yes"]);
+        assert!(!answer.status.success());
+        let json: Value = serde_json::from_slice(&answer.stdout).unwrap();
+        assert_eq!(json["error"]["code"], "legacy_migration_required", "{json}");
+        assert!(!state.exists());
+    }
+    UpdateStateStore::new(&state).update(|s| {
+        s.current_version = "0.1.0".into();
+        s.pending_holder_restart = Some(PendingHolderRestart { to_version: "2.0.0".into(), active_pty_count: 1 });
+        s.rollback = Some(RollbackRecord { version: "0.1.0".into(), archive_rel_path: "ddg-host".into(), ..Default::default() });
+        Ok(())
+    }).unwrap();
+    let recorded = fs::read(state.join("update-state.json")).unwrap();
+    let status = || serde_json::from_str::<Value>(&sandbox.checked(&["--json", "update", "status"])).unwrap();
+    assert_eq!(status()["rollback_version"], "0.1.0");
+    fs::create_dir_all(&prev).unwrap();
+    fs::write(&marker, b"legacy bytes").unwrap();
+    assert!(status()["rollback_version"].is_null());
+    for action in ["apply", "rollback"] {
+        let answer = sandbox.cli(&["--json", "update", action, "--yes"]);
+        assert!(!answer.status.success());
+        let json: Value = serde_json::from_slice(&answer.stdout).unwrap();
+        assert_eq!(json["error"]["code"], "legacy_migration_required", "{json}");
+        assert!(json["error"]["message"].as_str().unwrap().contains("manually stop"));
+        assert_eq!(fs::read(&marker).unwrap(), b"legacy bytes");
+        assert_eq!(fs::read(state.join("update-state.json")).unwrap(), recorded);
+        assert!(!state.join("staging").exists());
+    }
+}
+
 struct Process(Child);
 
 impl Drop for Process {

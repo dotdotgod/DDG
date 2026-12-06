@@ -313,6 +313,45 @@ fn daemon_swap_apply_rollback_and_failed_core_health_leave_tokens_live() {
     );
 }
 
+#[test]
+fn legacy_prev_blocks_apply_and_rollback_before_backup_rotation() {
+    use ddg_agents_update::{rollback::RollbackRecord, state::PendingHolderRestart};
+    let sb = HostSandbox::new("protected-prev");
+    let install = sb.root.join("install");
+    let prev = sb.state.join("rollback/prev");
+    fs::create_dir(&install).unwrap();
+    fs::create_dir_all(&prev).unwrap();
+    let marker = prev.join("legacy-host");
+    fs::write(&marker, b"keep marker").unwrap();
+    fs::write(prev.join("ddg-host"), b"keep former host").unwrap();
+    fs::write(install.join("ddg-host"), b"keep installed host").unwrap();
+    UpdateStateStore::new(&sb.state).update(|state| {
+        state.rollback = Some(RollbackRecord { version: "0.1.0".into(), archive_rel_path: "ddg-host".into(), ..Default::default() });
+        state.pending_holder_restart = Some(PendingHolderRestart { to_version: "2.0.0".into(), active_pty_count: 1 });
+        Ok(())
+    }).unwrap();
+    let state = sb.state.join("update-state.json");
+    let bytes = fs::read(&state).unwrap();
+    for action in ["__apply-daemon-swap", "__rollback-daemon-swap"] {
+        let mut cmd = Command::new(HOST);
+        sb.configure(&mut cmd);
+        cmd.stderr(std::process::Stdio::piped()).arg(action).arg("--install-dir").arg(&install);
+        if action == "__apply-daemon-swap" {
+            cmd.arg("--staging-dir").arg(&install).args(["--version", "v2.0.0"]);
+        }
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success());
+        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(error["code"], "legacy_migration_required", "{error}");
+        assert_eq!(fs::read(&state).unwrap(), bytes);
+        assert_eq!(fs::read(&marker).unwrap(), b"keep marker");
+        assert_eq!(fs::read(prev.join("ddg-host")).unwrap(), b"keep former host");
+        assert_eq!(fs::read(install.join("ddg-host")).unwrap(), b"keep installed host");
+        assert_eq!(fs::read_dir(prev.parent().unwrap()).unwrap().count(), 1);
+        assert!(!sb.run.join("host.sock").exists());
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn direct_swap_rejects_managed_destinations_before_coordination() {

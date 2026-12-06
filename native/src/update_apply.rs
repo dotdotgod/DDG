@@ -265,7 +265,8 @@ mod macos {
                 "Select the prerelease channel first.",
             ));
         }
-        let state = manager.load_state()?;
+        let install = cli.parent().ok_or_else(|| storage("Missing app executable directory"))?;
+        let (state, _) = ddg_agents_transport::remote_update::preflight_local_update(&paths, install).await?;
         state.should_attempt(tag.as_str(), false)?;
         let (repo, _) = config.effective_repo()?;
         if expected_repo

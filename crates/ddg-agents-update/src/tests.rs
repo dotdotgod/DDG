@@ -173,7 +173,11 @@ fn release_notes_ignore_api_html_url() {
 
 #[test]
 fn config_and_redaction() {
-    assert_eq!(Code::ALL.len(), 32);
+    assert_eq!(Code::ALL.len(), 33);
+    assert_eq!(
+        serde_json::to_value(Code::LegacyMigrationRequired).unwrap(),
+        "legacy_migration_required"
+    );
     assert_eq!(
         serde_json::to_value(Code::ManagedByPackageManager).unwrap(),
         "managed_by_package_manager"

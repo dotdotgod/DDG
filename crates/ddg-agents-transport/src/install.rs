@@ -904,7 +904,7 @@ pub(crate) struct InstallProbe {
     pub(crate) host_version: Option<String>,
     pub(crate) core_version: Option<String>,
     host_pid: Option<u32>,
-    core_pid: Option<u32>,
+    pub(crate) core_pid: Option<u32>,
 }
 
 fn parse_install_probe(output: &[u8]) -> Option<InstallProbe> {
@@ -945,6 +945,14 @@ pub(crate) async fn probe_install_target(
     profile: &HostProfile,
     ssh: &impl Fn(&str) -> Command,
 ) -> Result<InstallProbe, DialError> {
+    inspect_install_target(profile, ssh).await?.ok_or_else(|| install_blocked(profile))
+}
+
+// None means the SSH probe ran but could not prove a supported installation.
+pub(crate) async fn inspect_install_target(
+    profile: &HostProfile,
+    ssh: &impl Fn(&str) -> Command,
+) -> Result<Option<InstallProbe>, DialError> {
     let pinned = profile.expected_host_id.is_some();
     let script = sh_command(&format!(
         "trap 'rc=$?; if [ \"$rc\" -ne 0 ]; then echo DDG_INSTALL_UNVERIFIED; exit 0; fi' EXIT\npinned={}\n{SERVICE_CHECKS}{INSTALL_PROBE}",
@@ -956,11 +964,7 @@ pub(crate) async fn probe_install_target(
         return Err(DialError::new(DialErrorKind::SecurityBlocked,
             "A pinned expected_host_id is required for an existing DDG installation. No binaries were uploaded or daemons started or signaled."));
     }
-    let found = parse_install_probe(&out).ok_or_else(|| install_blocked(profile))?;
-    if found.host_version.is_some() != pinned {
-        return Err(install_blocked(profile));
-    }
-    Ok(found)
+    Ok(parse_install_probe(&out).filter(|found| found.host_version.is_some() == pinned))
 }
 
 fn publication_uncertain(profile: &HostProfile, mut error: DialError) -> DialError {
