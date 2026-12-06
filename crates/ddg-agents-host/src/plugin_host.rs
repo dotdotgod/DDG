@@ -2418,7 +2418,7 @@ for line in sys.stdin:
         let store = Store::open(root.clone(), manual, f.host.host_id.clone()).unwrap();
         let (modern, _) = read_manifest(&current.dir).unwrap().unwrap();
         let modern = Entry::approved(modern, PluginSource::LocalLink {
-            canonical_dir: current.dir.to_str().unwrap().into(),
+            canonical_dir: current.dir.canonicalize().unwrap().to_str().unwrap().into(),
         });
         let legacy_path = linked.dir.join("plugin.json");
         let spawn_marker = f.host.paths.state_dir.join("legacy-spawned");
@@ -2430,7 +2430,7 @@ Path({:?}).touch()
         legacy.methods.clear();
         fs::write(&legacy_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
         let mut legacy_link = Entry::approved(legacy.clone(), PluginSource::LocalLink {
-            canonical_dir: linked.dir.to_str().unwrap().into(),
+            canonical_dir: linked.dir.canonicalize().unwrap().to_str().unwrap().into(),
         });
         let unsupported = require_plugin_protocol(1).unwrap_err();
         assert_eq!(store.commit("legacy", &store.read().unwrap().state("legacy"), Some(legacy_link.clone())).unwrap_err(), unsupported);
@@ -2476,7 +2476,7 @@ Path({:?}).touch()
         assert_eq!(plugins.trust_prepare(manual, "legacy").unwrap_err(), unsupported);
         assert_eq!(plugins.link_prepare(&linked.dir).unwrap_err(), unsupported);
         assert_eq!(plugins.link_commit(admin::LinkCommitParams {
-            canonical_dir: linked.dir.to_str().unwrap().into(),
+            canonical_dir: linked.dir.canonicalize().unwrap().to_str().unwrap().into(),
             expected_manifest_sha256: sha256(&fs::read(&legacy_path).unwrap()),
             expected_old_state: plugins.store().unwrap().read().unwrap().state("legacy"),
         }, host.clone()).await.unwrap_err(), unsupported);
