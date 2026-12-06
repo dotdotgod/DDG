@@ -97,7 +97,6 @@ pub fn agents_host_openrpc() -> Value {
             method::<host::TabClaimControlParams, terminal::PtyClaimControlResult>("host.tab_claim_control", "Claim exclusive input/resize control over a tab's running PTY."),
             method::<host::TabReleaseControlParams, terminal::PtyReleaseControlResult>("host.tab_release_control", "Release exclusive input/resize control over a tab's running PTY."),
             method::<host::TabCloseParams, host::TabCloseResult>("host.tab_close", "Explicitly terminate a tab's PTY and remove the tab after reaping. Keep an empty standard room if it has a custom name or icon."),
-            method::<host::TabCloseWithChildrenParams, host::TabCloseWithChildrenResult>("host.tab_close_with_children", "Operator-only: close a parent run first, then only the eligible, explicitly selected direct background child runs. Requires parent_close_v1."),
             method::<host::TabCloseCascadeParams, host::TabCloseCascadeResult>("host.tab_close_cascade", "Operator-only: close a parent run first, then recursively close eligible published same-host hidden ordinary descendants in breadth-first (BFS) order."),
             method::<host::TabRestartParams, host::TabRestartResult>("host.tab_restart", "Explicitly start a new PTY on an exited or post-reboot stopped tab."),
             method::<host::TabResumeParams, host::TabResumeResult>("host.tab_resume", "As the operator, reopen the verified existing conversation of a visible stopped tab as a fresh run. Requires agent_resume_v1."),
@@ -640,10 +639,15 @@ mod tests {
             action["params"][0]["schema"]["required"],
             json!(["plugin", "action_id", "expected_action_rev"])
         );
-        let manifest = &schemas["PluginManifest"]["properties"]["protocol_version"];
-        assert_eq!(manifest["default"], 1);
-        assert_eq!(manifest["minimum"], 1);
-        assert_eq!(manifest["maximum"], 2);
+        let hello = wire["x-plugin-stdio-methods"].as_array().unwrap().iter()
+            .find(|method| method["name"] == "plugin.hello").unwrap();
+        for schema in [&schemas["PluginManifest"], &hello["params"][0]["schema"]] {
+            let protocol = &schema["properties"]["protocol_version"];
+            assert!(protocol.get("default").is_none());
+            assert_eq!(protocol["minimum"], 2);
+            assert_eq!(protocol["maximum"], 2);
+            assert!(schema["required"].as_array().unwrap().contains(&json!("protocol_version")));
+        }
 
         let terminal = terminal_server_openrpc();
         let spawn = terminal["methods"].as_array().unwrap().iter().find(|m| m["name"] == "pty.spawn").unwrap();

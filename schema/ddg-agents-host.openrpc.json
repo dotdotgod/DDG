@@ -1432,10 +1432,9 @@
             "type": "string"
           },
           "protocol_version": {
-            "default": 1,
             "format": "uint32",
             "maximum": 2,
-            "minimum": 1,
+            "minimum": 2,
             "type": "integer"
           },
           "subscriptions": {
@@ -1457,6 +1456,7 @@
         "required": [
           "name",
           "version",
+          "protocol_version",
           "command"
         ],
         "title": "PluginManifest",
@@ -9586,144 +9586,6 @@
       "summary": "Explicitly terminate a tab's PTY and remove the tab after reaping. Keep an empty standard room if it has a custom name or icon."
     },
     {
-      "name": "host.tab_close_with_children",
-      "paramStructure": "by-name",
-      "params": [
-        {
-          "name": "params",
-          "required": true,
-          "schema": {
-            "$defs": {
-              "CloseTargetRef": {
-                "properties": {
-                  "run_generation": {
-                    "format": "uint64",
-                    "minimum": 1,
-                    "type": "integer"
-                  },
-                  "tab_id": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "tab_id",
-                  "run_generation"
-                ],
-                "type": "object"
-              }
-            },
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "properties": {
-              "children": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/CloseTargetRef"
-                },
-                "type": "array"
-              },
-              "host_id": {
-                "type": "string"
-              },
-              "parent": {
-                "$ref": "#/$defs/CloseTargetRef"
-              },
-              "request_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "host_id",
-              "parent",
-              "request_id"
-            ],
-            "title": "TabCloseWithChildrenParams",
-            "type": "object"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "$defs": {
-            "ChildCloseOutcome": {
-              "properties": {
-                "error": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "run_generation": {
-                  "format": "uint64",
-                  "minimum": 1,
-                  "type": "integer"
-                },
-                "skip_reason": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/$defs/ChildCloseSkipReason"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "status": {
-                  "$ref": "#/$defs/ChildCloseStatus"
-                },
-                "tab_id": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "tab_id",
-                "run_generation",
-                "status"
-              ],
-              "type": "object"
-            },
-            "ChildCloseSkipReason": {
-              "enum": [
-                "already_ended",
-                "promoted",
-                "generation_changed",
-                "busy",
-                "not_eligible"
-              ],
-              "type": "string"
-            },
-            "ChildCloseStatus": {
-              "enum": [
-                "ended",
-                "skipped",
-                "failed"
-              ],
-              "type": "string"
-            }
-          },
-          "$schema": "https://json-schema.org/draft/2020-12/schema",
-          "properties": {
-            "children": {
-              "items": {
-                "$ref": "#/$defs/ChildCloseOutcome"
-              },
-              "type": "array"
-            },
-            "removed_room": {
-              "type": "boolean"
-            }
-          },
-          "required": [
-            "removed_room",
-            "children"
-          ],
-          "title": "TabCloseWithChildrenResult",
-          "type": "object"
-        }
-      },
-      "summary": "Operator-only: close a parent run first, then only the eligible, explicitly selected direct background child runs. Requires parent_close_v1."
-    },
-    {
       "name": "host.tab_close_cascade",
       "paramStructure": "by-name",
       "params": [
@@ -16369,10 +16231,9 @@
                   "type": "string"
                 },
                 "protocol_version": {
-                  "default": 1,
                   "format": "uint32",
                   "maximum": 2,
-                  "minimum": 1,
+                  "minimum": 2,
                   "type": "integer"
                 },
                 "subscriptions": {
@@ -16394,6 +16255,7 @@
               "required": [
                 "name",
                 "version",
+                "protocol_version",
                 "command"
               ],
               "type": "object"
@@ -16742,10 +16604,9 @@
                   "type": "string"
                 },
                 "protocol_version": {
-                  "default": 1,
                   "format": "uint32",
                   "maximum": 2,
-                  "minimum": 1,
+                  "minimum": 2,
                   "type": "integer"
                 },
                 "subscriptions": {
@@ -16767,6 +16628,7 @@
               "required": [
                 "name",
                 "version",
+                "protocol_version",
                 "command"
               ],
               "type": "object"
@@ -17159,7 +17021,7 @@
               "protocol_version": {
                 "format": "uint32",
                 "maximum": 2,
-                "minimum": 1,
+                "minimum": 2,
                 "type": "integer"
               },
               "subscribed_topics": {

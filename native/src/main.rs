@@ -809,6 +809,7 @@ struct MachineView {
     conn_state: ConnectionState,
     installing_progress: Option<InstallProgress>,
     install_req_id: Option<u64>,
+    install_refusal: Option<String>,
     remote_update: RemoteMachineUpdateState,
     connected_host_id: Option<String>,
     catalog_seq: Option<u64>,
@@ -829,6 +830,7 @@ impl MachineView {
             conn_state: ConnectionState::Connecting,
             installing_progress: None,
             install_req_id: None,
+            install_refusal: None,
             remote_update: RemoteMachineUpdateState::default(),
             connected_host_id: None,
             catalog_seq: None,
@@ -1196,7 +1198,7 @@ impl RenameModalState {
 #[derive(PartialEq, Eq)]
 enum PendingCloseMode {
     Cascade,
-    LegacyPeek,
+    DirectPeek,
 }
 
 #[derive(PartialEq, Eq)]
@@ -1221,7 +1223,7 @@ struct PendingClose {
 impl PendingClose {
     fn refresh_pending(&self) -> bool {
         self.phase == PendingClosePhase::Refreshing
-            || (self.phase == PendingClosePhase::Requested && self.mode == PendingCloseMode::LegacyPeek)
+            || (self.phase == PendingClosePhase::Requested && self.mode == PendingCloseMode::DirectPeek)
     }
 
     fn refresh_failure_notice(&self) -> String {
@@ -2914,25 +2916,6 @@ impl Desktop {
             })
     }
 
-    fn can_fallback_single_close(&self, close: &PendingClose) -> bool {
-        let Some(machine) = self.machine(&close.host).filter(|machine| machine.has_live_catalog()) else { return false; };
-        let ConnectionState::Connected { host_id, conn_id, .. } = &machine.conn_state else { return false; };
-        if *host_id != close.identity || *conn_id != close.conn_id {
-            return false;
-        }
-        let matches = |tab: &TabView| {
-            tab.id == close.tab_id && tab.run_generation == close.run_generation
-                && tab.is_running() && !tab.plugin_owned
-        };
-        if close.peek {
-            machine.background.iter().any(|(room, tab)| *room == close.room && matches(tab) && !tab.closing)
-        } else {
-            machine.rooms.iter().find(|room| room.id == close.room).is_some_and(|room| {
-                room.tabs.iter().any(|tab| matches(tab) && tab.closing)
-            })
-        }
-    }
-
     fn has_pending_close(&self, host: &str, tab_id: &str, run_generation: u64) -> bool {
         self.pending_closes.values().any(|close| {
             close.host == host && close.tab_id == tab_id && close.run_generation == run_generation
@@ -2974,7 +2957,7 @@ impl Desktop {
         });
         if cascade || peek {
             self.pending_closes.insert(request, PendingClose {
-                mode: if cascade { PendingCloseMode::Cascade } else { PendingCloseMode::LegacyPeek },
+                mode: if cascade { PendingCloseMode::Cascade } else { PendingCloseMode::DirectPeek },
                 host, identity, conn_id, room, tab_id: parent.tab_id, run_generation: parent.run_generation,
                 peek, phase: PendingClosePhase::Requested,
             });
@@ -4019,7 +4002,7 @@ impl Desktop {
         self.pending_closes.retain(|_, close| {
             if close.host != host_id || close.identity != catalog.host_id || close.conn_id != conn_id
                 || (close.phase != PendingClosePhase::AwaitingCatalog
-                    && (close.mode != PendingCloseMode::LegacyPeek || pending_target_running(close, &catalog)))
+                    && (close.mode != PendingCloseMode::DirectPeek || pending_target_running(close, &catalog)))
             {
                 return true;
             }
@@ -4536,26 +4519,8 @@ impl Desktop {
                         }
                     }
                     TabCloseCascadeOutcome::Unsupported => {
-                        if !self.can_fallback_single_close(&close) {
-                            if !peek { self.restore_close_projection(&close); }
-                            return;
-                        }
-                        // Legacy single close identifies the tab, not its run. The live
-                        // catalog recheck cannot guard a restart after dispatch.
-                        if let Some(fallback_request) = self.bridge.close_tab(
-                            &close.host, &close.identity, close.conn_id, close.tab_id.clone(), peek,
-                        ) {
-                            #[cfg(test)]
-                            self.test_tab_requests.push(TestTabRequest::Close(close.host.clone(), close.tab_id.clone()));
-                            if peek {
-                                self.pending_closes.insert(fallback_request, PendingClose {
-                                    mode: PendingCloseMode::LegacyPeek, ..close
-                                });
-                            }
-                        } else {
-                            self.notice = Some("Could not queue the close request. No close was sent.".into());
-                            if !peek { self.restore_close_projection(&close); }
-                        }
+                        if !peek { self.restore_close_projection(&close); }
+                        self.notice = Some("Host does not support cascade close (older Host build). Session was not closed; update the Host to the matching build.".into());
                         return;
                     }
                     TabCloseCascadeOutcome::Failed(error) => {
@@ -4601,7 +4566,7 @@ impl Desktop {
             BridgeEvent::TabCloseFailed { tab_id, peek_request, message } => {
                 if let Some(request) = peek_request {
                     if self.pending_closes.get(&request).is_some_and(|close| {
-                        close.mode == PendingCloseMode::LegacyPeek && close.host == host_id && close.tab_id == tab_id
+                        close.mode == PendingCloseMode::DirectPeek && close.host == host_id && close.tab_id == tab_id
                     }) {
                         self.pending_closes.remove(&request);
                         self.notice = Some(sanitize_display_text(&message, 240));
@@ -6400,7 +6365,8 @@ impl Desktop {
 
     fn start_machine_install(&mut self, host_id: &str, cx: &mut Context<Self>) {
         let Some(machine) = self.machine(host_id).filter(|m| {
-            m.install_req_id.is_none()
+            m.install_refusal.is_none()
+                && m.install_req_id.is_none()
                 && m.remote_update.req_id.is_none()
                 && (matches!(m.conn_state, ConnectionState::HostNotInstalled(_))
                     || m.lacks_activity())
@@ -6465,10 +6431,17 @@ impl Desktop {
             }
             Err((kind, message)) => {
                 let message = sanitize_display_text(&message, 1024);
+                if kind == DialErrorKind::SecurityBlocked {
+                    machine.install_refusal = Some(format!("Automatic remote installation refused. Manual action required.\n{message}"));
+                    return;
+                }
+                if kind == DialErrorKind::HostIdMismatch {
+                    machine.install_refusal = Some(format!("Remote Host ID does not match the configured pin. Verify the host identity before proceeding.\n{message}"));
+                    machine.conn_state = ConnectionState::Disconnected(message);
+                    return;
+                }
                 machine.conn_state = match kind {
-                    DialErrorKind::HostKeyMismatch
-                    | DialErrorKind::HostIdMismatch
-                    | DialErrorKind::SecurityBlocked => ConnectionState::HostKeyMismatch(message),
+                    DialErrorKind::HostKeyMismatch => ConnectionState::HostKeyMismatch(message),
                     DialErrorKind::AuthRequired => ConnectionState::AuthRequired(message),
                     DialErrorKind::ProtocolIncompatible => ConnectionState::ProtocolIncompatible {
                         local_protocol: ddg_agents_proto::terminal::PROTOCOL_VERSION,
@@ -9540,6 +9513,8 @@ impl Desktop {
             .text_color(rgb(0xf0d5a4))
             .child(div().flex_1().min_w_0().truncate().child(if matches!(machine.profile.transport, HostTransport::Local { .. }) {
                 "Older local daemon: Process names & agent status unavailable · Restart ddg-host and ddg-terminal-server"
+            } else if machine.install_refusal.is_some() {
+                "Automatic remote installation refused · See manual instructions in the sidebar"
             } else if machine.update_confirm {
                 "Update the remote host and keep the same Host ID?"
             } else if machine.installing_progress.is_some() {
@@ -9557,7 +9532,7 @@ impl Desktop {
                     })
                     .child(div().min_w_0().truncate().child(progress.format_compact())),
             );
-        } else if matches!(
+        } else if machine.install_refusal.is_none() && matches!(
             machine.profile.transport,
             HostTransport::Ssh { .. } | HostTransport::ContainerSsh { .. }
         ) {
@@ -11887,6 +11862,8 @@ impl Render for Desktop {
         let reset_banner_height = scale.px(RESET_BANNER_HEIGHT);
         let protocol_card = self.active_machine().and_then(BlockedCard::for_machine);
         let update_banner = self.update_banner_view(cx);
+        let install_refusal = self.machine(self.peek.as_ref().map_or(self.active_host_id.as_str(), |peek| peek.host.as_str()))
+            .and_then(|m| m.install_refusal.clone());
         let blocked_msg = self.active_machine().and_then(|m| match &m.conn_state {
             ConnectionState::HostKeyMismatch(msg) => Some(format!(
                 "Security warning: Connection blocked because the remote host key does not match.\n{msg}"
@@ -11896,7 +11873,9 @@ impl Render for Desktop {
                 .as_ref()
                 .map(|BlockedCard::ProtocolIncompatible { title, .. }| title.clone()),
             ConnectionState::HostNotInstalled(msg) => {
-                Some(if msg.trim() == "DDG_HOST_NOT_INSTALLED" {
+                Some(if let Some(refusal) = &m.install_refusal {
+                    refusal.clone()
+                } else if msg.trim() == "DDG_HOST_NOT_INSTALLED" {
                     REMOTE_INSTALL_MISSING.to_owned()
                 } else {
                     format!(
@@ -11910,7 +11889,8 @@ impl Render for Desktop {
         let install_target = self
             .active_machine()
             .filter(|m| {
-                matches!(m.conn_state, ConnectionState::HostNotInstalled(_))
+                m.install_refusal.is_none()
+                    && matches!(m.conn_state, ConnectionState::HostNotInstalled(_))
                     && matches!(
                         m.profile.transport,
                         HostTransport::Ssh { .. } | HostTransport::ContainerSsh { .. }
@@ -12211,6 +12191,9 @@ impl Render for Desktop {
                                 .inset_0(),
                             ),
                     )
+                    .when_some(install_refusal, |el, msg| {
+                        el.child(div().flex_none().text_xs().text_color(rgb(0xe5c07b)).child(msg))
+                    })
                     .when_some(self.notice.clone(), |el, msg| {
                         el.child(
                             div()
@@ -13161,11 +13144,11 @@ mod tests {
             use crate::tests::{room_rec, tab_rec};
             use crate::{
                 BridgeEvent, BridgeInbox, BridgeMessage, CascadeSkipReason, Catalog, ChildCloseStatus,
-                CloseTargetRef, ConnectionState, Desktop, HostBridge, PendingCloseMode, PendingClosePhase,
+                CloseTargetRef, ConnectionState, Desktop, HostBridge, PendingCloseMode,
                 QueuedMessage, RoomKind, RoomVisibility, TabRecord, TabRuntimeState, TestTabRequest,
             };
             use crate::host_bridge::{TabCloseCascadeError, TabCloseCascadeOutcome};
-            use ddg_agents_proto::host::{CascadeCloseOutcome, FEATURE_PARENT_CLOSE_V1, TabCloseCascadeResult};
+            use ddg_agents_proto::host::{CascadeCloseOutcome, TabCloseCascadeResult};
             use ddg_agents_proto::plugin::{PluginTabOrigin, PluginTuiMode};
             use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
 
@@ -13298,12 +13281,12 @@ mod tests {
             }
 
             #[gpui::test]
-            fn old_hosts_close_only_the_selected_session(cx: &mut TestAppContext) {
-                for feature in [None, Some(FEATURE_PARENT_CLOSE_V1)] {
+            fn unsupported_cascade_restores_projection_without_retry(cx: &mut TestAppContext) {
+                for feature in [None, Some("parent_close_v1")] {
                     for action in ["close-tab", "shortcut", "peek-end"] {
                         for has_children in [false, true] {
                             let peek = action == "peek-end";
-                            let (view, cx, mut catalog, parent, children) = batch_fixture(cx, peek, feature, has_children);
+                            let (view, cx, _, parent, children) = batch_fixture(cx, peek, feature, has_children);
                             if action == "shortcut" {
                                 cx.update(|window, app| view.update(app, |d, cx| d.close_focused_tab(window, cx)));
                             } else {
@@ -13321,26 +13304,21 @@ mod tests {
                             for _ in 0..2 {
                                 inject(&view, cx, &mut inbox, unsupported(id.clone(), &parent, peek));
                             }
-                            cx.update(|_, app| view.update(app, |d, _| {
-                                assert!(d.active_overlay.is_none());
-                                assert!(d.notice.is_none());
-                                assert_eq!(closes(d), vec![&cascade, &TestTabRequest::Close("local".into(), parent.tab_id.clone())]);
-                                assert!(!d.pending_closes.contains_key(&id));
-                                assert_eq!(d.pending_closes.len(), usize::from(peek));
-                                if peek {
-                                    let close = d.pending_closes.values().next().unwrap();
-                                    assert!(close.mode == PendingCloseMode::LegacyPeek && close.phase == PendingClosePhase::Requested);
-                                    assert!(close.matches_peek(d.peek.as_ref().unwrap()));
-                                } else {
-                                    assert!(d.find_tab_mut("local", &parent.tab_id).unwrap().closing);
-                                }
-                            }));
-                            catalog.rooms[usize::from(peek)].tabs.retain(|tab| tab.id != parent.tab_id);
-                            inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { conn_id: 1, seq: 2, catalog });
                             cx.update(|_, app| {
                                 let d = view.read(app);
+                                assert!(d.active_overlay.is_none());
+                                assert!(d.notice.as_ref().unwrap().contains("Session was not closed; update the Host"));
+                                assert_eq!(closes(d), vec![&cascade]);
                                 assert!(d.pending_closes.is_empty());
-                                assert!(d.peek.is_none());
+                                if peek {
+                                    let peek = d.peek.as_ref().unwrap();
+                                    assert_eq!(peek.tab.id, parent.tab_id);
+                                    assert!(peek.tab.is_running());
+                                } else {
+                                    let tab = &d.machines[0].rooms[0].tabs[0];
+                                    assert_eq!(tab.id, parent.tab_id);
+                                    assert!(tab.is_running() && !tab.closing);
+                                }
                                 if has_children {
                                     for child in children {
                                         assert!(d.machines[0].background.iter().any(|(_, tab)| tab.id == child.tab_id && tab.is_running()));
@@ -13443,15 +13421,28 @@ mod tests {
             }
 
             #[gpui::test]
-            fn legacy_peek_settles_on_removal_promotion_or_restart(cx: &mut TestAppContext) {
+            fn plugin_peek_closes_directly_and_settles_on_removal_promotion_or_restart(cx: &mut TestAppContext) {
                 for change in ["removed", "promoted", "restarted"] {
                     let (view, cx, mut catalog, parent, _) = batch_fixture(cx, true, None, false);
-                    click(cx, "peek-end");
-                    let cascade = cx.update(|_, app| view.read(app).pending_closes.keys().next().unwrap().clone());
-                    let mut inbox = HostBridge::new(&[]).take_inbox();
-                    inject(&view, cx, &mut inbox, unsupported(cascade, &parent, true));
-                    let request = cx.update(|_, app| view.read(app).pending_closes.keys().next().unwrap().clone());
                     let index = catalog.rooms[1].tabs.iter().position(|tab| tab.id == parent.tab_id).unwrap();
+                    catalog.rooms[1].tabs[index].plugin_origin = Some(PluginTabOrigin::ReverseRpc {
+                        plugin_name: "fixture".into(), source_digest: "fixture".into(),
+                    });
+                    let mut inbox = HostBridge::new(&[]).take_inbox();
+                    inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { conn_id: 1, seq: 2, catalog: catalog.clone() });
+                    cx.update(|window, app| view.update(app, |d, _| {
+                        d.close_peek(false);
+                        assert!(d.open_background_peek("local", HIDDEN, &parent.tab_id, window));
+                    }));
+                    click(cx, "peek-end");
+                    let request = cx.update(|_, app| {
+                        let d = view.read(app);
+                        assert_eq!(closes(d), vec![&TestTabRequest::Close("local".into(), parent.tab_id.clone())]);
+                        let (request, close) = d.pending_closes.iter().next().unwrap();
+                        assert!(close.mode == PendingCloseMode::DirectPeek);
+                        assert!(close.matches_peek(d.peek.as_ref().unwrap()));
+                        request.clone()
+                    });
                     match change {
                         "restarted" => catalog.rooms[1].tabs[index].run_generation += 1,
                         "promoted" => {
@@ -13460,7 +13451,7 @@ mod tests {
                         }
                         _ => { catalog.rooms[1].tabs.remove(index); }
                     }
-                    inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { conn_id: 1, seq: 2, catalog });
+                    inject(&view, cx, &mut inbox, BridgeEvent::CatalogUpdated { conn_id: 1, seq: 3, catalog });
                     inject(&view, cx, &mut inbox, BridgeEvent::TabCloseFailed {
                         tab_id: parent.tab_id, peek_request: Some(request), message: "stale result".into(),
                     });
@@ -13469,7 +13460,7 @@ mod tests {
                         assert!(d.pending_closes.is_empty());
                         assert_eq!(d.peek.is_some(), change == "restarted");
                         assert!(d.notice.is_none());
-                        assert_eq!(closes(d).len(), 2);
+                        assert_eq!(closes(d).len(), 1);
                     });
                 }
             }
@@ -19507,7 +19498,6 @@ mod tests {
                             None,
                             BridgeEvent::TabAttachFailed {
                                 request: 2,
-                                room_id: "test".into(),
                                 tab_id: tab_id.clone(),
                                 run_generation,
                                 message: "test failure".into(),
@@ -19628,10 +19618,7 @@ mod tests {
                         None,
                         BridgeEvent::ExternalInput {
                             session_id: tab_id.to_owned(),
-                            pty_id: 1,
                             run_generation,
-                            byte_len: 1,
-                            from_session_id: "test".into(),
                             from_host_id: "local".into(),
                             is_remote: false,
                         },
@@ -19923,6 +19910,46 @@ mod tests {
                     assert!(d.machine("one").unwrap().installing_progress.is_some());
                 })
             });
+        }
+
+        #[gpui::test]
+        fn installer_refusal_preserves_connection_and_does_not_offer_retry(cx: &mut TestAppContext) {
+            use crate::{ConnectionState, DialErrorKind, HostTransport};
+            let (view, cx) = desktop(cx);
+            cx.update(|_, app| view.update(app, |d, cx| {
+                connected_terminals(d);
+                let machine = &mut d.machines[0];
+                machine.profile.transport = HostTransport::Ssh {
+                    target: "fixture.invalid".into(), port: None,
+                    known_hosts_file: None, identity_file: None,
+                };
+                let connected = machine.conn_state.clone();
+                assert!(machine.lacks_activity());
+                machine.install_req_id = Some(21);
+                machine.installing_progress = Some(InstallProgress::preparing());
+                let guidance = "Legacy install: No binaries uploaded. Manually stop DDG, replace the binaries, then run ddg machine install.";
+                d.finish_machine_install("local", 20, Err((DialErrorKind::SecurityBlocked, guidance.into())));
+                assert!(d.machines[0].install_refusal.is_none());
+                assert_eq!(d.machines[0].install_req_id, Some(21));
+                d.finish_machine_install("local", 21, Err((DialErrorKind::SecurityBlocked, guidance.into())));
+                assert_eq!(d.machines[0].conn_state, connected);
+                let message = d.machines[0].install_refusal.as_deref().unwrap();
+                assert!(message.contains("Manual action required") && message.contains(guidance));
+                assert!(d.old_host_banner(cx).is_some());
+                for _ in 0..2 {
+                    d.start_machine_install("local", cx);
+                }
+                assert!(!d.machines[0].update_confirm);
+                assert!(d.machines[0].install_req_id.is_none());
+                assert!(d.machines[0].installing_progress.is_none());
+
+                d.machines[0].install_refusal = None;
+                d.machines[0].install_req_id = Some(22);
+                d.finish_machine_install("local", 22, Err((DialErrorKind::HostKeyMismatch, "fixture key".into())));
+                assert_eq!(d.machines[0].conn_state, ConnectionState::HostKeyMismatch("fixture key".into()));
+                assert!(d.machines[0].install_refusal.is_none());
+                assert!(d.old_host_banner(cx).is_none());
+            }));
         }
 
         #[gpui::test]

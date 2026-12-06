@@ -38,6 +38,7 @@ update_codes!(
     SchemaIncompatibleDowngrade,
     HolderRestartRequired,
     FailedVersionBlocked,
+    LegacyMigrationRequired,
     RollbackUnavailable,
     RollbackVerificationFailed,
     DaemonSwapFailedRolledBack,
@@ -80,6 +81,13 @@ pub struct UpdateError {
 }
 
 impl UpdateError {
+    pub fn legacy_migration(target: &str, install: &str, reason: &str) -> Self {
+        Self::new(
+            UpdateErrorCode::LegacyMigrationRequired,
+            format!("{target} ({install}): {reason}. Automatic update and rollback were refused before changing binaries, rollback/prev, or sessions. Preserve the backup and state, manually stop ddg-host and ddg-terminal-server, then replace them with current release binaries and start them again."),
+        )
+    }
+
     pub fn new(code: UpdateErrorCode, message: impl AsRef<str>) -> Self {
         Self {
             code,

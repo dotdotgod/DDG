@@ -5,12 +5,13 @@ use crate::{
     InstallProgressDetail, InstallStep, TransferItem, canonical_platform_slug,
 };
 use crate::dial::{
-    DialError, DialErrorKind, DialPolicy, build_ssh_command, classify_ssh_stderr,
-    dial_and_handshake, dial_with_policy,
+    DialError, DialErrorKind, DialPolicy, build_pinned_ssh_command, build_ssh_command,
+    classify_ssh_stderr, dial_with_policy, remote_host_lookup,
 };
 use crate::profile::{HostProfile, HostTransport};
 use ddg_agents_os::fs::ensure_private_dir;
-use ddg_agents_update::integrity::verify_sha256;
+use ddg_agents_proto::host::HostHelloResult;
+use ddg_agents_update::{integrity::verify_sha256, version::ReleaseTag};
 use sha2::{Digest, Sha256};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -26,10 +27,11 @@ pub(crate) const TERMINAL_BIN: &str = "ddg-terminal-server";
 pub(crate) const PROBE_COMMAND: &str =
     r#"sh -c 'printf "DDG_UNAME:%s:%s\n" "$(uname -s)" "$(uname -m)"'"#;
 
-// POSIX sh; do not take a PID from shell expansions or signal the PTY holder.
-const RESTART_SERVICES: &str = r#"
+// Shared, read-only ownership checks for both preflight and restart.
+const SERVICE_CHECKS: &str = r#"
 set -eu
 export LC_ALL=C
+exists() { [ -e "$1" ] || [ -L "$1" ]; }
 if [ "${DDG_RUN_DIR+x}" = x ]; then
     run_dir=$DDG_RUN_DIR
 elif [ "${XDG_RUNTIME_DIR+x}" = x ]; then
@@ -37,30 +39,37 @@ elif [ "${XDG_RUNTIME_DIR+x}" = x ]; then
 else
     run_dir=${DDG_STATE_DIR-${XDG_STATE_HOME-$HOME/.local/state}/ddg}
 fi
-case "$run_dir" in /*) ;; *) run_dir=./$run_dir ;; esac
-uid=$(id -u)
-owner=$(id -un)
-
-list_args() {
-    if listing=$(ps -ww -u "$uid" -o pid=,args= 2>/dev/null) || listing=$(ps -u "$uid" -o pid=,args= 2>/dev/null); then
-        printf '%s\n' "$listing"
-        return
-    fi
-    # BusyBox ps may not implement -u or keyword= headings.
-    if ! listing=$(ps -ww -o pid,user,args 2>/dev/null); then
-        listing=$(ps -o pid,user,args) || return 1
-    fi
-    printf '%s\n' "$listing" | awk -v owner="$owner" '$2 == owner { sub(/^[[:space:]]*/, ""); sub(/[[:space:]]+[^[:space:]]+/, ""); print }'
-}
+case "$run_dir" in ''|*'
+'*) exit 1 ;; /*) ;; *) run_dir=$PWD/$run_dir ;; esac
+if exists "$run_dir"; then
+    [ ! -L "$run_dir" ] && [ -d "$run_dir" ] && [ -O "$run_dir" ] &&
+        [ -r "$run_dir" ] && [ -x "$run_dir" ] || exit 1
+fi
+uid=$(id -u) || exit 1
+owner=$(id -un) || exit 1
 
 service_pids() {
-    listing=$(list_args) || return 1
-    printf '%s\n' "$listing" | awk -v self="$$" -v bin="$1" -v mode="$2" '
-        $1 ~ /^[1-9][0-9]*$/ && $1+0 > 1 && $1+0 <= 2147483647 && $1 != self {
-            i = ($2 == "{" bin "}" ? 3 : 2)
+    if listing=$(ps -A -ww -o pid=,uid=,args= 2>/dev/null); then
+        who=$uid
+    else
+        # BusyBox may not provide keyword= headings or a numeric uid column.
+        if ! listing=$(ps -ww -o pid,user,args 2>/dev/null); then
+            listing=$(ps -o pid,user,args) || return 1
+        fi
+        who=$owner
+    fi
+    printf '%s\n' "$listing" | awk -v bin="$1" -v mode="$2" -v who="$who" '
+        $1 ~ /^[1-9][0-9]*$/ && $1+0 > 1 && $1+0 <= 2147483647 {
+            i = ($3 == "{" bin "}" ? 4 : 3)
             exe = $i
             sub(/^.*\//, "", exe)
-            if (NF == i+1 && exe == bin && $(i+1) == mode) print $1
+            if (exe != bin || (mode == "core" && $(i+1) == "holder") ||
+                (NF == i+1 && $(i+1) ~ /^(connect|health|--version)$/)) next
+            if ($2 != who || $(i+1) != mode) { print "unknown"; next }
+            if (NF == i+1 ||
+                (mode == "serve" && NF == i+2 && $(i+2) == "--restore-tokens-pipe") ||
+                (mode == "core" && NF == i+3 && $(i+2) == "--bin-path" && $(i+3) ~ /^\//)) print $1
+            else print "unknown"
         }'
 }
 
@@ -73,58 +82,78 @@ check_comm() {
     [ "${comm##*/}" = "$2" ] || { [ "$2" = ddg-terminal-server ] && [ "$comm" = ddg-terminal-se ]; }
 }
 
+socket_belongs_to() {
+    if [ -r /proc/net/unix ]; then
+        # Require a unique listening stream at the exact pathname, then match its kernel inode.
+        inode=$(DDG_SOCKET="$2" awk '
+            NR > 1 { path=$0; for (i=1;i<=7;i++) sub(/^[[:space:]]*[^[:space:]]+/, "", path)
+                     sub(/^[[:space:]]+/, "", path)
+                     if (path == ENVIRON["DDG_SOCKET"] && $4 == "00010000" && $5 == "0001" && $6 == "01") { ++n; inode=$7 } }
+            END { if (n != 1 || inode !~ /^[0-9]+$/) exit 1; print inode }
+        ' /proc/net/unix) || return 1
+        for fd in /proc/"$1"/fd/*; do
+            [ "$(readlink "$fd")" = "socket:[$inode]" ] && return 0
+        done
+        return 1
+    fi
+    # Check for competing owners as well as the expected PID.
+    case "$2" in *[![:print:]]*) return 1 ;; esac
+    listing=$(lsof -nP -U -Fpfn 2>/dev/null) || return 1
+    printf '%s\n' "$listing" | DDG_SOCKET="$2" DDG_PID="$1" awk '
+        /^p/ { peer=($0 == "p" ENVIRON["DDG_PID"]); fd=0 }
+        /^f/ { fd=($0 ~ /^f[0-9]+$/) }
+        fd && $0 == "n" ENVIRON["DDG_SOCKET"] { n++; if (peer) owned++ }
+        END { exit n != 1 || owned != 1 }'
+}
+
 find_service() {
     f=$run_dir/$1.pid
+    sock=$run_dir/$4.sock
+    admin=$run_dir/$4-admin.sock
     candidates=$(service_pids "$2" "$3") || return 1
-    if [ -e "$f" ] || [ -L "$f" ]; then
-        [ ! -L "$f" ] && [ -f "$f" ] || return 1
-        # Some awk versions truncate NUL in text records. Read raw bytes instead.
-        bytes=$(od -An -v -tu1 -N 12 "$f") || return 1
-        pid=$(printf '%s\n' "$bytes" | awk '
-            { for (i=1; i<=NF; ++i) {
-                if (eol || length(pid)>10) exit 1
-                if ($i == 10) eol = 1
-                else if ($i >= 48 && $i <= 57) pid = pid sprintf("%c", $i)
-                else exit 1
-            } }
-            END { if (pid !~ /^[1-9][0-9]*$/ || pid+0 <= 1 || pid+0 > 2147483647) exit 1; print pid }') || return 1
-        printf '%s\n' "$candidates" | grep -Fxq "$pid" || return 1
-    else
-        # Legacy hosts have no PID file. Do not guess when several instances match.
-        case "$candidates" in
-            '') return 0 ;;
-            *'
-'*) return 1 ;;
-            *) pid=$candidates ;;
-        esac
+    if ! exists "$f"; then
+        [ -z "$candidates" ] && ! exists "$sock" && ! exists "$admin" || return 1
+        return 0
     fi
-    [ "$pid" != "$$" ] && check_comm "$pid" "$2" || return 1
+    [ ! -L "$f" ] && [ -f "$f" ] && [ -O "$f" ] || return 1
+    # Read bounded raw bytes: awk implementations disagree about embedded NULs.
+    bytes=$(od -An -v -tu1 -N 12 "$f") || return 1
+    pid=$(printf '%s\n' "$bytes" | awk '
+        { for (i=1; i<=NF; ++i) {
+            if (eol || length(pid)>10) exit 1
+            if ($i == 10) eol = 1
+            else if ($i >= 48 && $i <= 57) pid = pid sprintf("%c", $i)
+            else exit 1
+        } }
+        END { if (pid !~ /^[1-9][0-9]*$/ || pid+0 <= 1 || pid+0 > 2147483647) exit 1; print pid }') || return 1
+    [ "$candidates" = "$pid" ] && check_comm "$pid" "$2" || return 1
+    [ ! -L "$sock" ] && [ -S "$sock" ] && [ -O "$sock" ] && socket_belongs_to "$pid" "$sock" || return 1
+    if exists "$admin"; then
+        [ ! -L "$admin" ] && [ -S "$admin" ] && [ -O "$admin" ] && socket_belongs_to "$pid" "$admin" || return 1
+    fi
     printf '%s\n' "$pid"
 }
 
+host_service() { find_service host ddg-host serve host; }
+core_service() { find_service core ddg-terminal-server core terminal; }
+"#;
+
+const RESTART_SERVICES: &str = r#"
 stop_service() {
-    pid=$1
-    if [ -n "$pid" ]; then
-        candidates=$(service_pids "$2" "$3") || return 1
-        printf '%s\n' "$candidates" | grep -Fxq "$pid" && check_comm "$pid" "$2" || return 1
-        kill -TERM "$pid" || return 1
-    fi
+    current=$("$1") && [ "$current" = "$2" ] || return 1
+    [ -n "$current" ] || return 0
+    # shortcut: check and signal are separate; use a native helper if atomic signaling is required.
+    kill -TERM "$current" || return 1
     attempts=0
-    while :; do
-        candidates=$(service_pids "$2" "$3") || return 1
-        if [ ! -S "$run_dir/$4" ] && ! printf '%s\n' "$candidates" | grep -Fxq "${pid:-0}"; then
-            return 0
-        fi
+    until remaining=$("$1") && [ -z "$remaining" ]; do
         attempts=$((attempts + 1))
         [ "$attempts" -lt 50 ] || return 1
         sleep 0.1
     done
 }
-
-host=$(find_service host ddg-host serve) || { echo 'cannot verify host PID' >&2; exit 1; }
-core=$(find_service core ddg-terminal-server core) || { echo 'cannot verify core PID' >&2; exit 1; }
-stop_service "$host" ddg-host serve host.sock || { echo 'host did not stop safely' >&2; exit 1; }
-stop_service "$core" ddg-terminal-server core terminal.sock || { echo 'core did not stop safely' >&2; exit 1; }
+host=$(host_service) && core=$(core_service) || exit 1
+[ "$host" = "$expected_host" ] && [ "$core" = "$expected_core" ] || exit 1
+stop_service host_service "$host" && stop_service core_service "$core"
 "#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -459,21 +488,6 @@ fn stderr_tail(stderr: &[u8]) -> String {
 }
 
 /// Explicit bootstrap uses local binaries or a BuildKit export, not the automatic update checker.
-pub async fn resolve_or_build_binaries(
-    platform: RemotePlatform,
-    progress: Option<&mpsc::UnboundedSender<String>>,
-) -> Result<ResolvedBinaries, DialError> {
-    let Some(progress) = progress else {
-        return resolve_or_build_binaries_with_progress(platform, 3, None, None).await;
-    };
-    let (tx, rx) = mpsc::unbounded_channel();
-    let (result, ()) = tokio::join!(
-        async move { resolve_or_build_binaries_with_progress(platform, 3, None, Some(&tx)).await },
-        forward_full_progress(rx, progress),
-    );
-    result
-}
-
 pub async fn resolve_or_build_binaries_with_progress(
     platform: RemotePlatform,
     step_index: u8,
@@ -840,29 +854,152 @@ async fn run_ssh_with_stderr_progress(
     })
 }
 
-/// Returns whether this is an upgrade. Only an unpinned, missing host can bootstrap.
-async fn verify_install_target(profile: &HostProfile) -> Result<bool, DialError> {
-    if profile.expected_host_id.is_some() {
-        dial_with_policy(
-            profile,
-            "ddg-install-preflight",
-            DialPolicy::RequirePinnedHostId,
-        )
+// Keep the exact stdout of --version, including trailing newlines, until it has
+// been checked. Do not pass unverified text into a remote command or diagnostic.
+const INSTALL_PROBE: &str = concat!(remote_host_lookup!(), r#"
+version_line() {
+    [ ! -L "$1" ] && [ -f "$1" ] && [ -x "$1" ] &&
+        { [ -O "$1" ] || [ "$(ls -nd "$1" | awk '{print $3}')" = 0 ]; } || return 1
+    version=$({ "$1" --version 2>/dev/null && printf .; } | tr '\000' '?') || return 1
+    case "$version" in
+        "$2 "*'
+.') version=${version%.}; version=${version%?} ;;
+        *) return 1 ;;
+    esac
+    value=${version#"$2 "}
+    case "$value" in ''|*[!a-zA-Z0-9.+-]*) return 1 ;; esac
+    printf '%s\n' "$version"
+}
+if exists "$p"; then
+    [ "$pinned" = yes ] || { echo 'DDG_INSTALL_PIN_REQUIRED'; exit 0; }
+    case "$p" in /*) ;; *) exit 1 ;; esac
+    version_line "$p" ddg-host || exit 1
+    sibling=${p%/*}/ddg-terminal-server
+    if exists "$sibling"; then
+        version_line "$sibling" ddg-terminal-server || exit 1
+    fi
+    # An unselected destination must not be silently overwritten.
+    if [ "$p" != "$HOME/.local/bin/ddg-host" ]; then
+        ! exists "$HOME/.local/bin/ddg-host" && ! exists "$HOME/.local/bin/ddg-terminal-server" || exit 1
+    fi
+else
+    [ "$p" = "$HOME/.local/bin/ddg-host" ] || exit 1
+    ! exists "$HOME/.local/bin/ddg-terminal-server" || exit 1
+    ! command -v ddg-terminal-server >/dev/null 2>&1 || exit 1
+    printf 'DDG_INSTALL_ABSENT\n'
+fi
+host=$(host_service) && core=$(core_service) || exit 1
+printf 'DDG_INSTALL_SERVICES:%s:%s\n' "$host" "$core"
+"#);
+
+fn install_blocked(profile: &HostProfile) -> DialError {
+    DialError::new(
+        DialErrorKind::SecurityBlocked,
+        format!("Cannot verify the DDG binaries or daemon ownership for profile {}. No binaries were uploaded. Inspect the remote installation, including the bin directory under HOME's .local directory. Manually stop old DDG daemons and remove or replace the old binaries, then run ddg machine install with a verified pin for an existing installation.", profile.id),
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct InstallProbe {
+    pub(crate) host_version: Option<String>,
+    pub(crate) core_version: Option<String>,
+    host_pid: Option<u32>,
+    pub(crate) core_pid: Option<u32>,
+}
+
+fn parse_install_probe(output: &[u8]) -> Option<InstallProbe> {
+    let output = std::str::from_utf8(output).ok()?.strip_suffix('\n')?;
+    let (build, services) = output.rsplit_once('\n')?;
+    let (host, core) = services.strip_prefix("DDG_INSTALL_SERVICES:")?.split_once(':')?;
+    let pid = |text: &str| {
+        if text.is_empty() {
+            Some(None)
+        } else {
+            let pid = text.parse::<u32>().ok()?;
+            (pid > 1 && pid <= i32::MAX as u32 && pid.to_string() == text).then_some(Some(pid))
+        }
+    };
+    let host_pid = pid(host)?;
+    let core_pid = pid(core)?;
+    let version = |line: &str, prefix: &str| {
+        let value = line.strip_prefix(prefix)?;
+        (!value.starts_with('v') && ReleaseTag::parse(value).is_ok()).then(|| value.to_owned())
+    };
+    let (host_version, core_version) = if build == "DDG_INSTALL_ABSENT" {
+        if host_pid.is_some() || core_pid.is_some() {
+            return None;
+        }
+        (None, None)
+    } else if let Some((host, core)) = build.split_once('\n') {
+        (Some(version(host, "ddg-host ")?), Some(version(core, "ddg-terminal-server ")?))
+    } else {
+        if core_pid.is_some() {
+            return None;
+        }
+        (Some(version(build, "ddg-host ")?), None)
+    };
+    Some(InstallProbe { host_version, core_version, host_pid, core_pid })
+}
+
+pub(crate) async fn probe_install_target(
+    profile: &HostProfile,
+    ssh: &impl Fn(&str) -> Command,
+) -> Result<InstallProbe, DialError> {
+    inspect_install_target(profile, ssh).await?.ok_or_else(|| install_blocked(profile))
+}
+
+// None means the SSH probe ran but could not prove a supported installation.
+pub(crate) async fn inspect_install_target(
+    profile: &HostProfile,
+    ssh: &impl Fn(&str) -> Command,
+) -> Result<Option<InstallProbe>, DialError> {
+    let pinned = profile.expected_host_id.is_some();
+    let script = sh_command(&format!(
+        "trap 'rc=$?; if [ \"$rc\" -ne 0 ]; then echo DDG_INSTALL_UNVERIFIED; exit 0; fi' EXIT\npinned={}\n{SERVICE_CHECKS}{INSTALL_PROBE}",
+        if pinned { "yes" } else { "no" },
+    ));
+    let out = run_ssh(ssh(&script), None, Duration::from_secs(15), "inspect remote DDG installation")
         .await?;
-        return Ok(true);
+    if out == b"DDG_INSTALL_PIN_REQUIRED\n" {
+        return Err(DialError::new(DialErrorKind::SecurityBlocked,
+            "A pinned expected_host_id is required for an existing DDG installation. No binaries were uploaded or daemons started or signaled."));
     }
-    match dial_and_handshake(profile, "ddg-install-preflight").await {
-        Err(error) if error.kind == DialErrorKind::HostNotInstalled => Ok(false),
-        Err(error) => Err(error),
-        Ok(_) => Err(DialError::new(
-            DialErrorKind::SecurityBlocked,
-            "a pinned expected_host_id is required to upgrade an existing host",
-        )),
-    }
+    Ok(parse_install_probe(&out).filter(|found| found.host_version.is_some() == pinned))
+}
+
+fn publication_uncertain(profile: &HostProfile, mut error: DialError) -> DialError {
+    error.message = format!("Remote binary publication began for profile {} and files may already have been replaced. Inspect the installation under the home directory; manually stop and restart the verified DDG services before retrying. ({:?})", profile.id, error.kind);
+    error
+}
+
+/// Reuse the pinned hello without redialing to inspect metadata. A positively
+/// identified stopped host may start here; the probe itself never starts it.
+pub(crate) async fn verify_install_target(
+    profile: &HostProfile,
+    ssh: &impl Fn(&str) -> Command,
+) -> Result<(InstallProbe, Option<HostHelloResult>), DialError> {
+    let found = probe_install_target(profile, ssh).await?;
+    let hello = if found.host_version.is_some() {
+        Some(pinned_install_hello(profile).await?)
+    } else {
+        None
+    };
+    Ok((found, hello))
+}
+
+async fn pinned_install_hello(profile: &HostProfile) -> Result<HostHelloResult, DialError> {
+    dial_with_policy(profile, "ddg-install-preflight", DialPolicy::RequirePinnedHostId)
+        .await
+        .map(|transport| transport.hello)
 }
 
 async fn verify_installed_host(profile: &HostProfile) -> Result<String, DialError> {
-    let transport = dial_and_handshake(profile, "ddg-native-install-verify").await?;
+    let policy = if profile.expected_host_id.is_some() {
+        DialPolicy::RequirePinnedHostId
+    } else {
+        DialPolicy::Standard
+    };
+    let transport = dial_with_policy(profile, "ddg-native-install-verify", policy).await?;
     if transport
         .hello
         .features
@@ -1043,14 +1180,20 @@ where
             ));
         }
     };
-    let ssh = |command: &str| build_ssh_command(port, known_hosts, identity, &target, command);
+    let ssh_builder = if profile.expected_host_id.is_some() && matches!(profile.transport, HostTransport::Ssh { .. }) {
+        build_pinned_ssh_command
+    } else {
+        build_ssh_command
+    };
+    let ssh = |command: &str| ssh_builder(port, known_hosts, identity, &target, command);
     let progress = progress.as_ref();
     let mut snapshot = InstallProgress::preparing();
     emit(progress, snapshot.clone());
     snapshot.step = InstallStep::VerifyingIdentity;
     snapshot.step_index = 1;
     emit(progress, snapshot.clone());
-    let upgrade = verify_install_target(profile).await?;
+    let (initial, hello) = verify_install_target(profile, &ssh).await?;
+    let upgrade = hello.is_some();
     snapshot.total_steps = Some(if upgrade { 6 } else { 5 });
     snapshot.step = InstallStep::DetectingPlatform;
     snapshot.step_index = 2;
@@ -1071,6 +1214,14 @@ where
         cross_darwin_resolver,
     )
     .await?;
+    let before_publish = probe_install_target(profile, &ssh).await?;
+    if initial.host_version != before_publish.host_version
+        || initial.core_version != before_publish.core_version
+        || initial.host_pid.is_some_and(|pid| before_publish.host_pid != Some(pid))
+        || initial.core_pid.is_some_and(|pid| before_publish.core_pid != Some(pid))
+    {
+        return Err(install_blocked(profile));
+    }
     snapshot.step = InstallStep::Uploading;
     snapshot.step_index = 4;
     let file_count = payloads.len() as u8;
@@ -1121,26 +1272,31 @@ where
             progress.map(|_| &mut observe as &mut (dyn FnMut(UploadEvent) + Send)),
         )
         .await
-        .map_err(|failure| failure.error)?;
+        .map_err(|failure| publication_uncertain(profile, failure.error))?;
     }
     if upgrade {
         snapshot.step = InstallStep::Restarting;
         snapshot.step_index = 5;
         emit(progress, snapshot.clone());
-        let script = format!("sh -c '{}'", RESTART_SERVICES.replace('\'', "'\\''"));
+        let pid = |id: Option<u32>| id.map(|p| p.to_string()).unwrap_or_default();
+        let script = sh_command(&format!(
+            "expected_host={} expected_core={}\n{SERVICE_CHECKS}{RESTART_SERVICES}",
+            pid(before_publish.host_pid), pid(before_publish.core_pid),
+        ));
         run_ssh(
             ssh(&script),
             None,
             Duration::from_secs(30),
             "stop remote host and core",
         )
-        .await?;
+        .await
+        .map_err(|error| publication_uncertain(profile, error))?;
     }
     snapshot.step = InstallStep::VerifyingConnection;
     snapshot.step_index = if upgrade { 6 } else { 5 };
     emit(progress, snapshot);
     Ok(RemoteInstallInfo {
-        host_id: verify_installed_host(profile).await?,
+        host_id: verify_installed_host(profile).await.map_err(|error| publication_uncertain(profile, error))?,
         platform,
     })
 }
@@ -1439,7 +1595,15 @@ case "$*" in
         printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocol_version":{PROTOCOL_VERSION},"host_id":"fixture-host","boot_generation":1,"conn_id":1,"features":["agent_activity_v1"]}}}}'
         ;;
     *DDG_UNAME*) echo 'DDG_UNAME:Linux:{arch}' ;;
-    *'DDG_RUN_DIR+x'*) : > "$DDG_TEST_TYPED_SSH/restart" ;;
+    *DDG_INSTALL_ABSENT*)
+        if [ -f "$DDG_TEST_TYPED_SSH/installed" ]; then
+            printf 'ddg-host 0.1.0\nddg-terminal-server 0.1.0\n'
+        else
+            echo DDG_INSTALL_ABSENT
+        fi
+        echo DDG_INSTALL_SERVICES::
+        ;;
+    *'expected_host='*) : > "$DDG_TEST_TYPED_SSH/restart" ;;
     *'.ddg-terminal-server.tmp.'*) /bin/cat > "$DDG_TEST_TYPED_SSH/terminal" ;;
     *'.ddg-host.tmp.'*) /bin/cat > "$DDG_TEST_TYPED_SSH/installed" ;;
     *) exit 1 ;;
@@ -1526,10 +1690,10 @@ printf '%s\n' '#1 [rust-builder 1/2] RUN compile' '#2 exporting to client direct
                     .unwrap();
             }
         };
-        let (result, ()) = tokio::join!(verify_install_target(&profile), serve("actual", false));
+        let (result, ()) = tokio::join!(pinned_install_hello(&profile), serve("actual", false));
         assert_eq!(result.unwrap_err().kind, DialErrorKind::HostIdMismatch);
-        let (result, ()) = tokio::join!(verify_install_target(&profile), serve("expected", false));
-        assert!(result.unwrap());
+        let (result, ()) = tokio::join!(pinned_install_hello(&profile), serve("expected", false));
+        assert_eq!(result.unwrap().host_id, "expected");
         let (result, ()) = tokio::join!(verify_installed_host(&profile), serve("expected", false));
         assert!(
             result
@@ -1569,47 +1733,62 @@ ps() {
         *'-o pid,user,args'*)
             [ "$FORMAT" = busybox ] || return 1
             owner=$(id -un)
-            printf 'PID USER COMMAND\n 99 other ddg-host serve\n'
+            printf 'PID USER COMMAND\n'
             [ -e "$DDG_RUN_DIR/42.stopped" ] || printf '42 %s {ddg-host} /home/user/.local/bin/ddg-host serve\n' "$owner"
             [ -e "$DDG_RUN_DIR/43.stopped" ] || printf '43 %s {ddg-terminal-server} /bin/ddg-terminal-server core\n' "$owner"
             printf '44 %s ddg-terminal-server holder\n' "$owner" ;;
-        *'-o pid=,args='*)
+        *'-o pid=,uid=,args='*)
             [ "$FORMAT" != busybox ] || return 1
-            printf '%s ddg-host serve\n' "$$"
-            [ -e "$DDG_RUN_DIR/42.stopped" ] || printf '%s\n' '   42 /home/user/.local/bin/ddg-host serve'
-            [ -e "$DDG_RUN_DIR/43.stopped" ] || printf '   43\t/bin/ddg-terminal-server core\n'
-            printf '%s\n' '44 ddg-terminal-server holder' '45 sleep 60' '46 ddg-host serve-extra' '47 sh -c ddg-host serve' ;;
+            [ -e "$DDG_RUN_DIR/42.stopped" ] || printf '42 %s /bin/ddg-host serve --restore-tokens-pipe\n' "$uid"
+            [ -e "$DDG_RUN_DIR/43.stopped" ] || printf '43 %s /bin/ddg-terminal-server core --bin-path /bin/ddg-terminal-server\n' "$uid"
+            [ "$FORMAT" != multiple ] || printf '48 %s ddg-host serve\n' "$uid"
+            [ "$FORMAT" != wrong_owner ] || echo '49 98765 ddg-host serve'
+            printf '44 %s ddg-terminal-server holder\n' "$uid" ;;
         *) return 1 ;;
     esac
 }
+lsof() {
+    host_owner=42
+    [ "$FORMAT" != wrong_socket ] || host_owner=52
+    printf 'p%s\nf7\nn%s/host.sock\np43\nf7\nn%s/terminal.sock\n' "$host_owner" "$DDG_RUN_DIR" "$DDG_RUN_DIR"
+}
 kill() {
     [ "$1" = -TERM ] || return 1
-    if [ "$2" = 43 ]; then
-        [ -e "$DDG_RUN_DIR/42.stopped" ] && [ ! -S "$DDG_RUN_DIR/host.sock" ] || return 1
-    fi
+    case "$2" in
+        42) rm "$DDG_RUN_DIR/host.pid" "$DDG_RUN_DIR/host.sock" ;;
+        43) [ -e "$DDG_RUN_DIR/42.stopped" ] || return 1
+            rm "$DDG_RUN_DIR/core.pid" "$DDG_RUN_DIR/terminal.sock" ;;
+        *) return 1 ;;
+    esac
     printf '%s\n' "$2" >> "$DDG_RUN_DIR/signals"
     : > "$DDG_RUN_DIR/$2.stopped"
-}
-sleep() {
-    [ -e "$DDG_RUN_DIR/42.stopped" ] && [ -S "$DDG_RUN_DIR/host.sock" ] || return 1
-    rm "$DDG_RUN_DIR/host.sock"
+    if [ "$FORMAT:$2" = race:42 ]; then echo 45 > "$DDG_RUN_DIR/core.pid"; fi
 }
 "#;
-        let execute = |format: &str, comm: &str| {
-            for file in ["signals", "42.stopped", "43.stopped"] {
+        let execute = |format: &str, comm: &str, host_bytes: Option<&[u8]>| {
+            for file in ["host.sock", "terminal.sock", "host.pid", "core.pid", "signals", "42.stopped", "43.stopped"] {
                 let _ = std::fs::remove_file(run.join(file));
             }
-            let script = format!("{fixtures}\n{RESTART_SERVICES}");
+            let _ = std::fs::remove_dir(&host);
+            if let Some(bytes) = host_bytes {
+                std::fs::write(&host, bytes).unwrap();
+            } else if format == "symlink" {
+                std::os::unix::fs::symlink(&core, &host).unwrap();
+            } else if format == "nonregular" {
+                std::fs::create_dir(&host).unwrap();
+            }
+            std::fs::write(&core, "43").unwrap();
+            let _listeners = ["host.sock", "terminal.sock"].map(|name|
+                std::os::unix::net::UnixListener::bind(run.join(name)).unwrap());
+            let checks = SERVICE_CHECKS.replace("[ -r /proc/net/unix ]", "false");
+            let script = format!("{fixtures}\nexpected_host=42 expected_core=43\n{checks}{RESTART_SERVICES}");
             let output = std::process::Command::new("sh")
                 .args(["-c", &script])
                 .env("DDG_RUN_DIR", run)
                 .env("FORMAT", format)
                 .env("CORE_COMM", comm)
-                .current_dir(run)
-                .output()
-                .unwrap();
+                .output().unwrap();
             let signals = std::fs::read_to_string(run.join("signals")).unwrap_or_default();
-            assert!(!run.join("marker").exists());
             (output.status.success(), signals)
         };
         for (format, comm) in [
@@ -1617,47 +1796,49 @@ sleep() {
             ("bsd", "/bin/ddg-terminal-server"),
             ("busybox", "ddg-terminal-server"),
         ] {
-            assert_eq!(execute(format, comm), (true, "42\n43\n".into()));
+            assert_eq!(execute(format, comm, Some(b"42\n")), (true, "42\n43\n".into()), "{format}");
         }
-        std::fs::write(&host, "42\n").unwrap();
-        std::fs::write(&core, "43").unwrap();
-        let _socket = std::os::unix::net::UnixListener::bind(run.join("host.sock")).unwrap();
-        assert_eq!(
-            execute("linux", "ddg-terminal-se"),
-            (true, "42\n43\n".into())
-        );
-        assert!(!run.join("host.sock").exists());
-        assert_eq!(
-            execute("wrong_comm", "ddg-terminal-se"),
-            (false, String::new())
-        );
-        assert_eq!(execute("linux", "sleep"), (false, String::new()));
-        for payload in [
-            "-1",
-            "0",
-            "1",
-            "-42",
-            "123;id",
-            "$(touch marker)",
-            "44",
-            "45",
-            "46",
-            "42\n43",
-            "42\n\n",
-            "42\0",
-            "042",
-            "2147483648",
+        for format in ["wrong_owner", "wrong_comm", "wrong_socket", "multiple"] {
+            assert_eq!(execute(format, "ddg-terminal-se", Some(b"42")), (false, String::new()), "{format}");
+        }
+        assert_eq!(execute("linux", "sleep", Some(b"42")), (false, String::new()));
+        for bad in ["0", "1", "-42", "44", "42\n43", "42\n\n", "42\0", "042", "2147483648"] {
+            assert_eq!(execute("linux", "ddg-terminal-se", Some(bad.as_bytes())), (false, String::new()), "{bad:?}");
+        }
+        for format in ["linux", "symlink", "nonregular"] {
+            assert_eq!(execute(format, "ddg-terminal-se", None), (false, String::new()));
+        }
+        assert_eq!(execute("race", "ddg-terminal-se", Some(b"42")), (false, "42\n".into()));
+    }
+
+    #[test]
+    fn linux_socket_proof_requires_exact_listener_inode_and_pid_fd() {
+        let tmp = TempDir::new("proc");
+        let fd = tmp.0.join("42/fd");
+        std::fs::create_dir_all(&fd).unwrap();
+        std::os::unix::fs::symlink("socket:[170]", fd.join("7")).unwrap();
+        let table = tmp.0.join("unix");
+        let script = SERVICE_CHECKS
+            .replace("/proc/net/unix", "$FIXTURE_UNIX")
+            .replace("/proc/", "$FIXTURE_PROC/");
+        let socket = "/private/run dir/host.sock";
+        let row = "0: 00000002 00000000 00010000 0001 01";
+        for (lines, expected) in [
+            (format!("{row} 170 {socket}"), true),
+            (format!("{row} 171 {socket}"), false),
+            (format!("{row} 170 {socket}.stale"), false),
+            (format!("{row} 170 {socket}\n{row} 171 {socket}"), false),
         ] {
-            std::fs::write(&host, payload).unwrap();
-            assert_eq!(
-                execute("linux", "ddg-terminal-se"),
-                (false, String::new()),
-                "{payload:?}"
-            );
+            std::fs::write(&table, format!("Num RefCount Protocol Flags Type St Inode Path\n{lines}\n")).unwrap();
+            let output = std::process::Command::new("sh")
+                .args(["-c", &format!("{script}\nsocket_belongs_to 42 \"$FIXTURE_SOCKET\"")])
+                .env("DDG_RUN_DIR", &tmp.0)
+                .env("FIXTURE_PROC", &tmp.0)
+                .env("FIXTURE_UNIX", &table)
+                .env("FIXTURE_SOCKET", socket)
+                .output().unwrap();
+            assert_eq!(output.status.success(), expected, "{lines}: {output:?}");
         }
-        std::fs::remove_file(&host).unwrap();
-        std::os::unix::fs::symlink(&core, &host).unwrap();
-        assert_eq!(execute("linux", "ddg-terminal-se"), (false, String::new()));
     }
 
     #[test]
@@ -1838,7 +2019,7 @@ sleep() {
             format!(
                 r#"#!/bin/sh
 case "$*" in
-    *DDG_HOST_NOT_INSTALLED*) read -r line; echo DDG_HOST_NOT_INSTALLED >&2; exit 127 ;;
+    *DDG_INSTALL_ABSENT*) printf 'DDG_INSTALL_ABSENT\nDDG_INSTALL_SERVICES::\n' ;;
     *DDG_UNAME*) : > "$DDG_TEST_CROSS_DARWIN_SSH/probed"; echo 'DDG_UNAME:Darwin:{arch}' ;;
     *) : > "$DDG_TEST_CROSS_DARWIN_SSH/unexpected"; exit 1 ;;
 esac

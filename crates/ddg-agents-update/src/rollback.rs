@@ -27,10 +27,36 @@ fn verification_failed(error: impl std::fmt::Display) -> UpdateError {
     UpdateError::new(Code::RollbackVerificationFailed, error.to_string())
 }
 
+pub fn reject_legacy_rollback(
+    prev: &Path,
+    record: Option<&RollbackRecord>,
+    target: &str,
+    install: &str,
+) -> Result<(), UpdateError> {
+    let reject = || UpdateError::legacy_migration(target, install, &format!(
+        "Legacy rollback set at {} is preserved for manual migration only", prev.display()
+    ));
+    if record.is_some_and(RollbackRecord::is_legacy_daemon) {
+        return Err(reject());
+    }
+    match prev.join("legacy-host").symlink_metadata() {
+        Ok(_) => Err(reject()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(verification_failed(err)),
+    }
+}
+
+impl RollbackRecord {
+    pub fn is_legacy_daemon(&self) -> bool {
+        self.archive_rel_path == "legacy-host"
+    }
+}
+
 pub fn verify_rollback_set(
     rollback_dir: &Path,
     record: &RollbackRecord,
 ) -> Result<(), UpdateError> {
+    reject_legacy_rollback(rollback_dir, Some(record), "DDG", &rollback_dir.display().to_string())?;
     ReleaseTag::parse(&record.version).map_err(verification_failed)?;
     if record.binary_sha256s.is_empty() {
         return Err(verification_failed(

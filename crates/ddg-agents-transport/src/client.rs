@@ -20,7 +20,7 @@ use ddg_agents_proto::host::{
 };
 use ddg_agents_proto::host::{
     Catalog, CatalogSubscribeResult, ExecutorSpec,
-    FEATURE_PARENT_CLOSE_V1, FEATURE_ROOM_DELETE_V1, RoomDeleteParams, RoomDeleteResult,
+    FEATURE_ROOM_DELETE_V1, RoomDeleteParams, RoomDeleteResult,
     HostEvent as WireHostEvent, HostHelloResult,
     ListHostsParams, ListHostsResult, MsgRecvParams, MsgRecvResult, MsgSendParams, MsgSendResult,
     MsgSubscribeParams, MsgSubscribeResult, PluginActionRunParams, PluginActionRunResult,
@@ -34,8 +34,7 @@ use ddg_agents_proto::host::{
     SessionMoveResult, SessionMoveTarget, SessionRestartParams, SessionRestartResult,
     SessionScreenParams, SessionScreenResult, SessionWriteParams, SessionWriteResult, TabActivity,
     TabAttachParams, TabAttachResult, TabCloseCascadeParams, TabCloseCascadeResult, TabCloseParams,
-    TabCloseResult, TabCloseWithChildrenParams,
-    TabCloseWithChildrenResult, TabCreateParams,
+    TabCloseResult, TabCreateParams,
     TabCreateResult, TabId, TabMarkSeenParams, TabMarkSeenResult, TabMoveParams, TabMsgSendParams,
     TabRenameParams, TabRenameResult, TabRestartParams, TabRestartResult, TabScreenParams,
     TabSplitParams, TabSplitResult, TabWriteParams,
@@ -425,6 +424,18 @@ struct ActiveConn {
 }
 
 impl ActiveConn {
+    fn check_agent_profile(&self, requested: bool) -> Result<(), RpcError> {
+        if requested && !self.supports_feature(AGENT_ACTIVITY_V1) {
+            return Err(RpcError::with_code(
+                ErrorKind::Unavailable,
+                "host_update_required",
+                "host does not support agent profiles; update the Host to the matching build",
+                None,
+            ));
+        }
+        Ok(())
+    }
+
     fn supports_feature(&self, name: &str) -> bool {
         self.hello.features.iter().any(|feature| feature == name)
     }
@@ -1438,9 +1449,7 @@ impl HostClient {
         mut params: RoomCreateParams,
     ) -> Result<RoomCreateResult, RpcError> {
         let conn = self.require_connection()?;
-        if !conn.supports_feature(AGENT_ACTIVITY_V1) {
-            params.agent_profile = None;
-        }
+        conn.check_agent_profile(params.agent_profile.is_some())?;
         params.default_size &= conn.supports_feature(FEATURE_DEFAULT_SIZE_FIT_V1);
         Self::call_typed_on(conn, "host.room_create", json!(params)).await
     }
@@ -1544,9 +1553,7 @@ impl HostClient {
         mut params: TabSplitParams,
     ) -> Result<TabSplitResult, RpcError> {
         let conn = self.require_connection()?;
-        if !conn.supports_feature(AGENT_ACTIVITY_V1) {
-            params.agent_profile = None;
-        }
+        conn.check_agent_profile(params.agent_profile.is_some())?;
         params.default_size &= conn.supports_feature(FEATURE_DEFAULT_SIZE_FIT_V1);
         Self::call_typed_on(conn, "host.tab_split", json!(params)).await
     }
@@ -1609,9 +1616,7 @@ impl HostClient {
     ) -> Result<TabCreateResult, RpcError> {
         let conn = self.require_connection()?;
         conn.check_create_name(params.name.as_deref())?;
-        if !conn.supports_feature(AGENT_ACTIVITY_V1) {
-            params.agent_profile = None;
-        }
+        conn.check_agent_profile(params.agent_profile.is_some())?;
         params.default_size &= conn.supports_feature(FEATURE_DEFAULT_SIZE_FIT_V1);
         if params.worktree_scope.is_some() {
             return self
@@ -1908,22 +1913,6 @@ impl HostClient {
             return Err(RpcError::new(ErrorKind::Unavailable, "host connection changed during close request", None));
         }
         decode_result(reply?.1)
-    }
-
-    pub async fn tab_close_with_children(
-        &self,
-        params: TabCloseWithChildrenParams,
-    ) -> Result<TabCloseWithChildrenResult, RpcError> {
-        let conn = self.require_connection()?;
-        if !conn.supports_feature(FEATURE_PARENT_CLOSE_V1) {
-            return Err(RpcError::with_code(
-                ErrorKind::Unavailable,
-                "host_update_required",
-                "host does not advertise parent_close_v1",
-                None,
-            ));
-        }
-        Self::call_typed_on(conn, "host.tab_close_with_children", json!(params)).await
     }
 
     pub async fn tab_restart(
@@ -3139,8 +3128,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_close_checks_connection_before_sending() {
+        let (client, _, mut peer) = mock_client();
+        for (host, conn) in [("other", 1), ("peer", 2)] {
+            let error = client.tab_close_on_conn(host, conn, TAB_ID.into(), "close".into()).await.unwrap_err();
+            assert_eq!(error.data.code.as_deref(), Some(CLOSE_REQUEST_NOT_SENT));
+        }
+        let (result, _) = tokio::join!(
+            client.tab_close_on_conn("peer", 1, TAB_ID.into(), "close".into()),
+            rpc_reply(&mut peer, "host.tab_close", json!({"tab_id":TAB_ID,"request_id":"close"}), json!({"removed_room":true})),
+        );
+        assert!(result.unwrap().removed_room);
+    }
+
+    #[tokio::test]
     async fn room_delete_rejects_unsupported_and_stale_before_enqueue() {
-        let (client, _, mut peer) = mock_client_with_features(vec![FEATURE_PARENT_CLOSE_V1.into()]);
+        let (client, _, mut peer) = mock_client_with_features(vec!["parent_close_v1".into()]);
         assert!(!client.supports_room_delete());
         for (id, code) in [(1, "host_update_required"), (2, CLOSE_REQUEST_NOT_SENT)] {
             let err = client.room_delete_on_conn(id, room_delete_params()).await.unwrap_err();
@@ -3315,39 +3318,6 @@ mod tests {
         assert!(!is_unsupported_tab_close_cascade(&error));
         assert_ne!(error.data.code.as_deref(), Some(CLOSE_REQUEST_NOT_SENT));
         assert!(client.require_connection().unwrap().pending.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn parent_close_requires_capability_and_sends_only_the_approved_targets() {
-        let request = json!({
-            "host_id": "peer",
-            "request_id": "close-1",
-            "parent": {"tab_id": "ses_parent", "run_generation": 2},
-            "children": [{"tab_id": "ses_child", "run_generation": 3}]
-        });
-        let params: TabCloseWithChildrenParams = serde_json::from_value(request.clone()).unwrap();
-        let (old, _events, mut peer) = mock_client();
-        let err = old.tab_close_with_children(params.clone()).await.unwrap_err();
-        assert_eq!(err.data.kind, ErrorKind::Unavailable);
-        assert_eq!(err.data.code.as_deref(), Some("host_update_required"));
-        let mut byte = [0];
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), peer.read(&mut byte))
-                .await
-                .is_err()
-        );
-
-        let (client, _events, mut peer) =
-            mock_client_with_features(vec![FEATURE_PARENT_CLOSE_V1.into()]);
-        let response = json!({
-            "removed_room": true,
-            "children": [{"tab_id": "ses_child", "run_generation": 3, "status": "ended"}]
-        });
-        let (result, _) = tokio::join!(
-            client.tab_close_with_children(params),
-            rpc_reply(&mut peer, "host.tab_close_with_children", request, response.clone())
-        );
-        assert_eq!(serde_json::to_value(result.unwrap()).unwrap(), response);
     }
 
     const WORKTREE_TEST_ROOM: &str = "rm_00000000000000000000000001";
@@ -3905,6 +3875,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn readonly_attach_succeeds_without_optional_fit() {
+        let (client, _, mut peer) = mock_client();
+        let (result, _) = tokio::join!(
+            client.tab_attach_with_fit(TAB_ID.into(), false, 80, 24, 0, true),
+            rpc_reply(&mut peer, "host.tab_attach",
+                json!({"tab_id":TAB_ID,"want_control":false,"cols":80,"rows":24,"history_lines":0}),
+                json!({"channel":3,"run_generation":8,"mode":"readonly","control_epoch":0,"cols":80,"rows":24,
+                       "runtime":{"state":"running","pty_id":7,"pid":8}})),
+        );
+        let handle = result.unwrap();
+        assert_eq!(handle.channel, 3);
+        assert_eq!(handle.run_generation, 8);
+    }
+
+    #[tokio::test]
     async fn default_size_is_only_sent_to_a_negotiated_peer() {
         for supported in [false, true] {
             let features = if supported {
@@ -3973,17 +3958,26 @@ mod tests {
             assert!(
                 matches!(client.state(), ConnectionState::Connected { features: got, .. } if got == features)
             );
-            let room = json!({"agent_profile":"pi", "executor":{"kind":"default_shell"}, "cols":80, "rows":24});
+            let mut room = json!({"agent_profile":"pi", "executor":{"kind":"default_shell"}, "cols":80, "rows":24});
             let mut tab = room.clone();
             tab["room_id"] = json!(ROOM_ID);
-            let split = json!({"anchor_tab_id":TAB_ID, "axis":"horizontal", "request_id":null, "ratio_bp":null,
+            let mut split = json!({"anchor_tab_id":TAB_ID, "axis":"horizontal", "request_id":null, "ratio_bp":null,
                 "space_cwd":null, "title":null, "agent_profile":"pi", "executor":{"kind":"default_shell"}, "cols":80, "rows":24});
-            let mut expected = [room.clone(), tab.clone(), split.clone()];
             if !supported {
-                for params in &mut expected {
+                let results = [
+                    client.room_create_with_agent(serde_json::from_value(room.clone()).unwrap()).await.unwrap_err(),
+                    client.tab_create_with_agent(serde_json::from_value(tab.clone()).unwrap()).await.unwrap_err(),
+                    client.tab_split_with_agent(serde_json::from_value(split.clone()).unwrap()).await.unwrap_err(),
+                ];
+                for error in results {
+                    assert_eq!(error.data.kind, ErrorKind::Unavailable);
+                    assert_eq!(error.data.code.as_deref(), Some("host_update_required"));
+                }
+                for params in [&mut room, &mut tab, &mut split] {
                     params.as_object_mut().unwrap().remove("agent_profile");
                 }
             }
+            let expected = [room.clone(), tab.clone(), split.clone()];
             let serve = async {
                 for (method, params) in ["host.room_create", "host.tab_create", "host.tab_split"]
                     .into_iter()

@@ -720,6 +720,8 @@ fn write_capable_plugins_cannot_split_tabs_or_set_layouts() {
         r#"
 name = "pane"
 version = "0.1.0"
+protocol_version = 2
+methods = ["ext.pane.reverse"]
 command = ["python3", "./reverse.py"]
 capabilities = ["host_write"]
 "#,

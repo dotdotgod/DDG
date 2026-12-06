@@ -183,27 +183,13 @@ pub enum BridgeEvent {
     },
     TabAttachFailed {
         request: u64,
-        #[expect(
-            dead_code,
-            reason = "Session IDs still identify tabs after a room move"
-        )]
-        room_id: RoomId,
         tab_id: TabId,
         run_generation: u64,
         message: String,
     },
     ExternalInput {
         session_id: TabId,
-        #[expect(
-            dead_code,
-            reason = "The badge only uses session, generation, and host identity"
-        )]
-        pty_id: u32,
         run_generation: u64,
-        #[expect(dead_code, reason = "Input length is not shown")]
-        byte_len: u32,
-        #[expect(dead_code, reason = "Sender session IDs are not shown")]
-        from_session_id: TabId,
         from_host_id: String,
         is_remote: bool,
     },
@@ -1109,18 +1095,13 @@ impl HostBridge {
                     }
                     HostEvent::ExternalInput {
                         session_id,
-                        pty_id,
                         run_generation,
-                        byte_len,
-                        from_session_id,
                         from_host_id,
                         is_remote,
+                        ..
                     } => BridgeEvent::ExternalInput {
                         session_id,
-                        pty_id,
                         run_generation,
-                        byte_len,
-                        from_session_id,
                         from_host_id,
                         is_remote,
                     },
@@ -2333,7 +2314,7 @@ impl HostBridge {
         &self,
         host_id: &str,
         conn_id: Option<u64>,
-        room_id: RoomId,
+        _room_id: RoomId,
         tab_id: TabId,
         run_generation: u64,
         (cols, rows): (u16, u16),
@@ -2376,7 +2357,6 @@ impl HostBridge {
                 Ok(handle) => BridgeEvent::TabAttached { request, handle },
                 Err(message) => BridgeEvent::TabAttachFailed {
                     request,
-                    room_id,
                     tab_id,
                     run_generation,
                     message,
@@ -2773,7 +2753,7 @@ async fn ut08_managed_bridge_refresh_reuses_subscription_and_old_connection_cann
     }
 
     timeout(Duration::from_secs(8), async {
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("host.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let mut bridge = HostBridge::new(&[HostProfile {
@@ -2886,7 +2866,7 @@ async fn cascade_close_bridge_pins_connection_and_classifies_delivery() {
     }
 
     timeout(Duration::from_secs(8), async {
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("host.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let mut bridge = HostBridge::new(&[HostProfile {
