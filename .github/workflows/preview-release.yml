@@ -1,0 +1,323 @@
+name: Preview Release
+
+'on':
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Preview release tag
+        type: string
+        required: true
+        default: 'preview-0.1.0-5'
+      title:
+        description: Release title (optional)
+        type: string
+        required: false
+        default: ''
+      notes:
+        description: Release notes (optional)
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: preview-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.metadata.outputs.tag }}
+      version: ${{ steps.metadata.outputs.version }}
+      commit: ${{ steps.metadata.outputs.commit }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Validate tag and read workspace metadata
+        id: metadata
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          LC_ALL: C
+        run: |
+          if [[ ! "$INPUT_TAG" =~ ^[a-z0-9][a-z0-9._-]{1,63}$ || "$INPUT_TAG" == *..* || "$INPUT_TAG" =~ ^v[0-9] ]]; then
+            echo 'Invalid preview tag.' >&2
+            exit 1
+          fi
+          # Only a 404 means absence; do not proceed after an auth or network failure.
+          not_found='^HTTP/[^[:space:]]+ 404[[:space:]]'
+          for endpoint in "releases/tags/$INPUT_TAG" "git/ref/tags/$INPUT_TAG"; do
+            if response=$(gh api --include "repos/$GITHUB_REPOSITORY/$endpoint"); then
+              echo "A release or tag already exists for $INPUT_TAG." >&2
+              exit 1
+            elif [[ ! "$response" =~ $not_found ]]; then
+              echo 'Could not verify release/tag availability.' >&2
+              exit 1
+            fi
+          done
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          import tomllib
+
+          with open('Cargo.toml', 'rb') as cargo:
+              version = tomllib.load(cargo)['workspace']['package']['version']
+          print('tag=' + os.environ['INPUT_TAG'])
+          print('version=' + version)
+          print('commit=' + os.environ['GITHUB_SHA'])
+          PY
+
+  macos:
+    name: ${{ matrix.platform }}
+    needs: prepare
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: darwin-arm64, target: aarch64-apple-darwin, arch: arm64, native_smoke: true }
+          - { platform: darwin-x86_64, target: x86_64-apple-darwin, arch: x86_64, native_smoke: false }
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - name: Build and verify macOS 11.0 Ghostty VT
+        run: scripts/release/setup-macos.sh --target-arch "$ARCH" --out-dir "$RUNNER_TEMP/ghostty-vt"
+      - name: Build target binaries
+        shell: bash
+        run: |
+          rustup target add "$TARGET"
+          cargo build --locked --release --bins --target "$TARGET"
+      - if: matrix.native_smoke
+        run: '"target/$TARGET/release/ddg-native" --version'
+      - name: Sign, notarize, staple and verify app and DMG
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -u
+          : "${APPLE_CERTIFICATE_P12_BASE64:?}" "${APPLE_CERTIFICATE_PASSWORD:?}" "${APPLE_NOTARY_KEY_P8_BASE64:?}"
+          [[ "${APPLE_TEAM_ID:?}" =~ ^[A-Z0-9]{10}$ ]] || { echo 'Invalid Apple Team ID.' >&2; exit 1; }
+          current=$(security list-keychains -d user)
+          old_keychains=()
+          while IFS= read -r path; do
+            if [[ -n "$path" ]]; then old_keychains+=("$path"); fi
+          done < <(printf '%s\n' "$current" | sed -E 's/^[[:space:]]*"//; s/"$//')
+          umask 077
+          dir=$(mktemp -d "$RUNNER_TEMP/ddg-sign.XXXXXX")
+          keychain="$dir/signing.keychain-db"
+          cleanup() {
+            security list-keychains -d user -s ${old_keychains[@]+"${old_keychains[@]}"} || true
+            security delete-keychain "$keychain" || true
+            rm -rf "$dir"
+          }
+          trap cleanup EXIT
+          printf '%s' "$APPLE_CERTIFICATE_P12_BASE64" | base64 -D > "$dir/cert.p12"
+          export APPLE_NOTARY_KEY_FILE="$dir/notary.p8"
+          printf '%s' "$APPLE_NOTARY_KEY_P8_BASE64" | base64 -D > "$APPLE_NOTARY_KEY_FILE"
+          keychain_password=$(openssl rand -hex 24)
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$dir/cert.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          unset APPLE_CERTIFICATE_P12_BASE64 APPLE_CERTIFICATE_PASSWORD APPLE_NOTARY_KEY_P8_BASE64
+          # Keep archive members' normal permissions; the secret directory is already private.
+          umask 022
+          scripts/release/package-macos.sh --sign --platform "$PLATFORM" --bin-dir "target/$TARGET/release" --version "$VERSION" --out-dir dist
+          scripts/release/package-macos-dmg.sh --sign --app-zip "dist/ddg-agents-$VERSION-$PLATFORM.app.zip" --platform "$PLATFORM" --version "$VERSION" --out-dir dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: preview-${{ matrix.platform }}
+          path: |
+            dist/*.app.zip
+            dist/*.dmg
+          if-no-files-found: error
+          compression-level: 0
+
+  linux:
+    name: ${{ matrix.platform }}
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x86_64, runner: ubuntu-24.04, arch: amd64 }
+          - { platform: linux-aarch64, runner: ubuntu-24.04-arm, arch: arm64 }
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+      - name: Build and package Bookworm binaries
+        shell: bash
+        run: |
+          bins="$RUNNER_TEMP/release-binaries"
+          docker buildx build --target release-binaries --platform "linux/$ARCH" \
+            --output "type=local,dest=$bins" -f docker/Dockerfile .
+          scripts/release/check-glibc.sh "$bins/ddg" "$bins/ddg-host" "$bins/ddg-terminal-server"
+          mkdir -p dist
+          chmod 0755 "$bins/ddg" "$bins/ddg-host" "$bins/ddg-terminal-server"
+          chmod 0644 "$bins/THIRD_PARTY_NOTICES.txt"
+          LC_ALL=C tar --format=ustar --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$bins" \
+            -cf - THIRD_PARTY_NOTICES.txt ddg ddg-host ddg-terminal-server \
+            | gzip -n -9 > "dist/ddg-agents-$VERSION-$PLATFORM.tar.gz"
+          scripts/release/package-linux-deb.sh --bin-dir "$bins" --arch "$ARCH" --version "$VERSION" --out-dir dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: preview-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+
+  windows:
+    needs: prepare
+    runs-on: windows-2022
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@a102174a2b586eec2ea151a69e6fd14404a8ce7c # v1.13.0
+        with:
+          arch: x64
+      - run: ./scripts/release/setup-windows.ps1
+      - run: cargo build --locked --release --bins
+      - name: Verify Windows versions and package the unsigned ZIP
+        shell: pwsh
+        run: |
+          @'
+          import hashlib
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
+          version = os.environ['VERSION']
+          files = {name + '.exe': Path('target/release') / (name + '.exe')
+                   for name in ('ddg', 'ddg-host', 'ddg-terminal-server', 'ddg-native')}
+          notice = 'THIRD_PARTY_NOTICES.txt'
+          files[notice] = Path(notice)
+          hashes = {}
+          for name, path in files.items():
+              with path.open('rb') as source:
+                  hashes[name] = hashlib.file_digest(source, 'sha256').hexdigest()
+              if name != notice:
+                  result = subprocess.run([str(path.resolve()), '--version'], check=True, capture_output=True)
+                  if result.stderr or result.stdout.splitlines() != [f'{path.stem} {version}'.encode()]:
+                      raise SystemExit(f'Unexpected version output for {name}')
+
+          Path('dist').mkdir(exist_ok=True)
+          zip_path = Path('dist') / f'ddg-agents-{version}-windows-x86_64.zip'
+          with ZipFile(zip_path, 'x') as archive:
+              for name in sorted(files):
+                  entry = ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+                  entry.compress_type = ZIP_DEFLATED
+                  with files[name].open('rb') as source, archive.open(entry, 'w') as dest:
+                      shutil.copyfileobj(source, dest)
+          with ZipFile(zip_path) as archive:
+              if archive.namelist() != sorted(files):
+                  raise SystemExit('Unexpected Windows ZIP members')
+              for name in archive.namelist():
+                  with archive.open(name) as member:
+                      if hashlib.file_digest(member, 'sha256').hexdigest() != hashes[name]:
+                          raise SystemExit(f'Windows ZIP hash mismatch for {name}')
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: preview-windows-x86_64
+          path: dist/ddg-agents-*.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: [prepare, macos, linux, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: preview-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-assets
+      - name: Verify exact assets and create the prerelease
+        working-directory: ${{ runner.temp }}/release-assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: '1'
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          INPUT_TITLE: ${{ inputs.title }}
+          INPUT_NOTES: ${{ inputs.notes }}
+          LC_ALL: C
+        run: |
+          # Keep the allowlist in C sort order for SHA256SUMS.
+          assets=(
+            "ddg-agents-$VERSION-darwin-arm64.app.zip"
+            "ddg-agents-$VERSION-darwin-arm64.dmg"
+            "ddg-agents-$VERSION-darwin-x86_64.app.zip"
+            "ddg-agents-$VERSION-darwin-x86_64.dmg"
+            "ddg-agents-$VERSION-linux-aarch64.tar.gz"
+            "ddg-agents-$VERSION-linux-x86_64.tar.gz"
+            "ddg-agents-$VERSION-windows-x86_64.zip"
+            "ddg-agents_${VERSION}_amd64.deb"
+            "ddg-agents_${VERSION}_arm64.deb"
+          )
+          shopt -s dotglob nullglob
+          actual=(*)
+          if (( ${#actual[@]} != ${#assets[@]} )); then
+            echo 'Unexpected number of preview assets.' >&2
+            exit 1
+          fi
+          for asset in "${assets[@]}"; do
+            if [[ ! -f "$asset" || -L "$asset" ]]; then
+              echo "Missing or invalid preview asset: $asset" >&2
+              exit 1
+            fi
+          done
+          sha256sum -- "${assets[@]}" > SHA256SUMS
+          sha256sum --strict -c SHA256SUMS
+
+          title=${INPUT_TITLE:-"DDG $VERSION · $TAG"}
+          notes_file="$RUNNER_TEMP/preview-notes.md"
+          if [[ -n "$INPUT_NOTES" ]]; then
+            printf '%s' "$INPUT_NOTES" > "$notes_file"
+          else
+            printf '%s\n' 'This is a manual-install prerelease, not an updater release.' '' \
+              '- macOS: The DMG and app ZIP contain a Developer ID–signed and Apple-notarized app; the DMG is also signed and notarized.' \
+              '- Linux: The tarballs and Debian packages target glibc 2.36 or newer.' \
+              '- Windows: The ZIP is unsigned.' > "$notes_file"
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$COMMIT" \
+            --title="$title" --notes-file "$notes_file" --prerelease -- "${assets[@]}" SHA256SUMS
