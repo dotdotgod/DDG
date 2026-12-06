@@ -5,8 +5,9 @@ use ddg_agents_os::fs::ensure_private_dir;
 #[cfg(windows)]
 use ddg_agents_os::lock::FileLock as PluginFileLock;
 use ddg_agents_proto::plugin::{
-    ExpectedOldState, PluginActionSpec, PluginCapability, PluginEventTopic, PluginManifest,
-    PluginSource, is_valid_plugin_name,
+    ExpectedOldState, ManifestDiscovery, PluginActionSpec, PluginCapability, PluginEventTopic,
+    PluginManifest, PluginSource, UNSUPPORTED_PLUGIN_PROTOCOL, is_valid_plugin_name,
+    require_plugin_protocol,
 };
 use ddg_agents_update::archive::{
     PackageTree, PackageTreeMetadata, copy_manual_snapshot, verify_package_tree,
@@ -135,7 +136,7 @@ impl Trust {
             && self.entries.iter().all(|(name, e)| {
                 name == &e.name
                     && valid_rev(e.entry_revision)
-                    && e.manifest().validate().is_ok()
+                    && e.manifest().validate_stored().is_ok()
                     && self
                         .tombstones
                         .get(name)
@@ -439,6 +440,11 @@ impl Store {
         expected: &ExpectedOldState,
         entry: Option<Entry>,
     ) -> Result<(), String> {
+        if let Some(entry) = &entry
+            && !entry.revoked
+        {
+            require_plugin_protocol(entry.protocol_version)?;
+        }
         let _writer = self.writer.lock().unwrap_or_else(|p| p.into_inner());
         self.staging.check()?;
         let _file = self.lock()?;
@@ -613,6 +619,7 @@ impl Store {
         if entry.revoked {
             return Err("plugin_revoked".into());
         }
+        require_plugin_protocol(entry.protocol_version)?;
         let dir = match &entry.source {
             PluginSource::LocalLink { canonical_dir } => {
                 let path = Path::new(canonical_dir);
@@ -625,7 +632,9 @@ impl Store {
         };
         let linked = matches!(entry.source, PluginSource::LocalLink { .. });
         let load_error = |e: String| {
-            if linked {
+            if linked && e.starts_with(UNSUPPORTED_PLUGIN_PROTOCOL) {
+                e
+            } else if linked {
                 format!("approval_required: {e}")
             } else {
                 integrity_error(e)
@@ -687,6 +696,14 @@ fn verify_tree(
 }
 
 pub(crate) fn read_manifest(dir: &Path) -> Result<Option<(PluginManifest, String)>, String> {
+    match discover_manifest(dir)? {
+        Some((ManifestDiscovery::Supported(manifest), digest)) => Ok(Some((manifest, digest))),
+        Some((ManifestDiscovery::Unsupported { error, .. }, _)) => Err(error),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn discover_manifest(dir: &Path) -> Result<Option<(ManifestDiscovery, String)>, String> {
     let read = |name| match read_regular(&dir.join(name)) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -694,7 +711,7 @@ pub(crate) fn read_manifest(dir: &Path) -> Result<Option<(PluginManifest, String
     };
     let toml = read("plugin.toml")?;
     let json = read("plugin.json")?;
-    let manifest = PluginManifest::parse(toml.as_deref(), json.as_deref())?;
+    let manifest = PluginManifest::discover(toml.as_deref(), json.as_deref())?;
     Ok(manifest.map(|manifest| {
         (
             manifest,
@@ -769,18 +786,19 @@ pub(crate) fn assert_cold_start_vectors(root: &Path) {
     use base64::Engine;
     use ddg_agents_update::archive::{ExtractPolicy, extract_zip_with_policy};
     use std::io::Cursor;
-    const MANIFEST: &[u8] = br#"{"name":"vector","version":"1","command":["python3","tool.CMD"]}"#;
-    const MANUAL: &str = "e2099f4a6b1e713a13f6b665d4f339845787c100d6662ad00c6eaa3eca486815";
-    const RELEASE: &str = "b528c28777347b05c9f2d4e0d31085e687dc053e012036a2f38b0b328ee21af2";
+    const MANIFEST: &[u8] = br#"{"name":"vector","version":"1","protocol_version":2,"command":["python3","tool.CMD"]}"#;
+    const MANUAL: &str = "5ef7a82f5d528ed93ce3788b5c683f97cac3114b02d5f11bbac3e7c96abcf366";
+    const RELEASE: &str = "6543c779f1962f8e6e7fda86f75086be362459c20e23e25286729c05a74add34";
     // Same bytes as the manual tree, but the archive marks plugin.json executable and
     // tool.CMD nonexecutable. Windows release verification must not derive these bits by extension.
     let archive = base64::engine::general_purpose::STANDARD
         .decode(concat!(
-            "UEsDBBQAAAAAAAAAIQCjRklxQAAAAEAAAAALAAAAcGx1Z2luLmpzb257Im5hbWUiOiJ2ZWN0b3IiLCJ2",
-            "ZXJzaW9uIjoiMSIsImNvbW1hbmQiOlsicHl0aG9uMyIsInRvb2wuQ01EIl19UEsDBBQAAAAAAAAAIQBq",
-            "iDLUBwAAAAcAAAAIAAAAdG9vbC5DTURleGl0IDAKUEsBAhQDFAAAAAAAAAAhAKNGSXFAAAAAQAAAAAsA",
-            "AAAAAAAAAAAAAO2BAAAAAHBsdWdpbi5qc29uUEsBAhQDFAAAAAAAAAAhAGqIMtQHAAAABwAAAAgAAAAA",
-            "AAAAAAAAAICBaQAAAHRvb2wuQ01EUEsFBgAAAAACAAIAbwAAAJYAAAAAAA==",
+            "UEsDBBQAAAAAAAAAIQBTbZK5VQAAAFUAAAALAAAAcGx1Z2luLmpzb257Im5hbWUiOiJ2ZWN0b3IiLCJ2",
+            "ZXJzaW9uIjoiMSIsInByb3RvY29sX3ZlcnNpb24iOjIsImNvbW1hbmQiOlsicHl0aG9uMyIsInRvb2wu",
+            "Q01EIl19UEsDBBQAAAAAAAAAIQBqiDLUBwAAAAcAAAAIAAAAdG9vbC5DTURleGl0IDAKUEsBAhQDFAAA",
+            "AAAAAAAhAFNtkrlVAAAAVQAAAAsAAAAAAAAAAAAAAO2BAAAAAHBsdWdpbi5qc29uUEsBAhQDFAAAAAAA",
+            "AAAhAGqIMtQHAAAABwAAAAgAAAAAAAAAAAAAAICBfgAAAHRvb2wuQ01EUEsFBgAAAAACAAIAbwAAAKsA",
+            "AAAAAA==",
         ))
         .unwrap();
     let source = root.join("vector-source");

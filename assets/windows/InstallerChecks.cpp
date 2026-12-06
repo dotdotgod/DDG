@@ -10,6 +10,7 @@ constexpr bool IsSupportedWindowsVersion(std::uint32_t major, std::uint32_t buil
 #ifndef DDG_INSTALLER_VERSION_PREDICATE_ONLY
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <msi.h>
 #include <msiquery.h>
 #include <restartmanager.h>
 #include <algorithm>
@@ -95,6 +96,50 @@ extern "C" __declspec(dllexport) UINT WINAPI CheckOsVersion(MSIHANDLE session) {
     if (!rtlGetVersion || rtlGetVersion(&info) != 0 ||
         !IsSupportedWindowsVersion(info.dwMajorVersion, info.dwBuildNumber)) {
         return Fail(session, L"DDG requires Windows 10 version 1809 (build 17763) or later (64-bit).");
+    }
+    return ERROR_SUCCESS;
+}
+
+extern "C" __declspec(dllexport) UINT WINAPI CheckLegacyInstall(MSIHANDLE session) {
+    const wchar_t* properties[] = {L"WIX_UPGRADE_DETECTED", L"DDG_SAME_VERSION", L"WIX_DOWNGRADE_DETECTED"};
+    bool legacy = false, unidentified = false;
+    for (const auto property : properties) {
+        std::wstring products;
+        if (!Property(session, property, products)) {
+            unidentified = true;
+            continue;
+        }
+        for (std::size_t start = 0; start < products.size();) {
+            const auto end = products.find(L';', start);
+            const auto code = products.substr(start, end - start);
+            start = end == std::wstring::npos ? products.size() : end + 1;
+
+            wchar_t empty[1]{};
+            DWORD size = 0;
+            if (MsiGetProductInfoW(code.c_str(), L"InstalledProductName", empty, &size) != ERROR_MORE_DATA) {
+                unidentified = true;
+                continue;
+            }
+            std::wstring name(++size, L'\0'); // Include the terminating NUL in the buffer capacity.
+            if (MsiGetProductInfoW(code.c_str(), L"InstalledProductName", name.data(), &size) != ERROR_SUCCESS) {
+                unidentified = true;
+                continue;
+            }
+            name.resize(size);
+            if (name == L"DDG Agents") legacy = true;
+            else if (name != L"DDG") unidentified = true;
+        }
+    }
+    if (legacy) {
+        return Fail(session, L"Automatic upgrades from DDG Agents are no longer supported. Setup did not change "
+                             L"existing product registration, files (%LOCALAPPDATA%\\Programs\\DDG Agents), PATH, or "
+                             L"user state. Back up your DDG user data, uninstall DDG Agents from Windows Installed "
+                             L"apps, then run the DDG MSI again.");
+    }
+    if (unidentified) {
+        return Fail(session, L"Setup could not identify a related DDG installation. Setup did not change existing "
+                             L"product registration, files, PATH, or user state. Check the installed DDG entries in "
+                             L"Windows Installed apps and confirm which product is installed before retrying.");
     }
     return ERROR_SUCCESS;
 }

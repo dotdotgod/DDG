@@ -78,8 +78,7 @@ pub enum PluginActionSpec {
 pub struct PluginManifest {
     pub name: String,
     pub version: String,
-    #[serde(default = "default_protocol_version_one")]
-    #[schemars(range(min = 1, max = 2))]
+    #[schemars(range(min = 2, max = 2))]
     pub protocol_version: u32,
     pub command: Vec<String>,
     #[serde(default)]
@@ -95,8 +94,21 @@ pub struct PluginManifest {
     pub actions: Vec<PluginActionSpec>,
 }
 
-fn default_protocol_version_one() -> u32 {
-    1
+pub const UNSUPPORTED_PLUGIN_PROTOCOL: &str = "unsupported_plugin_protocol";
+
+pub fn require_plugin_protocol(version: u32) -> Result<(), String> {
+    match version {
+        2 => Ok(()),
+        1 => Err(format!("{UNSUPPORTED_PLUGIN_PROTOCOL}: plugin protocol_version 1 is no longer supported; update manifest to protocol_version = 2 and re-approve")),
+        _ => Err(format!("{UNSUPPORTED_PLUGIN_PROTOCOL}: expected plugin protocol_version 2")),
+    }
+}
+
+/// Unsupported manifests retain their declared name for manual discovery only.
+#[derive(Debug)]
+pub enum ManifestDiscovery {
+    Supported(PluginManifest),
+    Unsupported { name: Option<String>, error: String },
 }
 
 fn default_timeout_ms() -> u64 {
@@ -107,23 +119,57 @@ impl PluginManifest {
     /// Parse the exact manifest bytes chosen for hashing/approval. Supply both
     /// files when both are present; unreadable files must not be treated as absent.
     pub fn parse(toml: Option<&[u8]>, json: Option<&[u8]>) -> Result<Option<Self>, String> {
+        match Self::discover(toml, json)? {
+            None => Ok(None),
+            Some(ManifestDiscovery::Supported(manifest)) => Ok(Some(manifest)),
+            Some(ManifestDiscovery::Unsupported { error, .. }) => Err(error),
+        }
+    }
+
+    pub fn discover(toml: Option<&[u8]>, json: Option<&[u8]>) -> Result<Option<ManifestDiscovery>, String> {
+        #[derive(Deserialize)]
+        struct Header {
+            name: Option<String>,
+            #[serde(default = "legacy_protocol")]
+            protocol_version: u32,
+        }
+        fn legacy_protocol() -> u32 { 1 }
+        fn unsupported(header: Header) -> Option<ManifestDiscovery> {
+            require_plugin_protocol(header.protocol_version).err().map(|error| {
+                ManifestDiscovery::Unsupported { name: header.name, error }
+            })
+        }
         let manifest: Self = match (toml, json) {
             (Some(_), Some(_)) => return Err("ambiguous_manifest".into()),
             (None, None) => return Ok(None),
             (Some(bytes), None) => {
                 let text =
                     std::str::from_utf8(bytes).map_err(|e| format!("invalid plugin.toml: {e}"))?;
-                toml::from_str(text).map_err(|e| format!("invalid plugin.toml: {e}"))?
+                let invalid = |e| format!("invalid plugin.toml: {e}");
+                if let Some(legacy) = unsupported(toml::from_str(text).map_err(invalid)?) {
+                    return Ok(Some(legacy));
+                }
+                toml::from_str(text).map_err(invalid)?
             }
             (None, Some(bytes)) => {
-                serde_json::from_slice(bytes).map_err(|e| format!("invalid plugin.json: {e}"))?
+                let invalid = |e| format!("invalid plugin.json: {e}");
+                if let Some(legacy) = unsupported(serde_json::from_slice(bytes).map_err(invalid)?) {
+                    return Ok(Some(legacy));
+                }
+                serde_json::from_slice(bytes).map_err(invalid)?
             }
         };
         manifest.validate()?;
-        Ok(Some(manifest))
+        Ok(Some(ManifestDiscovery::Supported(manifest)))
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        require_plugin_protocol(self.protocol_version)?;
+        self.validate_stored()
+    }
+
+    /// Structural validation for persisted approvals, not execution eligibility.
+    pub fn validate_stored(&self) -> Result<(), String> {
         if !is_valid_plugin_name(&self.name) {
             return Err(format!(
                 "invalid plugin name {:?}: must match ^[a-z][a-z0-9_-]{{0,31}}$",
@@ -139,8 +185,8 @@ impl PluginManifest {
                 self.timeout_ms
             ));
         }
-        if !(1..=2).contains(&self.protocol_version) {
-            return Err("unsupported plugin protocol_version (expected 1 or 2)".into());
+        if self.protocol_version != 1 {
+            require_plugin_protocol(self.protocol_version)?;
         }
         if self.protocol_version == 1
             && !(self.methods.is_empty()
@@ -216,10 +262,6 @@ impl PluginManifest {
             }
         }
         Ok(())
-    }
-
-    pub fn namespace_prefix(&self) -> String {
-        format!("ext.{}.", self.name)
     }
 }
 
@@ -335,7 +377,7 @@ pub struct PluginMethodSpec {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PluginHelloParams {
-    #[schemars(range(min = 1, max = 2))]
+    #[schemars(range(min = 2, max = 2))]
     pub protocol_version: u32,
     pub plugin: String,
     pub capabilities: Vec<PluginCapability>,
@@ -660,7 +702,7 @@ pub mod admin {
 mod tests {
     use super::*;
 
-    // UT-01: parse the supported flat v1 and extended v2 forms without running either.
+    // Legacy fixture: omitted and explicit v1 are both unsupported.
     const V1: &str = r#"
 name = "demo"
 version = "0.1.0"
@@ -695,17 +737,17 @@ mode = "overlay"
 
     #[test]
     fn ut01_manifest_versions_and_formats() {
-        let v1 = PluginManifest::parse(Some(V1.as_bytes()), None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(v1.protocol_version, 1);
-        assert_eq!(v1.timeout_ms, 10_000);
-        assert!(v1.actions.is_empty() && v1.subscriptions.is_empty());
-        let json_v1 = br#"{"name":"demo","version":"0.1.0","command":["python3","./demo_plugin.py"],"capabilities":["host_read","pty_observe"]}"#;
-        assert_eq!(
-            PluginManifest::parse(None, Some(json_v1)).unwrap(),
-            Some(v1)
-        );
+        for toml in [V1.to_owned(), format!("{V1}protocol_version = 1\n")] {
+            assert!(PluginManifest::parse(Some(toml.as_bytes()), None)
+                .unwrap_err().starts_with("unsupported_plugin_protocol:"));
+        }
+        for json in [
+            r#"{"name":"demo","version":"1","command":["./demo"]}"#,
+            r#"{"name":"demo","version":"1","command":["./demo"],"protocol_version":1}"#,
+        ] {
+            assert!(PluginManifest::parse(None, Some(json.as_bytes()))
+                .unwrap_err().starts_with("unsupported_plugin_protocol:"));
+        }
         let v2 = PluginManifest::parse(Some(V2.as_bytes()), None)
             .unwrap()
             .unwrap();
@@ -807,13 +849,7 @@ mode = "overlay"
     }
 
     #[test]
-    fn plugin_hello_preserves_v1_bytes_and_round_trips_v2_fields() {
-        let v1 = r#"{"protocol_version":1,"plugin":"demo","capabilities":["host_read"]}"#;
-        let hello: PluginHelloParams = serde_json::from_str(v1).unwrap();
-        assert_eq!(hello.instance_gen, None);
-        assert!(hello.subscribed_topics.is_empty());
-        assert_eq!(serde_json::to_string(&hello).unwrap(), v1);
-
+    fn plugin_hello_round_trips_v2_fields() {
         let v2 = r#"{"protocol_version":2,"plugin":"demo","capabilities":["host_read"],"instance_gen":7,"subscribed_topics":["tab"]}"#;
         let hello: PluginHelloParams = serde_json::from_str(v2).unwrap();
         assert_eq!(hello.instance_gen, Some(7));

@@ -510,6 +510,8 @@ fn place_demo(sb: &HostSandbox) -> std::path::PathBuf {
         r#"
 name = "demo"
 version = "0.1.0"
+protocol_version = 2
+methods = ["ext.demo.echo", "ext.demo.room_count", "ext.demo.try_forbidden_write", "ext.demo.crash"]
 command = ["python3", "./demo_plugin.py"]
 capabilities = ["host_read"]
 timeout_ms = 5000
@@ -561,7 +563,7 @@ class CheckedInput:
             value = json.loads(line)
             assert value.get("method") != "plugin.event"
             if value.get("method") == "plugin.hello":
-                assert value["params"]["protocol_version"] == 1
+                assert value["params"]["protocol_version"] == 2
         return line
     def __iter__(self):
         return iter(self.readline, "")
@@ -616,8 +618,6 @@ runpy.run_path("demo_plugin.py")
         let first =
             scope.spawn(move || sb.connect().call("ext.demo.room_count", json!({})).unwrap());
         eventually(|| gate.exists().then_some(()));
-        let busy = other.call::<Value>("ext.demo.echo", json!({})).unwrap_err();
-        assert_eq!(busy.data.code.as_deref(), Some("plugin_busy"));
         let ping: Value = other.call("ping", json!({})).unwrap();
         assert_eq!(ping["ok"], true);
         std::fs::write(gate.with_extension("release"), "").unwrap();
@@ -860,7 +860,7 @@ fn admin_upload_is_bounded_and_helper_never_boots_or_forwards_to_a_mismatched_ho
     eventually(|| (std::fs::read_dir(&staging).ok()?.count() == 0).then_some(()));
 
     let mut full = connect();
-    writeln!(full, "{}", json!(Request::new(2, "admin.plugin_release_install", upload))).unwrap();
+    writeln!(full, "{}", json!(Request::new(2, "admin.plugin_release_install", upload.clone()))).unwrap();
     full.write_all(&bytes).unwrap();
     let mut line = String::new();
     BufReader::new(full).read_line(&mut line).unwrap();
@@ -869,6 +869,30 @@ fn admin_upload_is_bounded_and_helper_never_boots_or_forwards_to_a_mismatched_ho
     assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
     let inspected = common::plain_rpc(&socket, "admin.plugin_inspect_readonly", json!({"name":"demo"}));
     assert_eq!(inspected.result.unwrap()["plugin"]["source"]["kind"], "release");
+
+    let journal = sb.state.join("plugins/trust.json");
+    let approved = std::fs::read(&journal).unwrap();
+    let manifest = dir.join("plugin.toml");
+    let modern = std::fs::read_to_string(&manifest).unwrap();
+    for protocol in ["", "protocol_version = 1"] {
+        std::fs::write(&manifest, modern.replace("protocol_version = 2", protocol)).unwrap();
+        assert!(Command::new("tar").env("COPYFILE_DISABLE", "1").args(["--format=ustar", "-czf"])
+            .arg(&asset).arg("-C").arg(&dir).args(["plugin.toml", "demo_plugin.py"])
+            .status().unwrap().success());
+        let bytes = std::fs::read(&asset).unwrap();
+        let mut legacy = upload.clone();
+        legacy["expected_asset_sha256"] = json!(plugin_store::sha256(&bytes));
+        legacy["asset_size"] = json!(bytes.len());
+        let mut stream = connect();
+        writeln!(stream, "{}", json!(Request::new(3, "admin.plugin_release_install", legacy))).unwrap();
+        stream.write_all(&bytes).unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        let rejected: Response = serde_json::from_str(&line).unwrap();
+        assert_eq!(rejected.error.unwrap().data.code.as_deref(), Some("unsupported_plugin_protocol"));
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+        assert_eq!(std::fs::read(&journal).unwrap(), approved);
+    }
 }
 
 #[test]
@@ -880,7 +904,7 @@ fn slow_approved_hellos_start_in_parallel_without_blocking_the_host() {
         let marker = sb.root.join(name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("plugin.json"), json!({
-            "name": name, "version":"1", "command":["python3","./slow.py", marker]
+            "name": name, "version":"1", "protocol_version":2, "command":["python3","./slow.py", marker]
         }).to_string()).unwrap();
         std::fs::write(dir.join("slow.py"), r#"
 import pathlib, sys, time

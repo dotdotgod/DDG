@@ -1,10 +1,21 @@
 #!/usr/bin/env python3
-"""Minimal example backend plugin for ddg-host (ext.demo.* over stdio JSON-RPC 2.0)."""
+"""DDG protocol v2 plugin (stdio JSON-RPC 2.0).
 
+Example plugin.toml (approve only with host_read to see writes denied):
+name = "demo"
+version = "0.1.0"
+protocol_version = 2
+command = ["python3", "./demo_plugin.py"]
+capabilities = ["host_read"]
+methods = ["ext.demo.echo", "ext.demo.room_count", "ext.demo.try_forbidden_write", "ext.demo.crash"]
+"""
+
+from collections import deque
 import json
 import sys
 
 next_rev_id = 1000
+pending = deque()
 
 
 def send(obj):
@@ -22,20 +33,36 @@ def reverse_call(method, params):
         if not raw:
             raise EOFError("host closed pipe")
         msg = json.loads(raw)
-        if msg.get("id") == req_id:
+        if "method" in msg and "id" in msg:
+            pending.append(msg)
+        elif msg.get("id") == req_id:
             return msg
 
 
-for raw in sys.stdin:
-    line = raw.strip()
-    if not line:
-        continue
-    req = json.loads(line)
+def requests():
+    while True:
+        if pending:
+            yield pending.popleft()
+            continue
+        raw = sys.stdin.readline()
+        if not raw:
+            return
+        if raw.strip():
+            yield json.loads(raw)
+
+
+for req in requests():
     req_id = req.get("id")
     method = req.get("method", "")
     params = req.get("params") or {}
 
     if method == "plugin.hello":
+        if params.get("protocol_version") != 2:
+            send({"jsonrpc": "2.0", "id": req_id, "error": {
+                "code": -32602, "message": "expected DDG plugin protocol 2",
+                "data": {"kind": "invalid_params", "code": "unsupported_plugin_protocol"},
+            }})
+            continue
         send({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -71,7 +98,7 @@ for raw in sys.stdin:
             send({"jsonrpc": "2.0", "id": req_id, "result": {"unexpected": True}})
     elif method == "ext.demo.crash":
         sys.exit(1)
-    else:
+    elif req_id is not None:
         send({
             "jsonrpc": "2.0",
             "id": req_id,

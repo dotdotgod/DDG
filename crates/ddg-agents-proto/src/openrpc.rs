@@ -640,10 +640,15 @@ mod tests {
             action["params"][0]["schema"]["required"],
             json!(["plugin", "action_id", "expected_action_rev"])
         );
-        let manifest = &schemas["PluginManifest"]["properties"]["protocol_version"];
-        assert_eq!(manifest["default"], 1);
-        assert_eq!(manifest["minimum"], 1);
-        assert_eq!(manifest["maximum"], 2);
+        let hello = wire["x-plugin-stdio-methods"].as_array().unwrap().iter()
+            .find(|method| method["name"] == "plugin.hello").unwrap();
+        for schema in [&schemas["PluginManifest"], &hello["params"][0]["schema"]] {
+            let protocol = &schema["properties"]["protocol_version"];
+            assert!(protocol.get("default").is_none());
+            assert_eq!(protocol["minimum"], 2);
+            assert_eq!(protocol["maximum"], 2);
+            assert!(schema["required"].as_array().unwrap().contains(&json!("protocol_version")));
+        }
 
         let terminal = terminal_server_openrpc();
         let spawn = terminal["methods"].as_array().unwrap().iter().find(|m| m["name"] == "pty.spawn").unwrap();

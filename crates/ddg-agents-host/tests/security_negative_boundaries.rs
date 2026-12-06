@@ -589,6 +589,8 @@ fn install_plugin(sb: &HostSandbox) {
         r#"
 name = "boundary"
 version = "0.1.0"
+protocol_version = 2
+methods = ["ext.boundary.reverse", "ext.boundary.admin"]
 command = ["python3", "./boundary.py"]
 capabilities = ["host_write", "pty_observe", "pty_control"]
 "#,
