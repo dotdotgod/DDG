@@ -14,14 +14,14 @@ use ddg_agents_proto::frame::{
 };
 use ddg_agents_proto::host::{
     FEATURE_AGENT_RESUME_V1, FEATURE_AGENT_PRESETS_V1, FEATURE_DEFAULT_SIZE_FIT_V1,
-    FEATURE_PARENT_CLOSE_V1, FEATURE_PLUGINS_V1, FEATURE_ROOM_DELETE_V1, RoomDeleteParams,
+    FEATURE_PLUGINS_V1, FEATURE_ROOM_DELETE_V1, RoomDeleteParams,
     FEATURE_ROOM_ICONS_V1, FEATURE_TAB_CREATE_NAME_V1,
     HostAgentPresetsDetectParams, HostHelloResult,
     MsgRecvParams, PluginActionRunParams, PluginBadgesGetParams, PluginInspectParams,
     PluginInspectResult, PluginListParams, PluginListResult, PluginOverlayCloseParams,
     PluginOverlayPromoteParams, PluginSubscribeParams, RelayAttachResult, RoomCreateParams,
     RoomRenameParams, RoomSetLayoutParams, TabAttachParams, TabAttachResult, TabClaimControlParams,
-    TabCloseCascadeParams, TabCloseParams, TabCloseWithChildrenParams, TabCreateParams,
+    TabCloseCascadeParams, TabCloseParams, TabCreateParams,
     TabMarkSeenParams, TabMoveParams, TabMsgSendParams,
     TabReleaseControlParams, TabRenameParams, TabRestartParams, TabScreenParams, TabSplitParams,
     TabWriteParams, SessionBindAgentParams, SessionUnbindAgentParams, TabResumeParams,
@@ -540,7 +540,6 @@ async fn dispatch_rpc(
                     "agent_activity_v1".into(),
                     FEATURE_AGENT_PRESETS_V1.into(),
                     FEATURE_AGENT_RESUME_V1.into(),
-                    FEATURE_PARENT_CLOSE_V1.into(),
                     FEATURE_ROOM_DELETE_V1.into(),
                     FEATURE_TAB_CREATE_NAME_V1.into(),
                     FEATURE_PLUGINS_V1.into(),
@@ -717,7 +716,7 @@ async fn dispatch_rpc(
                 .map(|r| json!(r)),
             Err(e) => Err(e),
         },
-        "host.tab_close_with_children" | "host.tab_close_cascade" | "host.room_delete" => {
+        "host.tab_close_cascade" | "host.room_delete" => {
             if req.params.get("session_token").is_some()
                 || session.token_seen.load(Ordering::Acquire)
                 || session.relay_seen.load(Ordering::Acquire)
@@ -732,14 +731,9 @@ async fn dispatch_rpc(
                     Ok(params) => host.room_delete(params).await.map(|result| json!(result)),
                     Err(error) => Err(error),
                 }
-            } else if req.method == "host.tab_close_cascade" {
+            } else {
                 match parse_params::<TabCloseCascadeParams>(req.params) {
                     Ok(params) => host.tab_close_cascade(params).await.map(|result| json!(result)),
-                    Err(error) => Err(error),
-                }
-            } else {
-                match parse_params::<TabCloseWithChildrenParams>(req.params) {
-                    Ok(params) => host.tab_close_with_children(params).await.map(|result| json!(result)),
                     Err(error) => Err(error),
                 }
             }
@@ -1519,7 +1513,7 @@ async fn tab_rename_dispatch_is_operator_only() {
 #[cfg(all(test, unix))]
 #[tokio::test]
 async fn parent_close_dispatch_requires_an_operator_even_on_cache_hit() {
-    for (method, field) in [("host.tab_close_with_children", "children"), ("host.tab_close_cascade", "descendants"), ("host.room_delete", "descendants")] {
+    for (method, field) in [("host.tab_close_cascade", "descendants"), ("host.room_delete", "descendants")] {
         check_close_dispatch_requires_operator(method, field).await;
     }
 }

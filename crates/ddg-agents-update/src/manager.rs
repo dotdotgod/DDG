@@ -36,6 +36,24 @@ impl UpdatePaths {
     }
 }
 
+/// Read the recorded state without creating a lock file or recovering corrupt state.
+pub fn recorded_state(state_dir: &std::path::Path) -> Result<Option<UpdateState>, UpdateError> {
+    let mut file = match crate::swap::open_regular(&state_dir.join("update-state.json")) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(storage_error(err)),
+    };
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes).map_err(storage_error)?;
+    let state = serde_json::from_slice::<UpdateState>(&bytes).map_err(|err| {
+        UpdateError::new(crate::UpdateErrorCode::ManifestInvalid, err.to_string())
+    })?;
+    if state.schema_version != 1 {
+        return Err(UpdateError::new(crate::UpdateErrorCode::ManifestInvalid, "Invalid update state schema"));
+    }
+    Ok(Some(state))
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CheckOutcome {
     Disabled,
@@ -58,17 +76,6 @@ pub enum CheckOutcome {
 pub struct UpdatePlan {
     pub current: String,
     pub release: ReleaseSummary,
-}
-
-/// Non-wire events for GUI or plain-text stderr. Do not serialize as CLI JSON.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum UpdateProgressEvent {
-    Checking,
-    Downloading { received: u64, total: Option<u64> },
-    Verifying,
-    Staging,
-    Applying,
-    RollingBack,
 }
 
 pub struct UpdateManager {

@@ -267,13 +267,23 @@ int main(int argc, char** argv) {
     & $producer -Stage Verify -Version $versions[1] -InputDirectory $stages[1] -MsiPath $next -WixPath $WixPath -UnsignedDryRun
 
     # Type 1 is a Binary-table DLL entry point with default immediate/checked execution.
-    $gate = @(Read-Msi $next 'SELECT `Type`, `Source`, `Target` FROM `CustomAction` WHERE `Action` = ''CheckOsVersion''' 3)
-    Assert ($gate.Count -eq 1 -and [int]$gate[0][0] -eq 1 -and
-        $gate[0][1] -ceq 'InstallerChecks' -and $gate[0][2] -ceq 'CheckOsVersion') 'Unexpected OS version custom action type or entry point.'
+    foreach ($action in @('CheckOsVersion', 'CheckLegacyInstall')) {
+        $gate = @(Read-Msi $next ('SELECT `Type`, `Source`, `Target` FROM `CustomAction` WHERE `Action` = ''{0}''' -f $action) 3)
+        Assert ($gate.Count -eq 1 -and [int]$gate[0][0] -eq 1 -and
+            $gate[0][1] -ceq 'InstallerChecks' -and $gate[0][2] -ceq $action) "Unexpected $action custom action type or entry point."
+    }
     $uiSeq = @{}
     foreach ($row in (Read-Msi $next 'SELECT `Action`, `Condition`, `Sequence` FROM `InstallUISequence`' 3)) { $uiSeq[$row[0]] = @($row[1], [int]$row[2]) }
     $seq = @{}
     foreach ($row in (Read-Msi $next 'SELECT `Action`, `Condition`, `Sequence` FROM `InstallExecuteSequence`' 3)) { $seq[$row[0]] = @($row[1], [int]$row[2]) }
+    foreach ($table in @($uiSeq, $seq)) {
+        Assert ($table.ContainsKey('FindRelatedProducts') -and $table.ContainsKey('CheckLegacyInstall') -and
+            $table.ContainsKey('LaunchConditions') -and $table.CheckLegacyInstall[0] -ceq 'NOT Installed' -and
+            $table.FindRelatedProducts[1] -gt 0 -and $table.FindRelatedProducts[1] -lt $table.CheckLegacyInstall[1] -and
+            $table.CheckLegacyInstall[1] -lt $table.LaunchConditions[1]) 'Expected an install-only legacy gate between FindRelatedProducts and LaunchConditions in both sequences.'
+    }
+    Assert ($seq.ContainsKey('SelectPath') -and $seq.LaunchConditions[1] -lt $seq.CheckFiles[1] -and
+        $seq.CheckFiles[1] -lt $seq.SelectPath[1] -and $seq.SelectPath[1] -lt $seq.RemoveExistingProducts[1]) 'Expected the execute legacy gate before file/PATH checks and product removal.'
     Assert ($uiSeq.ContainsKey('CheckOsVersion') -and $uiSeq.ContainsKey('LaunchConditions') -and
         $uiSeq.CheckOsVersion[0] -ceq 'NOT Installed' -and $uiSeq.CheckOsVersion[1] -gt 0 -and
         $uiSeq.CheckOsVersion[1] -lt $uiSeq.LaunchConditions[1]) 'Expected an install-only UI OS gate before LaunchConditions.'
@@ -289,7 +299,9 @@ int main(int argc, char** argv) {
     Assert (@(Read-Msi $next 'SELECT `Shortcut` FROM `Shortcut`' 1).Count -eq 1) 'Expected one shortcut.'
 
     New-Item -ItemType Directory -Path $state | Out-Null
-    'user state must survive' | Set-Content -LiteralPath (Join-Path $state 'msi-test-sentinel.txt')
+    $sentinel = Join-Path $state 'msi-test-sentinel.txt'
+    'user state must survive' | Set-Content -LiteralPath $sentinel
+    $sentinelHash = Hash $sentinel
     $queue = Read-Queue
     $first = Join-Path $work 'first'
     $last = Join-Path $work 'last'
@@ -371,18 +383,66 @@ int main(int argc, char** argv) {
         Copy-Item "$work/input-$($versions[0])" $inputDir -Recurse
         Rename-Item "$inputDir/ddg-host.exe" 'ddg-agents-host.exe'
         Rename-Item "$inputDir/ddg-native.exe" 'ddg-agents-native.exe'
-        & $LegacyProducer -Stage Payload -Version $versions[0] -InputDirectory $inputDir -OutputDirectory "$work/legacy-stage" -UnsignedDryRun
-        $old = Package-Msi $versions[0] "$work/legacy-stage" "$work/legacy-msi" $LegacyProducer
-        $envKey.SetValue('Path', $basePath, 'ExpandString')
-        Run-Msi /i $old
-        Assert ((Test-Path "$oldDir/ddg-agents-native.exe") -and (Test-Path $oldLink) -and (Read-Path) -ceq "$basePath;$oldDir") 'Legacy install did not match the historical layout.'
-        Run-Msi /i $next
-        Assert-Installed $versions[1] $stages[1] "$basePath;$install"
-        Assert (-not (IsInstalled (ProductCode $old)) -and -not (Test-Path $oldDir) -and -not (Test-Path $oldLink) -and -not $user.OpenSubKey($oldKey)) 'Upgrade left legacy registration or files.'
-        Assert ((Get-Content -Raw "$state/msi-test-sentinel.txt").Trim() -eq 'user state must survive') 'Legacy upgrade changed user state.'
-        Run-Msi /x $next
-        Assert ((Read-Path) -ceq $basePath) 'Legacy upgrade/uninstall left stale PATH entries.'
-        Write-Host 'Legacy DDG Agents MSI to DDG MSI upgrade passed.'
+        function Legacy-Snapshot {
+            $result = [ordered]@{
+                path = Read-Path
+                pathKind = [int]$envKey.GetValueKind('Path')
+                shortcut = Hash $oldLink
+                queue = Read-Queue
+            }
+            foreach ($file in (Get-ChildItem -LiteralPath $oldDir -File -Force | Sort-Object Name)) {
+                $result[$file.Name] = @((Hash $file.FullName), [int]$file.Attributes)
+            }
+            foreach ($subkey in @($oldKey, "$oldKey\Components")) {
+                $key = $user.OpenSubKey($subkey)
+                Assert ($null -ne $key) "Missing historical MSI registry key $subkey."
+                try {
+                    $values = [ordered]@{}
+                    foreach ($name in ($key.GetValueNames() | Sort-Object)) {
+                        $values[$name] = @($key.GetValue($name, $null, 'DoNotExpandEnvironmentNames'), [int]$key.GetValueKind($name))
+                    }
+                    $result[$subkey] = $values
+                } finally { $key.Dispose() }
+            }
+            $result | ConvertTo-Json -Compress -Depth 4
+        }
+        # Compare each historical version against the same current candidate, exercising all three Upgrade rows.
+        foreach ($version in @($versions[0], $versions[1], '17.23.102')) {
+            $stage = "$work/legacy-stage-$version"
+            & $LegacyProducer -Stage Payload -Version $version -InputDirectory $inputDir -OutputDirectory $stage -UnsignedDryRun
+            $old = Package-Msi $version $stage "$work/legacy-msi-$version" $LegacyProducer
+            $oldCode = $packages[$packages.Count - 1]
+            $envKey.SetValue('Path', $basePath, 'ExpandString')
+            Run-Msi /i $old
+            Assert ((IsInstalled $oldCode) -and (Test-Path "$oldDir/ddg-agents-native.exe") -and
+                (Test-Path $oldLink) -and (Read-Path) -ceq "$basePath;$oldDir") 'Legacy install did not match the historical layout.'
+            $before = Legacy-Snapshot
+            Run-Msi /i $next 'Automatic upgrades from DDG Agents are no longer supported.'
+            Assert ((IsInstalled $oldCode) -and -not (IsInstalled $packages[1]) -and (Legacy-Snapshot) -ceq $before -and
+                -not (Read-Owner) -and -not (Test-Path -LiteralPath $install) -and -not (Test-Path -LiteralPath $shortcut) -and
+                (Hash $sentinel) -ceq $sentinelHash) "Quiet rejection of DDG Agents $version changed files, registration, PATH, HKCU or user state."
+            Run-Msi /x $old
+            Assert (-not (IsInstalled $oldCode) -and (Read-Path) -ceq $basePath) 'Explicit legacy uninstall failed to clean up registration or PATH.'
+        }
+        Write-Host 'Quiet older/equal/newer DDG Agents MSI rejection passed.'
+
+        # A stray HKCU key without a legacy MSI registration must not block a current upgrade.
+        Assert (-not $user.OpenSubKey($oldKey)) 'Legacy uninstall left the old key; cannot isolate the stale-key control.'
+        $stale = $user.CreateSubKey($oldKey)
+        try {
+            $stale.SetValue('InstallMethod', 'msi')
+            $stale.SetValue('InstallDir', "$oldDir\")
+            Run-Msi /i $n
+            Run-Msi /i $next
+            Assert-Installed $versions[1] $stages[1] "$basePath;$install"
+            Assert (-not (IsInstalled $packages[0]) -and (IsInstalled $packages[1]) -and
+                $stale.GetValue('InstallDir') -ceq "$oldDir\" -and (Hash $sentinel) -ceq $sentinelHash) 'Current upgrade with stale legacy HKCU data did not preserve the expected state.'
+            Run-Msi /x $next
+            Assert ((Read-Path) -ceq $basePath) 'Current uninstall with stale legacy HKCU data left PATH entries.'
+        } finally {
+            $stale.Dispose()
+            $user.DeleteSubKey($oldKey)
+        }
     }
     $passed = $true
     Write-Host 'Windows MSI CI assertions passed.'

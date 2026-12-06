@@ -7,7 +7,8 @@ use ddg_agents_proto::{
     host::{PluginInspectResult, PluginListResult},
     plugin::{
         ExpectedOldState, PluginInfo, PluginManifest, PluginSource, PluginStatus, admin::*,
-        is_valid_ext_method, is_valid_plugin_name,
+        UNSUPPORTED_PLUGIN_PROTOCOL, is_valid_ext_method, is_valid_plugin_name,
+        require_plugin_protocol,
     },
     rpc::{JSONRPC_VERSION, Request, Response, RpcError},
 };
@@ -496,7 +497,7 @@ async fn local_admin<T: DeserializeOwned>(
 async fn link(target: &AdminTarget<'_>, host: &HostProfile, dir: &str) -> Result<Value> {
     let path = target.local();
     let dir = std::path::absolute(dir)?;
-    let prepared: LinkPrepareResult = local_admin(
+    let prepared = local_admin::<Value>(
         path,
         None,
         "admin.plugin_link_prepare",
@@ -509,6 +510,8 @@ async fn link(target: &AdminTarget<'_>, host: &HostProfile, dir: &str) -> Result
         None,
     )
     .await?;
+    let prepared: LinkPrepareResult = validated_prepare(prepared)?;
+    prepared.manifest.validate().map_err(invalid_prepare)?;
     let source = PluginSource::LocalLink {
         canonical_dir: prepared.canonical_dir.clone(),
     };
@@ -536,13 +539,16 @@ async fn link(target: &AdminTarget<'_>, host: &HostProfile, dir: &str) -> Result
 }
 
 async fn trust(target: &AdminTarget<'_>, host: &HostProfile, name: &str) -> Result<Value> {
-    let prepared: TrustPrepareResult = target
+    let response: Value = target
         .call(Operation::TrustPrepare, NameParams { name: name.into() })
         .await?;
-    let source = PluginSource::ManualSnapshot {
-        package_tree_sha256: prepared.package_tree_sha256.clone(),
-    };
+    let stage_id = response["stage_id"].as_str().map(str::to_owned);
     let result = async {
+        let prepared: TrustPrepareResult = validated_prepare(response)?;
+        prepared.manifest.validate().map_err(invalid_prepare)?;
+        let source = PluginSource::ManualSnapshot {
+            package_tree_sha256: prepared.package_tree_sha256.clone(),
+        };
         let old = target.inspect(host, &prepared.manifest.name).await?;
         check_old_state(&old, &prepared.old_state)?;
         approve(
@@ -565,14 +571,8 @@ async fn trust(target: &AdminTarget<'_>, host: &HostProfile, name: &str) -> Resu
     }
     .await;
     if let Err(mut error) = result {
-        if let Err(abort) = target
-            .call::<Value>(
-                Operation::StageAbort,
-                StageAbortParams {
-                    stage_id: prepared.stage_id,
-                },
-            )
-            .await
+        if let Some(stage_id) = stage_id
+            && let Err(abort) = target.call::<Value>(Operation::StageAbort, StageAbortParams { stage_id }).await
         {
             error
                 .message
@@ -581,6 +581,23 @@ async fn trust(target: &AdminTarget<'_>, host: &HostProfile, name: &str) -> Resu
         return Err(error);
     }
     result
+}
+
+fn validated_prepare<T: DeserializeOwned>(response: Value) -> Result<T> {
+    if let Some(manifest) = response["manifest"].as_object()
+        && !manifest.contains_key("protocol_version")
+    {
+        require_plugin_protocol(1).map_err(invalid_prepare)?;
+    }
+    Ok(serde_json::from_value(response)?)
+}
+
+fn invalid_prepare(error: String) -> Error {
+    if error.starts_with(UNSUPPORTED_PLUGIN_PROTOCOL) {
+        Error::new(UNSUPPORTED_PLUGIN_PROTOCOL, escape(&error))
+    } else {
+        Error::new("invalid_response", escape(&error))
+    }
 }
 
 fn check_old_state(old: &InspectReadonlyResult, expected: &ExpectedOldState) -> Result {
@@ -1022,7 +1039,13 @@ fn verify_package(
         read("plugin.toml")?.as_deref(),
         read("plugin.json")?.as_deref(),
     )
-    .map_err(|error| invalid_release(&escape(&error)))?
+    .map_err(|error| {
+        if error.starts_with(UNSUPPORTED_PLUGIN_PROTOCOL) {
+            Error::new(UNSUPPORTED_PLUGIN_PROTOCOL, escape(&error))
+        } else {
+            invalid_release(&escape(&error))
+        }
+    })?
     .ok_or_else(|| invalid_release("package is missing its plugin manifest"))?;
     if manifest.name != declaration.plugin_name || manifest.version != declaration.version {
         return Err(Error::new(
@@ -1034,6 +1057,36 @@ fn verify_package(
         .validate_package_entrypoints()
         .map_err(|error| invalid_release(&escape(&error)))?;
     Ok((manifest, tree.package_tree_sha256))
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn release_verification_preserves_unsupported_protocol_error() {
+    let root = tempfile::tempdir().unwrap();
+    let package = root.path().join("package");
+    std::fs::create_dir(&package).unwrap();
+    let declaration = ReleaseDeclaration {
+        schema_version: 1, plugin_name: "demo".into(), version: "1".into(), assets: vec![],
+    };
+    let asset = root.path().join("demo.tar.gz");
+    for (protocol, expected) in [("", Some(UNSUPPORTED_PLUGIN_PROTOCOL)),
+                                 ("protocol_version = 1", Some(UNSUPPORTED_PLUGIN_PROTOCOL)),
+                                 ("protocol_version = 2", None)] {
+        std::fs::write(package.join("plugin.toml"),
+            format!("name='demo'
+version='1'
+command=['./demo']
+{protocol}
+")).unwrap();
+        assert!(std::process::Command::new("tar").env("COPYFILE_DISABLE", "1")
+            .args(["--format=ustar", "-czf"]).arg(&asset).arg("-C").arg(&package)
+            .arg("plugin.toml").status().unwrap().success());
+        let bytes = std::fs::read(&asset).unwrap();
+        match expected {
+            Some(code) => assert_eq!(verify_package("demo.tar.gz", &bytes, &declaration).unwrap_err().code, code),
+            None => assert_eq!(verify_package("demo.tar.gz", &bytes, &declaration).unwrap().0.protocol_version, 2),
+        }
+    }
 }
 
 async fn install(target: &AdminTarget<'_>, host: &HostProfile, spec: &str) -> Result<Value> {

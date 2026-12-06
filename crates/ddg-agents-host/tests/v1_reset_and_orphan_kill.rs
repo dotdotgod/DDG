@@ -7,73 +7,85 @@ use ddg_agents_proto::host::TabRuntimeState;
 use ddg_agents_proto::terminal::{PtyListResult, PtySpawnResult};
 use serde_json::{Value, json};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::{os::unix::fs::PermissionsExt, process::Command};
+
+const HOST: &str = env!("CARGO_BIN_EXE_ddg-host");
 
 #[test]
-fn v1_reset_kills_legacy_pty_and_reconnect_keeps_v2_identity() {
-    let mut sandbox = HostSandbox::new("v1");
-    let source = br#"{"schema_version":1,"host_id":"legacy","next_room_id":2,"next_tab_id":2,"rooms":[{"id":1,"tabs":[{"id":1}]}]}"#;
-    fs::write(sandbox.state.join("catalog.json"), source).unwrap();
-    sandbox.start_core();
-    let orphan: PtySpawnResult = sandbox
-        .terminal()
-        .call(
-            "pty.spawn",
-            json!({"cols": 80, "rows": 24, "argv": ["/bin/cat"]}),
-        )
+fn cold_v1_rejection_leaves_catalog_and_backup_untouched_without_starting_terminal() {
+    let sandbox = HostSandbox::new("v1-cold");
+    let catalog = sandbox.state.join("catalog.json");
+    let backup = sandbox.state.join("catalog.json.v1.bak.42");
+    let source = br#"{"schema_version":1,"rooms":[{"id":1,"tabs":[{"id":1}]}]}"#;
+    fs::write(&catalog, source).unwrap();
+    fs::write(&backup, b"existing backup").unwrap();
+    let terminal = sandbox.root.join("mock-terminal");
+    let attempted = sandbox.root.join("terminal-start-attempted");
+    fs::write(&terminal, "#!/bin/sh\n: > \"$ATTEMPTED\"\nexit 1\n").unwrap();
+    fs::set_permissions(&terminal, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cmd = Command::new(HOST);
+    sandbox.configure(cmd.arg("serve"));
+    let output = cmd
+        .env("DDG_TERMINAL_SERVER_BIN", terminal)
+        .env("ATTEMPTED", &attempted)
+        .stderr(std::process::Stdio::piped())
+        .output()
         .unwrap();
-    assert!(
-        sandbox
-            .terminal()
-            .call::<PtyListResult>("pty.list", json!({}))
-            .unwrap()
-            .ptys
-            .iter()
-            .any(|pty| pty.pty_id == orphan.pty_id && pty.session_id.is_empty())
-    );
+    assert!(!output.status.success());
+    let err = String::from_utf8(output.stderr).unwrap();
+    for expected in [
+        "legacy_migration_required",
+        "no longer reset automatically",
+        "left unchanged",
+        "manually back up and move catalog.json aside",
+        catalog.to_str().unwrap(),
+    ] {
+        assert!(err.contains(expected), "{err}");
+    }
+    assert!(!attempted.exists());
+    assert!(fs::read_dir(&sandbox.run).unwrap().next().is_none());
+    assert_eq!(fs::read(catalog).unwrap(), source);
+    assert_eq!(fs::read(backup).unwrap(), b"existing backup");
+    let mut names: Vec<_> = fs::read_dir(&sandbox.state)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["catalog.json", "catalog.json.v1.bak.42", "host-start.lock", "host.lock"]);
+}
+
+#[test]
+fn v2_startup_and_reconnect_kill_orphans_and_preserve_live_session_identity() {
+    let mut sandbox = HostSandbox::new("v2-orphans");
+    let backup = "catalog.json.v1.bak.42";
+    fs::write(
+        sandbox.state.join("catalog.json"),
+        serde_json::to_vec(&json!({"schema_version":2,"host_id":"existing","rooms":[],"v1_backup_file":backup})).unwrap(),
+    ).unwrap();
+    fs::write(sandbox.state.join(backup), b"existing backup").unwrap();
+    sandbox.start_core();
+    let spawn_orphan = |sandbox: &HostSandbox| -> PtySpawnResult {
+        sandbox.terminal().call(
+            "pty.spawn",
+            json!({"cols":80,"rows":24,"argv":["/bin/cat"]}),
+        ).unwrap()
+    };
+    let orphan = spawn_orphan(&sandbox);
+    assert!(sandbox.terminal().call::<PtyListResult>("pty.list", json!({})).unwrap()
+        .ptys.iter().any(|pty| pty.pty_id == orphan.pty_id && pty.session_id.is_empty()));
 
     sandbox.start_host();
     let mut host = sandbox.connect();
-    assert!(host.hello.get("reset_notice").is_none());
     let subscription = host.catalog();
     assert!(subscription.catalog.rooms.is_empty());
-    let notice = subscription.reset_notice.unwrap();
-    assert!(notice.backup_file.starts_with("catalog.json.v1.bak."));
-    assert!(!notice.backup_file.contains('/'));
-    let file = sandbox.state.join(&notice.backup_file);
-    assert_eq!(fs::read(&file).unwrap(), source);
-    assert_eq!(
-        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    assert!(
-        sandbox
-            .terminal()
-            .call::<PtyListResult>("pty.list", json!({}))
-            .unwrap()
-            .ptys
-            .is_empty()
-    );
-    assert_eq!(
-        sandbox.connect().catalog().reset_notice.as_ref(),
-        Some(&notice)
-    );
+    assert_eq!(subscription.reset_notice.unwrap().backup_file, backup);
+    assert_eq!(fs::read(sandbox.state.join(backup)).unwrap(), b"existing backup");
+    assert!(sandbox.terminal().call::<PtyListResult>("pty.list", json!({})).unwrap().ptys.is_empty());
 
-    drop(host);
-    sandbox.stop_host();
-    sandbox.start_host();
-    let mut host = sandbox.connect();
-    assert_eq!(host.catalog().reset_notice, Some(notice));
     let visible = host.visible();
     let tab = &visible.room.tabs[0];
     assert!(host.catalog().reset_notice.is_none());
-    let second_orphan: PtySpawnResult = sandbox
-        .terminal()
-        .call(
-            "pty.spawn",
-            json!({"cols": 80, "rows": 24, "argv": ["/bin/cat"]}),
-        )
-        .unwrap();
+    let second_orphan = spawn_orphan(&sandbox);
     sandbox.crash_core();
     eventually(|| host.call::<Value>("ping", json!({})).ok());
     let ptys: PtyListResult = sandbox.terminal().call("pty.list", json!({})).unwrap();

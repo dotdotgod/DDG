@@ -236,6 +236,7 @@ fn error_card(code: Code, message: &str, reset_at: Option<u64>) -> ErrorCard {
         ),
         Code::HolderRestartRequired => ("Holder restart required", false, false),
         Code::FailedVersionBlocked => ("Automatic retry blocked for failed version", false, false),
+        Code::LegacyMigrationRequired => ("Manual migration required", false, false),
         Code::RollbackUnavailable => ("No rollback backup available", false, false),
         Code::RollbackVerificationFailed => ("Rollback backup verification failed", false, false),
         Code::DaemonSwapFailedRolledBack => ("Update failed · Rolled back automatically", false, false),
@@ -311,6 +312,10 @@ pub(crate) fn storage(error: impl std::fmt::Display) -> UpdateError {
 }
 
 fn rollback_version(paths: &UpdatePaths) -> Option<String> {
+    let state = ddg_agents_update::manager::recorded_state(&paths.state_dir).ok()?;
+    ddg_agents_update::rollback::reject_legacy_rollback(
+        &paths.rollback_dir(), state.as_ref().and_then(|s| s.rollback.as_ref()), "local", "DDG",
+    ).ok()?;
     if cfg!(target_os = "macos")
         && std::env::current_exe()
             .ok()
@@ -331,11 +336,7 @@ fn rollback_version(paths: &UpdatePaths) -> Option<String> {
                 .to_string(),
         );
     }
-    UpdateManager::new(paths.clone())
-        .load_state()
-        .ok()?
-        .rollback
-        .map(|r| r.version)
+    state?.rollback.map(|r| r.version)
 }
 
 pub(crate) fn enclosing_app(path: &std::path::Path) -> Option<&std::path::Path> {
@@ -352,7 +353,11 @@ mod tests {
 
     #[test]
     fn update_controller_cards() {
-        assert_eq!(Code::ALL.len(), 32);
+        assert_eq!(Code::ALL.len(), 33);
+        let legacy = card(&UpdateError::legacy_migration("local", "DDG", "Legacy Host"));
+        assert_eq!(legacy.title, "Manual migration required");
+        assert!(!legacy.can_retry);
+        assert!(legacy.message.contains("manually stop"));
         let managed = card(&ddg_agents_update::managed::ManagedInstall::WindowsMsi {
             install_dir: "DDG".into(),
         }.into_error());

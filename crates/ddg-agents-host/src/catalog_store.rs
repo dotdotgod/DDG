@@ -78,29 +78,53 @@ fn is_v1(value: &Value) -> bool {
         })
 }
 
-pub fn load_catalog(path: &Path, host_id: &str) -> io::Result<(Catalog, Option<ResetNotice>)> {
+#[derive(Debug)]
+pub(crate) struct LegacyCatalog(PathBuf);
+
+impl std::fmt::Display for LegacyCatalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "legacy_migration_required: catalog v1 is no longer reset automatically. \
+             The catalog at {} and its existing backups and running PTYs were left unchanged. \
+             Finish your sessions, manually back up and move catalog.json aside, then start the current ddg-host.",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for LegacyCatalog {}
+
+#[derive(Debug)]
+pub(crate) struct CatalogSnapshot {
+    bytes: Vec<u8>,
+    raw: Option<Value>,
+}
+
+pub(crate) fn classify_for_startup(path: &Path) -> io::Result<Option<CatalogSnapshot>> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok((Catalog::empty(host_id), None));
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let mut raw = serde_json::from_slice::<Value>(&bytes).ok();
+    let raw = serde_json::from_slice::<Value>(&bytes).ok();
     if raw.as_ref().is_some_and(is_v1) {
-        let backup = preserve(path, &bytes, "v1.bak")?;
-        let catalog = Catalog::empty(host_id);
-        let notice = reset_notice(
-            backup
-                .file_name()
-                .expect("backup basename")
-                .to_string_lossy()
-                .as_ref(),
-        )
-        .expect("generated backup basename");
-        save_catalog(path, &catalog, Some(&notice))?;
-        return Ok((catalog, Some(notice)));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            LegacyCatalog(path.into()),
+        ));
     }
+    Ok(Some(CatalogSnapshot { bytes, raw }))
+}
+
+pub(crate) fn load_snapshot(
+    path: &Path,
+    host_id: &str,
+    snapshot: Option<CatalogSnapshot>,
+) -> io::Result<(Catalog, Option<ResetNotice>)> {
+    let Some(CatalogSnapshot { bytes, mut raw }) = snapshot else {
+        return Ok((Catalog::empty(host_id), None));
+    };
     // Ignore the entire untrusted projection, even if it has the wrong wire shape.
     let catalog = raw.as_mut().filter(|_| bytes.len() <= MAX_CATALOG_BYTES).and_then(|value| {
         if let Some(rooms) = value.get_mut("rooms").and_then(Value::as_array_mut) {
@@ -142,6 +166,11 @@ pub fn load_catalog(path: &Path, host_id: &str) -> io::Result<(Catalog, Option<R
             Ok((Catalog::empty(host_id), None))
         }
     }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn load_catalog(path: &Path, host_id: &str) -> io::Result<(Catalog, Option<ResetNotice>)> {
+    load_snapshot(path, host_id, classify_for_startup(path)?)
 }
 
 fn reset_notice(basename: &str) -> Option<ResetNotice> {
@@ -242,40 +271,43 @@ mod tests {
     use ddg_agents_proto::host::{ExecutorSpec, RoomRecord, TabRecord};
 
     #[test]
-    fn v1_reset_preserves_both_backups_and_only_reports_basename() {
-        use std::os::unix::fs::PermissionsExt;
+    fn rejects_v1_version_and_signed_or_unsigned_integer_ids() {
         let dir = std::env::temp_dir().join(format!("ddg-cat-v1-{}", paths::random_hex()));
-        std::fs::create_dir(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
         let path = dir.join("catalog.json");
-        let mut backups = Vec::new();
         for bytes in [
             br#"{"schema_version":1}"#.as_slice(),
-            br#"{"rooms":[{"id":1}]} "#,
+            br#"{"rooms":[{"id":-1}]} "#,
+            br#"{"schema_version":2,"rooms":[{"id":"room","tabs":[{"id":18446744073709551615}]}]}"#,
         ] {
-            std::fs::write(&path, bytes).unwrap();
-            let (cat, notice) = load_catalog(&path, "host-a").unwrap();
-            let notice = notice.unwrap();
-            assert_eq!(cat, Catalog::empty("host-a"));
-            assert!(notice.backup_file.starts_with("catalog.json.v1.bak."));
-            assert!(!notice.backup_file.contains('/'));
-            assert_eq!(
-                load_catalog(&path, "host-a").unwrap().1.as_ref(),
-                Some(&notice)
-            );
-            let backup = dir.join(notice.backup_file);
-            assert_eq!(std::fs::read(&backup).unwrap(), bytes);
-            assert_eq!(
-                std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-            backups.push(backup);
+            fs::write(&path, bytes).unwrap();
+            let err = load_catalog(&path, "host-a").unwrap_err();
+            assert!(err.get_ref().unwrap().is::<LegacyCatalog>());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         }
-        assert_ne!(backups[0], backups[1]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn loads_classified_v2_snapshot_without_rereading_catalog() {
+        let dir = std::env::temp_dir().join(format!("ddg-cat-snapshot-{}", paths::random_hex()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("catalog.json");
+        let backup = "catalog.json.v1.bak.42";
+        let catalog = Catalog::empty("host-a");
+        let notice = reset_notice(backup).unwrap();
+        save_catalog(&path, &catalog, Some(&notice)).unwrap();
+        let snapshot = classify_for_startup(&path).unwrap();
+        let replacement = br#"{"schema_version":1}"#;
+        fs::write(&path, replacement).unwrap();
         assert_eq!(
-            Catalog::from_json_bytes(&std::fs::read(path).unwrap()).unwrap(),
-            Catalog::empty("host-a")
+            load_snapshot(&path, "host-a", snapshot).unwrap(),
+            (catalog, Some(notice))
         );
-        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), replacement);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

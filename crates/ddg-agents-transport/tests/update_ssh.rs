@@ -38,7 +38,19 @@ case "$2" in
     *) exit 34 ;;
 esac
 export HOME="$DDG_TEST_REMOTE"
+export DDG_RUN_DIR="$HOME/run"
+export DDG_STATE_DIR="$HOME/state"
 printf '%s\n' "$2" >> "$HOME/ssh.log"
+case "$3" in
+    *DDG_INSTALL_ABSENT*) step=probe ;;
+    *DDG_HOST_NOT_INSTALLED*) step=connect ;;
+    *'.ddg-'*'.tmp.'*) step=upload ;;
+    *'expected_host='*)
+        if [ -f "$HOME/late-race" ]; then mkdir -p "$DDG_RUN_DIR"; echo 42 > "$DDG_RUN_DIR/core.pid"; fi
+        step=restart ;;
+    *) step=other ;;
+esac
+printf '%s\n' "$step" >> "$HOME/steps"
 exec /bin/sh -c "$3"
 "#;
 
@@ -49,7 +61,12 @@ connect)
     read -r hello
     version=$(cat "$HOME/version")
     id=$(cat "$HOME/host-id")
-    printf '{"jsonrpc":"2.0","id":1,"result":{"protocol_version":%s,"host_id":"%s","boot_generation":1,"conn_id":1,"features":["agent_activity_v1"],"app_version":"%s","rollback_version":"1.0.0"}}\n' "$DDG_TEST_PROTOCOL" "$id" "$version"
+    fields=''
+    [ ! -f "$HOME/no-version" ] && fields="$fields,\"app_version\":\"$version\""
+    [ ! -f "$HOME/no-platform" ] && fields="$fields,\"platform\":\"$DDG_TEST_PLATFORM\""
+    [ ! -f "$HOME/legacy-core" ] || fields="$fields,\"active_pty_count\":0"
+    [ -f "$HOME/no-rollback" ] || fields="$fields,\"rollback_version\":\"1.0.0\""
+    printf '{"jsonrpc":"2.0","id":1,"result":{"protocol_version":%s,"host_id":"%s","boot_generation":1,"conn_id":1,"features":["agent_activity_v1"]%s}}\n' "$DDG_TEST_PROTOCOL" "$id" "$fields"
     ;;
 --version)
     if [ "$(cat "$HOME/post")" = bad-smoke ]; then
@@ -121,6 +138,17 @@ async fn ssh_update_and_container_bootstrap() {
         &root.join("uname"),
         &format!("#!/bin/sh\ncase $1 in -s) echo Linux;; -m) echo {arch};; *) exit 1;; esac\n"),
     );
+    executable(&root.join("ps"), r#"#!/bin/sh
+if [ -f "$HOME/processes" ]; then /bin/cat "$HOME/processes"; fi
+"#);
+    // A real signal must never be issued in this fake-SSH test, even on regression.
+    executable(&root.join("sh"), r#"#!/bin/sh
+case "$2" in
+    *'kill -TERM'*) exec /bin/sh -c "kill() { echo signal >> \"\$HOME/steps\"; return 1; }
+$2" ;;
+    *) exec /bin/sh "$@" ;;
+esac
+"#);
     let child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -158,7 +186,7 @@ async fn exercise(root: &Path) {
     let log = remote.join("ssh.log");
     let stage = root.join("verified release");
     let remote_stages = remote.join(".local/state/ddg/update/staging");
-    let terminal = "#!/bin/sh\nexit 0\n";
+    let terminal = "#!/bin/sh\n[ \"$1\" = --version ] || exit 1\necho 'ddg-terminal-server 0.1.0'\n";
     let host = "ddg-host";
     let term = "ddg-terminal-server";
     let container = HostProfile {
@@ -257,13 +285,14 @@ async fn exercise(root: &Path) {
     .unwrap();
     fs::write(remote.join("host-id"), "pinned\n").unwrap();
     fs::write(remote.join("version"), "1.0.0\n").unwrap();
-    assert!(
-        install_remote_host(&container, None)
-            .await
-            .unwrap_err()
-            .message
-            .contains("SHA-256 does not match")
-    );
+    let mut pinned = container.clone();
+    pinned.expected_host_id = Some("pinned".into());
+    let steps = remote.join("steps");
+    let error = install_remote_host(&pinned, None).await.unwrap_err();
+    assert_eq!(error.kind, ddg_agents_transport::DialErrorKind::SecurityBlocked);
+    assert_eq!(fs::read_to_string(&steps).unwrap(), "probe\n");
+    let error = install_remote_host(&container, None).await.unwrap_err();
+    assert!(error.message.contains("SHA-256 does not match"), "{error:?}");
     assert!(!remote.join(".local/bin").exists());
     fs::write(cache.join(format!("{host}.sha256")), sha(HOST.as_bytes())).unwrap();
     let installed = install_remote_host(&container, None).await.unwrap();
@@ -282,6 +311,77 @@ async fn exercise(root: &Path) {
         fs::read_to_string(remote.join(".local/bin").join(term)).unwrap(),
         terminal
     );
+
+    let installed_host = remote.join(".local/bin/ddg-host");
+    let installed_core = remote.join(".local/bin/ddg-terminal-server");
+    let unsafe_cases = [
+        ("unpinned existing", &container, HOST, terminal, ""),
+        ("stopped old", &pinned, "#!/bin/sh
+exit 1
+", terminal, ""),
+        ("unknown core", &pinned, HOST, "#!/bin/sh
+echo 'ddg-terminal-server 0.1.0 extra'
+", ""),
+        ("PID-less host", &pinned, HOST, terminal, "42 0 ddg-host serve
+"),
+        ("PID-less core", &pinned, HOST, terminal, "43 0 ddg-terminal-server core
+"),
+    ];
+    for (case, profile, host, core, processes) in unsafe_cases {
+        executable(&installed_host, host);
+        executable(&installed_core, core);
+        fs::write(remote.join("processes"), processes).unwrap();
+        fs::write(&steps, "").unwrap();
+        let error = install_remote_host(profile, None).await.unwrap_err();
+        assert_eq!(error.kind, ddg_agents_transport::DialErrorKind::SecurityBlocked, "{case}: {error:?}");
+        assert_eq!(fs::read_to_string(&steps).unwrap(), "probe
+", "{case}");
+        assert_eq!(sha(&fs::read(&installed_host).unwrap()), sha(host.as_bytes()), "{case}");
+        assert_eq!(sha(&fs::read(&installed_core).unwrap()), sha(core.as_bytes()), "{case}");
+    }
+    fs::remove_file(remote.join("processes")).unwrap();
+    fs::create_dir_all(remote.join("run")).unwrap();
+    // Keep the fixture under TMPDIR with a short pathname for macOS Unix sockets.
+    let run = root.join("r");
+    fs::create_dir(&run).unwrap();
+    let stale = run.join("host.sock");
+    drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+    fs::rename(&stale, remote.join("run/host.sock")).unwrap();
+    fs::write(&steps, "").unwrap();
+    let error = install_remote_host(&pinned, None).await.unwrap_err();
+    assert_eq!(error.kind, ddg_agents_transport::DialErrorKind::SecurityBlocked);
+    assert_eq!(fs::read_to_string(&steps).unwrap(), "probe\n");
+    assert_eq!(sha(&fs::read(&installed_host).unwrap()), sha(HOST.as_bytes()));
+    assert_eq!(sha(&fs::read(&installed_core).unwrap()), sha(terminal.as_bytes()));
+    fs::remove_file(remote.join("run/host.sock")).unwrap();
+    // No daemon fixture is listening: a checked modern stopped install may dial.
+    fs::write(&steps, "").unwrap();
+    assert_eq!(install_remote_host(&pinned, None).await.unwrap().host_id, "pinned");
+    assert_eq!(fs::read_to_string(&steps).unwrap(), "probe
+connect
+other
+probe
+upload
+upload
+restart
+connect
+");
+
+    fs::write(&steps, "").unwrap();
+    fs::write(remote.join("late-race"), "").unwrap();
+    let error = install_remote_host(&pinned, None).await.unwrap_err();
+    assert!(error.message.contains("publication began"), "{error:?}");
+    assert!(!error.message.contains("No binaries were uploaded"));
+    assert_eq!(fs::read_to_string(&steps).unwrap(), "probe
+connect
+other
+probe
+upload
+upload
+restart
+");
+    fs::remove_file(remote.join("late-race")).unwrap();
+    fs::remove_dir_all(remote.join("run")).unwrap();
 
     fs::create_dir_all(stage.join("bin")).unwrap();
     fs::write(stage.join("bin").join(host), HOST).unwrap();
@@ -307,6 +407,57 @@ async fn exercise(root: &Path) {
         )
         .await
     };
+    fs::write(remote.join("post"), "ok").unwrap();
+    ssh.expected_host_id = Some("pinned".into());
+    let state = remote.join("state/update-state.json");
+    let prev = remote.join("state/rollback/prev");
+    fs::create_dir_all(&prev).unwrap();
+    let marker = prev.join("legacy-host");
+    let modern = ddg_agents_update::rollback::RollbackRecord {
+        archive_rel_path: "ddg-host".into(),
+        ..Default::default()
+    };
+    let legacy = ddg_agents_update::rollback::RollbackRecord {
+        archive_rel_path: "legacy-host".into(),
+        ..modern.clone()
+    };
+    for (mode, expected_steps) in [
+        ("old-binary", "probe\n"), ("pidless", "probe\n"),
+        ("no-version", "probe\nconnect\n"), ("no-platform", "probe\nconnect\n"),
+        ("legacy-core", "probe\nconnect\n"),
+        ("marker-only", "probe\nconnect\nother\n"),
+        ("record-only", "probe\nconnect\nother\n"),
+        ("inconsistent", "probe\nconnect\nother\n"),
+    ] {
+        if mode == "old-binary" { executable(&installed_host, "#!/bin/sh\nexit 1\n"); }
+        if mode == "pidless" { fs::write(remote.join("processes"), "42 0 ddg-host serve\n").unwrap(); }
+        if matches!(mode, "no-version" | "no-platform" | "legacy-core") { fs::write(remote.join(mode), "").unwrap(); }
+        if matches!(mode, "marker-only" | "inconsistent") { fs::write(&marker, b"keep marker").unwrap(); }
+        let record = match mode { "record-only" => Some(&legacy), "inconsistent" => Some(&modern), _ => None };
+        let bytes = serde_json::to_vec(&json!({"rollback": record, "pending_holder_restart": "keep"})).unwrap();
+        fs::write(&state, &bytes).unwrap();
+        let installed = fs::read(&installed_host).unwrap();
+        for rollback in [false, true] {
+            fs::write(&steps, "").unwrap();
+            let error = if rollback { rollback_remote_update(&ssh, true).await } else { apply(&ssh).await }.unwrap_err();
+            assert_eq!(error.code, UpdateErrorCode::LegacyMigrationRequired, "{mode}: {error:?}");
+            assert_eq!(fs::read_to_string(&steps).unwrap(), expected_steps, "{mode}");
+            assert_eq!(fs::read(&state).unwrap(), bytes);
+            assert_eq!(fs::read(&installed_host).unwrap(), installed);
+            assert_eq!(fs::read_to_string(remote.join("host-id")).unwrap(), "pinned\n");
+            assert!(!remote_stages.exists() && !remote.join("swaps").exists());
+            if marker.exists() { assert_eq!(fs::read(&marker).unwrap(), b"keep marker"); }
+        }
+        executable(&installed_host, HOST);
+        for path in [remote.join("processes"), remote.join(mode), marker.clone()] {
+            if path.exists() { fs::remove_file(path).unwrap(); }
+        }
+    }
+    fs::remove_file(state).unwrap();
+    fs::write(remote.join("no-rollback"), "").unwrap();
+    assert_eq!(rollback_remote_update(&ssh, true).await.unwrap_err().code, UpdateErrorCode::RollbackUnavailable);
+    assert!(!remote.join("swaps").exists());
+    fs::remove_file(remote.join("no-rollback")).unwrap();
     ssh.expected_host_id = Some("wrong".into());
     assert_eq!(
         apply(&ssh).await.unwrap_err().code,
