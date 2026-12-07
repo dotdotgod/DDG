@@ -78,6 +78,8 @@ for name in "${bins[@]}"; do
                 soname=${soname%\]}
                 case "$soname" in
                     libc.so.6) has_libc=true ;;
+                    # Debian libc6 provides libm.so.6; check-glibc.sh checks GLIBC symbol versions.
+                    libm.so.6) ;;
                     libgcc_s.so.1) has_libgcc=true ;;
                     *) fail "$name: unexpected DT_NEEDED: $soname" ;;
                 esac ;;
