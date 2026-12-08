@@ -1880,6 +1880,9 @@ mod scope_transition {
         fn show_machine_sections(&self) -> bool {
             unreachable!()
         }
+        fn record_focus_control(&mut self) {
+            unreachable!()
+        }
         fn ensure_selected_attached(&mut self) {
             unreachable!()
         }

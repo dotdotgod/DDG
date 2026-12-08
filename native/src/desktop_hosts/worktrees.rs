@@ -84,6 +84,9 @@ impl WorktreeHost for Desktop {
     fn show_machine_sections(&self) -> bool {
         self.show_machine_sections()
     }
+    fn record_focus_control(&mut self) {
+        self.record_focus_control();
+    }
     fn ensure_selected_attached(&mut self) {
         self.ensure_selected_attached();
     }

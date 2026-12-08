@@ -3311,6 +3311,14 @@ impl Desktop {
         true
     }
 
+    fn select_requested_tab(&mut self, key: &RoomKey, tab_id: &str) -> bool {
+        if !self.select_room_and_tab(key, tab_id) {
+            return false;
+        }
+        self.record_focus_control();
+        true
+    }
+
     fn apply_catalog(&mut self, host_id: &str, conn_id: u64, seq: u64, mut catalog: Catalog, cx: &mut Context<Self>) {
         if !self.machine(host_id).is_some_and(|m| m.accepts_catalog(conn_id, seq, &catalog)) {
             return;
@@ -3456,7 +3464,7 @@ impl Desktop {
         }
         if let Some((key, tab_id)) = self.pending_select.take()
             && !self.target_is_closing(&key.host_id, &tab_id)
-            && (key.host_id != host_id || !self.select_room_and_tab(&key, &tab_id))
+            && (key.host_id != host_id || !self.select_requested_tab(&key, &tab_id))
         {
             self.pending_select = Some((key, tab_id));
         }
@@ -3764,7 +3772,7 @@ impl Desktop {
                     p.host == host_id && p.tab.id == tab_id && p.room != key.room_id
                 });
                 self.close_peek(promoted);
-                if !self.select_room_and_tab(&key, &tab_id) {
+                if !self.select_requested_tab(&key, &tab_id) {
                     self.pending_select = Some((key, tab_id));
                 }
                 self.ensure_selected_attached();
