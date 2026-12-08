@@ -26,6 +26,7 @@ pub(crate) trait WorktreeHost: Sized + 'static {
     fn invalidate_tab_drag(&mut self);
     fn is_active_connected(&self) -> bool;
     fn show_machine_sections(&self) -> bool;
+    fn record_focus_control(&mut self);
     fn ensure_selected_attached(&mut self);
     fn prepare_scope_switch(&mut self, key: &RoomKey, window: &mut Window, cx: &mut Context<Self>);
     fn is_pane_dragging(&self) -> bool;

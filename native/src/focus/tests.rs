@@ -126,6 +126,48 @@ mod readonly_viewport {
     }
 
     #[gpui::test]
+    fn new_tab_requests_control_when_selected(cx: &mut TestAppContext) {
+        use crate::{Catalog, tests::{split_room_rec, tab_rec}};
+
+        let (view, cx) = desktop(cx);
+        cx.update(|window, app| view.update(app, |d, cx| {
+            connected_terminals(d);
+            d.bridge.test_attach_requests = Some(Default::default());
+            let mut inbox = HostBridge::new(&[]).take_inbox();
+            let mut room = split_room_rec();
+            d.focus.focus(window);
+            d.focus_ctl.startup_focus = false;
+            for (index, (reply_first, active)) in [(true, true), (false, true), (true, false)].into_iter().enumerate() {
+                d.focus_ctl.window_active = active;
+                let tab = tab_rec(10 + index as u32, true);
+                room.layout.as_mut().unwrap().append_tab(tab.id.clone());
+                room.tabs.push(tab.clone());
+                let select = |d: &mut Desktop, inbox: &mut _, cx: &mut _| {
+                    d.handle_host_event("local", None, BridgeEvent::SelectRoomAndTab {
+                        room_id: room.id.clone(),
+                        tab_id: tab.id.clone(),
+                    }, inbox, cx);
+                };
+                if reply_first {
+                    select(d, &mut inbox, cx);
+                }
+                let mut catalog = Catalog::empty("local");
+                catalog.rooms.push(room.clone());
+                d.apply_catalog("local", 1, index as u64 + 1, catalog, cx);
+                if !reply_first {
+                    select(d, &mut inbox, cx);
+                }
+                assert_eq!(d.room().unwrap().focused_tab_id(), Some(tab.id.as_str()));
+                let requests = d.bridge.test_attach_requests.as_ref().unwrap().take();
+                assert!(matches!(requests.as_slice(),
+                    [TestTerminalRequest::Attach(host, id, _, want_control, false)]
+                        if host == "local" && id == &tab.id && *want_control == active
+                ), "{requests:?}");
+            }
+        }));
+    }
+
+    #[gpui::test]
     fn background_peek_initial_fit_uses_rendered_grid_without_live_control(
         cx: &mut TestAppContext,
     ) {

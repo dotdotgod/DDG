@@ -172,6 +172,7 @@ pub(crate) fn finish_scoped_tab_selection<H: WorktreeHost>(app: &mut H) {
         .is_some_and(|room| room.select_tab_in_scope(&id))
     {
         app.worktree_state_mut().pending_tab = None;
+        app.record_focus_control();
         app.ensure_selected_attached();
     }
 }
