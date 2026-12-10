@@ -136,6 +136,7 @@ pub fn serve(restoring: bool) -> io::Result<()> {
             plugins.load_dir(&paths.plugins_dir, weak).await;
         });
         Relay::start(&host);
+        let cloud = Arc::new(crate::cloud_worker::CloudManager::start(host.host_id.clone(), paths.state_dir.clone()));
         let prepared = admin::ReloadState::default();
         let mut admin_clients = tokio::task::JoinSet::new();
         loop {
@@ -159,7 +160,7 @@ pub fn serve(restoring: bool) -> io::Result<()> {
                 accepted = sockets.admin.accept() => {
                     let (stream, _) = accepted?;
                     if admin_clients.len() < 8 {
-                        admin_clients.spawn(admin::handle(host.clone(), stream, prepared.clone()));
+                        admin_clients.spawn(admin::handle(host.clone(), stream, prepared.clone(), cloud.clone()));
                     }
                 }
                 completed = admin_clients.join_next(), if !admin_clients.is_empty() => {

@@ -1,4 +1,5 @@
 mod admin;
+mod cloud_worker;
 mod catalog_store;
 mod cli;
 mod connect;

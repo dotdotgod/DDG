@@ -19,6 +19,7 @@ pub struct SettingsModal {
     pub agent: Option<AgentSettingsModal>,
     pub machine_form: Option<MachineModal>,
     pub version: UpdateModal,
+    pub cloud: crate::cloud_settings::Panel,
 }
 
 impl SettingsModal {
@@ -28,6 +29,7 @@ impl SettingsModal {
             agent: None,
             machine_form: None,
             version: UpdateModal::default(),
+            cloud: crate::cloud_settings::Panel::default(),
         }
     }
 }
@@ -57,6 +59,9 @@ impl Desktop {
                 self.refresh_os_permission();
             }
         }
+        if tab == SettingsTab::Machines && !cfg!(test) {
+            self.cloud_action(crate::cloud_settings::Action::Refresh, cx);
+        }
         self.focus.focus(window);
         cx.notify();
         true
@@ -76,6 +81,7 @@ impl Desktop {
             agent.confirm = None;
         }
         settings.version.cancel_confirmation();
+        settings.cloud.cancel();
         settings.tab = next;
         self.reset_plugin_settings();
         self.preset_control = None;
@@ -209,7 +215,13 @@ impl Desktop {
                                         .font_weight(FontWeight::SEMIBOLD)
                                 })
                         },
-                        move |this, _, _| this.switch_settings_tab(tab),
+                        move |this, _, cx| {
+                            let changed = this.settings_modal().is_some_and(|s| s.tab != tab);
+                            this.switch_settings_tab(tab);
+                            if changed && tab == SettingsTab::Machines && !cfg!(test) {
+                                this.cloud_action(crate::cloud_settings::Action::Refresh, cx);
+                            }
+                        },
                     )
                 }),
             )
@@ -371,6 +383,8 @@ impl Desktop {
                     .flex()
                     .flex_col()
                     .gap_1()
+                    .child(self.cloud_panel(cx))
+                    .child(title("Local & SSH Machine Profiles"))
                     .children(self.machines.iter().map(|m| {
                         let id = m.profile.id.clone();
                         let edit_id = id.clone();

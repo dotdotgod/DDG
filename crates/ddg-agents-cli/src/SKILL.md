@@ -17,6 +17,16 @@ Use IDs from command results, not display names: `rm_*` is a room, `rm_bg_*` is 
 - `ddg machine test <id>` probes without changing the profile. `ddg machine default <id>` changes the default selection. `ddg machine rm <id>` removes the profile, not the remote software or sessions; `local` and the last machine cannot be removed.
 - SSH uses `StrictHostKeyChecking=yes` in batch mode. Set up trusted known-host entries and keys first (`--known-hosts` and `--identity` can select files). The SSH host key and DDG's pinned `expected_host_id` are separate checks. Investigate mismatches; never bypass them.
 
+## DDG Cloud
+
+- Set `DDG_CLOUD_URL` or pass `--origin <url>`. Cloud commands never use `-H` or SSH profiles.
+- `ddg cloud login [--device]` uses browser sign-in, or a device code on SSH/headless Linux. `ddg cloud status` and `ddg cloud logout` affect only the operator session.
+- `ddg cloud org ls` lists organizations. `ddg cloud machine ls [--org <slug>]` lists machines in the selected organization (Personal by default).
+- `ddg cloud machine enroll [--org <slug>] [--name <label>]` registers the running local host only after browser confirmation. Check the organization and Host ID before approving. Use `ddg cloud machine status --sync` to reconcile an uncertain exchange. `ddg cloud machine unenroll` opens or prints the browser revocation link; it does not revoke or clear locally.
+- Add `--no-open` to `cloud machine enroll` or `cloud machine unenroll` to get the confirmation URL without opening the browser, even on a desktop. Approval is still required in the browser.
+- Cloud origin configuration currently uses `--origin` or `DDG_CLOUD_URL`; `cloud.json` is not read. Native uses `DDG_CLOUD_URL`.
+- With `--json`, interactive instructions and errors go to stderr; success writes one JSON object to stdout. Contact status reflects Cloud heartbeats, not tunnel reachability.
+
 ## Updates
 
 - `ddg --version` prints the installed CLI version without contacting a host. `ddg update status` reads installed and cached state; `ddg update check` explicitly checks GitHub. Both default to `local`, not the configured default machine, and accept `-H <id>` or `-H all`.
