@@ -23,6 +23,10 @@ Commands:
                      [--clear-host-override <host>] [-- <argv...>]
   agent default (<id> | --clear)
   agent rm <id> [--host-override <host>]
+  cloud login [--device] | status | logout | org ls
+  cloud machine enroll [--org <slug>] [--name <label>] [--no-open]
+  cloud machine status [--sync] | ls [--org <slug>] | unenroll [--no-open]
+    Cloud commands accept --origin <url> and --json, not -H.
   machine (m) ls [--probe]
   machine add <target-or-quoted-ssh-command> [options]
   machine add --docker <container> [--ssh-host <host>] [options]
@@ -106,6 +110,14 @@ pub enum Action {
     AgentSet,
     AgentDefault,
     AgentRm,
+    CloudLogin,
+    CloudStatus,
+    CloudLogout,
+    CloudOrgLs,
+    CloudEnroll,
+    CloudMachineStatus,
+    CloudMachineLs,
+    CloudUnenroll,
     MachineLs,
     MachineAdd,
     MachineRm,
@@ -302,6 +314,16 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
                 },
                 rest,
             ),
+            ["cloud", "org", "ls", rest @ ..] => (CloudOrgLs, rest),
+            ["cloud", "machine", sub, rest @ ..] => (match *sub {
+                "enroll" => CloudEnroll, "status" => CloudMachineStatus,
+                "ls" => CloudMachineLs, "unenroll" => CloudUnenroll,
+                _ => return Err(Error::usage("unknown cloud machine command")),
+            }, rest),
+            ["cloud", sub, rest @ ..] => (match *sub {
+                "login" => CloudLogin, "status" => CloudStatus, "logout" => CloudLogout,
+                _ => return Err(Error::usage("unknown cloud command")),
+            }, rest),
             ["machine" | "m", sub, rest @ ..] => (
                 match *sub {
                     "ls" => MachineLs,
@@ -365,6 +387,9 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
         }
     };
 
+    if words.first() == Some(&"cloud") && host.is_some() {
+        return Err(Error::usage("cloud commands do not accept -H/--host"));
+    }
     if host.is_some_and(|id| id.trim().eq_ignore_ascii_case("all"))
         && !matches!(
             action,
@@ -437,6 +462,12 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
         ),
         AgentDefault => (&[], &["clear"], 0, 1),
         AgentRm => (&["host-override"], &[], 1, 1),
+        CloudLogin => (&["origin"], &["device"], 0, 0),
+        CloudStatus | CloudLogout | CloudOrgLs => (&["origin"], &[], 0, 0),
+        CloudEnroll => (&["origin", "org", "name"], &["no-open"], 0, 0),
+        CloudUnenroll => (&["origin"], &["no-open"], 0, 0),
+        CloudMachineLs => (&["origin", "org"], &[], 0, 0),
+        CloudMachineStatus => (&["origin"], &["sync"], 0, 0),
         MachineLs => (&[], &["probe"], 0, 0),
         MachineAdd => (
             &[

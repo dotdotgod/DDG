@@ -1358,6 +1358,28 @@ impl HostBridge {
         }
     }
 
+    pub fn cloud_runtime(&self) -> Handle { self.rt.clone() }
+
+    pub async fn cloud_admin_local(method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+        use ddg_agents_proto::rpc::{Request, Response, JSONRPC_VERSION};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let path = ddg_agents_os::paths::run_dir().map_err(|_| "Cannot locate local DDG host")?.join("host-admin.sock");
+        tokio::time::timeout(std::time::Duration::from_secs(35), async {
+            let stream = ddg_agents_os::ipc::connect_async(&path).await.map_err(|_| "Start the local ddg-host to manage registration")?;
+            let mut stream = BufReader::new(stream);
+            let mut bytes = serde_json::to_vec(&Request::new(1, method, params)).map_err(|_| "Invalid Cloud request")?;
+            bytes.push(b'\n');
+            stream.get_mut().write_all(&bytes).await.map_err(|_| "Could not send Cloud request")?;
+            let invalid = "Invalid local Cloud response";
+            let mut line = String::new();
+            stream.take(16 * 1024).read_line(&mut line).await.map_err(|_| invalid)?;
+            let r: Response = serde_json::from_str(&line).map_err(|_| invalid)?;
+            if !line.ends_with('\n') || r.id != 1 || r.jsonrpc != JSONRPC_VERSION { return Err(invalid.into()); }
+            if let Some(e) = r.error { return Err(e.message); }
+            r.result.ok_or_else(|| invalid.into())
+        }).await.map_err(|_| "Local Cloud request timed out")?
+    }
+
     pub fn plugin_admin(&self, host: &str, connection: PluginConnection, name: String, revoke: bool) {
         let Some(state) = self.clients.get(host).filter(|state| state.generation == connection.generation) else { return };
         let HostTransport::Local { sock_path } = &state.client.profile().transport else { return };

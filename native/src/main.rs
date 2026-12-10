@@ -4,6 +4,7 @@ mod agent_list;
 mod agent_modal;
 mod attachment_paste;
 mod config_watch;
+mod cloud_settings;
 mod desktop_hosts;
 mod host_bridge;
 mod recovery;
@@ -5683,6 +5684,7 @@ impl Desktop {
             }) else {
                 return;
             };
+            settings.cloud.cancel();
             settings.machine_form = Some(modal);
         } else if self.active_overlay.is_none() {
             self.active_overlay = Some(ActiveOverlay::MachineModal(Box::new(modal)));

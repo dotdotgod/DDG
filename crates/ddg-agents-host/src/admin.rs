@@ -106,6 +106,7 @@ pub type ReloadState = Arc<tokio::sync::Mutex<Option<Prepared>>>;
 
 pub struct Prepared {
     _drain: OwnedRwLockWriteGuard<()>,
+    _cloud: ddg_agents_cloud::control::Pause,
     pub deadline: Instant,
 }
 
@@ -183,7 +184,7 @@ async fn reply(stream: &mut AsyncStream, id: serde_json::Value, result: Result<s
     let _ = timeout(TIMEOUT, stream.write_all(&bytes)).await;
 }
 
-pub async fn handle(host: Arc<HostService>, stream: AsyncStream, prepared: ReloadState) -> Option<UpdateRequest> {
+pub async fn handle(host: Arc<HostService>, stream: AsyncStream, prepared: ReloadState, cloud: Arc<crate::cloud_worker::CloudManager>) -> Option<UpdateRequest> {
     let peer = peer_credentials(&stream).ok();
     let mut reader = BufReader::new(stream);
     let mut request = header(&mut reader).await?;
@@ -204,7 +205,10 @@ pub async fn handle(host: Arc<HostService>, stream: AsyncStream, prepared: Reloa
         }
     }
     let result = match request.method.as_str() {
-        "prepare_reload" => prepare_reload(&host, &prepared).await,
+        "prepare_reload" => prepare_reload(&host, &prepared, &cloud).await,
+        "cloud.status" | "cloud.enroll_begin" | "cloud.enroll_complete" | "cloud.heartbeat_now" | "cloud.local_clear" => {
+            cloud.request(&request.method, &request.params).await
+        }
         "abort_reload" => {
             prepared.lock().await.take();
             Ok(json!({"ok": true}))
@@ -362,13 +366,16 @@ async fn receive_asset(
 async fn prepare_reload(
     host: &HostService,
     prepared: &ReloadState,
+    cloud: &crate::cloud_worker::CloudManager,
 ) -> Result<serde_json::Value, RpcError> {
     let mut state = prepared.lock().await;
     if state.as_ref().is_some_and(|p| p.deadline > Instant::now()) {
         return Err(draining());
     }
     state.take();
-    let drain = timeout(TIMEOUT, host.reload_gate.clone().write_owned())
+    let deadline = Instant::now() + TIMEOUT;
+    let cloud_pause = cloud.pause().await?;
+    let drain = tokio::time::timeout_at(deadline, host.reload_gate.clone().write_owned())
         .await.map_err(|_| RpcError::new(ErrorKind::Unavailable, "host operations did not drain", None))?;
     classify_for_startup(&host.paths.catalog_file).map_err(|error| {
         if error.get_ref().is_some_and(|cause| cause.is::<LegacyCatalog>()) {
@@ -384,7 +391,7 @@ async fn prepare_reload(
     })?;
     host.flush_catalog().map_err(internal)?;
     let deadline = Instant::now() + WATCHDOG;
-    *state = Some(Prepared { _drain: drain, deadline });
+    *state = Some(Prepared { _drain: drain, _cloud: cloud_pause, deadline });
     let weak = Arc::downgrade(prepared);
     tokio::spawn(async move {
         tokio::time::sleep_until(deadline).await;
@@ -738,6 +745,13 @@ pub fn ready(output: &mut impl Write) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_admin_is_never_forwarded_by_plugin_helper() {
+        for method in ["cloud.status", "cloud.enroll_begin", "cloud.enroll_complete", "cloud.heartbeat_now", "cloud.local_clear"] {
+            assert!(!helper_method_allowed(method));
+        }
+    }
 
     #[test]
     fn handoff_cannot_bind_or_commit_out_of_order() {

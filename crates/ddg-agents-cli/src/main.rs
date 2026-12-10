@@ -1,6 +1,7 @@
 mod agent;
 mod args;
 mod attach;
+mod cloud;
 mod machine;
 mod msg;
 mod output;
@@ -137,6 +138,10 @@ async fn dispatch_command(args: Args<'_>, tty: bool, confirm_tty: bool) -> Resul
         Action::MsgSend | Action::MsgRecv | Action::MsgSubscribe => {
             return msg::run(&args, out).await;
         }
+        Action::CloudLogin | Action::CloudStatus | Action::CloudLogout | Action::CloudOrgLs
+        | Action::CloudEnroll | Action::CloudMachineStatus | Action::CloudMachineLs | Action::CloudUnenroll => {
+            return cloud::run(&args, out).await;
+        }
         Action::AgentPresets => return agent::run_presets(&args, out).await,
         Action::ResumeHooksStatus | Action::ResumeHooksInstall | Action::ResumeHooksUninstall => {
             return agent::run_resume_hooks(&args, out, confirm_tty).await;
@@ -181,6 +186,7 @@ async fn dispatch_command(args: Args<'_>, tty: bool, confirm_tty: bool) -> Resul
         Help | Version | Skill | SkillInstall | MsgSend | MsgRecv | MsgSubscribe | Run
         | AgentLs | AgentShow | AgentPresets | AgentAdd | AgentSet | AgentDefault | AgentRm
         | ResumeHooksStatus | ResumeHooksInstall | ResumeHooksUninstall
+        | CloudLogin | CloudStatus | CloudLogout | CloudOrgLs | CloudEnroll | CloudMachineStatus | CloudMachineLs | CloudUnenroll
         | UpdateStatus | UpdateCheck | UpdateApply | UpdateRollback | UpdateConfig
         | UpdateApplyHelper | PluginLs | PluginInspect | PluginCall | PluginReload
         | PluginLink | PluginUnlink | PluginTrust | PluginRevoke | PluginInstall | PluginUninstall => {
