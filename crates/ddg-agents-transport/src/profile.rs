@@ -13,6 +13,14 @@ pub const HOSTS_SCHEMA_VERSION: u32 = 1;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HostTransport {
+    CloudMesh {
+        cloud_origin: String,
+        organization_id: String,
+        machine_id: String,
+        headscale_node_id: String,
+        node_public_key: String,
+        mesh_ip: std::net::IpAddr,
+    },
     Local {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sock_path: Option<String>,
@@ -73,7 +81,8 @@ impl HostProfile {
         if id.eq_ignore_ascii_case("all") {
             return Err("host profile id 'all' is reserved".into());
         }
-        if !id
+        let id = if matches!(self.transport, HostTransport::CloudMesh { .. }) { id.strip_prefix("cloud:").unwrap_or(id) } else { id };
+        if id.is_empty() || !id
             .bytes()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.'))
         {
@@ -83,6 +92,11 @@ impl HostProfile {
             return Err("host profile label must not be empty".into());
         }
         match &self.transport {
+            HostTransport::CloudMesh { .. } => {
+                if self.expected_host_id.as_deref().is_none_or(|id| id.trim().is_empty()) {
+                    return Err("a pinned expected_host_id is required".into());
+                }
+            }
             HostTransport::Local { sock_path } => {
                 if let Some(p) = sock_path
                     && (p.trim().is_empty() || p.contains('\0'))
@@ -221,6 +235,9 @@ impl HostsConfig {
         let mut ids = HashSet::new();
         for host in &self.hosts {
             host.validate()?;
+            if matches!(host.transport, HostTransport::CloudMesh { .. }) {
+                return Err("Cloud mesh profiles are discovered, not stored in hosts.json".into());
+            }
             if !ids.insert(host.id.trim().to_ascii_lowercase()) {
                 return Err(format!("duplicate host profile id: {}", host.id.trim()));
             }

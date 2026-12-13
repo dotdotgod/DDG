@@ -19,12 +19,12 @@ Use IDs from command results, not display names: `rm_*` is a room, `rm_bg_*` is 
 
 ## DDG Cloud
 
-- Set `DDG_CLOUD_URL` or pass `--origin <url>`. Cloud commands never use `-H` or SSH profiles.
+- Cloud defaults to `https://agent.dotdotgod.com`. To override it, set `DDG_CLOUD_URL` or pass `--origin <url>` (takes precedence). Empty or invalid overrides are errors, not a request to use the default. Cloud commands never use `-H` or SSH profiles.
 - `ddg cloud login [--device]` uses browser sign-in, or a device code on SSH/headless Linux. `ddg cloud status` and `ddg cloud logout` affect only the operator session.
 - `ddg cloud org ls` lists organizations. `ddg cloud machine ls [--org <slug>]` lists machines in the selected organization (Personal by default).
 - `ddg cloud machine enroll [--org <slug>] [--name <label>]` registers the running local host only after browser confirmation. Check the organization and Host ID before approving. Use `ddg cloud machine status --sync` to reconcile an uncertain exchange. `ddg cloud machine unenroll` opens or prints the browser revocation link; it does not revoke or clear locally.
 - Add `--no-open` to `cloud machine enroll` or `cloud machine unenroll` to get the confirmation URL without opening the browser, even on a desktop. Approval is still required in the browser.
-- Cloud origin configuration currently uses `--origin` or `DDG_CLOUD_URL`; `cloud.json` is not read. Native uses `DDG_CLOUD_URL`.
+- Native uses the same default and accepts `DDG_CLOUD_URL`. Neither client reads `cloud.json`. A default origin does not sign you in or register a host. Open **Settings → Machines** to sign in or retry Cloud discovery.
 - With `--json`, interactive instructions and errors go to stderr; success writes one JSON object to stdout. Contact status reflects Cloud heartbeats, not tunnel reachability.
 
 ## Updates

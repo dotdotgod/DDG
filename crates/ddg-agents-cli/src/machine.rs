@@ -130,6 +130,7 @@ struct MachineRow<'a> {
 
 fn summary(transport: &HostTransport) -> String {
     match transport {
+        HostTransport::CloudMesh { .. } => "cloud mesh".into(),
         HostTransport::Local { .. } => "local".into(),
         HostTransport::Ssh { target, port, .. } => match port {
             Some(port) => format!("ssh {target}:{port}"),
@@ -187,7 +188,13 @@ async fn list(config: &HostsConfig, probe: bool, out: Output) -> Result {
             probe: probes.next(),
         })
         .collect::<Vec<_>>();
-    out.show(&rows, || {
+    let cloud = crate::mesh::inventory(None).await?;
+    let discovered: Vec<_> = cloud.as_ref().into_iter().flat_map(|(_, _, machines)| machines).map(|m| json!({
+        "id": format!("cloud:{}", m.machine_id), "label": m.display_name, "source":"cloud",
+        "status": if m.mesh.as_ref().is_some_and(|mesh| mesh.eligible && mesh.state == "active") { "mesh_ready" } else { "not_joined" },
+        "observations": m.mesh.as_ref().map(|mesh| &mesh.observations),
+    })).collect();
+    let rendering = || {
         if probe {
             table(
                 [
@@ -219,7 +226,14 @@ async fn list(config: &HostsConfig, probe: bool, out: Output) -> Result {
                 rows.iter().map(machine_cells),
             )
         }
-    })
+    };
+    if discovered.is_empty() {
+        out.show(&rows, rendering)
+    } else {
+        out.show(&json!({"manual": rows, "cloud": discovered}), || {
+            format!("{}\nCloud machines\n{}", rendering(), table(["ID", "LABEL", "STATUS"], discovered.iter().map(|m| ["id", "label", "status"].map(|key| m[key].as_str().unwrap_or_default().to_owned()))))
+        })
+    }
 }
 
 fn machine_cells(row: &MachineRow<'_>) -> [String; 5] {

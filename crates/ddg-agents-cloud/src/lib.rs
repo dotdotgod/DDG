@@ -3,6 +3,7 @@ pub mod auth;
 pub mod client;
 pub mod control;
 pub mod enrollment;
+pub mod mesh;
 pub mod origin;
 pub mod store;
 
@@ -103,6 +104,28 @@ pub enum ApiCode {
     CredentialPendingExpired,
     #[error("host_id_mismatch")]
     HostIdMismatch,
+    #[error("mesh_personal_org_only")]
+    MeshPersonalOrgOnly,
+    #[error("mesh_control_not_ready")]
+    MeshControlNotReady,
+    #[error("mesh_node_exists")]
+    MeshNodeExists,
+    #[error("mesh_node_not_found")]
+    MeshNodeNotFound,
+    #[error("mesh_node_not_joining")]
+    MeshNodeNotJoining,
+    #[error("mesh_promotion_revoked")]
+    MeshPromotionRevoked,
+    #[error("mesh_node_not_active")]
+    MeshNodeNotActive,
+    #[error("mesh_route_revision_conflict")]
+    MeshRouteRevisionConflict,
+    #[error("mesh_exposure_conflict")]
+    MeshExposureConflict,
+    #[error("mesh_observation_sequence_conflict")]
+    MeshObservationSequenceConflict,
+    #[error("mesh_observation_rate_limited")]
+    MeshObservationRateLimited,
     #[error("unrecognized error")]
     #[serde(other)]
     Unknown,

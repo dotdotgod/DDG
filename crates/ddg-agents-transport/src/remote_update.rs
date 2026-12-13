@@ -47,7 +47,7 @@ fn ssh_target(profile: &HostProfile) -> Result<impl Fn(&str) -> Command + '_, Up
                 "In-place container updates are unsupported",
             ));
         }
-        HostTransport::Local { .. } => {
+        HostTransport::Local { .. } | HostTransport::CloudMesh { .. } => {
             return Err(UpdateError::new(
                 Code::HostSecurityBlocked,
                 "Remote update requires an SSH host",

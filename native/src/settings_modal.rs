@@ -384,11 +384,13 @@ impl Desktop {
                     .flex_col()
                     .gap_1()
                     .child(self.cloud_panel(cx))
+                    .child(self.mesh_local_panel(cx))
                     .child(title("Local & SSH Machine Profiles"))
-                    .children(self.machines.iter().map(|m| {
+                    .children(self.machines.iter().filter(|m| crate::mesh_ui::manual(&m.profile)).map(|m| {
                         let id = m.profile.id.clone();
                         let edit_id = id.clone();
                         let transport = match &m.profile.transport {
+                            HostTransport::CloudMesh { .. } => "Cloud Mesh".into(),
                             HostTransport::Local { .. } => "Local · Read-only".into(),
                             HostTransport::Ssh { target, .. } => format!("SSH · {target}"),
                             HostTransport::DockerExec { container, .. } => {

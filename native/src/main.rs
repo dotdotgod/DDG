@@ -7,6 +7,7 @@ mod config_watch;
 mod cloud_settings;
 mod desktop_hosts;
 mod host_bridge;
+mod mesh_ui;
 mod recovery;
 mod plugin_overlay;
 use plugin_overlay::{PluginCall, PluginPalette, PluginOverlayState};
@@ -1480,6 +1481,7 @@ struct Desktop {
     icon: Arc<Image>,
     default_host_id: String,
     machines: Vec<MachineView>,
+    mesh_ui: mesh_ui::MeshUi,
     room_list_cache: RoomListCacheStore,
     hosts_path: Option<PathBuf>,
     active_host_id: String,
@@ -1824,6 +1826,8 @@ impl Desktop {
             ddg_agents_os::paths::state_dir().ok().map(|p| p.join("native/room-list-cache.json")),
             namespace,
         );
+        desktop.mesh_refresh(cx);
+        desktop.watch_mesh(cx);
         desktop
     }
 
@@ -1968,6 +1972,7 @@ impl Desktop {
             )),
             default_host_id: hosts.default_host_id,
             machines: hosts.hosts.into_iter().map(MachineView::new).collect(),
+            mesh_ui: mesh_ui::MeshUi::default(),
             room_list_cache: RoomListCacheStore::default(),
             hosts_path: None,
             active_host_id,
@@ -2260,7 +2265,8 @@ impl Desktop {
         self.scale.zoom_badge_pct()
     }
 
-    fn apply_hosts_config(&mut self, cfg: HostsConfig, cx: &mut Context<Self>) -> bool {
+    fn apply_hosts_config(&mut self, mut cfg: HostsConfig, cx: &mut Context<Self>) -> bool {
+        cfg.hosts.extend(self.machines.iter().filter(|m| !mesh_ui::manual(&m.profile)).map(|m| m.profile.clone()));
         let Some(changes) = reconcile_hosts_config(
             &mut self.machines,
             &mut self.default_host_id,
@@ -5662,7 +5668,7 @@ impl Desktop {
             sections
         };
 
-        Self::sidebar_pane("rooms-pane", grow).child(header).child(
+        Self::sidebar_pane("rooms-pane", grow).child(header).child(self.mesh_discovery(cx)).child(
             div()
                 .id("rooms")
                 .debug_selector(|| "rooms-scroll".into())
@@ -5678,7 +5684,7 @@ impl Desktop {
         let cfg = HostsConfig {
             schema_version: ddg_agents_transport::profile::HOSTS_SCHEMA_VERSION,
             default_host_id: self.default_host_id.clone(),
-            hosts: self.machines.iter().map(|m| m.profile.clone()).collect(),
+            hosts: self.machines.iter().filter(|m| mesh_ui::manual(&m.profile)).map(|m| m.profile.clone()).collect(),
         };
         let Some(path) = &self.hosts_path else {
             #[cfg(not(test))]
@@ -5704,7 +5710,7 @@ impl Desktop {
 
     fn open_machine_editor(&mut self, host_id: &str, inline: bool, window: &mut Window) {
         let Some(machine) = self.machine(host_id).filter(|m| {
-            !matches!(m.profile.transport, HostTransport::Local { .. })
+            mesh_ui::manual(&m.profile) && !matches!(m.profile.transport, HostTransport::Local { .. })
                 && m.install_req_id.is_none()
                 && m.remote_update.req_id.is_none()
         }) else {

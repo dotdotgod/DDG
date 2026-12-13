@@ -137,6 +137,7 @@ pub fn serve(restoring: bool) -> io::Result<()> {
         });
         Relay::start(&host);
         let cloud = Arc::new(crate::cloud_worker::CloudManager::start(host.host_id.clone(), paths.state_dir.clone()));
+        let mesh = crate::mesh_supervisor::MeshSupervisor::start(paths.run_dir.clone(), paths.state_dir.clone(), host.host_id.clone());
         let prepared = admin::ReloadState::default();
         let mut admin_clients = tokio::task::JoinSet::new();
         loop {
@@ -160,7 +161,7 @@ pub fn serve(restoring: bool) -> io::Result<()> {
                 accepted = sockets.admin.accept() => {
                     let (stream, _) = accepted?;
                     if admin_clients.len() < 8 {
-                        admin_clients.spawn(admin::handle(host.clone(), stream, prepared.clone(), cloud.clone()));
+                        admin_clients.spawn(admin::handle(host.clone(), stream, prepared.clone(), cloud.clone(), mesh.clone()));
                     }
                 }
                 completed = admin_clients.join_next(), if !admin_clients.is_empty() => {

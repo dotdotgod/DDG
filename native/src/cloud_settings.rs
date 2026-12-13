@@ -1,10 +1,11 @@
 use super::*;
+use crate::mesh_ui::INVALID_CLOUD_ORIGIN;
 use ddg_agents_cloud::{
     Error,
     auth::Operator,
     client::Client,
     enrollment::{ApprovalState, EnrollmentProof, HostMetadata},
-    origin::{OperatorKind, Origin},
+    origin::{OperatorKind, Origin, resolve_cloud_origin},
     store::Store,
 };
 use serde_json::{Value, json};
@@ -86,6 +87,10 @@ async fn work(action: Action, origin: Origin, events: &Events) -> Result<Snapsho
             login.finish().await.map_err(err)?;
         }
         Action::Logout => {
+            if let (Ok(run), Ok(state)) = (ddg_agents_os::paths::run_dir(), ddg_agents_os::paths::state_dir()) {
+                let mesh = ddg_agents_transport::mesh_operator::MeshOperator::new(operator.clone(), run, state);
+                let _ = mesh.leave_current().await;
+            }
             if let Err(e) = operator.logout().await
                 && e != Error::SignedOut
             {
@@ -153,7 +158,7 @@ async fn work(action: Action, origin: Origin, events: &Events) -> Result<Snapsho
     };
     let result = admin(
         "cloud.status",
-        json!({"cloudOrigin":origin.as_str(),"sync":true}),
+        json!({"cloudOrigin":origin.as_str(),"sync":snapshot.account.is_some()}),
     )
     .await;
     match result {
@@ -182,12 +187,10 @@ async fn work(action: Action, origin: Origin, events: &Events) -> Result<Snapsho
 
 impl Desktop {
     pub(super) fn cloud_action(&mut self, action: Action, cx: &mut Context<Self>) {
-        let Ok(raw) = std::env::var("DDG_CLOUD_URL") else {
-            return;
-        };
-        let Ok(origin) = Origin::parse(&raw) else {
-            return;
-        };
+        let origin = resolve_cloud_origin(None);
+        if origin.is_ok() && matches!(action, Action::Logout) {
+            self.mesh_signed_out();
+        }
         let rt = self.bridge.cloud_runtime();
         let Some(settings) = self
             .settings_modal_mut()
@@ -197,6 +200,11 @@ impl Desktop {
         };
         let panel = &mut settings.cloud;
         panel.cancel();
+        let Ok(origin) = origin else {
+            panel.error = Some(INVALID_CLOUD_ORIGIN.into());
+            cx.notify();
+            return;
+        };
         panel.error = None;
         if matches!(action, Action::Logout) {
             panel.snapshot = Snapshot::default();
@@ -232,7 +240,15 @@ impl Desktop {
                                 panel.request = None;
                                 panel.waiting = None;
                                 match result {
-                                    Ok(snapshot) => panel.snapshot = snapshot,
+                                    Ok(snapshot) => {
+                                        let signed_in = snapshot.account.is_some();
+                                        panel.snapshot = snapshot;
+                                        if signed_in {
+                                            d.mesh_refresh(cx);
+                                        } else {
+                                            d.mesh_signed_out();
+                                        }
+                                    }
                                     Err(e) => panel.error = Some(e),
                                 }
                             }
@@ -259,12 +275,8 @@ impl Desktop {
             .border_b_1()
             .border_color(rgb(0x424851))
             .child(div().font_weight(FontWeight::SEMIBOLD).child("DDG Cloud"));
-        let origin = std::env::var("DDG_CLOUD_URL")
-            .ok()
-            .and_then(|o| Origin::parse(&o).ok());
-        let Some(origin) = origin else {
-            return view
-                .child("Set DDG_CLOUD_URL to a valid Cloud origin before opening DDG Native.");
+        let Ok(origin) = resolve_cloud_origin(None) else {
+            return view.child(INVALID_CLOUD_ORIGIN);
         };
         view = view.child(origin.to_string());
         if let Some(message) = &panel.error {

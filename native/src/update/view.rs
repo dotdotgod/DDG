@@ -513,6 +513,7 @@ pub(crate) fn version_info_body<H: UpdateHost>(
         let remote = &machine.remote_update;
         let id = &machine.profile.id;
         match &machine.profile.transport {
+            HostTransport::CloudMesh { .. } => {}
             HostTransport::Ssh { .. } => {
                 let apply_id = id.clone();
                 let rollback_id = id.clone();

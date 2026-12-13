@@ -951,11 +951,14 @@ impl HostBridge {
         profile: HostProfile,
         generation: u64,
         out_tx: BridgeSender,
+        mesh: Option<ddg_agents_transport::mesh::OperatorDial>,
     ) -> ClientState {
         let host_id = profile.id.clone();
         let _guard = rt.enter();
-        let (client, mut ev_rx) =
-            HostClient::start_managed_with_deferred_tab_credit(profile, "ddg-native");
+        let (client, mut ev_rx) = match mesh {
+            Some(dial) => HostClient::start_managed_mesh(profile, dial),
+            None => HostClient::start_managed_with_deferred_tab_credit(profile, "ddg-native"),
+        };
         let preset_flight = Arc::new(Mutex::new(None));
         let preset_epoch = Arc::new(AtomicU64::new(0));
         let flight = preset_flight.clone();
@@ -1364,7 +1367,7 @@ impl HostBridge {
         use ddg_agents_proto::rpc::{Request, Response, JSONRPC_VERSION};
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let path = ddg_agents_os::paths::run_dir().map_err(|_| "Cannot locate local DDG host")?.join("host-admin.sock");
-        tokio::time::timeout(std::time::Duration::from_secs(35), async {
+        tokio::time::timeout(std::time::Duration::from_secs(if method == "mesh.enable" { 150 } else { 35 }), async {
             let stream = ddg_agents_os::ipc::connect_async(&path).await.map_err(|_| "Start the local ddg-host to manage registration")?;
             let mut stream = BufReader::new(stream);
             let mut bytes = serde_json::to_vec(&Request::new(1, method, params)).map_err(|_| "Invalid Cloud request")?;
@@ -1493,10 +1496,14 @@ impl HostBridge {
     }
 
     pub fn add_or_update_machine(&mut self, profile: HostProfile) {
+        self.add_machine_with_scope(profile, None);
+    }
+
+    pub fn add_machine_with_scope(&mut self, profile: HostProfile, mesh: Option<ddg_agents_transport::mesh::OperatorDial>) {
         self.remove_machine(&profile.id);
         let id = profile.id.clone();
         let generation = self.req_seq.fetch_add(1, Ordering::Relaxed);
-        let client = Self::spawn_client(&self.rt, profile, generation, self.tx.clone());
+        let client = Self::spawn_client(&self.rt, profile, generation, self.tx.clone(), mesh);
         self.clients.insert(id, client);
     }
 
@@ -1734,7 +1741,7 @@ impl HostBridge {
         self.clients.get(host_id).map(|state| state.client.clone())
     }
 
-    fn generation(&self, host_id: &str) -> Option<u64> {
+    pub(super) fn generation(&self, host_id: &str) -> Option<u64> {
         self.clients.get(host_id).map(|state| state.generation)
     }
 

@@ -110,6 +110,7 @@ pub fn dial_status(kind: DialErrorKind) -> &'static str {
 impl From<DialError> for Error {
     fn from(error: DialError) -> Self {
         let code = match error.kind {
+            DialErrorKind::Unavailable if error.message.starts_with("join_pending_retry_after_expiry:") => "join_pending_retry_after_expiry",
             DialErrorKind::InvalidProfile => "invalid_profile",
             DialErrorKind::SecurityBlocked => "host_security_blocked",
             DialErrorKind::HostIdMismatch => "host_id_mismatch",

@@ -447,7 +447,7 @@ fn cloud_error(error: Error) -> RpcError {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     #[test]
@@ -466,7 +466,7 @@ mod tests {
         }
     }
 
-    fn fixture_dir() -> tempfile::TempDir {
+    pub(crate) fn fixture_dir() -> tempfile::TempDir {
         use std::os::unix::fs::PermissionsExt;
         tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
@@ -474,7 +474,7 @@ mod tests {
             .unwrap()
     }
 
-    async fn reply(http: &tokio::net::TcpListener, route: &str, status: &str, body: Value) {
+    pub(crate) async fn reply(http: &tokio::net::TcpListener, route: &str, status: &str, body: Value) {
         use tokio::io::{AsyncBufReadExt, BufReader};
         let (stream, _) = timeout(Duration::from_secs(2), http.accept())
             .await
@@ -593,7 +593,7 @@ mod tests {
         }
     }
 
-    async fn seed_enrollment(host: &Host, http: &tokio::net::TcpListener, id: Uuid) {
+    pub(crate) async fn seed_enrollment(host: &Host, http: &tokio::net::TcpListener, id: Uuid) {
         let proof = host.prepare_enrollment().await.unwrap();
         let path = format!("POST /v1/host/enrollments/{id}/exchange");
         let (result, ()) = tokio::join!(

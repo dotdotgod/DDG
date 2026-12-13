@@ -7,7 +7,7 @@ use ddg_agents_cloud::{
     auth::{Operator, Organization, Session},
     client::Client,
     enrollment::{ApprovalState, EnrollmentProof, HostMetadata},
-    origin::{OperatorKind, Origin},
+    origin::{OperatorKind, Origin, resolve_cloud_origin},
     store::Store,
 };
 use ddg_agents_proto::rpc::{JSONRPC_VERSION, Request, Response};
@@ -23,13 +23,7 @@ use tokio::{
 
 pub async fn run(args: &Args<'_>, out: Output) -> Result {
     use Action::*;
-    let configured = std::env::var("DDG_CLOUD_URL").ok();
-    let origin = Origin::parse(
-        args.value("origin")
-            .or(configured.as_deref())
-            .ok_or_else(|| Error::usage("Set DDG_CLOUD_URL or pass --origin"))?,
-    )
-    .map_err(error)?;
+    let origin = resolve_cloud_origin(args.value("origin")).map_err(error)?;
     if args.action == CloudMachineStatus {
         return show(out, &machine_status(&origin, args.has("sync")).await?);
     }
@@ -71,6 +65,8 @@ pub async fn run(args: &Args<'_>, out: Output) -> Result {
             Err(e) => return Err(error(e)),
         },
         CloudLogout => {
+            let mesh = ddg_agents_transport::mesh_operator::MeshOperator::new(operator.clone(), ddg_agents_os::paths::run_dir()?, ddg_agents_os::paths::state_dir()?);
+            let _ = mesh.leave_current().await;
             match operator.logout().await {
                 Ok(()) | Err(CloudError::SignedOut) => {}
                 Err(e) => return Err(error(e)),
@@ -295,9 +291,9 @@ async fn machine_status(origin: &Origin, sync: bool) -> Result<Value> {
     )
     .await
 }
-async fn admin(method: &str, params: Value) -> Result<Value> {
+pub(crate) async fn admin(method: &str, params: Value) -> Result<Value> {
     let path = ddg_agents_os::paths::run_dir()?.join("host-admin.sock");
-    timeout(Duration::from_secs(35), async {
+    timeout(Duration::from_secs(if method == "mesh.enable" { 150 } else { 35 }), async {
         let stream = ddg_agents_os::ipc::connect_async(&path)
             .await
             .map_err(|_| {

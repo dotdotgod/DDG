@@ -2,6 +2,7 @@ mod agent;
 mod args;
 mod attach;
 mod cloud;
+mod mesh;
 mod machine;
 mod msg;
 mod output;
@@ -142,6 +143,7 @@ async fn dispatch_command(args: Args<'_>, tty: bool, confirm_tty: bool) -> Resul
         | Action::CloudEnroll | Action::CloudMachineStatus | Action::CloudMachineLs | Action::CloudUnenroll => {
             return cloud::run(&args, out).await;
         }
+        Action::CloudOrgUse | Action::MeshEnable | Action::MeshDisable | Action::MeshStatus | Action::PreviewExpose | Action::PreviewUnexpose | Action::PreviewLs | Action::Forward => return mesh::run(&args, out).await,
         Action::AgentPresets => return agent::run_presets(&args, out).await,
         Action::ResumeHooksStatus | Action::ResumeHooksInstall | Action::ResumeHooksUninstall => {
             return agent::run_resume_hooks(&args, out, confirm_tty).await;
@@ -168,7 +170,7 @@ async fn dispatch_command(args: Args<'_>, tty: bool, confirm_tty: bool) -> Resul
         _ => {}
     }
     let path = config_path(&args)?;
-    let config = load_config(&path)?;
+    let config = load_selected_config(&args, &path).await?;
     use Action::*;
     match args.action {
         Overview => overview(&args, &config, out).await,
@@ -187,6 +189,7 @@ async fn dispatch_command(args: Args<'_>, tty: bool, confirm_tty: bool) -> Resul
         | AgentLs | AgentShow | AgentPresets | AgentAdd | AgentSet | AgentDefault | AgentRm
         | ResumeHooksStatus | ResumeHooksInstall | ResumeHooksUninstall
         | CloudLogin | CloudStatus | CloudLogout | CloudOrgLs | CloudEnroll | CloudMachineStatus | CloudMachineLs | CloudUnenroll
+        | CloudOrgUse | MeshEnable | MeshDisable | MeshStatus | PreviewExpose | PreviewUnexpose | PreviewLs | Forward
         | UpdateStatus | UpdateCheck | UpdateApply | UpdateRollback | UpdateConfig
         | UpdateApplyHelper | PluginLs | PluginInspect | PluginCall | PluginReload
         | PluginLink | PluginUnlink | PluginTrust | PluginRevoke | PluginInstall | PluginUninstall => {
@@ -558,6 +561,14 @@ fn load_config(path: &Path) -> Result<HostsConfig> {
     Ok(config)
 }
 
+async fn load_selected_config(args: &Args<'_>, path: &Path) -> Result<HostsConfig> {
+    let mut config = load_config(path)?;
+    if let Some(id) = args.host.and_then(|h| h.strip_prefix("cloud:")) {
+        config.hosts.push(mesh::discover_profile(id).await?);
+    }
+    Ok(config)
+}
+
 fn profile<'a>(config: &'a HostsConfig, id: &str) -> Result<&'a HostProfile> {
     config.find(id).ok_or_else(|| {
         Error::new(
@@ -576,7 +587,13 @@ async fn connect(
 ) -> std::result::Result<(Arc<HostClient>, mpsc::UnboundedReceiver<HostEvent>), DialError> {
     let connected = tokio::time::timeout(
         CONNECT_TIMEOUT,
-        HostClient::connect_once(profile.clone(), "ddg-cli"),
+        async {
+            if matches!(profile.transport, ddg_agents_transport::HostTransport::CloudMesh { .. }) {
+                mesh::connect(profile).await.map_err(|error| DialError::new(DialErrorKind::Unavailable, error.message))
+            } else {
+                HostClient::connect_once(profile.clone(), "ddg-cli").await
+            }
+        },
     )
     .await
     .map_err(|_| DialError::new(DialErrorKind::Unavailable, "connection timed out"))??;

@@ -1,6 +1,6 @@
 use crate::{
     args::{Action, Args},
-    config_path, connect, load_config,
+    config_path, connect,
     output::{Error, Output, Result, cell, table},
     selected,
 };
@@ -272,7 +272,7 @@ pub async fn run_resume_hooks(args: &Args<'_>, out: Output, confirm_tty: bool) -
             .map(|preset| preset.id.to_owned())
             .ok_or_else(|| Error::usage("expected a built-in provider slug: pi, antigravity, claude-code, codex, or opencode"))
     }).collect::<Result<Vec<_>>>()?;
-    let config = load_config(&config_path(args)?)?;
+    let config = crate::load_selected_config(args, &config_path(args)?).await?;
     let host = selected(args, &config)?;
     let install = args.action == Action::ResumeHooksInstall;
     if install {
@@ -694,7 +694,7 @@ async fn discover_presets(host: &HostProfile, no_detect: bool) -> Result<PresetD
 }
 
 pub async fn run_presets(args: &Args<'_>, out: Output) -> Result {
-    let host_config = load_config(&config_path(args)?)?;
+    let host_config = crate::load_selected_config(args, &config_path(args)?).await?;
     let host = selected(args, &host_config)?;
     if args.action == Action::AgentAdd {
         let outcome = discover_presets(host, false)

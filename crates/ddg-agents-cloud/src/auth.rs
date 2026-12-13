@@ -46,6 +46,15 @@ pub struct Session {
     pub account: Account,
 }
 
+async fn decode_operator_response<T: serde::de::DeserializeOwned>(wire: Wire, expected: u16) -> Result<T> {
+    if expected == 204 {
+        wire.no_content().await?;
+        serde_json::from_value(serde_json::Value::Null).map_err(|_| Error::Protocol)
+    } else {
+        wire.json(expected).await
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CurrentUser {
@@ -248,9 +257,18 @@ impl Operator {
         body: Option<&B>,
         expected: u16,
     ) -> Result<T> {
+        self.request_scoped(method, path, body, expected, None).await
+    }
+
+    async fn request_scoped<T: serde::de::DeserializeOwned, B: Serialize + ?Sized>(
+        &self, method: Method, path: &str, body: Option<&B>, expected: u16, session: Option<Uuid>,
+    ) -> Result<T> {
         let lock = self.store.lock(&self.audience).await?;
         let record = self.active(&lock).await?;
         drop(lock);
+        if session.is_some_and(|id| id != record.session.session_id) {
+            return Err(Error::ReauthRequired);
+        }
         let wire = self.ordinary(&record, method.clone(), path, body).await?;
         let next = if wire.status() == 409 {
             match wire.error().await {
@@ -275,7 +293,7 @@ impl Operator {
             }
         } else {
             let rotate = wire.status() == expected && wire.rotation_required();
-            let value = wire.json(expected).await?;
+            let value = decode_operator_response(wire, expected).await?;
             if rotate {
                 // An ordinary write may already have committed. Do not make it
                 // look failed or repeat it because maintenance rotation failed.
@@ -283,10 +301,10 @@ impl Operator {
             }
             return Ok(value);
         };
-        self.ordinary(&next, method, path, body)
-            .await?
-            .json(expected)
-            .await
+        if session.is_some_and(|id| id != next.session.session_id) {
+            return Err(Error::ReauthRequired);
+        }
+        decode_operator_response(self.ordinary(&next, method, path, body).await?, expected).await
     }
 
     async fn ordinary<B: Serialize + ?Sized>(
@@ -324,6 +342,26 @@ impl Operator {
             200,
         )
         .await
+    }
+
+    pub async fn mesh_join(&self, org: Uuid, session: Uuid, label: &str) -> Result<crate::mesh::Join> {
+        self.mesh_request(org, session, "operator-join", &serde_json::json!({"clientKind": self.kind, "clientLabel": label}), 200).await
+    }
+
+    pub async fn mesh_confirm(&self, org: Uuid, session: Uuid, mesh_node_id: Uuid, node_public_key: &str) -> Result<crate::mesh::ConfirmedNode> {
+        self.mesh_request(org, session, "operator-confirm", &crate::mesh::Confirm { mesh_node_id, node_public_key }, 200).await
+    }
+
+    pub async fn mesh_leave(&self, org: Uuid, session: Uuid, mesh_node_id: Uuid) -> Result<()> {
+        self.mesh_request(org, session, "operator-leave", &crate::mesh::Leave { mesh_node_id }, 204).await
+    }
+
+    pub async fn mesh_observe(&self, org: Uuid, session: Uuid, observation: &crate::mesh::Observation) -> Result<crate::mesh::ObservationReceipt> {
+        self.mesh_request(org, session, "observations", observation, 200).await
+    }
+
+    async fn mesh_request<T: serde::de::DeserializeOwned, B: Serialize + ?Sized>(&self, org: Uuid, session: Uuid, operation: &str, body: &B, status: u16) -> Result<T> {
+        self.request_scoped(Method::POST, &format!("/v1/organizations/{org}/mesh/{operation}"), Some(body), status, Some(session)).await
     }
 
     pub async fn start_device(&self, label: &str) -> Result<DeviceLogin> {
@@ -714,6 +752,32 @@ mod tests {
         op.save_grant(serde_json::from_value(grant()).unwrap())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mesh_wire_is_session_scoped_and_redacts_pre_auth_key() {
+        let server = Server::new().await;
+        let (_directory, store) = fixture_store();
+        let op = operator(&server, &store);
+        seed(&op).await;
+        let org = crate::tests::ORG;
+        assert_eq!(op.mesh_join(org, org, "CLI").await.unwrap_err(), Error::ReauthRequired);
+        server.assert_quiet();
+        let (joined, ()) = tokio::join!(op.mesh_join(org, ID, "CLI"), async {
+            let call = server.next().await;
+            assert_eq!(call.path, format!("/v1/organizations/{org}/mesh/operator-join"));
+            call.bearer(&token(1));
+            assert_eq!(call.body, json!({"clientKind":"cli","clientLabel":"CLI"}));
+            call.reply(200, json!({"meshNodeId":ID,"controlUrl":"https://fixture.invalid","meshGeneration":1,"preAuthKey":"opaque-fixture","expiresAt":"2026-01-01T00:00:00Z"})).await;
+        });
+        redacted(&format!("{:?}", joined.unwrap()));
+        let (left, ()) = tokio::join!(op.mesh_leave(org, ID, ID), async {
+            let call = server.next().await;
+            assert_eq!(call.path, format!("/v1/organizations/{org}/mesh/operator-leave"));
+            assert_eq!(call.body, json!({"meshNodeId": ID}));
+            call.reply(204, serde_json::Value::Null).await;
+        });
+        left.unwrap();
     }
 
     #[tokio::test]
