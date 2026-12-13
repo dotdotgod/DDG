@@ -1,4 +1,4 @@
-# Run after ilammy/msvc-dev-cmd with architecture x64.
+# Run after scripts/release/enter-msvc-x64.ps1.
 param([switch]$UseCache, [string]$OutDir)
 
 $ErrorActionPreference = 'Stop'

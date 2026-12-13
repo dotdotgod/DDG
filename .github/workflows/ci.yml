@@ -20,10 +20,10 @@ jobs:
   windows-installer:
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: 799d2192ef77435a5543149dc055fe15d6ec5711
           path: legacy-preview
@@ -31,9 +31,9 @@ jobs:
           sparse-checkout: |
             assets/windows
             scripts/release
-      - uses: ilammy/msvc-dev-cmd@a102174a2b586eec2ea151a69e6fd14404a8ce7c # v1.13.0
-        with:
-          arch: x64
+      - name: Initialize Visual Studio x64 toolchain
+        shell: pwsh
+        run: ./scripts/release/enter-msvc-x64.ps1
       - name: WiX ICE validation and per-user MSI lifecycle
         shell: pwsh
         run: |
@@ -68,13 +68,13 @@ jobs:
             runner: windows-2022
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@a102174a2b586eec2ea151a69e6fd14404a8ce7c # v1.13.0
-        with:
-          arch: x64
+      - name: Initialize Visual Studio x64 toolchain
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/release/enter-msvc-x64.ps1
       - name: Identify SDK and isolate Cargo home
         id: sdk
         shell: bash
@@ -90,7 +90,7 @@ jobs:
       - name: Restore macOS Ghostty VT
         id: mac_vt
         if: runner.os == 'macOS'
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/ghostty-vt/lib/libghostty-vt.a
@@ -99,7 +99,7 @@ jobs:
       - name: Restore Windows Ghostty VT
         id: win_vt
         if: runner.os == 'Windows'
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/ghostty-vt-msvc/lib/ghostty-vt-static.lib
@@ -107,7 +107,7 @@ jobs:
           key: ${{ format('vt-v1-x86_64-{0}-{1}-{2}', runner.os, runner.arch, hashFiles('scripts/release/setup-windows.ps1')) }}
       - name: Restore Cargo registry downloads
         id: registry
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ env.CARGO_HOME }}/registry/cache
@@ -136,7 +136,7 @@ jobs:
           test -f "$RUNNER_TEMP/dist/ddg-agents-0.0.0-ci-darwin-arm64.app.zip"
       - name: Save macOS Ghostty VT
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.mac_vt.outputs.cache-hit != 'true' && runner.os == 'macOS'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/ghostty-vt/lib/libghostty-vt.a
@@ -144,7 +144,7 @@ jobs:
           key: ${{ steps.mac_vt.outputs.cache-primary-key }}
       - name: Save Windows Ghostty VT
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.win_vt.outputs.cache-hit != 'true' && runner.os == 'Windows'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/ghostty-vt-msvc/lib/ghostty-vt-static.lib
@@ -152,7 +152,7 @@ jobs:
           key: ${{ steps.win_vt.outputs.cache-primary-key }}
       - name: Save Cargo registry downloads
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.registry.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ env.CARGO_HOME }}/registry/cache
@@ -162,7 +162,7 @@ jobs:
   macos-x86_64-cross:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Identify SDK and isolate Cargo home
@@ -173,7 +173,7 @@ jobs:
           echo "CARGO_HOME=$RUNNER_TEMP/ci-cargo" >> "$GITHUB_ENV"
       - name: Restore macOS Ghostty VT
         id: vt
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/ghostty-vt/lib/libghostty-vt.a
@@ -181,7 +181,7 @@ jobs:
           key: ${{ format('vt-v1-x86_64-{0}-{1}-{2}', runner.os, runner.arch, hashFiles('scripts/release/setup-macos.sh', 'scripts/release/patches/ghostty-vt-1.0.1-macos-min-version.patch')) }}
       - name: Restore Cargo registry downloads
         id: registry
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ env.CARGO_HOME }}/registry/cache
@@ -201,7 +201,7 @@ jobs:
           test -f "$RUNNER_TEMP/dist/ddg-agents-0.0.0-ci-darwin-x86_64.app.zip"
       - name: Save macOS Ghostty VT
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.vt.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/ghostty-vt/lib/libghostty-vt.a
@@ -209,7 +209,7 @@ jobs:
           key: ${{ steps.vt.outputs.cache-primary-key }}
       - name: Save Cargo registry downloads
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.registry.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ env.CARGO_HOME }}/registry/cache
@@ -223,12 +223,12 @@ jobs:
       DOCKER_BUILD_SUMMARY: 'false'
       DOCKER_BUILD_RECORD_UPLOAD: 'false'
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build native amd64 release binaries
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: docker/Dockerfile
@@ -252,7 +252,7 @@ jobs:
               test "$("/release/$bin" --version)" = "$bin $1"
             done' sh "$version"
       - name: Build Ghostty VT
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: docker/Dockerfile
@@ -277,7 +277,7 @@ jobs:
           DOCKER
           echo 'version=bookworm' >> "$GITHUB_OUTPUT"
       - name: Build shared Bookworm tooling
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ runner.temp }}/ci-bookworm
           platforms: linux/amd64
@@ -286,7 +286,7 @@ jobs:
           tags: ddg-ci-bookworm
       - name: Restore Cargo registry downloads
         id: registry
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/cargo-registry/cache
@@ -317,7 +317,7 @@ jobs:
       - name: Release metadata and publish boundary unit tests
         env:
           PYTHONDONTWRITEBYTECODE: '1'
-        run: python3 -m unittest scripts/release/test_verify_installer_release.py scripts/release/test_generate_manifest.py
+        run: python3 -m unittest scripts/release/test_verify_installer_release.py scripts/release/test_generate_manifest.py scripts/release/test_workflow_pins.py
       - name: Build native installer fixtures on Bookworm
         run: |
           mkdir "$RUNNER_TEMP/installer-fixtures"
@@ -362,7 +362,7 @@ jobs:
             '
       - name: Save Cargo registry downloads
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.registry.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/cargo-registry/cache
@@ -371,7 +371,7 @@ jobs:
       # Publish only after all checks pass; these solves reuse this job's builder.
       - name: Save release build cache
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: docker/Dockerfile
@@ -381,7 +381,7 @@ jobs:
           cache-to: type=gha,version=2,mode=max,scope=ci-bookworm-amd64-release
       - name: Save Ghostty VT build cache
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: docker/Dockerfile
@@ -391,7 +391,7 @@ jobs:
           cache-to: type=gha,version=2,mode=max,scope=ci-bookworm-amd64-vt
       - name: Save Bookworm tooling build cache
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ runner.temp }}/ci-bookworm
           platforms: linux/amd64
