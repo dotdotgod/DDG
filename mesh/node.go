@@ -8,13 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
+
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
-	"tailscale.com/ipn/store"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 	"tailscale.com/types/key"
-	"time"
 )
 
 func noLog(string, ...any) {}
@@ -34,7 +34,8 @@ func (c nodeConfig) valid() bool {
 	return e == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil
 }
 
-func openNode(ctx context.Context, dir string, c nodeConfig) (*tsnet.Server, *local.Client, nodeInfo, error) {
+func openNode(ctx context.Context, dir string, c nodeConfig, stateKey *[32]byte, aad string) (*tsnet.Server, *local.Client, nodeInfo, error) {
+	defer clear(stateKey[:])
 	if e := privateDir(dir); e != nil {
 		return nil, nil, nodeInfo{}, unavailable
 	}
@@ -47,21 +48,18 @@ func openNode(ctx context.Context, dir string, c nodeConfig) (*tsnet.Server, *lo
 			return nil, nil, nodeInfo{}, unavailable
 		}
 	}
-	path := filepath.Join(dir, "tailscaled.state")
-	st, e := store.NewFileStore(noLog, path)
+	st, e := openEncryptedFileStore(dir, stateKey, aad)
+	clear(stateKey[:])
 	if e != nil {
-		return nil, nil, nodeInfo{}, unavailable
-	}
-	if checkPrivate(path, 0600) != nil {
-		return nil, nil, nodeInfo{}, unavailable
+		return nil, nil, nodeInfo{}, e
 	}
 	s := &tsnet.Server{Dir: dir, Store: st, ControlURL: c.ControlURL, Hostname: c.Hostname, AuthKey: c.AuthKey, UserLogf: noLog}
 	status, e := s.Up(ctx)
+	s.AuthKey = ""
 	if e != nil || status.Self == nil || len(status.TailscaleIPs) == 0 {
 		s.Close()
 		return nil, nil, nodeInfo{}, unavailable
 	}
-	s.AuthKey = ""
 	lc, e := s.LocalClient()
 	if e != nil {
 		s.Close()

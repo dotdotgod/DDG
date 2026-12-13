@@ -415,6 +415,24 @@ impl Host {
         }
     }
 
+    async fn mesh_state_lock(&self) -> Result<crate::store::Locked> {
+        let audience = Audience::mesh_state_host(self.client.origin().clone(), self.host_id())?;
+        let mut lock = self.network(self.store.lock(&audience)).await?;
+        lock.control(self.operation.clone());
+        Ok(lock)
+    }
+
+    pub async fn mesh_state_key(
+        &self,
+        organization_id: Uuid,
+        machine_id: Uuid,
+        mesh_node_id: Uuid,
+    ) -> Result<crate::MeshStateKey> {
+        let origin = self.client.origin().as_str();
+        let info = format!("ddg-mesh-state-v1|host|{origin}|{organization_id}|{machine_id}|{mesh_node_id}");
+        crate::mesh_key::derive(&self.mesh_state_lock().await?, &info).await
+    }
+
     /// Snapshot only the active bearer; mesh never promotes, retires, or clears it.
     pub async fn mesh_credential(&self, machine_id: Uuid) -> Result<MeshCredential> {
         let lock = self.lock().await?;
@@ -575,6 +593,8 @@ impl Host {
         {
             return Err(Error::EnrollmentMismatch);
         }
+        // Erase first so a failed KEK deletion leaves a retryable registration.
+        self.mesh_state_lock().await?.clear().await?;
         lock.clear().await
     }
 }
@@ -640,7 +660,7 @@ mod tests {
             lost.unwrap(),
             ExchangeOutcome::Uncertain(Error::Transport)
         ));
-        let host = Host::new(server.client(), store, HOST).unwrap();
+        let host = Host::new(server.client(), store.clone(), HOST).unwrap();
         let (status, ()) = tokio::join!(host.status(), async {
             let req = server.next().await;
             assert_eq!(req.path, "/v1/host/status");
@@ -670,6 +690,10 @@ mod tests {
             matches!(recovered.unwrap(), ExchangeOutcome::Enrolled(r) if r.already_enrolled && r.machine_id == ID)
         );
         redacted(&serde_json::to_string(&host.local_enrollment().await.unwrap()).unwrap());
+        let old_key = host.mesh_state_key(ORG, ID, ID).await.unwrap().to_hex();
+        let sibling = Host::new(server.client(), store.clone(), "host-two").unwrap();
+        assert!(*old_key != *sibling.mesh_state_key(ORG, ID, ID).await.unwrap().to_hex());
+        assert!(*old_key != *host.mesh_state_key(ORG, ID, ORG).await.unwrap().to_hex());
         assert_eq!(
             host.clear_registration(ORG).await.unwrap_err(),
             Error::EnrollmentMismatch
@@ -678,6 +702,11 @@ mod tests {
             host.prepare_enrollment().await.unwrap_err(),
             Error::EnrollmentExists
         );
+        assert!(*old_key == *host.mesh_state_key(ORG, ID, ID).await.unwrap().to_hex());
+        host.clear_registration(ID).await.unwrap();
+        assert!(host.local_enrollment().await.unwrap().is_none());
+        assert!(host.mesh_state_lock().await.unwrap().read::<serde_json::Value>().await.unwrap().is_none());
+        assert!(*old_key != *host.mesh_state_key(ORG, ID, ID).await.unwrap().to_hex());
     }
 
     #[tokio::test]

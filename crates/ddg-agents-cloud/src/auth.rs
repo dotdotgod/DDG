@@ -124,6 +124,29 @@ impl Operator {
         &self.client
     }
 
+    async fn mesh_state_lock(&self) -> Result<Locked> {
+        let audience = Audience::mesh_state_operator(self.client.origin().clone(), self.kind);
+        self.store.lock(&audience).await
+    }
+
+    pub async fn mesh_state_key(
+        &self,
+        account_id: Uuid,
+        organization_id: Uuid,
+        operator_session_id: Uuid,
+        mesh_node_id: Uuid,
+    ) -> Result<crate::MeshStateKey> {
+        let origin = self.client.origin().as_str();
+        let info = format!("ddg-mesh-state-v1|op|{origin}|{account_id}|{organization_id}|{operator_session_id}|{mesh_node_id}");
+        crate::mesh_key::derive(&self.mesh_state_lock().await?, &info).await
+    }
+
+    async fn clear_session(&self, lock: &Locked) -> Result<()> {
+        // Erase first so a failed KEK deletion leaves a retryable credential.
+        self.mesh_state_lock().await?.clear().await?;
+        lock.clear().await
+    }
+
     pub async fn session(&self) -> Result<Session> {
         Ok(self
             .active(&self.store.lock(&self.audience).await?)
@@ -210,7 +233,7 @@ impl Operator {
                 status: 401,
                 code: ApiCode::SessionRevoked | ApiCode::TokenReuse | ApiCode::SessionExpired,
             }) => {
-                lock.clear().await?;
+                self.clear_session(&lock).await?;
                 Err(Error::ReauthRequired)
             }
             _ => {
@@ -245,7 +268,7 @@ impl Operator {
             | Err(Error::Api {
                 status: 401,
                 code: ApiCode::SessionRevoked | ApiCode::TokenReuse | ApiCode::SessionExpired,
-            }) => lock.clear().await,
+            }) => self.clear_session(&lock).await,
             Err(error) => Err(error),
         }
     }
@@ -741,7 +764,7 @@ use zeroize::Zeroizing;
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::tests::{ID, Server, callback_request, fixture_store, grant, redacted, token};
+    use crate::tests::{ID, ORG, Server, callback_request, fixture_store, grant, redacted, token};
     use serde_json::json;
 
     fn operator(server: &Server, store: &Store) -> Operator {
@@ -1008,6 +1031,38 @@ mod tests {
             .unwrap();
         assert!(record.state == RotationState::RotationUncertain);
         server.assert_quiet();
+    }
+
+    #[tokio::test]
+    async fn logout_erases_only_the_matching_mesh_kek() {
+        let server = Server::new().await;
+        let other_origin = Server::new().await;
+        let (_directory, store) = fixture_store();
+        let op = operator(&server, &store);
+        let sibling = operator(&server, &store);
+        let other = operator(&other_origin, &store);
+        let native = Operator::new(server.client(), store, OperatorKind::Native);
+        seed(&op).await;
+        let (a, b) = tokio::join!(op.mesh_state_key(ID, ORG, ID, ID), sibling.mesh_state_key(ID, ORG, ID, ID));
+        let old = a.unwrap().to_hex();
+        assert!(*old == *b.unwrap().to_hex());
+        for (account, org, session, node) in [(ORG, ORG, ID, ID), (ID, ID, ID, ID), (ID, ORG, ORG, ID), (ID, ORG, ID, ORG)] {
+            assert!(*old != *op.mesh_state_key(account, org, session, node).await.unwrap().to_hex());
+        }
+        let native_key = native.mesh_state_key(ID, ORG, ID, ID).await.unwrap().to_hex();
+        assert!(*old != *native_key);
+        assert!(*old != *other.mesh_state_key(ID, ORG, ID, ID).await.unwrap().to_hex());
+        let (result, ()) = tokio::join!(op.logout(), async {
+            let req = server.next().await;
+            assert_eq!(req.path, "/v1/auth/operator/logout");
+            req.bearer(&token(1));
+            req.reply(204, json!(null)).await;
+        });
+        result.unwrap();
+        assert_eq!(op.session().await.unwrap_err(), Error::SignedOut);
+        assert!(op.mesh_state_lock().await.unwrap().read::<serde_json::Value>().await.unwrap().is_none());
+        assert!(*old != *op.mesh_state_key(ID, ORG, ID, ID).await.unwrap().to_hex());
+        assert!(*native_key == *native.mesh_state_key(ID, ORG, ID, ID).await.unwrap().to_hex());
     }
 
     #[tokio::test]

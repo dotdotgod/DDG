@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/netip"
 	"net/url"
@@ -92,7 +93,7 @@ type operator struct {
 	lifetime            *orgLifetime
 	switching           bool
 	sessions            map[string]*session
-	openNode            func(context.Context, string, nodeConfig) (*tsnet.Server, *local.Client, nodeInfo, error)
+	openNode            func(context.Context, string, nodeConfig, *[32]byte, string) (*tsnet.Server, *local.Client, nodeInfo, error)
 }
 
 func newOperator(ctx context.Context, dir string, port int) *operator {
@@ -214,7 +215,7 @@ func cloudOriginOK(s string) bool {
 	return authority == host || authority == host+":"+u.Port()
 }
 func tag(role, org string) string { return "tag:" + role + "-" + strings.ReplaceAll(org, "-", "") }
-func (o *operator) bind(ctx context.Context, p scope, meshID string, c nodeConfig) (nodeInfo, error) {
+func (o *operator) bind(ctx context.Context, p scope, meshID string, c nodeConfig, stateKey *[32]byte) (nodeInfo, error) {
 	o.stateMu.Lock()
 	lifetime := o.lifetime
 	if !o.contextOK(p) || ctx.Err() != nil || lifetime.ctx.Err() != nil {
@@ -277,7 +278,8 @@ func (o *operator) bind(ctx context.Context, p scope, meshID string, c nodeConfi
 	if join.Err() != nil {
 		return nodeInfo{}, unavailable
 	}
-	node, lc, info, e := o.openNode(join, filepath.Join(root, meshID), c)
+	aad := fmt.Sprintf("ddg-mesh-state-v1|op|%s|%s|%s|%s|%s", p.CloudOrigin, p.AccountID, p.OrganizationID, p.OperatorSessionID, meshID)
+	node, lc, info, e := o.openNode(join, filepath.Join(root, meshID), c, stateKey, aad)
 	o.stateMu.Lock()
 	if !o.contextOK(p) || o.lifetime != lifetime || lifetime.pendingBinds[p.OperatorSessionID] != meshID || ctx.Err() != nil || lifetime.ctx.Err() != nil {
 		e = stale
@@ -481,6 +483,7 @@ func (o *operator) ipc(ctx context.Context, method string, raw json.RawMessage, 
 		var p struct {
 			scope
 			MeshNodeID string
+			StateKey   string `json:"stateKey"`
 			nodeConfig
 		}
 		if e := decode(raw, &p); e != nil {
@@ -492,12 +495,15 @@ func (o *operator) ipc(ctx context.Context, method string, raw json.RawMessage, 
 		if !current {
 			return stale
 		}
-		if !p.nodeConfig.valid() {
+		var stateKey [32]byte
+		defer clear(stateKey[:])
+		if !p.nodeConfig.valid() || decodeStateKey(p.StateKey, &stateKey) != nil {
 			return invalid
 		}
+		p.StateKey = ""
 		join, cancel := bindRequestContext(ctx, r)
 		defer cancel()
-		v, e := o.bind(join, p.scope, p.MeshNodeID, p.nodeConfig)
+		v, e := o.bind(join, p.scope, p.MeshNodeID, p.nodeConfig, &stateKey)
 		if e != nil {
 			return e
 		}

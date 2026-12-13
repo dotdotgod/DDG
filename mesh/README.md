@@ -7,9 +7,11 @@ ARM64 race verification: run `sh scripts/test-race-arm64.sh` from `mesh/`; it ru
 ## Launch and IPC
 
 - `operator-serve --run-dir <absolute-private-dir> --state-dir <absolute-private-dir> [--preview-port 18080]`
-- `host-serve --run-dir <absolute-private-dir> --state-dir <absolute-private-dir> --organization-id <uuid> --machine-id <uuid> --mesh-node-id <uuid> --control-url <https-url> --hostname <name>`; pass the initial single-use Headscale key in `DDG_MESH_AUTH_KEY`. State is scoped to the Cloud mesh node incarnation. Do not share state between sidecar instances.
+- `host-serve --run-dir <absolute-private-dir> --state-dir <absolute-private-dir> --organization-id <uuid> --machine-id <uuid> --mesh-node-id <uuid> --control-url <https-url> --hostname <name>`; write `{"authKey":"<single-use Headscale key or empty string>","stateKey":"<64 lowercase hex characters>"}` to a private stdin pipe as one LF-terminated JSON line (at most 64 KiB), then close the writer immediately. The sidecar requires EOF within five seconds. Do not pass keys in flags or environment variables.
 - Private parent directories must already exist if creating a leaf; existing insecure leaves and state are rejected. Local IPC uses `mesh-host.sock` / `mesh-operator.sock`: private Unix sockets with peer UID checks or user-only Windows named pipes with peer SID checks (Core path naming). The host forwards port 41600 only to the fixed public `host.sock` in its run directory.
 - One JSON object plus LF per connection: `{"method":"name","params":{}}`. Reply: `{"result":...}` or `{"error":"code"}`. Close to cancel a subscription or a forward. For raw `dial_host`, consume exactly one reply line, including LF, then use the remaining bytes as the DDG host stream; do not discard buffered bytes. Rust owns the final `expected_host_id` check before sending RPC frames.
+
+Node state is stored in `tailscaled.state.enc` (AES-256-GCM, authenticated to the node scope). An existing `tailscaled.state` makes the node fail closed: the sidecar does not read, fall back to, or migrate plaintext state. Do not share node state directories between sidecar instances.
 
 ### Host
 
@@ -41,7 +43,7 @@ Every session method includes flat `daemonBootId,epoch,cloudOrigin,accountId,org
 
 | Method | Additional params | Success |
 |---|---|---|
-| `bind_session` | `meshNodeId,controlUrl,hostname,authKey` | `{nodePublicKey,meshIp}`; pending node, not yet usable |
+| `bind_session` | `meshNodeId,controlUrl,hostname,authKey,stateKey` (64 lowercase hex characters for `stateKey`) | `{nodePublicKey,meshIp}`; pending node, not yet usable |
 | `activate_session` | none; caller has completed Cloud confirm | `true` |
 | `deactivate_session` | none | `true` after local drain |
 | `dial_host` | `target` | `true`, then raw bytes |

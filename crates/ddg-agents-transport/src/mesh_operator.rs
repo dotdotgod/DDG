@@ -375,6 +375,11 @@ impl MeshOperator {
         params["controlUrl"] = json!(node.control_url);
         params["hostname"] = json!(format!("ddg-{}", node.mesh_node_id));
         params["authKey"] = json!(join.as_ref().map_or("", |j| j.pre_auth_key()));
+        params["stateKey"] = json!(self.operator
+            .mesh_state_key(session.account.user_id, org, session.session_id, id)
+            .await?
+            .to_hex()
+            .as_str());
         let (info, _) = mesh::open::<Value>(
             &self.socket,
             "bind_session",

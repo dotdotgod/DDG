@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -15,6 +17,46 @@ import (
 
 	"tailscale.com/logtail"
 )
+
+const maxHostBootstrap = 64 << 10
+
+func readHostBootstrap(ctx context.Context, stdin io.Reader, key *[32]byte) (string, error) {
+	line := make(chan []byte)
+	// Inherited stdin pipes do not support Go read deadlines on every platform.
+	// If startup times out, run returns and the process exits without waiting for stdin.
+	go func() {
+		b := make([]byte, maxHostBootstrap+1)
+		n, err := io.ReadFull(stdin, b)
+		if err == io.ErrUnexpectedEOF {
+			b = b[:n]
+		} else {
+			clear(b)
+			b = nil
+		}
+		select {
+		case line <- b:
+		case <-ctx.Done():
+			clear(b)
+		}
+	}()
+	select {
+	case <-ctx.Done():
+		return "", invalid
+	case b := <-line:
+		defer clear(b)
+		if ctx.Err() != nil || len(b) == 0 || bytes.IndexByte(b, '\n') != len(b)-1 {
+			return "", invalid
+		}
+		var p struct {
+			AuthKey  *string `json:"authKey"`
+			StateKey string  `json:"stateKey"`
+		}
+		if decode(b, &p) != nil || p.AuthKey == nil || decodeStateKey(p.StateKey, key) != nil {
+			return "", invalid
+		}
+		return *p.AuthKey, nil
+	}
+}
 
 func main() {
 	if err := run(); err != nil {
@@ -49,7 +91,7 @@ func run() error {
 	}
 	logtail.Disable()
 	// Never let tsnet use a different session's ambient credentials.
-	for _, name := range []string{"TS_AUTHKEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE"} {
+	for _, name := range []string{"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE", "DDG_MESH_AUTH_KEY", "DDG_MESH_STATE_KEY"} {
 		if err := os.Unsetenv(name); err != nil {
 			return err
 		}
@@ -72,15 +114,20 @@ func run() error {
 		}
 		nodeCtx, stop := context.WithTimeout(ctx, 120*time.Second)
 		defer stop()
-		joinKey := os.Getenv("DDG_MESH_AUTH_KEY")
-		if err := os.Unsetenv("DDG_MESH_AUTH_KEY"); err != nil {
-			return err
-		}
-		cfg := nodeConfig{*controlURL, *hostname, joinKey}
+		cfg := nodeConfig{ControlURL: *controlURL, Hostname: *hostname}
 		if !cfg.valid() {
 			return invalid
 		}
-		s, lc, info, e := openNode(nodeCtx, filepath.Join(*state, *meshID), cfg)
+		bootstrapCtx, stopBootstrap := context.WithTimeout(ctx, 5*time.Second)
+		var stateKey [32]byte
+		cfg.AuthKey, e = readHostBootstrap(bootstrapCtx, os.Stdin, &stateKey)
+		stopBootstrap()
+		if e != nil {
+			return e
+		}
+		aad := fmt.Sprintf("ddg-mesh-state-v1|host|%s|%s|%s", *org, *machine, *meshID)
+		s, lc, info, e := openNode(nodeCtx, filepath.Join(*state, *meshID), cfg, &stateKey, aad)
+		cfg.AuthKey = ""
 		stop()
 		if e != nil {
 			return e
