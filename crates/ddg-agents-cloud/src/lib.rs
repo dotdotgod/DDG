@@ -4,6 +4,8 @@ pub mod client;
 pub mod control;
 pub mod enrollment;
 pub mod mesh;
+mod mesh_key;
+pub use mesh_key::MeshStateKey;
 pub mod origin;
 pub mod store;
 

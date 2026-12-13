@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -28,7 +29,7 @@ func TestOrgSwitchFencesStalledBind(t *testing.T) {
 	started, release := stallBind(t, o, node, lc, info)
 	bind := func(p scope, meshID string) <-chan error {
 		done := make(chan error, 1)
-		go func() { _, err := o.bind(t.Context(), p, meshID, nodeConfig{}); done <- err }()
+		go func() { _, err := o.bind(t.Context(), p, meshID, nodeConfig{}, fixtureStateKey()); done <- err }()
 		return done
 	}
 	bound := bind(p, meshID)
@@ -101,8 +102,9 @@ func TestIPCDisconnectCancelsBind(t *testing.T) {
 	if err := json.NewEncoder(c).Encode(map[string]any{"method": "bind_session", "params": struct {
 		scope
 		MeshNodeID string
+		StateKey   string `json:"stateKey"`
 		nodeConfig
-	}{p, meshID, nodeConfig{ControlURL: "https://fixture.test"}}}); err != nil {
+	}{p, meshID, fixtureStateKeyHex, nodeConfig{ControlURL: "https://fixture.test"}}}); err != nil {
 		t.Fatal(err)
 	}
 	join := waitBindTest(t, started)
@@ -113,7 +115,10 @@ func TestIPCDisconnectCancelsBind(t *testing.T) {
 		meshID string
 	}{{p, meshID}, {p, uuid.NewString()}, {other, meshID}} {
 		duplicate := make(chan error, 1)
-		go func() { _, err := o.bind(t.Context(), pair.p, pair.meshID, nodeConfig{}); duplicate <- err }()
+		go func() {
+			_, err := o.bind(t.Context(), pair.p, pair.meshID, nodeConfig{}, fixtureStateKey())
+			duplicate <- err
+		}()
 		if err := waitBindTest(t, duplicate); err != denied {
 			t.Fatalf("duplicate reservation: %v", err)
 		}
@@ -127,8 +132,40 @@ func TestIPCDisconnectCancelsBind(t *testing.T) {
 	}
 
 	// The same pair can retry: no pending slot and no published session.
-	if _, err := o.bind(t.Context(), p, meshID, nodeConfig{}); err != unavailable {
+	if _, err := o.bind(t.Context(), p, meshID, nodeConfig{}, fixtureStateKey()); err != unavailable {
 		t.Fatalf("retry after disconnect: %v", err)
+	}
+}
+
+func TestOperatorBindValidatesStateKeyAndScope(t *testing.T) {
+	o, _, p := bindFixture(t)
+	meshID := uuid.NewString()
+	calls := make(chan string, 1)
+	o.openNode = func(_ context.Context, _ string, _ nodeConfig, key *[32]byte, aad string) (*tsnet.Server, *local.Client, nodeInfo, error) {
+		if *key != *fixtureStateKey() {
+			t.Error("unexpected decoded key")
+		}
+		calls <- aad
+		return nil, nil, nodeInfo{}, unavailable
+	}
+	for _, key := range []string{"", strings.ToUpper(fixtureStateKeyHex), fixtureStateKeyHex[:63], fixtureStateKeyHex} {
+		_, _, reply := ipcCall(t, o, "bind_session", struct {
+			scope
+			MeshNodeID string
+			StateKey   string `json:"stateKey,omitempty"`
+			nodeConfig
+		}{p, meshID, key, nodeConfig{ControlURL: "https://fixture.test"}})
+		want := `"invalid_request"`
+		if key == fixtureStateKeyHex {
+			want = `"unavailable"`
+		}
+		if string(reply["error"]) != want || len(reply) != 1 {
+			t.Fatal("unexpected bind reply")
+		}
+	}
+	wantAAD := strings.Join([]string{"ddg-mesh-state-v1", "op", p.CloudOrigin, p.AccountID, p.OrganizationID, p.OperatorSessionID, meshID}, "|")
+	if got := waitBindTest(t, calls); got != wantAAD {
+		t.Fatalf("operator AAD: %q", got)
 	}
 }
 
@@ -150,7 +187,7 @@ func stallBind(t *testing.T, o *operator, node *tsnet.Server, lc *local.Client, 
 	release := make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(unblock)
-	o.openNode = func(ctx context.Context, _ string, _ nodeConfig) (*tsnet.Server, *local.Client, nodeInfo, error) {
+	o.openNode = func(ctx context.Context, _ string, _ nodeConfig, _ *[32]byte, _ string) (*tsnet.Server, *local.Client, nodeInfo, error) {
 		started <- ctx
 		<-release
 		if node == nil {

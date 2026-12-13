@@ -82,7 +82,7 @@ func nodeFixture(t *testing.T) (string, *testcontrol.Server) {
 func testNode(t *testing.T, base, url, name string) (*tsnet.Server, *local.Client, nodeInfo) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	s, lc, info, e := openNode(ctx, filepath.Join(base, name), nodeConfig{ControlURL: url, Hostname: name})
+	s, lc, info, e := openNode(ctx, filepath.Join(base, name), nodeConfig{ControlURL: url, Hostname: name}, fixtureStateKey(), "test|"+name)
 	if e != nil {
 		t.Fatalf("start %s: %v", name, e)
 	}
@@ -188,7 +188,7 @@ func TestSidecarScenarios23(t *testing.T) {
 	}
 	bind := func(name string) (*session, scope, nodeInfo) {
 		p := scopeFor(o, &session{id: uuid.NewString()})
-		info, err := o.bind(t.Context(), p, uuid.NewString(), nodeConfig{ControlURL: url, Hostname: name})
+		info, err := o.bind(t.Context(), p, uuid.NewString(), nodeConfig{ControlURL: url, Hostname: name}, fixtureStateKey())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -631,7 +631,7 @@ func TestSidecarScenarios23(t *testing.T) {
 	}
 	p := scopeFor(restarted, &session{id: uuid.NewString()})
 	meshID := uuid.NewString()
-	if _, e = restarted.bind(t.Context(), p, meshID, nodeConfig{ControlURL: url, Hostname: "cli-next"}); e != nil {
+	if _, e = restarted.bind(t.Context(), p, meshID, nodeConfig{ControlURL: url, Hostname: "cli-next"}, fixtureStateKey()); e != nil {
 		t.Fatal(e)
 	}
 	ipcCall(t, restarted, "activate_session", p)

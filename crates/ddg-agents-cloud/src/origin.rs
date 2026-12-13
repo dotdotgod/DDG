@@ -116,6 +116,8 @@ pub struct Audience {
 enum Purpose {
     Operator(OperatorKind),
     Host(String),
+    MeshStateHost(String),
+    MeshStateOperator(OperatorKind),
 }
 
 impl Audience {
@@ -127,6 +129,21 @@ impl Audience {
     }
 
     pub fn host(origin: Origin, host_id: &str) -> Result<Self> {
+        Self::for_host(origin, host_id, Purpose::Host)
+    }
+
+    pub fn mesh_state_host(origin: Origin, host_id: &str) -> Result<Self> {
+        Self::for_host(origin, host_id, Purpose::MeshStateHost)
+    }
+
+    pub fn mesh_state_operator(origin: Origin, kind: OperatorKind) -> Self {
+        Self {
+            origin,
+            purpose: Purpose::MeshStateOperator(kind),
+        }
+    }
+
+    fn for_host(origin: Origin, host_id: &str, purpose: fn(String) -> Purpose) -> Result<Self> {
         if !(8..=128).contains(&host_id.encode_utf16().count())
             || host_id.chars().any(char::is_control)
         {
@@ -134,7 +151,7 @@ impl Audience {
         }
         Ok(Self {
             origin,
-            purpose: Purpose::Host(host_id.to_owned()),
+            purpose: purpose(host_id.to_owned()),
         })
     }
 
@@ -147,13 +164,16 @@ impl Audience {
             Purpose::Operator(OperatorKind::Cli) => "ddg-cloud-cli",
             Purpose::Operator(OperatorKind::Native) => "ddg-cloud-native",
             Purpose::Host(_) => "ddg-cloud-host",
+            Purpose::MeshStateHost(_) => "ddg-mesh-state-host",
+            Purpose::MeshStateOperator(OperatorKind::Cli) => "ddg-mesh-state-cli",
+            Purpose::MeshStateOperator(OperatorKind::Native) => "ddg-mesh-state-native",
         }
     }
 
     pub fn account(&self) -> String {
         match &self.purpose {
-            Purpose::Operator(_) => format!("op:{}", self.origin.key()),
-            Purpose::Host(id) => format!("host:{}:{id}", self.origin.key()),
+            Purpose::Operator(_) | Purpose::MeshStateOperator(_) => format!("op:{}", self.origin.key()),
+            Purpose::Host(id) | Purpose::MeshStateHost(id) => format!("host:{}:{id}", self.origin.key()),
         }
     }
 
@@ -162,12 +182,15 @@ impl Audience {
             Purpose::Operator(OperatorKind::Cli) => "operator_cli",
             Purpose::Operator(OperatorKind::Native) => "operator_native",
             Purpose::Host(_) => "host",
+            Purpose::MeshStateHost(_) => "mesh_state_host",
+            Purpose::MeshStateOperator(OperatorKind::Cli) => "mesh_state_cli",
+            Purpose::MeshStateOperator(OperatorKind::Native) => "mesh_state_native",
         }
     }
 
     pub(crate) fn host_id(&self) -> Option<&str> {
         match &self.purpose {
-            Purpose::Host(id) => Some(id),
+            Purpose::Host(id) | Purpose::MeshStateHost(id) => Some(id),
             _ => None,
         }
     }

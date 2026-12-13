@@ -19,11 +19,13 @@ use std::{
     time::Duration,
 };
 use tokio::{
+    io::AsyncWriteExt,
     process::{Child, Command},
     sync::{Mutex, OwnedMutexGuard},
     task::JoinHandle,
 };
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,6 +80,19 @@ impl Drop for Pause {
             });
         }
     }
+}
+
+fn bootstrap_line(auth_key: &str, state_key: &str) -> Result<Zeroizing<Vec<u8>>, RpcError> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Bootstrap<'a> {
+        auth_key: &'a str,
+        state_key: &'a str,
+    }
+    let mut wire = Zeroizing::new(Vec::new());
+    serde_json::to_writer(&mut *wire, &Bootstrap { auth_key, state_key }).map_err(unavailable)?;
+    wire.push(b'\n');
+    Ok(wire)
 }
 
 fn unavailable(_: impl std::fmt::Display) -> RpcError {
@@ -279,7 +294,7 @@ impl MeshSupervisor {
                     .state
                     .join("mesh-host")
                     .join(node.mesh_node_id.to_string())
-                    .join("tailscaled.state")
+                    .join("tailscaled.state.enc")
                     .is_file()
             {
                 return self.launch(running, host, node, None).await;
@@ -334,6 +349,12 @@ impl MeshSupervisor {
         let bin = std::env::var_os("DDG_MESH_BIN")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(format!("ddg-mesh{}", std::env::consts::EXE_SUFFIX)));
+        let state_key = host
+            .mesh_state_key(node.organization_id, node.machine_id, node.mesh_node_id)
+            .await
+            .map_err(unavailable)?;
+        let bootstrap = bootstrap_line(key.unwrap_or_default(), &state_key.to_hex())?;
+        drop(state_key);
         let socket = self.socket();
         let mut cmd = Command::new(bin);
         cmd.arg("host-serve")
@@ -351,7 +372,7 @@ impl MeshSupervisor {
             .arg(&node.control_url)
             .arg("--hostname")
             .arg(format!("ddg-{}", node.mesh_node_id))
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true)
@@ -371,10 +392,12 @@ impl MeshSupervisor {
                 cmd.env(name, value);
             }
         }
-        if let Some(key) = key {
-            cmd.env("DDG_MESH_AUTH_KEY", key);
-        }
-        let child = cmd.spawn().map_err(unavailable)?;
+        let mut child = cmd.spawn().map_err(unavailable)?;
+        let mut stdin = child.stdin.take().ok_or_else(|| unavailable("missing bootstrap pipe"))?;
+        stdin.write_all(&bootstrap).await.map_err(unavailable)?;
+        stdin.flush().await.map_err(unavailable)?;
+        drop(stdin); // EOF completes the bootstrap protocol.
+        drop(bootstrap);
         let (lease_tx, lease_status) = tokio::sync::watch::channel(Value::Null);
         *running = Some(Running {
             child,
@@ -653,6 +676,17 @@ impl MeshSupervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_is_exactly_one_json_line() {
+        let state_key = "ab".repeat(32);
+        for auth_key in ["", "fixture\nkey"] {
+            let wire = bootstrap_line(auth_key, &state_key).unwrap();
+            assert_eq!(wire.last(), Some(&b'\n'));
+            assert_eq!(wire.iter().filter(|&&b| b == b'\n').count(), 1);
+            assert_eq!(serde_json::from_slice::<Value>(&wire).unwrap(), json!({"authKey":auth_key,"stateKey":state_key}));
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]
