@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/syslimits.h>
 #include <unistd.h>
@@ -133,7 +134,10 @@ static DdgDropKind classify(NSPasteboard *board) {
 
 static BOOL stagingRoot(char out[PATH_MAX], BOOL create) {
     char temp[PATH_MAX];
-    if (!realpath(NSTemporaryDirectory().fileSystemRepresentation, temp)) return NO;
+    const char *configuredTemp = getenv("TMPDIR");
+    const char *tempRoot = configuredTemp && configuredTemp[0] == '/'
+        ? configuredTemp : NSTemporaryDirectory().fileSystemRepresentation;
+    if (!realpath(tempRoot, temp)) return NO;
     int length = snprintf(out, PATH_MAX, "%s/ddg-file-drops", temp);
     if (length < 0 || length >= PATH_MAX) return NO;
     if (create && mkdir(out, 0700) != 0 && errno != EEXIST) return NO;
