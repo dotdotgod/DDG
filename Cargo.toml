@@ -15,10 +15,12 @@ members = [
     "native",
 ]
 
-exclude = ["crates/vendor/gpui"]
+exclude = ["crates/vendor/block", "crates/vendor/gpui", "crates/vendor/proc-macro-error2"]
 
 [patch.crates-io]
+block = { path = "crates/vendor/block" }
 gpui = { path = "crates/vendor/gpui" }
+proc-macro-error2 = { path = "crates/vendor/proc-macro-error2" }
 
 [workspace.package]
 version = "0.1.0"
