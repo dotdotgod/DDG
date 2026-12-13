@@ -1,7 +1,37 @@
 use crate::{Error, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
 use url::Url;
+
+pub const DEFAULT_CLOUD_ORIGIN: &str = "https://agent.dotdotgod.com";
+
+/// Resolve operator configuration without treating an invalid override as absent.
+pub fn resolve_cloud_origin(explicit: Option<&str>) -> Result<Origin> {
+    if explicit.is_some() {
+        return resolve(explicit, None);
+    }
+    resolve(None, std::env::var_os("DDG_CLOUD_URL").as_deref())
+}
+
+fn resolve(explicit: Option<&str>, env: Option<&OsStr>) -> Result<Origin> {
+    let raw = match (explicit, env) {
+        (Some(raw), _) => raw,
+        (None, Some(raw)) => raw.to_str().ok_or(Error::Origin)?,
+        (None, None) => DEFAULT_CLOUD_ORIGIN,
+    };
+    // The URL parser can normalize whitespace, missing slashes and dot paths.
+    // Configuration accepts only an origin, not a URL that normalizes to one.
+    let (_, authority) = raw.split_once("://").ok_or(Error::Origin)?;
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    if authority.is_empty()
+        || authority.contains(['/', '\\', '@', '?', '#'])
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(Error::Origin);
+    }
+    Origin::parse(raw)
+}
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
 #[serde(transparent)]
@@ -146,6 +176,58 @@ impl Audience {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_and_override_precedence() {
+        assert_eq!(resolve(None, None), Origin::parse(DEFAULT_CLOUD_ORIGIN));
+        let env = OsStr::new("https://env.example");
+        assert_eq!(
+            resolve(None, Some(env)),
+            Origin::parse("https://env.example")
+        );
+        assert_eq!(
+            resolve(Some("https://flag.example"), Some(env)),
+            Origin::parse("https://flag.example"),
+        );
+        assert_eq!(
+            resolve(Some("http://127.0.0.1:8084/"), Some(OsStr::new(""))),
+            Origin::parse("http://127.0.0.1:8084"),
+        );
+    }
+
+    #[test]
+    fn invalid_overrides_never_fall_back() {
+        for raw in [
+            "",
+            " 	",
+            "not a URL",
+            "http://example.com",
+            "https://example.com/path",
+            " https://example.com",
+            "https://exam	ple.com",
+            "https:///example.com",
+            "https://example.com/a/..",
+            "https://@example.com",
+        ] {
+            assert_eq!(
+                resolve(Some(raw), Some(OsStr::new(DEFAULT_CLOUD_ORIGIN))),
+                Err(Error::Origin)
+            );
+            assert_eq!(resolve(None, Some(OsStr::new(raw))), Err(Error::Origin));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_override_is_an_error_unless_explicit_is_present() {
+        use std::os::unix::ffi::OsStrExt;
+        let env = Some(OsStr::from_bytes(b"https://example.com/\xff"));
+        assert_eq!(resolve(None, env), Err(Error::Origin));
+        assert_eq!(
+            resolve(Some("https://flag.example"), env),
+            Origin::parse("https://flag.example")
+        );
+    }
 
     #[test]
     fn explicit_port_loopback_and_canonical_origin() {

@@ -107,6 +107,7 @@ pub type ReloadState = Arc<tokio::sync::Mutex<Option<Prepared>>>;
 pub struct Prepared {
     _drain: OwnedRwLockWriteGuard<()>,
     _cloud: ddg_agents_cloud::control::Pause,
+    _mesh: crate::mesh_supervisor::Pause,
     pub deadline: Instant,
 }
 
@@ -184,7 +185,7 @@ async fn reply(stream: &mut AsyncStream, id: serde_json::Value, result: Result<s
     let _ = timeout(TIMEOUT, stream.write_all(&bytes)).await;
 }
 
-pub async fn handle(host: Arc<HostService>, stream: AsyncStream, prepared: ReloadState, cloud: Arc<crate::cloud_worker::CloudManager>) -> Option<UpdateRequest> {
+pub async fn handle(host: Arc<HostService>, stream: AsyncStream, prepared: ReloadState, cloud: Arc<crate::cloud_worker::CloudManager>, mesh: Arc<crate::mesh_supervisor::MeshSupervisor>) -> Option<UpdateRequest> {
     let peer = peer_credentials(&stream).ok();
     let mut reader = BufReader::new(stream);
     let mut request = header(&mut reader).await?;
@@ -205,7 +206,8 @@ pub async fn handle(host: Arc<HostService>, stream: AsyncStream, prepared: Reloa
         }
     }
     let result = match request.method.as_str() {
-        "prepare_reload" => prepare_reload(&host, &prepared, &cloud).await,
+        "prepare_reload" => prepare_reload(&host, &prepared, &cloud, &mesh).await,
+        method if method.starts_with("mesh.") => mesh.request(method, &request.params).await,
         "cloud.status" | "cloud.enroll_begin" | "cloud.enroll_complete" | "cloud.heartbeat_now" | "cloud.local_clear" => {
             cloud.request(&request.method, &request.params).await
         }
@@ -367,6 +369,7 @@ async fn prepare_reload(
     host: &HostService,
     prepared: &ReloadState,
     cloud: &crate::cloud_worker::CloudManager,
+    mesh: &Arc<crate::mesh_supervisor::MeshSupervisor>,
 ) -> Result<serde_json::Value, RpcError> {
     let mut state = prepared.lock().await;
     if state.as_ref().is_some_and(|p| p.deadline > Instant::now()) {
@@ -374,6 +377,8 @@ async fn prepare_reload(
     }
     state.take();
     let deadline = Instant::now() + TIMEOUT;
+    let mesh_pause = tokio::time::timeout_at(deadline, mesh.pause()).await
+        .map_err(|_| draining())??;
     let cloud_pause = cloud.pause().await?;
     let drain = tokio::time::timeout_at(deadline, host.reload_gate.clone().write_owned())
         .await.map_err(|_| RpcError::new(ErrorKind::Unavailable, "host operations did not drain", None))?;
@@ -391,7 +396,7 @@ async fn prepare_reload(
     })?;
     host.flush_catalog().map_err(internal)?;
     let deadline = Instant::now() + WATCHDOG;
-    *state = Some(Prepared { _drain: drain, _cloud: cloud_pause, deadline });
+    *state = Some(Prepared { _drain: drain, _cloud: cloud_pause, _mesh: mesh_pause, deadline });
     let weak = Arc::downgrade(prepared);
     tokio::spawn(async move {
         tokio::time::sleep_until(deadline).await;
@@ -439,6 +444,7 @@ pub async fn handle_update(
             *binding = Some(Binding::bind(&host.paths)?);
         }
         if result.is_ok() {
+            if let Some(guard) = prepared.as_mut() { guard._mesh.handed_off(); }
             host.clear_tokens();
         } else {
             prepared.take();

@@ -440,8 +440,18 @@ pub async fn dial_with_policy(
     client_id: &str,
     policy: DialPolicy,
 ) -> Result<FramedTransport, DialError> {
+    dial_scoped(profile, client_id, policy, None).await
+}
+
+pub async fn dial_scoped(
+    profile: &HostProfile,
+    client_id: &str,
+    policy: DialPolicy,
+    operator: Option<&crate::mesh::OperatorDial>,
+) -> Result<FramedTransport, DialError> {
     let expected = profile.expected_host_id.as_deref();
-    if policy == DialPolicy::RequirePinnedHostId && expected.is_none_or(|id| id.trim().is_empty()) {
+    let cloud = matches!(profile.transport, HostTransport::CloudMesh { .. });
+    if (cloud || policy == DialPolicy::RequirePinnedHostId) && expected.is_none_or(|id| id.trim().is_empty()) {
         return Err(DialError::new(
             DialErrorKind::SecurityBlocked,
             "a pinned expected_host_id is required",
@@ -456,6 +466,21 @@ pub async fn dial_with_policy(
         Box<dyn AsyncWrite + Unpin + Send>,
         TransportGuard,
     ) = match &profile.transport {
+        HostTransport::CloudMesh { cloud_origin, organization_id, machine_id, headscale_node_id, node_public_key, mesh_ip } => {
+            let operator = operator.filter(|op| &op.scope.cloud_origin == cloud_origin && &op.scope.organization_id == organization_id)
+                .ok_or_else(|| DialError::new(DialErrorKind::SecurityBlocked, "a matching mesh operator session is required"))?;
+            let mut params = json!(&operator.scope);
+            params["target"] = json!({"machineId":machine_id,"meshNodeId":operator.target_mesh_node_id,
+                "headscaleNodeId":headscale_node_id,"nodePublicKey":node_public_key,"meshIp":mesh_ip});
+            let (accepted, stream) = crate::mesh::open::<bool>(&operator.socket, "dial_host", params, Duration::from_secs(4)).await
+                .map_err(|e| DialError::new(match e {
+                    crate::mesh::Error::Denied | crate::mesh::Error::Stale | crate::mesh::Error::Invalid => DialErrorKind::SecurityBlocked,
+                    _ => DialErrorKind::Unavailable,
+                }, e.to_string()))?;
+            if !accepted { return Err(DialError::new(DialErrorKind::SecurityBlocked, "mesh dial rejected")); }
+            let (r, w) = tokio::io::split(stream);
+            (Box::new(r), Box::new(w), TransportGuard::default())
+        }
         HostTransport::Local { sock_path } => {
             let stream = match sock_path {
                 Some(path) => connect_async(Path::new(path)).await.map_err(|e| {
@@ -534,7 +559,16 @@ pub async fn dial_with_policy(
             spawn_stdio_command(cmd).await?
         }
     };
-    handshake(read_half, write_half, guard, client_id, expected).await
+    let result = handshake(read_half, write_half, guard, client_id, expected).await;
+    if cloud {
+        result.map_err(|error| DialError::new(error.kind, match error.kind {
+            DialErrorKind::HostIdMismatch => "mesh host identity does not match its pin",
+            DialErrorKind::ProtocolIncompatible => "mesh host protocol is incompatible",
+            _ => "mesh host handshake failed",
+        }))
+    } else {
+        result
+    }
 }
 
 async fn handshake(
@@ -703,6 +737,52 @@ mod tests {
                 Some("host_security_blocked")
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mesh_pin_and_ipc_ack_gate_host_frames() {
+        use tokio::io::AsyncReadExt;
+        let dir = std::env::temp_dir().join(format!("mesh-pin-{}", std::process::id()));
+        ddg_agents_os::fs::ensure_private_dir(&dir).unwrap();
+        let path = dir.join("mesh-operator.sock");
+        let listener = ddg_agents_os::ipc::LocalListener::bind(&path).unwrap().into_tokio().unwrap();
+        let scope = crate::mesh::Scope { daemon_boot_id: "boot".into(), epoch: 9, cloud_origin: "https://fixture.invalid".into(), account_id: "account".into(), organization_id: "org".into(), operator_session_id: "session".into() };
+        let operator = crate::mesh::OperatorDial { socket: path, scope, target_mesh_node_id: "host-node".into() };
+        let mut profile = HostProfile { transport: HostTransport::CloudMesh { cloud_origin: "https://fixture.invalid".into(), organization_id: "org".into(), machine_id: "machine".into(), headscale_node_id: "42".into(), node_public_key: "fixture-key".into(), mesh_ip: "100.64.0.4".parse().unwrap() }, ..HostProfile::local_default() };
+        for pin in [None, Some(" \t".into())] {
+            profile.expected_host_id = pin;
+            assert!(profile.validate().is_err());
+            assert_eq!(dial_scoped(&profile, "fixture", DialPolicy::Standard, Some(&operator)).await.err().unwrap().kind, DialErrorKind::SecurityBlocked);
+        }
+        profile.expected_host_id = Some("expected-fixture".into());
+        for denied in [true, false] {
+            let server = async {
+                let (conn, _) = listener.accept().await.unwrap();
+                let mut conn = BufReader::new(conn);
+                let req = crate::mesh::event::<Value>(&mut conn).await.unwrap().unwrap();
+                assert_eq!(req["method"], "dial_host");
+                assert_eq!(req["params"]["target"]["headscaleNodeId"], "42");
+                assert_eq!(req["params"]["target"]["meshNodeId"], "host-node");
+                assert_eq!(req["params"]["epoch"], 9);
+                if denied {
+                    conn.write_all(b"{\"error\":\"access_denied\"}\n").await.unwrap();
+                } else {
+                    conn.write_all(b"{\"result\":true}\n").await.unwrap();
+                    let hello = crate::mesh::event::<Request>(&mut conn).await.unwrap().unwrap();
+                    assert_eq!(hello.method, "hello");
+                    let result = json!({"protocol_version":PROTOCOL_VERSION,"host_id":"wrong-fixture","boot_generation":1,"conn_id":2,"features":[]});
+                    conn.write_all(format!("{}\n", json!(Response::ok(json!(1), result))).as_bytes()).await.unwrap();
+                }
+                assert_eq!(conn.read(&mut [0]).await.unwrap(), 0);
+            };
+            let (_, result) = tokio::join!(server, dial_scoped(&profile, "fixture", DialPolicy::Standard, Some(&operator)));
+            let err = result.err().unwrap();
+            assert_eq!(err.kind, if denied { DialErrorKind::SecurityBlocked } else { DialErrorKind::HostIdMismatch });
+            assert!(!err.to_string().contains("fixture"));
+        }
+        drop(listener);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

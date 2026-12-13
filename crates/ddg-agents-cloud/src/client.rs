@@ -34,6 +34,13 @@ impl Client {
         &self.origin
     }
 
+    pub async fn system_meta(&self) -> Result<crate::mesh::SystemMeta> {
+        self.send::<()>(Method::GET, "/v1/system/meta", None, None)
+            .await?
+            .json(200)
+            .await
+    }
+
     pub(crate) fn browser_url(&self, raw: &str, path: &str) -> Result<Url> {
         let base = Url::parse(self.origin.as_str()).map_err(|_| Error::Protocol)?;
         let url = base.join(raw).map_err(|_| Error::Protocol)?;

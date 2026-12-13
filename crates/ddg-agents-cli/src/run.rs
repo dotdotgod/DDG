@@ -1,7 +1,7 @@
 use crate::{
     agent,
     args::Args,
-    attach, config_path, connect, dimensions, load_config,
+    attach, config_path, connect, dimensions,
     output::{Error, Output, Result, cell, tab_error},
     selected,
 };
@@ -97,7 +97,7 @@ pub async fn run(args: &Args<'_>, out: Output, tty: bool) -> Result {
     let background = args.has("bg");
     check_attach(background, tty, args.json)?;
     let size = dimensions(args)?;
-    let config = load_config(&config_path(args)?)?;
+    let config = crate::load_selected_config(args, &config_path(args)?).await?;
     let host: &HostProfile = selected(args, &config)?;
     let launch = agent::resolve(&agent::load(args)?, args.pos.first().copied(), args, host)?;
     let (client, events) = connect(host).await?;

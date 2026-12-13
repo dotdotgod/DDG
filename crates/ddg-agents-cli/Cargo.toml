@@ -23,6 +23,9 @@ sha2 = "0.10"
 tempfile = "3"
 tokio = { workspace = true }
 
+[dev-dependencies]
+ddg-agents-cloud = { path = "../ddg-agents-cloud", features = ["test-store"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 

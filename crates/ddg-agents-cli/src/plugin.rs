@@ -1,5 +1,5 @@
 use crate::{
-    Args, HostError, config_path, connect, load_config, ordered,
+    Args, HostError, config_path, connect, ordered,
     output::{Error, Output, Result},
     profile, selected,
 };
@@ -145,7 +145,7 @@ pub async fn run(args: &Args<'_>, out: Output) -> Result {
         None
     };
 
-    let config = load_config(&config_path(args)?)?;
+    let config = crate::load_selected_config(args, &config_path(args)?).await?;
     if args.action == PluginLs {
         let mut results = Vec::new();
         let mut errors = Vec::new();
@@ -292,6 +292,7 @@ enum AdminTarget<'a> {
 impl<'a> AdminTarget<'a> {
     fn new(host: &'a HostProfile, action: crate::Action) -> Result<Self> {
         match &host.transport {
+            HostTransport::CloudMesh { .. } => Err(Error::new("host_security_blocked", "plugin administration requires local or SSH access")),
             HostTransport::Local { sock_path } => {
                 let path = match sock_path {
                     Some(path) => Path::new(path).with_file_name("host-admin.sock"),

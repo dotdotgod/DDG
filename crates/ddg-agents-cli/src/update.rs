@@ -352,6 +352,7 @@ async fn change(
     target: &HostProfile,
 ) -> Result {
     let local = match &target.transport {
+        HostTransport::CloudMesh { .. } => return Err(Error::update(Code::HostSecurityBlocked, "updates require local or SSH access")),
         HostTransport::Local { sock_path: None } => true,
         HostTransport::Local {
             sock_path: Some(path),

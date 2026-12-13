@@ -431,6 +431,7 @@ impl Desktop {
                 let target = &pending.target.destination;
                 let machine = self.machine(&target.input.0)?;
                 let (location, copy) = match &machine.profile.transport {
+                    HostTransport::CloudMesh { .. } => ("Cloud Mesh".into(), "The remote host receives managed copies."),
                     HostTransport::Local { .. } => {
                         ("Local".into(), "DDG keeps managed copies on this host.")
                     }

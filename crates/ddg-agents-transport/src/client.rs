@@ -4,7 +4,7 @@
 
 use crate::AGENT_ACTIVITY_V1;
 use crate::dial::{
-    DialError, DialErrorKind, DialPolicy, FramedTransport, dial, dial_with_policy,
+    DialError, DialErrorKind, DialPolicy, FramedTransport,
     sanitize_dial_error,
 };
 use crate::presets::BUILTIN_AGENT_PRESETS;
@@ -458,6 +458,7 @@ pub struct HostClient {
     active: Mutex<Option<Arc<ActiveConn>>>,
     state: Mutex<ConnectionState>,
     closed: AtomicBool,
+    closed_signal: Notify,
     deferred_tab_credit: bool,
     event_tx: mpsc::UnboundedSender<HostEvent>,
 }
@@ -477,7 +478,7 @@ impl HostClient {
         client_id: impl Into<String>,
         policy: DialPolicy,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<HostEvent>), DialError> {
-        Self::connect_once_inner(profile, client_id, policy, false).await
+        Self::connect_once_inner(profile, client_id, policy, false, None).await
     }
 
     /// Connects once with tab DATA credit tied to the lifetime of each DATA receipt.
@@ -485,7 +486,16 @@ impl HostClient {
         profile: HostProfile,
         client_id: impl Into<String>,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<HostEvent>), DialError> {
-        Self::connect_once_inner(profile, client_id, DialPolicy::Standard, true).await
+        Self::connect_once_inner(profile, client_id, DialPolicy::Standard, true, None).await
+    }
+
+    pub async fn connect_mesh(
+        profile: HostProfile,
+        client_id: impl Into<String>,
+        operator: &crate::mesh::OperatorDial,
+        deferred_tab_credit: bool,
+    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<HostEvent>), DialError> {
+        Self::connect_once_inner(profile, client_id, DialPolicy::RequirePinnedHostId, deferred_tab_credit, Some(operator)).await
     }
 
     async fn connect_once_inner(
@@ -493,15 +503,17 @@ impl HostClient {
         client_id: impl Into<String>,
         policy: DialPolicy,
         deferred_tab_credit: bool,
+        operator: Option<&crate::mesh::OperatorDial>,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<HostEvent>), DialError> {
         let client_id = client_id.into();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let transport = dial_with_policy(&profile, &client_id, policy).await?;
+        let transport = crate::dial::dial_scoped(&profile, &client_id, policy, operator).await?;
         let client = Arc::new(Self {
             profile,
             active: Mutex::new(None),
             state: Mutex::new(ConnectionState::Connecting),
             closed: AtomicBool::new(false),
+            closed_signal: Notify::new(),
             deferred_tab_credit,
             event_tx,
         });
@@ -522,7 +534,7 @@ impl HostClient {
         profile: HostProfile,
         client_id: impl Into<String>,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<HostEvent>) {
-        Self::start_managed_inner(profile, client_id, false)
+        Self::start_managed_inner(profile, client_id, false, None)
     }
 
     /// Starts a managed client with tab DATA credit tied to each DATA receipt.
@@ -530,13 +542,18 @@ impl HostClient {
         profile: HostProfile,
         client_id: impl Into<String>,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<HostEvent>) {
-        Self::start_managed_inner(profile, client_id, true)
+        Self::start_managed_inner(profile, client_id, true, None)
+    }
+
+    pub fn start_managed_mesh(profile: HostProfile, operator: crate::mesh::OperatorDial) -> (Arc<Self>, mpsc::UnboundedReceiver<HostEvent>) {
+        Self::start_managed_inner(profile, "ddg-native", true, Some(operator))
     }
 
     fn start_managed_inner(
         profile: HostProfile,
         client_id: impl Into<String>,
         deferred_tab_credit: bool,
+        operator: Option<crate::mesh::OperatorDial>,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<HostEvent>) {
         let client_id = client_id.into();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -545,6 +562,7 @@ impl HostClient {
             active: Mutex::new(None),
             state: Mutex::new(ConnectionState::Connecting),
             closed: AtomicBool::new(false),
+            closed_signal: Notify::new(),
             deferred_tab_credit,
             event_tx,
         });
@@ -555,7 +573,12 @@ impl HostClient {
             let mut pinned_profile = profile;
 
             while !c.closed.load(Ordering::Relaxed) {
-                match dial(&pinned_profile, &client_id).await {
+                let result = tokio::select! {
+                    biased;
+                    _ = c.closed_signal.notified() => break,
+                    result = crate::dial::dial_scoped(&pinned_profile, &client_id, DialPolicy::Standard, operator.as_ref()) => result,
+                };
+                match result {
                     Ok(transport) => {
                         if c.closed.load(Ordering::Relaxed) {
                             break;
@@ -649,7 +672,10 @@ impl HostClient {
                         }
                     }
                 }
-                tokio::time::sleep(backoff).await;
+                tokio::select! {
+                    _ = c.closed_signal.notified() => break,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
                 backoff = (backoff * 2).min(Duration::from_secs(30));
             }
         });
@@ -765,6 +791,7 @@ impl HostClient {
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
+        self.closed_signal.notify_one();
         self.clear_active();
         self.set_state(ConnectionState::Disconnected("closed by client".into()));
     }
@@ -2664,6 +2691,7 @@ mod tests {
             closed: AtomicBool::new(false),
             deferred_tab_credit,
             event_tx,
+            closed_signal: Notify::new(),
         });
         let peer = install_mock_connection(&client, features);
         assert!(matches!(
@@ -4309,6 +4337,7 @@ mod tests {
                 reason: "network down".into(),
             }),
             closed: AtomicBool::new(false),
+            closed_signal: Notify::new(),
             deferred_tab_credit: false,
             event_tx: tx,
         };

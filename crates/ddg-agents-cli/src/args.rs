@@ -27,6 +27,14 @@ Commands:
   cloud machine enroll [--org <slug>] [--name <label>] [--no-open]
   cloud machine status [--sync] | ls [--org <slug>] | unenroll [--no-open]
     Cloud commands accept --origin <url> and --json, not -H.
+    Cloud origin: --origin, then DDG_CLOUD_URL, then https://agent.dotdotgod.com.
+    Empty or invalid overrides are errors.
+  cloud org use <org-id|personal>
+  cloud mesh status | enable | disable
+  preview expose <slug> <local-port> [--protocol http|tcp] [--label <text>]
+  preview unexpose <slug> | preview ls [-H cloud:<machine-id>]
+  forward cloud:<machine-id> <route-slug> [--local-port <port>]
+    TCP forwarding opens a loopback port without HTTP Origin or CSRF protection.
   machine (m) ls [--probe]
   machine add <target-or-quoted-ssh-command> [options]
   machine add --docker <container> [--ssh-host <host>] [options]
@@ -114,6 +122,14 @@ pub enum Action {
     CloudStatus,
     CloudLogout,
     CloudOrgLs,
+    CloudOrgUse,
+    MeshStatus,
+    MeshEnable,
+    MeshDisable,
+    PreviewExpose,
+    PreviewUnexpose,
+    PreviewLs,
+    Forward,
     CloudEnroll,
     CloudMachineStatus,
     CloudMachineLs,
@@ -315,6 +331,14 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
                 rest,
             ),
             ["cloud", "org", "ls", rest @ ..] => (CloudOrgLs, rest),
+            ["cloud", "org", "use", rest @ ..] => (CloudOrgUse, rest),
+            ["cloud", "mesh", "status", rest @ ..] => (MeshStatus, rest),
+            ["cloud", "mesh", "enable", rest @ ..] => (MeshEnable, rest),
+            ["cloud", "mesh", "disable", rest @ ..] => (MeshDisable, rest),
+            ["preview", "expose", rest @ ..] => (PreviewExpose, rest),
+            ["preview", "unexpose", rest @ ..] => (PreviewUnexpose, rest),
+            ["preview", "ls", rest @ ..] => (PreviewLs, rest),
+            ["forward", rest @ ..] => (Forward, rest),
             ["cloud", "machine", sub, rest @ ..] => (match *sub {
                 "enroll" => CloudEnroll, "status" => CloudMachineStatus,
                 "ls" => CloudMachineLs, "unenroll" => CloudUnenroll,
@@ -468,6 +492,11 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
         CloudUnenroll => (&["origin"], &["no-open"], 0, 0),
         CloudMachineLs => (&["origin", "org"], &[], 0, 0),
         CloudMachineStatus => (&["origin"], &["sync"], 0, 0),
+        CloudOrgUse => (&["origin"], &[], 1, 1),
+        MeshEnable | MeshStatus | MeshDisable | PreviewLs => (&["origin"], &[], 0, 0),
+        PreviewExpose => (&["protocol", "label"], &[], 2, 2),
+        PreviewUnexpose => (&[], &[], 1, 1),
+        Forward => (&["local-port", "origin"], &[], 2, 2),
         MachineLs => (&[], &["probe"], 0, 0),
         MachineAdd => (
             &[

@@ -1,5 +1,7 @@
 mod admin;
 mod cloud_worker;
+mod mesh_lease;
+mod mesh_supervisor;
 mod catalog_store;
 mod cli;
 mod connect;

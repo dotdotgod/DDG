@@ -99,7 +99,7 @@ impl MachineModal {
         m.label = profile.label.clone();
         m.expected_host_id = profile.expected_host_id.clone();
         match &profile.transport {
-            HostTransport::Local { .. } => {}
+            HostTransport::Local { .. } | HostTransport::CloudMesh { .. } => {}
             HostTransport::Ssh {
                 target,
                 port,

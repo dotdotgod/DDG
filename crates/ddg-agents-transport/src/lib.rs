@@ -6,6 +6,8 @@ pub mod client;
 pub mod dial;
 mod docker_bin;
 pub mod install;
+pub mod mesh;
+pub mod mesh_operator;
 pub mod presets;
 pub mod profile;
 pub mod programs;

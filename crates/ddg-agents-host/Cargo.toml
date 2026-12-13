@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 ddg-agents-cloud = { path = "../ddg-agents-cloud" }
-uuid = "1"
+uuid = { version = "1", features = ["v4"] }
 ddg-attachment-validate = { path = "../ddg-attachment-validate" }
 ddg-agents-os = { path = "../ddg-agents-os" }
 ddg-agents-update = { path = "../ddg-agents-update", default-features = false, features = ["archive"] }

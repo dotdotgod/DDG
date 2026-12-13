@@ -1,6 +1,6 @@
 use crate::{
     args::{Action, Args},
-    config_path, connect, load_config,
+    config_path, connect,
     output::{Error, Output, Result, cell, tab_error},
     selected,
 };
@@ -111,7 +111,7 @@ pub async fn run(args: &Args<'_>, out: Output) -> Result {
                 })
                 .await?
         } else {
-            let config = load_config(&config_path(args)?)?;
+            let config = crate::load_selected_config(args, &config_path(args)?).await?;
             let host = selected(args, &config)?;
             let (client, _events) = connect(host).await?;
             client

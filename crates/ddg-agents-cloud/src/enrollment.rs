@@ -212,6 +212,8 @@ pub struct Machine {
     pub created_at: String,
     pub last_seen_at: Option<String>,
     pub contact_status: ContactStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh: Option<crate::mesh::Inventory>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -222,6 +224,39 @@ pub struct HostStatus {
     pub display_name: String,
     pub last_seen_at: Option<String>,
     pub contact_status: ContactStatus,
+}
+
+/// Binds API calls to the generation of the exact bearer used on the wire.
+pub struct MeshCredential {
+    host: Host,
+    pub generation: u64,
+    credential: Secret,
+}
+
+impl MeshCredential {
+    async fn send<B: Serialize + ?Sized>(&self, method: Method, path: &str, body: Option<&B>) -> Result<crate::client::Wire> {
+        self.host.client.send(method, path, body, Some((&self.host.audience, &self.credential))).await
+    }
+
+    pub async fn join(&self) -> Result<crate::mesh::Join> {
+        self.send::<()>(Method::POST, "/v1/host/mesh/join", None).await?.json(200).await
+    }
+
+    pub async fn confirm(&self, mesh_node_id: Uuid, node_public_key: &str) -> Result<crate::mesh::ConfirmedNode> {
+        self.send(Method::POST, "/v1/host/mesh/confirm", Some(&crate::mesh::Confirm { mesh_node_id, node_public_key })).await?.json(200).await
+    }
+
+    pub async fn lease(&self) -> Result<crate::mesh::Lease> {
+        self.send::<()>(Method::GET, "/v1/host/mesh/lease", None).await?.json(200).await
+    }
+
+    pub async fn leave(&self, mesh_node_id: Uuid) -> Result<()> {
+        self.send(Method::POST, "/v1/host/mesh/leave", Some(&crate::mesh::Leave { mesh_node_id })).await?.no_content().await
+    }
+
+    pub async fn routes(&self, snapshot: &crate::mesh::RouteSnapshot) -> Result<crate::mesh::PublishedSnapshot> {
+        self.send(Method::PUT, "/v1/host/mesh/routes", Some(snapshot)).await?.json(200).await
+    }
 }
 
 impl Host {
@@ -377,6 +412,20 @@ impl Host {
                 }
                 error => Ok(ExchangeOutcome::Uncertain(error)),
             },
+        }
+    }
+
+    /// Snapshot only the active bearer; mesh never promotes, retires, or clears it.
+    pub async fn mesh_credential(&self, machine_id: Uuid) -> Result<MeshCredential> {
+        let lock = self.lock().await?;
+        match lock.read().await? {
+            Some(HostRecord::Enrolled { registration, credential, .. })
+                if registration.machine_id == machine_id => Ok(MeshCredential {
+                    host: self.clone(),
+                    generation: registration.generation,
+                    credential,
+                }),
+            _ => Err(Error::EnrollmentMismatch),
         }
     }
 
@@ -713,6 +762,15 @@ mod tests {
             .await;
         });
         assert_eq!(result.unwrap(), 3);
+        let prior = h.mesh_credential(ID).await.unwrap();
+        assert_eq!(prior.generation, 1);
+        let (lease, ()) = tokio::join!(prior.lease(), async {
+            let req = server.next().await;
+            assert_eq!(req.path, "/v1/host/mesh/lease");
+            req.bearer(&initial);
+            req.reply(200, json!({"active":true,"meshNodeId":ID,"leaseTtlSeconds":30,"allowedOperatorKeys":[]})).await;
+        });
+        assert!(lease.unwrap().active);
         let (result, ()) = tokio::join!(h.status(), async {
             let req = server.next().await;
             req.bearer(&initial);
@@ -733,5 +791,19 @@ mod tests {
         assert!(
             matches!(h.local_enrollment().await.unwrap(), Some(LocalEnrollment::Enrolled(r)) if r.generation == 3)
         );
+        let current = h.mesh_credential(ID).await.unwrap();
+        assert_eq!(current.generation, 3);
+        let (late, ()) = tokio::join!(async { tokio::join!(prior.lease(), current.lease()) }, async {
+            let a = server.next().await;
+            let b = server.next().await;
+            let (old, new) = if a.auth.as_deref() == Some(b"Bearer ddg_hs_fixture_next") { (b, a) } else { (a, b) };
+            old.bearer(&initial);
+            new.bearer(next);
+            new.reply(401, json!({"code":"machine_revoked"})).await;
+            old.reply(401, json!({"code":"credential_superseded"})).await;
+        });
+        assert!(matches!(late.0, Err(Error::Api {code: ApiCode::CredentialSuperseded,..})));
+        assert!(matches!(late.1, Err(Error::Api {code: ApiCode::MachineRevoked,..})));
+        assert_eq!(h.mesh_credential(ID).await.unwrap().generation, 3);
     }
 }

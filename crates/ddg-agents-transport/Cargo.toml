@@ -5,12 +5,15 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ddg-agents-cloud = { path = "../ddg-agents-cloud" }
 ddg-agents-os = { path = "../ddg-agents-os" }
 ddg-agents-proto = { path = "../ddg-agents-proto" }
 ddg-agents-update = { path = "../ddg-agents-update", default-features = false }
 
 serde = { workspace = true }
 serde_json = { workspace = true }
+thiserror = "2"
+uuid = "1"
 sha2 = "0.11.1"
 tokio = { workspace = true, features = ["fs"] }
 
