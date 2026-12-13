@@ -128,6 +128,8 @@ const SPINNER_INTERVAL: Duration = Duration::from_millis(125);
 const BRIDGE_BYTE_BUDGET: usize = 64 * 1024;
 const BRIDGE_TIME_BUDGET: Duration = Duration::from_millis(2);
 const BRIDGE_MESSAGE_BUDGET: usize = 128;
+const BRIDGE_IMMEDIATE_MAX_BYTES: usize = 128;
+const BRIDGE_IMMEDIATE_INTERVAL: Duration = Duration::from_millis(8);
 
 pub(crate) fn perf_enabled() -> bool {
     static ENABLED: LazyLock<bool> =
@@ -2003,32 +2005,66 @@ impl Desktop {
         this
     }
 
+    fn should_drain_bridge_immediately(
+        &self,
+        message: &BridgeMessage,
+        window_active: bool,
+        pending: usize,
+        since_drain: Option<Duration>,
+    ) -> bool {
+        if !window_active || pending != 0 || since_drain.is_some_and(|d| d < BRIDGE_IMMEDIATE_INTERVAL) {
+            return false;
+        }
+        let BridgeMessage::Host(host, _, BridgeEvent::TabStream {
+            tab_id, channel, frame: TabFrame::Data(bytes),
+        }) = message else {
+            return false;
+        };
+        (1..=BRIDGE_IMMEDIATE_MAX_BYTES).contains(&bytes.len())
+            && self.bridge.is_current(message)
+            && self.active_terminal_target().is_some_and(|(active_host, tab)| {
+                active_host == host && &tab.id == tab_id && tab.channel == Some(*channel) && tab.vt.is_some()
+            })
+    }
+
     fn listen_bridge(mut inbox: BridgeInbox, window: &Window, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn_in(window, async move |desktop, cx| {
             let executor = cx.background_executor().clone();
             let mut next_frame = None;
+            let mut last_drain: Option<Instant> = None;
             while let Some(first) = inbox.recv().await {
-                if next_frame.is_none() {
-                    let (tx, rx) = tokio::sync::oneshot::channel();
-                    if cx
-                        .update(|window, _| {
-                            window.on_next_frame(move |_, _| {
-                                let _ = tx.send(());
+                // Let isolated terminal echoes reach the upcoming frame instead of waiting a frame to apply them.
+                let immediate = (1..=BRIDGE_IMMEDIATE_MAX_BYTES).contains(&first.message.data_bytes())
+                    && matches!(cx.update(|window, app| desktop.update(app, |this, _| {
+                        this.should_drain_bridge_immediately(
+                            &first.message, window.is_window_active(), inbox.len(),
+                            last_drain.map(|last| last.elapsed()),
+                        )
+                    })), Ok(Ok(true)));
+                if !immediate {
+                    if next_frame.is_none() {
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        if cx
+                            .update(|window, _| {
+                                window.on_next_frame(move |_, _| {
+                                    let _ = tx.send(());
+                                })
                             })
-                        })
-                        .is_err()
-                    {
-                        break;
+                            .is_err()
+                        {
+                            break;
+                        }
+                        next_frame = Some(rx);
                     }
-                    next_frame = Some(rx);
+                    // Occluded/minimized windows can stop producing frames. Keep the host
+                    // state current without stacking up callbacks or polling an empty inbox.
+                    let frame = next_frame.as_mut().unwrap();
+                    tokio::select! {
+                        _ = frame => next_frame = None,
+                        _ = executor.timer(Duration::from_millis(32)) => {},
+                    }
                 }
-                // Occluded/minimized windows can stop producing frames. Keep the host
-                // state current without stacking up callbacks or polling an empty inbox.
-                let frame = next_frame.as_mut().unwrap();
-                tokio::select! {
-                    _ = frame => next_frame = None,
-                    _ = executor.timer(Duration::from_millis(32)) => {},
-                }
+                last_drain = Some(Instant::now());
                 if !matches!(cx.update(|window, app| desktop.update(app, |this, cx| {
                     let was_renaming = matches!(this.active_overlay, Some(ActiveOverlay::RenameModal(_)));
                     this.drain(first, &mut inbox, window, cx);
@@ -17816,6 +17852,39 @@ mod tests {
             assert!(inactive.panes.is_empty());
             assert_eq!(cx.update(|_, app| clock.read(app).frame), (frame + 2) % 8);
             TEST_PERF.set(false);
+        }
+
+        #[gpui::test]
+        fn immediate_bridge_drain_is_limited_to_isolated_active_tab_data(cx: &mut TestAppContext) {
+            use super::super::{
+                BRIDGE_IMMEDIATE_INTERVAL, BRIDGE_IMMEDIATE_MAX_BYTES, BridgeEvent, BridgeMessage,
+                TabFrame,
+            };
+            use std::time::Duration;
+            let (view, cx) = desktop(cx);
+            cx.update(|_, app| view.update(app, |d, _| {
+                connected_terminals(d);
+                let (host, tab) = d.active_terminal_target().unwrap();
+                let channel = tab.channel.unwrap();
+                let stream = |tab_id: &str, channel, generation, frame| BridgeMessage::Host(
+                    host.into(), generation, BridgeEvent::TabStream { tab_id: tab_id.into(), channel, frame },
+                );
+                let data = |len| TabFrame::Data(vec![b'x'; len].into());
+                let active = stream(&tab.id, channel, None, data(BRIDGE_IMMEDIATE_MAX_BYTES));
+                let eligible = |message: &BridgeMessage| d.should_drain_bridge_immediately(message, true, 0, None);
+                assert!(eligible(&active));
+                assert!(d.should_drain_bridge_immediately(&active, true, 0, Some(BRIDGE_IMMEDIATE_INTERVAL)));
+                assert!(!d.should_drain_bridge_immediately(&active, false, 0, None));
+                assert!(!d.should_drain_bridge_immediately(&active, true, 1, None));
+                assert!(!d.should_drain_bridge_immediately(&active, true, 0, Some(Duration::ZERO)));
+                assert!(!eligible(&stream(&tab.id, channel, None, data(0))));
+                assert!(!eligible(&stream(&tab.id, channel, None, data(BRIDGE_IMMEDIATE_MAX_BYTES + 1))));
+                let inactive = d.room().unwrap().tabs.iter().find(|other| other.id != tab.id).unwrap();
+                assert!(!eligible(&stream(&inactive.id, inactive.channel.unwrap(), None, data(1))));
+                assert!(!eligible(&stream(&tab.id, channel + 1, None, data(1))));
+                assert!(!eligible(&stream(&tab.id, channel, Some(999), data(1))));
+                assert!(!eligible(&stream(&tab.id, channel, None, TabFrame::Resize(40, 12))));
+            }));
         }
 
         #[gpui::test]
