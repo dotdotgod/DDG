@@ -26,21 +26,13 @@ impl AgentEntry {
         self.name.as_deref().unwrap_or(&self.room_label).to_owned()
     }
 
-    pub fn priority(&self) -> u8 {
+    pub fn urgent(&self) -> u8 {
         match self.state {
             AgentState::Blocked => 0,
             AgentState::Error => 1,
-            AgentState::Working => 2,
-            AgentState::Done if self.unread => 3,
+            AgentState::Done if self.unread => 2,
+            AgentState::Working => 3,
             _ => 4,
-        }
-    }
-
-    pub fn urgent(&self) -> u8 {
-        match self.priority() {
-            3 => 2,
-            2 => 3,
-            n => n,
         }
     }
 }
@@ -62,44 +54,26 @@ impl StatusGroup {
             AgentState::Idle => Self::Idle,
         }
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::NeedsAttention => "Needs Attention",
-            Self::Working => "Working",
-            Self::Done => "Done",
-            Self::Idle => "Idle",
-        }
-    }
-
-    pub fn section_key(self) -> &'static str {
-        match self {
-            Self::NeedsAttention => "status:needs_attention",
-            Self::Working => "status:working",
-            Self::Done => "status:done",
-            Self::Idle => "status:idle",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AgentSection {
     Pinned,
-    Status(StatusGroup),
+    Recent,
 }
 
 impl AgentSection {
     pub fn label(self) -> &'static str {
         match self {
             Self::Pinned => "Pinned",
-            Self::Status(group) => group.label(),
+            Self::Recent => "Recent",
         }
     }
 
     pub fn section_key(self) -> &'static str {
         match self {
             Self::Pinned => "section:pinned",
-            Self::Status(group) => group.section_key(),
+            Self::Recent => "section:recent",
         }
     }
 }
@@ -116,12 +90,7 @@ pub struct Row {
     pub is_last_sibling: bool,
 }
 
-pub fn build_agent_tree(mut entries: Vec<AgentEntry>, prefs: &UiPrefs) -> Vec<Row> {
-    entries.sort_by(|a, b| {
-        a.priority()
-            .cmp(&b.priority())
-            .then_with(|| a.key.cmp(&b.key))
-    });
+pub fn build_agent_tree(entries: Vec<AgentEntry>, prefs: &UiPrefs) -> Vec<Row> {
     let index: HashMap<_, _> = entries
         .iter()
         .enumerate()
@@ -149,7 +118,11 @@ pub fn build_agent_tree(mut entries: Vec<AgentEntry>, prefs: &UiPrefs) -> Vec<Ro
     }
     let mut subtree = vec![StatusGroup::Idle; entries.len()];
     let mut descendants = vec![None; entries.len()];
+    let mut latest: Vec<_> = entries.iter().map(|e| e.status_ms.unwrap_or(0)).collect();
     for i in walk.into_iter().rev() {
+        for &j in &children[i] {
+            latest[i] = latest[i].max(latest[j]);
+        }
         descendants[i] = children[i].iter().map(|&j| subtree[j]).min();
         let own = StatusGroup::from_state(entries[i].state);
         subtree[i] = own.min(descendants[i].unwrap_or(own));
@@ -162,12 +135,16 @@ pub fn build_agent_tree(mut entries: Vec<AgentEntry>, prefs: &UiPrefs) -> Vec<Ro
             let section = if entry.parent.is_none() && prefs.pinned_agents.contains(&entry.key) {
                 AgentSection::Pinned
             } else {
-                AgentSection::Status(subtree[i])
+                AgentSection::Recent
             };
             (i, section)
         })
         .collect();
-    roots.sort_by_key(|&(_, section)| section); // Stable: retain root sort within each section.
+    let recent = |i: usize| (std::cmp::Reverse(latest[i]), &entries[i].key);
+    roots.sort_by_key(|&(i, section)| (section, recent(i)));
+    for siblings in &mut children {
+        siblings.sort_by_key(|&i| recent(i));
+    }
     let mut stack: Vec<_> = roots
         .iter()
         .enumerate()
@@ -282,14 +259,14 @@ mod tests {
     }
 
     #[test]
-    fn families_keep_their_tree_and_sort_only_within_status_and_siblings() {
+    fn families_keep_their_tree_and_sort_by_latest_descendant() {
         use AgentState::*;
         let mut child = entry("child", Blocked, Some("root"));
         child.host = "a-remote".into();
         child.room = "elsewhere".into();
         let mut read_done = entry("done", Done, None);
         read_done.unread = false;
-        let entries = vec![
+        let mut entries = vec![
             entry("root", Working, None),
             child,
             entry("grandchild", Done, Some("child")),
@@ -298,6 +275,9 @@ mod tests {
             read_done,
             entry("idle", Idle, None),
         ];
+        for (e, ms) in entries.iter_mut().zip([1, 2, 100, 30, 90, 80, 0]) {
+            e.status_ms = Some(ms);
+        }
         let rows = build_agent_tree(entries, &UiPrefs::default());
         let keys: Vec<_> = rows.iter().map(|r| r.entry.key.as_str()).collect();
         assert_eq!(
@@ -317,7 +297,7 @@ mod tests {
         assert_eq!(rows[1].entry.state, Blocked);
         assert!(!rows[1].pinned && rows[1].has_children && !rows[1].is_last_sibling);
         assert_eq!(rows[1].descendant_urgent, Some(StatusGroup::Done));
-        assert_eq!(rows[2].ancestor_has_next, [false, true]);
+        assert_eq!(rows[2].ancestor_has_next, [true, true]);
         assert!(rows[2].is_last_sibling);
         let items = visible_agent_items(
             &rows,
@@ -334,21 +314,13 @@ mod tests {
                 VisibleAgentItem::Agent(row) => keys.push(row.entry.key.as_str()),
             }
         }
-        assert_eq!(keys, ["root", "child", "sibling", "working", "idle"]);
-        assert_eq!(
-            headers,
-            [
-                (AgentSection::Status(StatusGroup::NeedsAttention), false),
-                (AgentSection::Status(StatusGroup::Working), false),
-                (AgentSection::Status(StatusGroup::Done), true),
-                (AgentSection::Status(StatusGroup::Idle), false),
-            ]
-        );
+        assert_eq!(keys, ["root", "child", "sibling", "working", "done", "idle"]);
+        assert_eq!(headers, [(AgentSection::Recent, false)]);
         assert!(matches!(
             visible_agent_items(&rows[..4], &BTreeSet::new(), &HashSet::from(["root".into()])).as_slice(),
             [
                 VisibleAgentItem::GroupHeader {
-                    section: AgentSection::Status(StatusGroup::NeedsAttention), collapsed: false
+                    section: AgentSection::Recent, collapsed: false
                 },
                 VisibleAgentItem::Agent(row)
             ] if row.has_children && row.entry.key == "root"
@@ -360,8 +332,8 @@ mod tests {
     }
 
     #[test]
-    fn pinned_section_precedes_all_status_sections_and_handles_empty_and_all_pinned() {
-        use AgentSection::{Pinned, Status};
+    fn pinned_section_precedes_recent_and_handles_empty_and_all_pinned() {
+        use AgentSection::{Pinned, Recent};
         use AgentState::*;
         let mut entries = vec![
             entry("p-idle", Idle, None),
@@ -372,13 +344,7 @@ mod tests {
             entry("done", Done, None),
             entry("idle", Idle, None),
         ];
-        let expected = [
-            StatusGroup::NeedsAttention,
-            StatusGroup::Working,
-            StatusGroup::Done,
-            StatusGroup::Idle,
-        ]
-        .map(Status);
+        let expected = [Recent];
         let check = |entries: &[AgentEntry], prefs: &UiPrefs, sections: &[AgentSection]| {
             let rows = build_agent_tree(entries.to_vec(), prefs);
             let mut headers = Vec::new();
@@ -423,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    fn pinned_section_uses_priority_without_status_splitting() {
+    fn pinned_section_uses_recency_without_status_splitting() {
         use AgentState::*;
         let mut entries: Vec<_> = [
             ("a", Idle, "a", "a"),
@@ -439,6 +405,7 @@ mod tests {
             e.host = host.into();
             e.room = room.into();
             e.unread = key != "d";
+            e.status_ms = Some(if key == "u" { 10 } else { 1 });
             e
         })
         .collect();
@@ -452,14 +419,14 @@ mod tests {
             entry("omega", Idle, Some("root")),
         ]);
         let rows = build_agent_tree(entries, &prefs);
-        assert_eq!(keys(&rows[..6]), ["b", "e", "w", "u", "a", "d"]);
+        assert_eq!(keys(&rows[..6]), ["u", "a", "b", "d", "e", "w"]);
         assert!(rows[..6].iter().all(|r| r.section == AgentSection::Pinned));
         assert_eq!(keys(&rows[6..]), ["root", "alpha", "omega"]);
     }
 
     #[test]
     fn pinning_a_root_moves_its_family_without_breaking_the_tree() {
-        use AgentSection::{Pinned, Status};
+        use AgentSection::{Pinned, Recent};
         use AgentState::*;
         use StatusGroup::NeedsAttention;
         let mut entries = vec![
@@ -470,6 +437,7 @@ mod tests {
             entry("T", Blocked, None),
         ];
         let mut prefs = UiPrefs::default();
+        entries[4].status_ms = Some(10);
         let family = [
             ("R", None, true, Some(NeedsAttention), &[][..], true),
             (
@@ -499,13 +467,13 @@ mod tests {
                 assert_eq!(keys(&rows), ["T", "R", "C", "G", "S"]);
                 (&rows[1..], &rows[0])
             };
-            assert_eq!(other.section, Status(NeedsAttention));
+            assert_eq!(other.section, Recent);
             assert!(!other.pinned);
             assert_eq!(other.is_last_sibling, pinned);
             let section = if pinned {
                 Pinned
             } else {
-                Status(NeedsAttention)
+                Recent
             };
             for (row, (key, parent, children, urgent, guides, last)) in
                 family_rows.iter().zip(family)
@@ -525,7 +493,7 @@ mod tests {
         prefs.pinned_agents = vec!["R".into()];
         entries.push(entry("late", Error, Some("R")));
         let rows = build_agent_tree(entries, &prefs);
-        assert_eq!(keys(&rows), ["R", "C", "G", "late", "S", "T"]);
+        assert_eq!(keys(&rows), ["R", "C", "G", "S", "late", "T"]);
         assert_eq!(
             (rows[3].section, rows[3].pinned, rows[3].depth),
             (Pinned, true, 1)
@@ -549,7 +517,7 @@ mod tests {
         );
         assert_eq!(
             visible(BTreeSet::new(), HashSet::new()),
-            ["R", "C", "G", "late", "S", "T"]
+            ["R", "C", "G", "S", "late", "T"]
         );
     }
 
@@ -575,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn priority_urgent_and_cycles() {
+    fn timestamp_ties_urgency_and_cycles() {
         use AgentState::*;
         let entries = vec![
             entry("i", Idle, None),
@@ -588,7 +556,7 @@ mod tests {
         let mut prefs = UiPrefs::default();
         let keys = |rows: &[Row]| rows.iter().map(|r| r.entry.key.clone()).collect::<Vec<_>>();
         let rows = build_agent_tree(entries.clone(), &prefs);
-        assert_eq!(keys(&rows), ["b", "c", "e", "w", "d", "i"]);
+        assert_eq!(keys(&rows), ["b", "c", "d", "e", "i", "w"]);
         let mut urgent: Vec<_> = rows.iter().filter(|row| row.entry.urgent() < 4).collect();
         urgent.sort_by_key(|row| row.entry.urgent());
         assert_eq!(
@@ -597,7 +565,7 @@ mod tests {
         );
         prefs.pinned_agents.push("b".into());
         let rows = build_agent_tree(entries, &prefs);
-        assert_eq!(keys(&rows), ["b", "c", "e", "w", "d", "i"]);
+        assert_eq!(keys(&rows), ["b", "c", "d", "e", "i", "w"]);
         assert_eq!(rows[1].section, AgentSection::Pinned);
         assert_eq!(rows[1].entry.parent.as_deref(), Some("b"));
         prefs.pinned_agents = ["a", "b", "orphan"].map(str::to_owned).into();
@@ -612,6 +580,6 @@ mod tests {
         assert_eq!(keys(&rows), ["a", "b", "orphan"]);
         assert!(rows.iter().all(|r| r.depth == 0
             && !r.pinned
-            && r.section == AgentSection::Status(StatusGroup::Idle)));
+            && r.section == AgentSection::Recent));
     }
 }

@@ -16297,6 +16297,7 @@ mod tests {
                     let room = &mut d.machines[0].rooms[1];
                     let parent = agent(&mut room.tabs[1], AgentState::Idle);
                     agent(&mut room.tabs[3], AgentState::Blocked);
+                    room.tabs[3].activity.as_mut().unwrap().agent_status.as_mut().unwrap().status_ms = 10;
                     room.tabs[3].parent = Some((None, parent.clone()));
                     room.zoomed_tab_id = None;
                     let shell = room.tabs[0].id.clone();
@@ -16314,6 +16315,7 @@ mod tests {
 
                     let mut bg = TabView::from_record(&tab_rec(90, true), (80, 24));
                     let bg_id = agent(&mut bg, AgentState::Done);
+                    bg.activity.as_mut().unwrap().agent_status.as_mut().unwrap().status_ms = 5;
                     let mut child = TabView::from_record(&tab_rec(91, true), (80, 24));
                     agent(&mut child, AgentState::Done);
                     child.parent = Some((None, bg_id));
@@ -16339,7 +16341,7 @@ mod tests {
                     let closing = agent(&mut d.machines[0].rooms[0].tabs[3], AgentState::Blocked);
                     d.scale.ui_prefs.pinned_agents.push(format!("local:{closing}"));
                     d.scale.ui_prefs.collapsed_sections.extend(
-                        ["section:agents", "section:pinned", "status:needs_attention"].map(str::to_owned),
+                        ["section:agents", "section:pinned", "section:recent"].map(str::to_owned),
                     );
                     d.scale.ui_prefs_path = Some(prefs_path.clone());
                     d.agent_ui.invalidate();
@@ -16371,12 +16373,12 @@ mod tests {
                 let prefs = UiPrefs::load(&prefs_path).unwrap();
                 assert!(!prefs.collapsed_sections.contains("section:agents"));
                 assert!(!prefs.collapsed_sections.contains("section:pinned"));
-                assert!(prefs.collapsed_sections.contains("status:needs_attention"));
+                assert!(prefs.collapsed_sections.contains("section:recent"));
 
                 cx.simulate_event(KeyDownEvent { keystroke: chord("down"), is_held: true });
                 check(cx, "local", 2, 15); // one step from read-only, to the parent
                 let prefs = UiPrefs::load(&prefs_path).unwrap();
-                assert!(!prefs.collapsed_sections.contains("status:needs_attention"));
+                assert!(!prefs.collapsed_sections.contains("section:recent"));
                 let sentinel = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
                 fs::File::options().write(true).open(&prefs_path).unwrap().set_modified(sentinel).unwrap();
                 assert!(nav(cx, "down"));
@@ -16464,7 +16466,7 @@ mod tests {
                 let prefs = cx.update(|_, app| view.update(app, |d, _| {
                     d.scale.ui_prefs_path = Some(file.clone());
                     d.scale.ui_prefs.collapsed_sections.extend(
-                        ["section:agents", "status:idle"].map(str::to_owned),
+                        ["section:agents", "section:recent"].map(str::to_owned),
                     );
                     d.scale.ui_prefs.clone()
                 }));
@@ -16492,7 +16494,7 @@ mod tests {
                 cx.update(|_, app| {
                     let d = view.read(app);
                     active(d, "local", 2);
-                    assert!(d.section_collapsed("status:idle"));
+                    assert!(d.section_collapsed("section:recent"));
                     assert!(!d.visible_agent_rows(&d.agent_rows()).any(|_| true));
                 });
                 // The retired chord can send PTY input on Ctrl-based platforms.
@@ -16521,7 +16523,7 @@ mod tests {
                 });
                 let saved = UiPrefs::load(&file).unwrap();
                 assert!(!saved.collapsed_sections.contains("section:agents"));
-                assert!(!saved.collapsed_sections.contains("status:idle"));
+                assert!(!saved.collapsed_sections.contains("section:recent"));
                 assert!(packets.borrow().is_empty());
             }
 
@@ -17274,7 +17276,7 @@ mod tests {
         fn agent_list_preserves_exited_error_and_does_not_assume_remote_parent_is_local(
             cx: &mut TestAppContext,
         ) {
-            use crate::{AgentState, StatusGroup, TabActivity, agent_list::AgentSection};
+            use crate::{AgentState, TabActivity, agent_list::AgentSection};
             let (view, cx) = desktop(cx);
             cx.update(|_, app| {
                 view.update(app, |d, _| {
@@ -17295,12 +17297,9 @@ mod tests {
                     });
                     let rows = d.build_agent_rows();
                     assert_eq!(rows.len(), 2);
-                    assert_eq!(rows[0].entry.state, AgentState::Error);
-                    assert_eq!(
-                        rows[0].section,
-                        AgentSection::Status(StatusGroup::NeedsAttention)
-                    );
-                    assert!(rows[0].entry.parent.is_none());
+                    let error = rows.iter().find(|r| r.entry.state == AgentState::Error).unwrap();
+                    assert_eq!(error.section, AgentSection::Recent);
+                    assert!(error.entry.parent.is_none());
                     assert!(rows.iter().all(|row| row.depth == 0));
                 })
             });
@@ -17331,7 +17330,7 @@ mod tests {
                 tab_id: tab.id.clone(),
                 run_generation: tab.run_generation,
                 agent_status: Some(ddg_agents_proto::terminal::AgentStatus {
-                    status_ms: Desktop::agent_now_ms(),
+                    status_ms: if state == AgentState::Done { 2 } else { 1 },
                     ..status(state, None)
                 }),
                 foreground: None,
@@ -17429,13 +17428,7 @@ mod tests {
                         .collect::<Vec<_>>()
                 })
             };
-            let headers = [
-                "section:pinned",
-                "status:needs_attention",
-                "status:working",
-                "status:done",
-                "status:idle",
-            ];
+            let headers = ["section:pinned", "section:recent"];
             let header_y = headers.map(|id| cx.debug_bounds(id).unwrap().center().y);
             assert!(header_y.windows(2).all(|p| p[0] < p[1]));
             assert!(cx.debug_bounds(DONE_ROW).is_none());
@@ -17645,17 +17638,18 @@ mod tests {
             };
             cx.update(|_, app| {
                 view.update(app, |d, _| {
-                    d.scale.ui_prefs.collapsed_sections.insert("status:working".into());
+                    d.scale.ui_prefs.collapsed_sections.insert("section:recent".into());
                 })
             });
             click_root_pin(cx);
             cx.update(|_, app| {
                 let d = view.read(app);
-                assert!(!d.section_collapsed("status:working"));
+                assert!(!d.section_collapsed("section:recent"));
                 let rows = d.agent_rows();
                 let family = rows
                     .iter()
-                    .filter(|r| r.section == AgentSection::Status(StatusGroup::Working))
+                    .skip_while(|r| r.entry.key != root)
+                    .take(4)
                     .map(|r| (r.entry.key.as_str(), r.depth, r.pinned))
                     .collect::<Vec<_>>();
                 assert_eq!(
@@ -17706,7 +17700,7 @@ mod tests {
             jump(cx, false);
             jump(cx, true);
 
-            click(cx, "status:done");
+            click(cx, "section:recent");
             click(cx, "section:pinned");
             let saved = UiPrefs::load(&prefs_path).unwrap();
             assert_eq!(
@@ -17724,7 +17718,7 @@ mod tests {
                     "section:pinned",
                     "section:rooms",
                     "section:agents",
-                    "status:done",
+                    "section:recent",
                     "group:local:legacy"
                 ]
                 .map(str::to_owned)
