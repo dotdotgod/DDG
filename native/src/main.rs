@@ -3689,16 +3689,16 @@ impl Desktop {
                         self.focus_ctl.focus_control = None;
                     }
                 }
-                if lost_conn || new_connection {
-                    if let Some(peek) = self.peek.as_mut().filter(|peek| peek.host == host_id) {
-                        peek.tab.channel = None;
-                        peek.tab.mode = ControlMode::Readonly;
-                        peek.tab.activity = None;
-                        peek.tab.pending_seen_seq = 0;
-                        peek.tab.reset_attach();
-                        peek.tab.control = TabControl::default();
-                        peek.claim = None;
-                    }
+                if (lost_conn || new_connection)
+                    && let Some(peek) = self.peek.as_mut().filter(|peek| peek.host == host_id)
+                {
+                    peek.tab.channel = None;
+                    peek.tab.mode = ControlMode::Readonly;
+                    peek.tab.activity = None;
+                    peek.tab.pending_seen_seq = 0;
+                    peek.tab.reset_attach();
+                    peek.tab.control = TabControl::default();
+                    peek.claim = None;
                 }
                 if lost_conn || new_connection {
                     if self.layout.tab_drag.as_ref().is_some_and(|drag| drag.source.host_id == host_id) {
@@ -5084,7 +5084,7 @@ impl Desktop {
                                 .bottom_0()
                                 .w(px(1.))
                                 .bg(stroke)
-                                .debug_selector(move || selector.clone())
+                                .debug_selector(move || selector)
                         }),
                 )
                 .when(depth > 0, |d| {
@@ -5202,7 +5202,7 @@ impl Desktop {
                         move |this, _, _| this.toggle_agent_parent(&toggle),
                     )
                     .flex_none()
-                    .debug_selector(move || selector.clone())
+                    .debug_selector(move || selector)
                     .tooltip(move |_, cx| {
                         let label = if collapsed {
                             "Expand descendants"
@@ -5231,7 +5231,7 @@ impl Desktop {
             list = list.child(
                 div()
                     .id(key)
-                    .debug_selector(move || selector.clone())
+                    .debug_selector(move || selector)
                     .cursor_pointer()
                     .relative()
                     .px_1()
@@ -8423,7 +8423,7 @@ impl Desktop {
             let click_id = select_id.clone();
             div()
                 .id(SharedString::from(selector.clone()))
-                .debug_selector(move || selector.clone())
+                .debug_selector(move || selector)
                 .flex()
                 .flex_none()
                 .h(px(row_h))
@@ -8456,7 +8456,7 @@ impl Desktop {
                             .flex_none()
                             .text_xs()
                             .text_color(rgb(0x8a8f98))
-                            .debug_selector(move || selector.clone())
+                            .debug_selector(move || selector)
                             .child(hint),
                     )
                 })
@@ -15939,7 +15939,7 @@ mod tests {
                             check(d, Some(c.clone()), Some(b.clone()));
                         }
                         select(d, "remote", Some(999));
-                        check(d, Some(a.clone()), Some(b.clone()));
+                        check(d, Some(a.clone()), Some(b));
                         select(d, "unknown", None);
                         check(d, Some(a.clone()), Some(end));
                         d.machines.last_mut().unwrap().rooms.clear();
@@ -18747,7 +18747,7 @@ mod tests {
                     shift: true,
                     ..Default::default()
                 },
-                ..wheel.clone()
+                ..wheel
             });
             assert!(
                 sent.borrow().is_empty(),
@@ -19665,7 +19665,7 @@ mod tests {
         let mut tab = TabView::from_record(&rec, (80, 24));
         tab.attaching = true;
         let stale = TabStreamHandle {
-            tab_id: rec.id.clone(),
+            tab_id: rec.id,
             channel: 7,
             mode: ControlMode::Control,
             control_epoch: 1,

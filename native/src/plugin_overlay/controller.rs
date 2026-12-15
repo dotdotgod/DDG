@@ -396,9 +396,7 @@ pub(crate) fn close_plugin_palette<H: PluginOverlayHost>(
     app: &mut H,
     window: &mut Window,
 ) -> Option<FocusHandle> {
-    let Some(palette) = app.take_palette() else {
-        return None;
-    };
+    let palette = app.take_palette()?;
     restore_plugin_focus(palette.return_focus_zone.clone(), window);
     palette.return_focus_zone
 }

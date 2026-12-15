@@ -570,7 +570,7 @@ mod tests {
         assert_eq!(modal.command, "echo 'draft'");
         assert!(modal.save(true).is_some());
         std::fs::write(&path, b"{").unwrap();
-        let mut broken = AgentSettingsModal::load(path.clone());
+        let mut broken = AgentSettingsModal::load(path);
         assert!(broken.blocked);
         assert!(broken.recovery.as_ref().unwrap().exists());
         assert!(broken.save(false).is_none());

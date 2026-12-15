@@ -403,9 +403,7 @@ pub(crate) fn worktree_modal_view<H: WorktreeHost>(
     app: &H,
     cx: &mut Context<H>,
 ) -> Option<impl IntoElement> {
-    let Some(modal) = app.worktree_modal() else {
-        return None;
-    };
+    let modal = app.worktree_modal()?;
     let host = app.machine(&modal.key.host_id)?;
     let room = worktree_room(app, &modal.key)?;
     let pending = modal.pending.is_some();

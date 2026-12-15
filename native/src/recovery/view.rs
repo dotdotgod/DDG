@@ -117,10 +117,9 @@ pub(crate) fn recovery_view<H: RecoveryHost>(
                                     .hosts
                                     .get_mut(&skip.0)
                                     .filter(|s| s.conn == skip.1 && s.epoch() == Some(&skip.2))
+                                    && !s.batch.skipped.remove(&skip.3)
                                 {
-                                    if !s.batch.skipped.remove(&skip.3) {
-                                        s.batch.skipped.insert(skip.3.clone());
-                                    }
+                                    s.batch.skipped.insert(skip.3.clone());
                                 }
                             },
                         ))
