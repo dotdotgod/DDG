@@ -43,7 +43,6 @@ pub const ATTACHMENT_UPLOAD_IDLE_SECS: u64 = 60;
 pub const CATALOG_SCHEMA_VERSION: u32 = 2;
 pub const MAX_TABS_PER_ROOM: usize = 16;
 pub const MAX_BACKGROUND_TABS: usize = 64;
-pub const MAX_CLOSE_CHILDREN: usize = MAX_BACKGROUND_TABS;
 pub const MAX_CATALOG_BYTES: usize = 2 << 20;
 pub const MIN_SPLIT_RATIO_BP: u16 = 1500;
 pub const MAX_SPLIT_RATIO_BP: u16 = 8500;

@@ -1077,7 +1077,7 @@ mod integration {
             identities.push((connection.clone(), Some(2), target(OTHER, 404)));
             identities.push((connection.clone(), Some(2), NotificationTarget { run_generation: 2, ..old.clone() }));
             d.machine_mut(OTHER).unwrap().rooms[0].tabs[1].closing = true;
-            identities.push((connection.clone(), Some(2), old));
+            identities.push((connection, Some(2), old));
             for (state, seq, target) in identities {
                 let machine = d.machine_mut(OTHER).unwrap();
                 machine.conn_state = state;

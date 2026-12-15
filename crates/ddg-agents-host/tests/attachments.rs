@@ -66,7 +66,7 @@ fn operator_upload_is_private_until_commit_and_survives_disconnect() {
     assert!(!Path::new(&opened.managed_live_prefix).exists());
     let abort = json!({"upload_id":opened.upload_id});
     assert_eq!(
-        code(foreign.call::<Value>(ABORT, abort.clone()).unwrap_err()),
+        code(foreign.call::<Value>(ABORT, abort).unwrap_err()),
         "permission_denied"
     );
     assert_eq!(

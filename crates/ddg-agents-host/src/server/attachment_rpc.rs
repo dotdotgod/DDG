@@ -13,7 +13,7 @@ use ddg_agents_proto::{
     rpc::{ErrorKind, Request, Response, RpcError},
     terminal::*,
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
     io,
@@ -206,9 +206,6 @@ fn params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
     serde_json::from_value(params)
         .map_err(|_| RpcError::invalid_params("invalid attachment parameters"))
 }
-fn value<T: Serialize>(result: T) -> ReplyResult {
-    Ok(json!(result))
-}
 
 // A dropped RPC future must clean up (e.g. revocation during a fence RPC).
 struct Pending<'a> {
@@ -251,10 +248,10 @@ async fn run(host: &Arc<HostService>, session: &ClientSession, req: Request) -> 
             }
             let link = session.term.lock().await;
             check_link(session, &link, &owner.term)?;
-            value(host.with_attachment_target(&owner, |store| {
+            Ok(json!(host.with_attachment_target(&owner, |store| {
                 check_flags(session)?;
                 store.begin(owner.clone(), p.items)
-            })?)
+            })?))
         }
         "host.attachment_stage_chunk" => {
             let p: AttachmentStageChunkParams = params(req.params)?;
@@ -278,7 +275,7 @@ async fn run(host: &Arc<HostService>, session: &ClientSession, req: Request) -> 
                 check_flags(session)?;
                 // Shape/offset errors don't consume an otherwise authorized upload.
                 cleanup.armed = false;
-                value(store.append(p, operator_id)?)
+                Ok(json!(store.append(p, operator_id)?))
             })
         }
         "host.attachment_stage_commit" => {
@@ -320,10 +317,10 @@ async fn run(host: &Arc<HostService>, session: &ClientSession, req: Request) -> 
             let link = session.term.lock().await;
             check_link(session, &link, &owner.term)?;
             approve(&owner).await?;
-            value(host.with_attachment_target(&owner, |store| {
+            Ok(json!(host.with_attachment_target(&owner, |store| {
                 check_flags(session)?;
                 store.publish(&p.upload_id)
-            })?)
+            })?))
         }
         "host.attachment_stage_abort" => {
             let p: AttachmentStageAbortParams = params(req.params)?;
@@ -334,7 +331,7 @@ async fn run(host: &Arc<HostService>, session: &ClientSession, req: Request) -> 
             check_flags(session)?;
             store.owner(&p.upload_id, owner.operator)?;
             store.remove(&p.upload_id);
-            value(AttachmentStageAbortResult { aborted: true })
+            Ok(json!(AttachmentStageAbortResult { aborted: true }))
         }
         _ => unreachable!("attachment method dispatched explicitly"),
     }

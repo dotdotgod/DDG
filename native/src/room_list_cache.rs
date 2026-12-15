@@ -502,7 +502,7 @@ mod tests {
             flush(&store);
             assert_eq!(load(&path).unwrap().entries.len(), 1);
         }
-        let (store, _) = RoomListCacheStore::open(Some(path.clone()), "ns".into(), &[keep.clone()]);
+        let (store, _) = RoomListCacheStore::open(Some(path.clone()), "ns".into(), &[keep]);
         let count = profile("count");
         store.upsert(
             &count,

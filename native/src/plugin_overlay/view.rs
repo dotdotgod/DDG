@@ -19,9 +19,7 @@ pub(crate) fn plugin_palette_view<H: PluginOverlayHost>(
     app: &mut H,
     cx: &mut Context<H>,
 ) -> Option<Div> {
-    let Some(state) = app.active_palette() else {
-        return None;
-    };
+    let state = app.active_palette()?;
     let input = state.input.clone();
     let draft = &input.read(cx).draft;
     let text = draft.value().to_owned();
@@ -35,9 +33,7 @@ pub(crate) fn plugin_palette_view<H: PluginOverlayHost>(
         String::new()
     };
     let focus = app.root_focus();
-    let Some(state) = app.active_palette_mut() else {
-        return None;
-    };
+    let state = app.active_palette_mut()?;
     state.rows = rows;
     state.selected = state.selected.min(state.rows.len().saturating_sub(1));
     let scroll = state.scroll.clone();

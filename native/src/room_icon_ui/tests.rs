@@ -1079,7 +1079,7 @@ fn shared_hash_fetch_retries_survivor_and_does_not_cross_daemons(cx: &mut TestAp
                 );
             assert!(
                 d.bridge
-                    .get_room_icon(target.clone(), b.id.clone(), icon.clone())
+                    .get_room_icon(target.clone(), b.id, icon)
                     .is_none(),
                 "do not dispatch a queued get on another epoch"
             );
