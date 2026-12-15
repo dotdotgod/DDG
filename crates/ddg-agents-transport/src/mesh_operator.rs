@@ -10,7 +10,12 @@ use ddg_agents_cloud::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,6 +36,8 @@ pub enum Error {
     NotReady,
     #[error("mesh selection storage unavailable")]
     Storage,
+    #[error("mesh operator sidecar: {0}")]
+    Startup(&'static str),
     #[error("join_pending_retry_after_expiry: retry in {seconds} seconds")]
     JoinPendingRetryAfterExpiry { seconds: u64 },
 }
@@ -86,6 +93,34 @@ fn join_retry_waits_for_key_expiry_and_sweep() {
     assert!(check_join_deadline(135, 135).is_ok());
 }
 
+fn operator_bin(
+    override_bin: Option<&OsStr>,
+    current_exe: Option<&Path>,
+    path: Option<&OsStr>,
+) -> Result<PathBuf, Error> {
+    use ddg_agents_os::shell::find_executable_in_path;
+
+    if let Some(bin) = override_bin {
+        let bin = Path::new(bin);
+        return if bin.file_name() == Some(bin.as_os_str()) {
+            bin.to_str()
+                .and_then(|name| find_executable_in_path(name, path))
+        } else {
+            std::path::absolute(bin).ok().filter(|bin| bin.is_file())
+        }
+        .ok_or(Error::Startup("DDG_MESH_BIN does not resolve to a file"));
+    }
+    let name = format!("ddg-mesh{}", std::env::consts::EXE_SUFFIX);
+    current_exe
+        .and_then(Path::parent)
+        .filter(|dir| dir.is_absolute())
+        .and_then(|dir| find_executable_in_path(&name, Some(dir.as_os_str())))
+        .or_else(|| find_executable_in_path(&name, path))
+        .ok_or(Error::Startup(
+            "ddg-mesh not found beside the executable or on PATH; set DDG_MESH_BIN",
+        ))
+}
+
 impl MeshOperator {
     pub fn new(operator: Operator, run: PathBuf, state: PathBuf) -> Self {
         Self {
@@ -96,8 +131,10 @@ impl MeshOperator {
     }
 
     async fn ensure_running(&self) -> Result<Status, Error> {
-        if let Ok(status) = self.status().await {
-            return Ok(status);
+        match self.status().await {
+            Ok(status) => return Ok(status),
+            Err(Error::Ipc(mesh::Error::Unavailable)) => {}
+            Err(error) => return Err(error),
         }
         let run = self.socket.parent().ok_or(Error::Storage)?;
         ddg_agents_os::fs::ensure_private_dir(run).map_err(|_| Error::Storage)?;
@@ -108,12 +145,20 @@ impl MeshOperator {
             &run.join("mesh-operator-start.lock"),
         )
         .map_err(|_| mesh::Error::Unavailable)?;
-        if let Ok(status) = self.status().await {
-            return Ok(status);
+        match self.status().await {
+            Ok(status) => return Ok(status),
+            Err(Error::Ipc(mesh::Error::Unavailable)) => {}
+            Err(error) => return Err(error),
         }
-        let bin = std::env::var_os("DDG_MESH_BIN")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(format!("ddg-mesh{}", std::env::consts::EXE_SUFFIX)));
+        // Spawn an absolute path; the sidecar must not inherit the search PATH.
+        let bin = operator_bin(
+            std::env::var_os("DDG_MESH_BIN").as_deref(),
+            std::env::current_exe()
+                .and_then(std::fs::canonicalize)
+                .ok()
+                .as_deref(),
+            std::env::var_os("PATH").as_deref(),
+        )?;
         let mut command = std::process::Command::new(bin);
         command
             .arg("operator-serve")
@@ -141,31 +186,31 @@ impl MeshOperator {
             }
         }
         let mut child = ddg_agents_os::process::spawn_detached(command)
-            .map_err(|_| mesh::Error::Unavailable)?;
+            .map_err(|_| Error::Startup("could not launch ddg-mesh"))?;
         let result = tokio::time::timeout(Duration::from_secs(4), async {
             loop {
-                if let Ok(status) = self.status().await {
-                    return Ok(status);
+                match self.status().await {
+                    Ok(status) => return Ok(status),
+                    Err(Error::Ipc(mesh::Error::Unavailable)) => {}
+                    Err(error) => return Err(error),
                 }
                 if child
                     .try_wait()
-                    .map_err(|_| mesh::Error::Unavailable)?
+                    .map_err(|_| Error::Startup("could not check ddg-mesh process"))?
                     .is_some()
                 {
-                    return Err(mesh::Error::Unavailable);
+                    return Err(Error::Startup("ddg-mesh exited before becoming ready"));
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
-        .await;
-        match result {
-            Ok(status) => Ok(status?),
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                Err(mesh::Error::Unavailable.into())
-            }
+        .await
+        .unwrap_or(Err(Error::Startup("timed out waiting for ddg-mesh")));
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
+        result
     }
 
     pub async fn status(&self) -> Result<Status, Error> {
@@ -210,13 +255,25 @@ impl MeshOperator {
         self.state.join("mesh-active-org.json")
     }
 
+    fn load_active(&self) -> Result<Option<Selection>, Error> {
+        match std::fs::read(self.active_path()) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| Error::Storage),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(Error::Storage),
+        }
+    }
+
+    fn lock_selection(&self) -> Result<ddg_agents_os::lock::FileLock, Error> {
+        ddg_agents_os::fs::ensure_private_dir(&self.state).map_err(|_| Error::Storage)?;
+        ddg_agents_os::lock::FileLock::try_lock_exclusive(&self.state.join("mesh-selection.lock"))
+            .map_err(|_| mesh::Error::Unavailable.into())
+    }
+
     pub async fn selection(&self) -> Result<Option<Selection>, Error> {
         let session = self.operator.session().await?;
         let previous = self.load(&session)?;
-        let mut shared: Selection = match std::fs::read(self.active_path()) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| Error::Storage)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(Error::Storage),
+        let Some(mut shared) = self.load_active()? else {
+            return Ok(None);
         };
         let status = self.status().await?;
         if !Self::current(&shared, &status)
@@ -235,8 +292,43 @@ impl MeshOperator {
         Ok(Some(shared))
     }
 
+    /// Auto-select Personal only when there is no conflicting shared context.
+    pub async fn personal_selection(&self, org: &Organization) -> Result<Selection, Error> {
+        if org.kind != "personal" {
+            return Err(Error::NotReady);
+        }
+        let session = self.operator.session().await?;
+        let target = self.requested_selection(&session, org);
+        // Serialize with explicit switches through IPC and shared-file publication.
+        let _lock = self.lock_selection()?;
+        let shared = self.load_active()?;
+        if shared.as_ref().is_some_and(|s| !same_org(s, &target)) {
+            return Err(mesh::Error::Stale.into());
+        }
+        let node = personal_node(&target, shared.as_ref(), self.load(&session)?)?;
+        let status = self.ensure_running().await?;
+        match personal_action(shared.as_ref(), &status)? {
+            PersonalAction::Reuse => {
+                let mut selected = shared.ok_or(mesh::Error::Stale)?;
+                selected.node = node;
+                selected.scope.operator_session_id = target.scope.operator_session_id;
+                Ok(selected)
+            }
+            PersonalAction::Select => {
+                let mut target = target;
+                target.node = node;
+                // Local activation did not survive the daemon restart.
+                if let Some(node) = &mut target.node {
+                    node.confirmed = None;
+                }
+                self.publish_switch(&session, target, status).await
+            }
+        }
+    }
+
     pub async fn switch(&self, org: &Organization) -> Result<Selection, Error> {
         let session = self.operator.session().await?;
+        let lock = self.lock_selection()?;
         let status = self.ensure_running().await?;
         let previous = self.load(&session)?;
         if let Ok(Some(current)) = self.selection().await
@@ -250,32 +342,10 @@ impl MeshOperator {
         {
             return Ok(prev.clone());
         }
-        let origin = self.operator.client().origin().as_str();
-        let status: Status = mesh::call(&self.socket, "switch_org", json!({
-            "expectedDaemonBootId": status.daemon_boot_id, "expectedEpoch": status.epoch,
-            "cloudOrigin":origin,"accountId":session.account.user_id,"organizationId":org.id,"orgKind":org.kind,
-        })).await?;
-        let selection = Selection {
-            scope: Scope {
-                daemon_boot_id: status.daemon_boot_id,
-                epoch: status.epoch,
-                cloud_origin: origin.into(),
-                account_id: session.account.user_id.to_string(),
-                organization_id: org.id.to_string(),
-                operator_session_id: session.session_id.to_string(),
-            },
-            org_kind: org.kind.clone(),
-            organization_name: org.display_name.clone(),
-            node: None,
-        };
-        let mut shared = selection.clone();
-        shared.scope.operator_session_id.clear();
-        ddg_agents_os::fs::write_atomic(
-            &self.active_path(),
-            &serde_json::to_vec(&shared).map_err(|_| Error::Storage)?,
-        )
-        .map_err(|_| Error::Storage)?;
-        self.save(&session, &selection)?;
+        let selection = self
+            .publish_switch(&session, self.requested_selection(&session, org), status)
+            .await?;
+        drop(lock);
         if let Some(prev) = previous
             && let Some(node) = prev.node
         {
@@ -290,6 +360,51 @@ impl MeshOperator {
                 )
                 .await?;
         }
+        Ok(selection)
+    }
+
+    fn requested_selection(
+        &self,
+        session: &ddg_agents_cloud::auth::Session,
+        org: &Organization,
+    ) -> Selection {
+        Selection {
+            scope: Scope {
+                daemon_boot_id: String::new(),
+                epoch: 0,
+                cloud_origin: self.operator.client().origin().as_str().into(),
+                account_id: session.account.user_id.to_string(),
+                organization_id: org.id.to_string(),
+                operator_session_id: session.session_id.to_string(),
+            },
+            org_kind: org.kind.clone(),
+            organization_name: org.display_name.clone(),
+            node: None,
+        }
+    }
+
+    async fn publish_switch(
+        &self,
+        session: &ddg_agents_cloud::auth::Session,
+        mut selection: Selection,
+        status: Status,
+    ) -> Result<Selection, Error> {
+        let status: Status = mesh::call(&self.socket, "switch_org", json!({
+            "expectedDaemonBootId": status.daemon_boot_id, "expectedEpoch": status.epoch,
+            "cloudOrigin": selection.scope.cloud_origin, "accountId": selection.scope.account_id,
+            "organizationId": selection.scope.organization_id, "orgKind": selection.org_kind,
+        })).await?;
+        selection.scope.daemon_boot_id = status.daemon_boot_id;
+        selection.scope.epoch = status.epoch;
+        let mut shared = selection.clone();
+        shared.scope.operator_session_id.clear();
+        shared.node = None;
+        ddg_agents_os::fs::write_atomic(
+            &self.active_path(),
+            &serde_json::to_vec(&shared).map_err(|_| Error::Storage)?,
+        )
+        .map_err(|_| Error::Storage)?;
+        self.save(session, &selection)?;
         Ok(selection)
     }
 
@@ -375,11 +490,13 @@ impl MeshOperator {
         params["controlUrl"] = json!(node.control_url);
         params["hostname"] = json!(format!("ddg-{}", node.mesh_node_id));
         params["authKey"] = json!(join.as_ref().map_or("", |j| j.pre_auth_key()));
-        params["stateKey"] = json!(self.operator
-            .mesh_state_key(session.account.user_id, org, session.session_id, id)
-            .await?
-            .to_hex()
-            .as_str());
+        params["stateKey"] = json!(
+            self.operator
+                .mesh_state_key(session.account.user_id, org, session.session_id, id)
+                .await?
+                .to_hex()
+                .as_str()
+        );
         let (info, _) = mesh::open::<Value>(
             &self.socket,
             "bind_session",
@@ -634,6 +751,240 @@ impl MeshOperator {
             }
         }
         Ok(())
+    }
+}
+
+fn same_org(a: &Selection, b: &Selection) -> bool {
+    a.scope.cloud_origin == b.scope.cloud_origin
+        && a.scope.account_id == b.scope.account_id
+        && a.scope.organization_id == b.scope.organization_id
+        && a.org_kind == b.org_kind
+}
+
+fn personal_node(
+    target: &Selection,
+    shared: Option<&Selection>,
+    previous: Option<Selection>,
+) -> Result<Option<BoundNode>, Error> {
+    let Some(previous) = previous else {
+        return Ok(None);
+    };
+    let shared = shared.ok_or(mesh::Error::Stale)?;
+    // A mismatched saved selection is not a new session: joining could duplicate its node.
+    if !same_org(&previous, target)
+        || previous.scope.operator_session_id != target.scope.operator_session_id
+        || previous.scope.daemon_boot_id != shared.scope.daemon_boot_id
+        || previous.scope.epoch != shared.scope.epoch
+    {
+        return Err(mesh::Error::Stale.into());
+    }
+    Ok(previous.node)
+}
+
+enum PersonalAction {
+    Reuse,
+    Select,
+}
+
+fn personal_action(shared: Option<&Selection>, status: &Status) -> Result<PersonalAction, Error> {
+    if shared.is_some_and(|s| MeshOperator::current(s, status)) {
+        Ok(PersonalAction::Reuse)
+    } else if status.state == "inactive"
+        && !status.has_active_org
+        && status.epoch == 0
+        && shared.is_none_or(|s| s.scope.daemon_boot_id != status.daemon_boot_id)
+    {
+        Ok(PersonalAction::Select)
+    } else {
+        Err(mesh::Error::Stale.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn personal() -> Selection {
+        Selection {
+            scope: Scope {
+                daemon_boot_id: "old-boot".into(),
+                epoch: 3,
+                cloud_origin: "https://fixture.invalid".into(),
+                account_id: "account".into(),
+                organization_id: "org".into(),
+                operator_session_id: "native-session".into(),
+            },
+            org_kind: "personal".into(),
+            organization_name: "Personal".into(),
+            node: None,
+        }
+    }
+
+    #[test]
+    fn personal_selection_only_creates_on_a_fresh_inactive_boot() {
+        let shared = personal();
+        let mut status = Status {
+            daemon_boot_id: "new-boot".into(),
+            epoch: 0,
+            state: "inactive".into(),
+            has_active_org: false,
+        };
+        assert!(matches!(
+            personal_action(None, &status),
+            Ok(PersonalAction::Select)
+        ));
+        assert!(matches!(
+            personal_action(Some(&shared), &status),
+            Ok(PersonalAction::Select)
+        ));
+        let stale = |shared: Option<&Selection>, status: &Status| {
+            matches!(
+                personal_action(shared, status),
+                Err(Error::Ipc(mesh::Error::Stale))
+            )
+        };
+        status.state = "switching".into();
+        assert!(stale(Some(&shared), &status));
+        status.state = "active".into();
+        status.has_active_org = true;
+        status.epoch = 3;
+        assert!(stale(None, &status));
+        assert!(stale(Some(&shared), &status));
+        status.daemon_boot_id = shared.scope.daemon_boot_id.clone();
+        assert!(matches!(
+            personal_action(Some(&shared), &status),
+            Ok(PersonalAction::Reuse)
+        ));
+        status.epoch += 1;
+        assert!(stale(Some(&shared), &status));
+    }
+
+    #[test]
+    fn personal_context_keys_and_node_recovery_are_scoped() {
+        let target = personal();
+        let mut shared = target.clone();
+        shared.scope.operator_session_id.clear();
+        let mut previous = target.clone();
+        previous.node = Some(BoundNode {
+            mesh_node_id: "saved-node".into(),
+            control_url: "https://fixture.invalid".into(),
+            confirmed: None,
+        });
+        assert!(same_org(&target, &shared));
+        assert_eq!(
+            personal_node(&target, Some(&shared), Some(previous.clone()))
+                .unwrap()
+                .unwrap()
+                .mesh_node_id,
+            "saved-node"
+        );
+        assert!(
+            personal_node(&target, Some(&shared), None)
+                .unwrap()
+                .is_none()
+        );
+        for scope in [
+            Scope {
+                epoch: previous.scope.epoch - 1,
+                ..previous.scope.clone()
+            },
+            Scope {
+                daemon_boot_id: "different-boot".into(),
+                ..previous.scope.clone()
+            },
+            Scope {
+                organization_id: "different-org".into(),
+                ..previous.scope.clone()
+            },
+        ] {
+            assert!(matches!(
+                personal_node(
+                    &target,
+                    Some(&shared),
+                    Some(Selection {
+                        scope,
+                        ..previous.clone()
+                    })
+                ),
+                Err(Error::Ipc(mesh::Error::Stale))
+            ));
+        }
+        assert!(matches!(
+            personal_node(&target, None, Some(previous)),
+            Err(Error::Ipc(mesh::Error::Stale))
+        ));
+        for changed in [
+            Scope {
+                account_id: "different".into(),
+                ..shared.scope.clone()
+            },
+            Scope {
+                organization_id: "different".into(),
+                ..shared.scope.clone()
+            },
+            Scope {
+                cloud_origin: "https://different.invalid".into(),
+                ..shared.scope.clone()
+            },
+        ] {
+            assert!(!same_org(
+                &target,
+                &Selection {
+                    scope: changed,
+                    ..shared.clone()
+                }
+            ));
+        }
+        shared.org_kind = "team".into();
+        assert!(!same_org(&target, &shared));
+    }
+
+    #[test]
+    fn operator_binary_resolves_before_env_clear_without_leaking_override() {
+        let secret = "/nonexistent/ddg-secret-fixture-path";
+        let missing = operator_bin(Some(OsStr::new(secret)), None, None).unwrap_err();
+        assert!(missing.to_string().contains("DDG_MESH_BIN"));
+        assert!(!missing.to_string().contains(secret));
+        assert!(operator_bin(None, None, Some(OsStr::new("."))).is_err());
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().unwrap();
+        let search_path = std::env::join_paths([dir]).unwrap();
+        let resolved = operator_bin(exe.file_name(), None, Some(&search_path)).unwrap();
+        assert_eq!(resolved, exe);
+        let mut cmd = std::process::Command::new(resolved);
+        cmd.env_clear();
+        assert!(Path::new(cmd.get_program()).is_absolute());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operator_binary_prefers_override_then_sibling_then_path() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let root = std::env::temp_dir().join(format!("mesh-bin-resolution-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let path_dir = root.join("path with spaces");
+        fs::create_dir(&path_dir).unwrap();
+        let path = std::env::join_paths([&path_dir]).unwrap();
+        let app = root.join("ddg");
+        let sibling = root.join("ddg-mesh");
+        let on_path = path_dir.join("ddg-mesh");
+        for bin in [&sibling, &on_path] {
+            fs::write(bin, b"fixture").unwrap();
+            fs::set_permissions(bin, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let resolve = |override_bin| operator_bin(override_bin, Some(&app), Some(&path)).unwrap();
+        assert_eq!(resolve(Some(on_path.as_os_str())), on_path);
+        assert_eq!(resolve(None), sibling);
+        fs::remove_file(sibling).unwrap();
+        assert_eq!(resolve(None), on_path);
     }
 }
 

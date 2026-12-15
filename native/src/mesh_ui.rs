@@ -7,7 +7,10 @@ use ddg_agents_cloud::{
     origin::{OperatorKind, resolve_cloud_origin},
     store::Store,
 };
-use ddg_agents_transport::mesh_operator::{Error as MeshError, MeshOperator, Selection};
+use ddg_agents_transport::{
+    mesh::{Error as IpcError, OperatorDial},
+    mesh_operator::{Error as MeshError, MeshOperator, Selection},
+};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -18,16 +21,22 @@ pub(super) enum ProfileSource {
 
 #[derive(Default)]
 pub(super) struct MeshUi {
-    rows: Vec<Machine>,
-    organizations: Vec<Organization>,
+    rows: Arc<Vec<Machine>>,
+    has_personal: bool,
+    wanted: HashMap<String, Option<HostProfile>>,
+    refresh_done: Option<tokio::sync::watch::Receiver<()>>,
+    retry: Duration,
+    next_poll: Option<Instant>,
+    stopped: bool,
+    notice: Option<&'static str>,
     route_edit: Option<(Entity<ModalTextInput>, FocusHandle)>,
     forwards: HashMap<String, (String, tokio::task::AbortHandle)>,
     selection: Option<Selection>,
-    banner: Option<String>,
+    local_notice: Option<&'static str>,
+    forward_notice: Option<&'static str>,
     local: Option<serde_json::Value>,
     local_routes: Vec<ddg_agents_cloud::mesh::Route>,
     busy: bool,
-    polling: bool,
     request: u64,
     reporter: Option<tokio::task::AbortHandle>,
     urls: std::collections::BTreeMap<String, String>,
@@ -37,6 +46,11 @@ impl MeshUi {
         self.request += 1;
         self.busy = true;
         self.request
+    }
+
+    fn finish(&mut self, request: u64) -> bool {
+        self.busy = false;
+        !self.stopped && self.request == request
     }
 }
 impl Drop for MeshUi {
@@ -67,48 +81,111 @@ async fn operator() -> Result<(Operator, MeshOperator), String> {
 pub(super) const INVALID_CLOUD_ORIGIN: &str =
     "Invalid DDG_CLOUD_URL. Set it to a valid Cloud origin or unset it to use DDG Cloud.";
 
-struct Inventory {
-    selection: Option<Selection>,
-    rows: Vec<Machine>,
+struct MeshRoutes {
+    selection: Selection,
+    dials: HashMap<String, (HostProfile, OperatorDial)>,
     urls: BTreeMap<String, String>,
-    organizations: Vec<Organization>,
-    switched: bool,
+    activated: bool,
 }
 
-async fn mesh_inventory(op: &Operator, mesh: &MeshOperator) -> Result<Option<Inventory>, MeshError> {
-    match load_inventory(op, mesh).await {
-        Ok(inventory) => Ok(Some(inventory)),
-        Err(MeshError::Cloud(CloudError::SignedOut)) => Ok(None),
-        Err(e) => Err(e),
+async fn mesh_inventory(op: &Operator) -> Result<Option<(Organization, Vec<Machine>)>, MeshError> {
+    let organizations = match op.organizations().await {
+        Ok(orgs) => orgs,
+        Err(CloudError::SignedOut) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let Some(org) = organizations.into_iter().find(|org| org.kind == "personal") else {
+        return Ok(None);
+    };
+    let rows = op.machines(org.id).await?;
+    Ok(Some((org, rows)))
+}
+
+async fn mesh_routes(
+    mesh: &MeshOperator,
+    org: &Organization,
+    rows: &[Machine],
+    previous: Option<&Selection>,
+    wanted: &HashMap<String, Option<HostProfile>>,
+) -> Result<MeshRoutes, MeshError> {
+    let mut selection = mesh.personal_selection(org).await?;
+    if previous.is_some_and(|old| {
+        old.scope.cloud_origin != selection.scope.cloud_origin
+            || old.scope.account_id != selection.scope.account_id
+            || old.scope.organization_id != selection.scope.organization_id
+            || old.scope.operator_session_id != selection.scope.operator_session_id
+            || (old.scope.daemon_boot_id == selection.scope.daemon_boot_id
+                && !same_context(old, &selection))
+    }) {
+        return Err(IpcError::Stale.into());
+    }
+    let dials: HashMap<_, _> = rows
+        .iter()
+        .filter_map(|row| {
+            let id = key(row);
+            let pin = wanted.get(&id)?;
+            let (mut profile, dial) = mesh.dial(&selection, row).ok()?;
+            profile.id.clone_from(&id);
+            if pin.as_ref().is_some_and(|old| !same_pin(old, &profile)) {
+                return None;
+            }
+            Some((id, (profile, dial)))
+        })
+        .collect();
+    let already_active = previous.is_some_and(|old| {
+        same_context(old, &selection) && confirmed(old) && confirmed(&selection)
+    });
+    let activated = !dials.is_empty() && !already_active;
+    if activated {
+        selection = mesh.activate(selection, "DDG Native").await?;
+    }
+    let urls = if already_active || activated {
+        mesh.sync_routes(&selection, rows).await?
+    } else {
+        BTreeMap::new()
+    };
+    Ok(MeshRoutes {
+        selection,
+        dials,
+        urls,
+        activated,
+    })
+}
+
+fn confirmed(selection: &Selection) -> bool {
+    selection
+        .node
+        .as_ref()
+        .is_some_and(|node| node.confirmed.is_some())
+}
+
+fn transient(error: &MeshError) -> bool {
+    matches!(
+        error,
+        MeshError::Ipc(IpcError::Unavailable)
+            | MeshError::Cloud(
+                CloudError::Transport
+                    | CloudError::Api {
+                        status: 429 | 500..=599,
+                        ..
+                    }
+            )
+            | MeshError::JoinPendingRetryAfterExpiry { .. }
+    )
+}
+
+fn route_denied(state: &ConnectionState) -> bool {
+    match state {
+        ConnectionState::AuthRequired(_) | ConnectionState::ProtocolIncompatible { .. } => true,
+        // The dialer also reports a stale boot as HostKeyMismatch. A validated fresh
+        // boot can recover that case, but never an actual denial or pin mismatch.
+        ConnectionState::HostKeyMismatch(reason) => reason != "mesh context changed",
+        _ => false,
     }
 }
 
-async fn load_inventory(op: &Operator, mesh: &MeshOperator) -> Result<Inventory, MeshError> {
-    let organizations = op.organizations().await?;
-    let mut inventory = Inventory {
-        selection: None,
-        rows: vec![],
-        urls: BTreeMap::new(),
-        organizations,
-        switched: false,
-    };
-    let selection = match mesh.selection().await {
-        Ok(selection) => selection,
-        Err(MeshError::Ipc(ddg_agents_transport::mesh::Error::Stale)) => {
-            inventory.switched = true;
-            return Ok(inventory);
-        }
-        Err(e) => return Err(e),
-    };
-    let Some(selection) = selection else {
-        return Ok(inventory);
-    };
-    inventory.rows = mesh.inventory(&selection).await?;
-    if selection.node.as_ref().is_some_and(|n| n.confirmed.is_some()) {
-        inventory.urls = mesh.sync_routes(&selection, &inventory.rows).await?;
-    }
-    inventory.selection = Some(selection);
-    Ok(inventory)
+fn next_retry(delay: Duration) -> Duration {
+    (delay * 2).clamp(Duration::from_secs(1), Duration::from_secs(30))
 }
 
 fn key(row: &Machine) -> String {
@@ -152,11 +229,45 @@ mod lifecycle_tests {
     use ::core::prelude::v1::test;
     use ddg_agents_cloud::origin::Origin;
 
+    #[test]
+    fn intent_change_invalidates_result_without_releasing_in_flight_slot() {
+        let mut ui = MeshUi::default();
+        let running = ui.begin();
+        ui.request += 1;
+        assert!(ui.busy);
+        assert!(!ui.finish(running));
+        assert!(!ui.busy);
+        let resync = ui.begin();
+        assert!(ui.finish(resync));
+    }
+
+    #[test]
+    fn backoff_caps_and_never_retries_denial_or_stale() {
+        let mut delay = Duration::ZERO;
+        for seconds in [1, 2, 4, 8, 16, 30, 30] {
+            delay = next_retry(delay);
+            assert_eq!(delay, Duration::from_secs(seconds));
+        }
+        assert!(transient(&MeshError::JoinPendingRetryAfterExpiry {
+            seconds: 120
+        }));
+        for error in [
+            IpcError::Denied.into(),
+            IpcError::Stale.into(),
+            CloudError::Denied.into(),
+        ] {
+            assert!(!transient(&error));
+        }
+    }
+
     #[gpui::test]
     fn signed_out_refresh_is_quiet_and_disarms_polling(cx: &mut gpui::TestAppContext) {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path().canonicalize().unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let inventory = rt.block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let raw = format!("http://{}", listener.local_addr().unwrap());
@@ -165,30 +276,36 @@ mod lifecycle_tests {
                 Store::fixture(root.join("secrets")),
                 OperatorKind::Native,
             );
-            let mesh = MeshOperator::new(op.clone(), root.clone(), root);
-            let inventory = mesh_inventory(&op, &mesh).await.unwrap();
-            assert!(tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await.is_err());
+            let inventory = mesh_inventory(&op).await.unwrap();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                    .await
+                    .is_err()
+            );
             inventory
         });
         assert!(inventory.is_none());
         let (desktop, cx) = crate::tests::headless::desktop(cx);
-        cx.update(|_, cx| desktop.update(cx, |d, _| {
-            assert!(!d.mesh_ui.polling);
-            d.mesh_ui.polling = true;
-            d.mesh_ui.banner = Some("stale error".into());
-            let request = d.mesh_ui.begin();
-            d.apply_mesh_signed_out(request);
-            assert!(!d.mesh_ui.polling);
-            assert!(!d.mesh_ui.busy);
-            assert!(d.mesh_ui.banner.is_none());
-            assert!(d.mesh_ui.rows.is_empty());
-        }));
+        cx.update(|_, cx| {
+            desktop.update(cx, |d, _| {
+                assert!(d.mesh_ui.next_poll.is_none());
+                d.mesh_ui.next_poll = Some(Instant::now());
+                d.mesh_ui.notice = Some("stale error");
+                let request = d.mesh_ui.begin();
+                d.mesh_signed_out();
+                assert!(d.mesh_ui.busy);
+                assert!(!d.mesh_ui.finish(request));
+                assert!(d.mesh_ui.next_poll.is_none());
+                assert!(d.mesh_ui.stopped);
+                assert!(!d.mesh_ui.busy);
+                assert!(d.mesh_ui.notice.is_none());
+                assert!(d.mesh_ui.rows.is_empty());
+            })
+        });
     }
 
     #[gpui::test]
-    fn inventory_never_dials_and_only_current_inventory_mutates_the_bridge(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn inventory_is_passive_and_only_wanted_routes_recover(cx: &mut gpui::TestAppContext) {
         use serde_json::json;
         let scratch = tempfile::tempdir().unwrap();
         let socket = scratch.path().join("mesh-operator.sock");
@@ -226,16 +343,29 @@ mod lifecycle_tests {
             node: None,
         };
         // This reducer only projects profile data. It never reads credentials or contacts this origin.
-        let mesh = MeshOperator::new(
-            Operator::new(
-                Client::new(Origin::parse(origin).unwrap()).unwrap(),
-                Store::fixture(scratch.path().into()),
-                OperatorKind::Native,
-            ),
-            scratch.path().into(),
-            scratch.path().into(),
-        );
+        let mesh = || {
+            MeshOperator::new(
+                Operator::new(
+                    Client::new(Origin::parse(origin).unwrap()).unwrap(),
+                    Store::fixture(scratch.path().into()),
+                    OperatorKind::Native,
+                ),
+                scratch.path().into(),
+                scratch.path().into(),
+            )
+        };
         let id = format!("cloud:{machine}");
+        let routes = |selection: &Selection, label| {
+            let (mut profile, dial) = mesh().dial(selection, &rows(label)[0]).unwrap();
+            profile.id.clone_from(&id);
+            assert_eq!(dial.socket, socket);
+            MeshRoutes {
+                selection: selection.clone(),
+                dials: [(id.clone(), (profile, dial))].into(),
+                urls: BTreeMap::new(),
+                activated: false,
+            }
+        };
         let manual_id = format!("cloud-{machine}");
         let (desktop, cx) = crate::tests::headless::desktop(cx);
         cx.update(|_, cx| {
@@ -244,16 +374,7 @@ mod lifecycle_tests {
                     id: manual_id.clone(),
                     ..HostProfile::local_default()
                 }));
-                let first = d.mesh_ui.begin();
-                d.apply_mesh_inventory(
-                    first,
-                    Some(selection.clone()),
-                    rows("Original"),
-                    Default::default(),
-                    vec![],
-                    false,
-                    &mesh,
-                );
+                d.mesh_ui.rows = Arc::new(rows("Original"));
                 assert_eq!(d.bridge.generation(&id), None);
                 assert_eq!(d.mesh_ui.rows.len(), 1);
             })
@@ -266,10 +387,8 @@ mod lifecycle_tests {
         );
         cx.update(|_, cx| {
             desktop.update(cx, |d, _| {
-                let (mut profile, dial) = mesh.dial(&selection, &rows("Original")[0]).unwrap();
-                profile.id = id.clone();
-                assert_eq!(dial.socket, socket);
-                assert!(d.apply_mesh_connect(profile, dial, &selection, Default::default()));
+                d.mesh_ui.wanted.insert(id.clone(), None);
+                d.apply_mesh_routes(mesh(), routes(&selection, "Original"), rt.handle());
             })
         });
         let mut connection = rt.block_on(async {
@@ -289,55 +408,32 @@ mod lifecycle_tests {
         cx.update(|_, cx| {
             desktop.update(cx, |d, _| {
                 let generation = d.bridge.generation(&id).unwrap();
-                let late = d.mesh_ui.begin();
-                let latest = d.mesh_ui.begin();
-                d.apply_mesh_inventory(
-                    latest,
-                    Some(selection.clone()),
-                    rows("Newest"),
-                    Default::default(),
-                    vec![],
-                    false,
-                    &mesh,
-                );
-                d.apply_mesh_inventory(
-                    late,
-                    Some(selection.clone()),
-                    vec![],
-                    Default::default(),
-                    vec![],
-                    false,
-                    &mesh,
-                );
+                d.apply_mesh_routes(mesh(), routes(&selection, "Newest"), rt.handle());
                 assert_eq!(d.machine(&id).unwrap().profile.label, "Newest");
                 assert_eq!(d.bridge.generation(&id), Some(generation));
-                let switched = d.mesh_ui.begin();
-                d.apply_mesh_inventory(
-                    switched,
-                    None,
-                    vec![],
-                    Default::default(),
-                    vec![],
-                    true,
-                    &mesh,
-                );
-                d.apply_mesh_inventory(
-                    latest,
-                    Some(selection.clone()),
-                    rows("Old epoch"),
-                    Default::default(),
-                    vec![],
-                    false,
-                    &mesh,
-                );
-                assert!(d.mesh_ui.rows.is_empty());
-                assert!(
-                    d.mesh_ui
-                        .banner
-                        .as_deref()
-                        .unwrap()
-                        .contains("switched externally")
-                );
+                d.apply_mesh_failure(IpcError::Unavailable.into());
+                assert_eq!(d.mesh_ui.retry, Duration::from_secs(1));
+                assert_eq!(d.mesh_ui.rows.len(), 1);
+                assert!(d.mesh_ui.wanted.contains_key(&id));
+
+                let mut restarted = selection.clone();
+                restarted.scope.daemon_boot_id = "new-boot".into();
+                d.apply_mesh_routes(mesh(), routes(&restarted, "Recovered"), rt.handle());
+                assert_eq!(d.machine(&id).unwrap().profile.label, "Recovered");
+                assert_ne!(d.bridge.generation(&id), Some(generation));
+                assert_eq!(d.mesh_ui.retry, Duration::ZERO);
+
+                d.mesh_ui.wanted.remove(&id);
+                d.mesh_detach(&id);
+                // Even if a result contains the detached route, don't reattach it.
+                d.apply_mesh_routes(mesh(), routes(&restarted, "Not wanted"), rt.handle());
+                assert!(d.machine(&id).is_none());
+
+                d.apply_mesh_failure(IpcError::Stale.into());
+                assert_eq!(d.mesh_ui.rows.len(), 1);
+                assert!(d.mesh_ui.stopped);
+                assert!(d.mesh_ui.next_poll.is_none());
+                assert!(d.mesh_ui.wanted.is_empty());
                 assert!(d.machine(&manual_id).is_some());
                 assert_eq!(d.bridge.generation(&id), None);
             })
@@ -378,19 +474,14 @@ pub(super) fn manual(profile: &HostProfile) -> bool {
 
 impl Desktop {
     pub(super) fn watch_mesh(&self, cx: &mut Context<Self>) {
-        let rt = self.bridge.cloud_runtime();
         cx.spawn(async move |desktop, cx| {
             loop {
-                if rt
-                    .spawn(async { tokio::time::sleep(std::time::Duration::from_secs(2)).await })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
+                cx.background_executor().timer(Duration::from_secs(1)).await;
                 if desktop
                     .update(cx, |d, cx| {
-                        if d.mesh_ui.polling {
+                        if !d.mesh_ui.busy
+                            && d.mesh_ui.next_poll.is_some_and(|at| Instant::now() >= at)
+                        {
                             d.mesh_refresh(cx);
                         }
                     })
@@ -403,65 +494,69 @@ impl Desktop {
         .detach();
     }
 
+    pub(super) fn mesh_resume(&mut self, cx: &mut Context<Self>) {
+        self.mesh_ui.stopped = false;
+        self.mesh_ui.retry = Duration::ZERO;
+        self.mesh_ui.request += 1;
+        self.mesh_refresh(cx);
+    }
+
+    pub(super) fn mesh_prepare_logout(&mut self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.mesh_signed_out();
+        self.mesh_ui.refresh_done.clone()
+    }
+
     pub(super) fn mesh_refresh(&mut self, cx: &mut Context<Self>) {
-        if self.mesh_ui.busy {
+        if self.mesh_ui.busy || self.mesh_ui.stopped {
             return;
         }
+        let wanted = self.mesh_ui.wanted.clone();
+        let previous = self.mesh_ui.selection.clone();
         let request = self.mesh_ui.begin();
         let rt = self.bridge.cloud_runtime();
-        let task = rt.spawn(async {
-            let (op, mesh) = operator().await.map_err(|e| (e, true))?;
-            let inventory = mesh_inventory(&op, &mesh).await.map_err(|e| {
-                // A locked/denied keyring must not be retried on each tick.
-                let pause = matches!(
-                    e,
-                    MeshError::Cloud(CloudError::Store(_) | CloudError::ReauthRequired)
-                );
-                (e.to_string(), pause)
-            })?;
-            Ok(inventory.map(|inventory| (mesh, inventory)))
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (done, wait) = tokio::sync::watch::channel(());
+        self.mesh_ui.refresh_done = Some(wait);
+        let task = rt.spawn(async move {
+            // Logout must wait for durable selection/join publication before cleanup.
+            let _completion = done;
+            let (op, mesh) = operator().await.map_err(|_| MeshError::Storage)?;
+            let Some((org, rows)) = mesh_inventory(&op).await? else {
+                return Ok(None);
+            };
+            // Publish discovery before touching IPC, including while the local node joins.
+            let rows = Arc::new(rows);
+            let _ = tx.send(rows.clone());
+            let routes = mesh_routes(&mesh, &org, &rows, previous.as_ref(), &wanted).await?;
+            Ok::<_, MeshError>(Some((mesh, routes)))
         });
         cx.spawn(async move |desktop, cx| {
+            if let Ok(rows) = rx.await {
+                let _ = desktop.update(cx, |d, cx| {
+                    if !d.mesh_ui.stopped && d.mesh_ui.request == request {
+                        d.mesh_ui.has_personal = true;
+                        d.mesh_ui.rows = rows;
+                        cx.notify();
+                    }
+                });
+            }
             let result = task.await;
             let _ = desktop.update(cx, |d, cx| {
+                d.mesh_ui.refresh_done = None;
+                let current = d.mesh_ui.finish(request);
+                if d.mesh_ui.stopped {
+                    return;
+                }
                 match result {
-                    Ok(Ok(Some((mesh, inventory)))) => {
-                        let Inventory { selection, rows, urls, organizations, switched } = inventory;
-                        d.apply_mesh_inventory(
-                            request,
-                            selection,
-                            rows,
-                            urls,
-                            organizations,
-                            switched,
-                            &mesh,
-                        );
+                    Ok(Ok(Some((mesh, routes)))) if current => {
+                        d.apply_mesh_routes(mesh, routes, &rt)
                     }
-                    Ok(Ok(None)) => d.apply_mesh_signed_out(request),
-                    Ok(Err((e, pause))) if d.mesh_ui.request == request => {
-                        d.mesh_ui.busy = false;
-                        if pause {
-                            d.mesh_drain();
-                            d.mesh_ui.banner = Some(e);
-                        } else if e == "mesh context changed" || e.contains("session_revoked") {
-                            d.mesh_drain();
-                            d.mesh_ui.banner = Some(
-                                if e == "mesh context changed" {
-                                    "Active mesh switched externally — click Reconnect"
-                                } else {
-                                    "Revoked in Cloud — remote streams closed (host PTY preserved)"
-                                }
-                                .into(),
-                            );
-                        } else {
-                            d.mesh_ui.banner = Some(e);
-                        }
+                    Ok(Ok(Some(_))) => d.mesh_refresh(cx),
+                    Ok(Ok(None)) | Ok(Err(MeshError::Cloud(CloudError::SignedOut))) => {
+                        d.mesh_signed_out()
                     }
-                    Err(_) if d.mesh_ui.request == request => {
-                        d.mesh_ui.busy = false;
-                        d.mesh_ui.polling = false;
-                    }
-                    _ => {}
+                    Ok(Err(error)) => d.apply_mesh_failure(error),
+                    Err(_) => d.apply_mesh_failure(IpcError::Unavailable.into()),
                 }
                 cx.notify();
             });
@@ -469,99 +564,122 @@ impl Desktop {
         .detach();
     }
 
-    fn apply_mesh_signed_out(&mut self, request: u64) {
-        if self.mesh_ui.request == request {
-            self.mesh_signed_out();
-        }
-    }
-
     pub(super) fn mesh_signed_out(&mut self) {
-        self.mesh_drain();
-        self.mesh_ui.banner = None;
+        self.mesh_stop();
+        self.mesh_ui.has_personal = false;
+        self.mesh_ui.rows = Arc::default();
+        self.mesh_ui.notice = None;
+        self.mesh_ui.forward_notice = None;
     }
 
-    fn apply_mesh_inventory(
+    fn apply_mesh_failure(&mut self, error: MeshError) {
+        self.mesh_ui.urls.clear();
+        if transient(&error) {
+            self.mesh_ui.retry = next_retry(self.mesh_ui.retry);
+            self.mesh_ui.next_poll = Some(Instant::now() + self.mesh_ui.retry);
+            self.mesh_ui.notice = Some("Cloud connection interrupted. Retrying…");
+        } else {
+            self.mesh_stop();
+            self.mesh_ui.notice = Some(match error {
+                MeshError::Ipc(IpcError::Stale) => {
+                    "Cloud mesh changed outside DDG. Automatic connections paused."
+                }
+                MeshError::Cloud(_) | MeshError::Ipc(IpcError::Denied) => {
+                    "Cloud access unavailable. Check your sign-in in Settings."
+                }
+                _ => "Cloud connection unavailable. Check Settings.",
+            });
+        }
+    }
+
+    fn apply_mesh_routes(
         &mut self,
-        request: u64,
-        selection: Option<Selection>,
-        rows: Vec<Machine>,
-        urls: std::collections::BTreeMap<String, String>,
-        organizations: Vec<Organization>,
-        switched: bool,
-        mesh: &MeshOperator,
+        mesh: MeshOperator,
+        routes: MeshRoutes,
+        rt: &tokio::runtime::Handle,
     ) {
-        if self.mesh_ui.request != request {
-            return;
-        }
-        self.mesh_ui.busy = false;
-        if switched {
-            self.mesh_drain();
-            self.mesh_ui.organizations = organizations;
-            self.mesh_ui.banner = Some(
-                "Active mesh switched externally — select an organization to reconnect".into(),
-            );
-            return;
-        }
-        if !self.mesh_ui.polling {
-            self.mesh_ui.banner = None;
-        }
-        self.mesh_ui.polling = true;
-        self.mesh_ui.organizations = organizations;
-        let removed: Vec<_> = self
-            .machines
-            .iter()
-            .filter(|m| !manual(&m.profile))
-            .filter_map(|m| {
-                let stable = selection
-                    .as_ref()
-                    .zip(self.mesh_ui.selection.as_ref())
-                    .is_some_and(|(s, old)| {
-                        same_context(s, old)
-                            && rows.iter().any(|row| {
-                                key(row) == m.profile.id
-                                    && mesh
-                                        .dial(s, row)
-                                        .is_ok_and(|(p, _)| same_pin(&p, &m.profile))
-                            })
-                    });
-                (!stable).then(|| m.profile.id.clone())
-            })
-            .collect();
-        for id in removed {
-            self.mesh_disconnect(&id);
-            self.mesh_ui.banner =
-                Some("Revoked in Cloud — remote streams closed (host PTY preserved)".into());
-        }
-        for row in &rows {
-            if let Some(machine) = self.machine_mut(&key(row)) {
-                machine.profile.label.clone_from(&row.display_name);
-            }
-        }
-        let enabled: HashSet<_> = rows
-            .iter()
-            .flat_map(|m| m.mesh.iter().flat_map(|m| &m.routes))
-            .filter(|r| r.route.enabled)
-            .map(|r| r.route.exposure_id.to_string())
-            .collect();
-        self.mesh_ui.forwards.retain(|id, (_, task)| {
-            if enabled.contains(id) {
-                true
+        let MeshRoutes {
+            selection,
+            mut dials,
+            urls,
+            activated,
+        } = routes;
+        let same = self
+            .mesh_ui
+            .selection
+            .as_ref()
+            .is_some_and(|old| same_context(old, &selection));
+        let mut removed = Vec::new();
+        for m in self.machines.iter_mut().filter(|m| !manual(&m.profile)) {
+            let id = &m.profile.id;
+            if !dials.contains_key(id) {
+                removed.push(id.clone());
+            } else if same || route_denied(&m.conn_state) {
+                if let Some((profile, _)) = dials.remove(id) {
+                    m.profile.label = profile.label;
+                }
             } else {
-                task.abort();
-                false
+                // The old bridge is scoped to the old boot; don't reuse it.
+                removed.push(id.clone());
             }
-        });
-        if selection.as_ref().is_some_and(|s| s.org_kind == "team") {
-            self.mesh_ui.banner =
-                Some("Mesh disabled for Team orgs in PoC — switch to Personal to connect".into());
         }
-        self.mesh_ui.selection = selection;
-        self.mesh_ui.rows = rows;
+        for id in removed {
+            self.mesh_detach(&id);
+        }
+        self.mesh_ui.wanted.retain(|id, _| {
+            dials.contains_key(id) || self.machines.iter().any(|m| m.profile.id == *id)
+        });
+        for (id, (profile, dial)) in dials {
+            if let Some(pin) = self.mesh_ui.wanted.get_mut(&id) {
+                *pin = Some(profile.clone());
+                self.bridge
+                    .add_machine_with_scope(profile.clone(), Some(dial));
+                self.machines.push(MachineView::new(profile));
+            }
+        }
+        self.mesh_ui.forwards.retain(|id, (_, task)| {
+            let enabled = same
+                && self
+                    .mesh_ui
+                    .rows
+                    .iter()
+                    .filter(|m| self.mesh_ui.wanted.contains_key(&key(m)))
+                    .flat_map(|m| m.mesh.iter().flat_map(|m| &m.routes))
+                    .any(|r| r.route.enabled && r.route.exposure_id.to_string() == *id);
+            if !enabled {
+                task.abort();
+            }
+            enabled
+        });
+        if activated
+            || (confirmed(&selection)
+                && self
+                    .mesh_ui
+                    .reporter
+                    .as_ref()
+                    .is_some_and(|task| task.is_finished()))
+        {
+            if let Some(old) = self.mesh_ui.reporter.take() {
+                old.abort();
+            }
+            let selection = selection.clone();
+            self.mesh_ui.reporter = Some(
+                rt.spawn(async move {
+                    let _ = mesh.report_events(&selection).await;
+                })
+                .abort_handle(),
+            );
+        }
+        self.mesh_ui.selection = Some(selection);
         self.mesh_ui.urls = urls;
+        self.mesh_ui.retry = Duration::ZERO;
+        self.mesh_ui.next_poll = Some(Instant::now() + Duration::from_secs(2));
+        self.mesh_ui.notice = None;
     }
 
-    fn mesh_disconnect(&mut self, id: &str) {
+    fn mesh_detach(&mut self, id: &str) {
         self.bridge.remove_machine(id);
+        self.agent_ui.invalidate();
         self.machines.retain(|m| m.profile.id != id);
         if self.active_host_id == id {
             self.active_host_id.clone_from(&self.default_host_id);
@@ -569,11 +687,12 @@ impl Desktop {
         }
     }
 
-    pub(super) fn mesh_drain(&mut self) {
+    fn mesh_stop(&mut self) {
         self.mesh_ui.request += 1;
-        self.mesh_ui.busy = false;
-        self.mesh_ui.polling = false;
-        self.mesh_ui.organizations.clear();
+        self.mesh_ui.stopped = true;
+        self.mesh_ui.next_poll = None;
+        self.mesh_ui.retry = Duration::ZERO;
+        self.mesh_ui.wanted.clear();
         for (_, task) in self.mesh_ui.forwards.drain().map(|(_, v)| v) {
             task.abort();
         }
@@ -587,131 +706,35 @@ impl Desktop {
             .map(|m| m.profile.id.clone())
             .collect();
         for id in ids {
-            self.mesh_disconnect(&id);
+            self.mesh_detach(&id);
         }
         self.mesh_ui.selection = None;
-        self.mesh_ui.rows.clear();
         self.mesh_ui.urls.clear();
     }
 
-    fn mesh_connect(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.mesh_ui.busy {
+    fn mesh_toggle(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.mesh_ui.stopped {
             return;
         }
-        let Some(selection) = self.mesh_ui.selection.clone() else {
-            return;
-        };
-        let request = self.mesh_ui.begin();
-        let rt = self.bridge.cloud_runtime();
-        let task = rt.spawn(async move {
-            let (_, mesh) = operator().await?;
-            let rows = mesh
-                .inventory(&selection)
-                .await
-                .map_err(|e| e.to_string())?;
-            let row = rows
-                .iter()
-                .find(|row| key(row) == id)
-                .ok_or("Cloud machine not found")?;
-            let selection = mesh
-                .activate(selection, "DDG Native")
-                .await
-                .map_err(|e| e.to_string())?;
-            let (mut profile, dial) = mesh.dial(&selection, row).map_err(|e| e.to_string())?;
-            profile.id = id;
-            let urls = mesh
-                .sync_routes(&selection, &rows)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok::<_, String>((profile, dial, selection, urls, mesh))
-        });
-        cx.spawn(async move |desktop, cx| {
-            let result = task.await;
-            let _ = desktop.update(cx, |d, cx| {
-                if d.mesh_ui.request != request {
-                    return;
-                }
-                d.mesh_ui.busy = false;
-                match result {
-                    Ok(Ok((profile, dial, selection, urls, mesh))) => {
-                        if !d.apply_mesh_connect(profile, dial, &selection, urls) {
-                            return;
-                        }
-                        if let Some(old) = d.mesh_ui.reporter.take() {
-                            old.abort();
-                        }
-                        d.mesh_ui.reporter = Some(
-                            rt.spawn(async move {
-                                let _ = mesh.report_events(&selection).await;
-                            })
-                            .abort_handle(),
-                        );
+        // Let shared mutations finish, but reconcile against the new intent.
+        self.mesh_ui.request += 1;
+        if self.mesh_ui.wanted.remove(&id).is_some() {
+            self.mesh_detach(&id);
+            if let Some(row) = self.mesh_ui.rows.iter().find(|row| key(row) == id) {
+                for route in row.mesh.iter().flat_map(|m| &m.routes) {
+                    if let Some((_, task)) = self
+                        .mesh_ui
+                        .forwards
+                        .remove(&route.route.exposure_id.to_string())
+                    {
+                        task.abort();
                     }
-                    Ok(Err(e)) => d.mesh_ui.banner = Some(e),
-                    Err(_) => {}
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn apply_mesh_connect(
-        &mut self,
-        profile: HostProfile,
-        dial: ddg_agents_transport::mesh::OperatorDial,
-        selection: &Selection,
-        urls: std::collections::BTreeMap<String, String>,
-    ) -> bool {
-        if !self
-            .mesh_ui
-            .selection
-            .as_ref()
-            .is_some_and(|current| same_context(current, selection))
-        {
-            return false;
+            }
+        } else {
+            self.mesh_ui.wanted.insert(id, None);
         }
-        self.mesh_disconnect(&profile.id);
-        self.bridge
-            .add_machine_with_scope(profile.clone(), Some(dial));
-        self.machines.push(MachineView::new(profile));
-        self.mesh_ui.selection = Some(selection.clone());
-        self.mesh_ui.urls = urls;
-        self.mesh_ui.banner = None;
-        true
-    }
-
-    fn mesh_select_org(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.mesh_ui.busy {
-            return;
-        }
-        self.mesh_ui.busy = true;
-        let task = self.bridge.cloud_runtime().spawn(async move {
-            let (op, mesh) = operator().await?;
-            let list = op.organizations().await.map_err(|e| e.to_string())?;
-            let org = list
-                .iter()
-                .find(|o| o.id.to_string() == id)
-                .ok_or("Organization is no longer available")?;
-            mesh.switch(org).await.map_err(|e| e.to_string())
-        });
-        cx.spawn(async move |desktop, cx| {
-            let result = task.await;
-            let _ = desktop.update(cx, |d, cx| {
-                d.mesh_ui.busy = false;
-                match result {
-                    Ok(Ok(_)) => {
-                        d.mesh_drain();
-                        d.mesh_ui.banner = None;
-                        d.mesh_refresh(cx);
-                    }
-                    Ok(Err(e)) => d.mesh_ui.banner = Some(e),
-                    Err(_) => {}
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.mesh_refresh(cx);
     }
 
     pub(super) fn mesh_local_action(
@@ -722,7 +745,7 @@ impl Desktop {
     ) {
         if matches!(method, "mesh.enable" | "mesh.disable") {
             let Ok(origin) = resolve_cloud_origin(None) else {
-                self.mesh_ui.banner = Some(INVALID_CLOUD_ORIGIN.into());
+                self.mesh_ui.local_notice = Some(INVALID_CLOUD_ORIGIN);
                 cx.notify();
                 return;
             };
@@ -747,8 +770,11 @@ impl Desktop {
                     Ok(Ok((status, routes))) => {
                         d.mesh_ui.local = Some(status);
                         d.mesh_ui.local_routes = routes;
+                        d.mesh_ui.local_notice = None;
                     }
-                    Ok(Err(error)) => d.mesh_ui.banner = Some(error),
+                    Ok(Err(_)) => {
+                        d.mesh_ui.local_notice = Some("Could not update local mesh settings.")
+                    }
                     Err(_) => {}
                 }
                 cx.notify();
@@ -776,6 +802,7 @@ impl Desktop {
         let Some(selection) = self.mesh_ui.selection.clone() else {
             return;
         };
+        self.mesh_ui.forward_notice = None;
         let exposure_id = exposure.clone();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let task = self.bridge.cloud_runtime().spawn(async move {
@@ -835,7 +862,10 @@ impl Desktop {
                     {
                         match event {
                             Ok(address) => *status = address,
-                            Err(e) => d.mesh_ui.banner = Some(e),
+                            Err(_) => {
+                                d.mesh_ui.forward_notice =
+                                    Some("Could not start or keep the preview forward open.")
+                            }
                         }
                         cx.notify();
                     }
@@ -876,7 +906,11 @@ impl Desktop {
                 },
                 move |d, _, cx| {
                     d.mesh_local_action(
-                        if enabled { "mesh.disable" } else { "mesh.enable" },
+                        if enabled {
+                            "mesh.disable"
+                        } else {
+                            "mesh.enable"
+                        },
                         serde_json::json!({}),
                         cx,
                     );
@@ -933,9 +967,8 @@ impl Desktop {
                                 cx,
                             );
                         } else {
-                            d.mesh_ui.banner = Some(
-                                "Enter a slug, port, and http or tcp (example: web 5173 http)"
-                                    .into(),
+                            d.mesh_ui.local_notice = Some(
+                                "Enter a slug, port, and http or tcp (example: web 5173 http).",
                             );
                             cx.notify();
                         }
@@ -1003,86 +1036,108 @@ impl Desktop {
                     )),
             );
         }
-        panel.child("TCP forwarding opens a loopback port without HTTP Origin or CSRF protection.")
+        panel
+            .children(self.mesh_ui.local_notice)
+            .child("TCP forwarding opens a loopback port without HTTP Origin or CSRF protection.")
     }
 
     pub(super) fn mesh_discovery(&self, cx: &mut Context<Self>) -> Div {
-        // Keep the local room list unchanged until there is Cloud content.
-        // Settings → Machines is the sign-in and refresh entry point when idle.
-        if self.mesh_ui.organizations.is_empty() && self.mesh_ui.banner.is_none() {
+        if !self.mesh_ui.has_personal && self.mesh_ui.notice.is_none() {
             return div();
         }
-        let mut ui = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child("Cloud machines")
-            .child(Self::action_button(
-                cx,
-                "mesh-refresh",
-                "Refresh",
-                |d, _, cx| d.mesh_refresh(cx),
-            ));
-        if let Some(selected) = &self.mesh_ui.selection {
-            ui = ui.child(format!(
-                "Organization: {}",
-                sanitize_display_text(&selected.organization_name, DISPLAY_TEXT_LIMIT)
-            ));
-        }
-        for org in &self.mesh_ui.organizations {
-            let id = org.id.to_string();
-            if self
-                .mesh_ui
-                .selection
-                .as_ref()
-                .is_some_and(|s| s.scope.organization_id == id)
-            {
-                continue;
-            }
-            ui = ui.child(Self::action_button(
-                cx,
-                stable_elem_id("mesh-org", &[&id]),
-                format!(
-                    "Switch to {}",
-                    sanitize_display_text(&org.display_name, DISPLAY_TEXT_LIMIT)
+        let mut ui = div().flex().flex_col().gap_0p5().flex_none().child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_1()
+                .text_xs()
+                .child("Cloud machines")
+                .child(
+                    div()
+                        .text_color(rgb(0x9a9a9a))
+                        .child(self.mesh_ui.rows.len().to_string()),
                 ),
-                move |d, _, cx| d.mesh_select_org(id.clone(), cx),
-            ));
+        );
+        for notice in self
+            .mesh_ui
+            .notice
+            .into_iter()
+            .chain(self.mesh_ui.forward_notice)
+        {
+            ui = ui.child(
+                div()
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgb(0xb6bbc1))
+                    .child(notice),
+            );
         }
-        if let Some(text) = &self.mesh_ui.banner {
-            ui = ui.child(text.clone());
-        }
-        for row in &self.mesh_ui.rows {
+        for row in self.mesh_ui.rows.iter() {
             let id = key(row);
-            let is_connected = self.machine(&id).is_some();
-            let click_id = id.clone();
-            let mut item =
-                div().child(sanitize_display_text(&row.display_name, DISPLAY_TEXT_LIMIT));
-            if row
+            let machine = self.machine(&id);
+            let is_connected =
+                machine.is_some_and(|m| matches!(m.conn_state, ConnectionState::Connected { .. }));
+            let wanted = self.mesh_ui.wanted.contains_key(&id);
+            let eligible = row
                 .mesh
                 .as_ref()
-                .is_some_and(|m| m.eligible && m.state == "active")
-            {
-                item = item.child(Self::action_button(
-                    cx,
-                    stable_elem_id("mesh-connect", &[&id]),
-                    if is_connected {
-                        "Disconnect"
-                    } else {
-                        "Connect"
-                    },
-                    move |d, _, cx| {
-                        if is_connected {
-                            d.mesh_disconnect(&click_id);
-                            cx.notify();
-                        } else {
-                            d.mesh_connect(click_id.clone(), cx);
-                        }
-                    },
-                ));
-            } else {
-                item = item.child("Not joined to mesh");
-            }
+                .is_some_and(|m| m.eligible && m.state == "active");
+            let clickable = !self.mesh_ui.stopped && (eligible || wanted);
+            let (status, color) = match machine.map(|m| &m.conn_state) {
+                Some(ConnectionState::Connected { .. }) => {
+                    ("Connected · click to disconnect", 0x82bd87)
+                }
+                Some(ConnectionState::Reconnecting { .. }) => {
+                    ("Reconnecting · click to cancel", 0xe5c07b)
+                }
+                Some(ConnectionState::Connecting) | None if wanted => {
+                    ("Connecting · click to cancel", 0xe5c07b)
+                }
+                Some(_) => ("Connection unavailable · click to disconnect", 0xf08080),
+                None if self.mesh_ui.stopped => ("Cloud connection unavailable", 0xf08080),
+                None if !eligible => ("Not joined to Cloud mesh", 0x888888),
+                None => ("Not connected · click to connect", 0x9a9a9a),
+            };
+            let scale = self.scale.current;
+            let row_button = Self::action_button_with_style(
+                cx,
+                stable_elem_id("mesh-connect", &[&id]),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(icon(Icon::Server, scale.px(12.), rgb(0x9a9a9a)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(sanitize_display_text(&row.display_name, DISPLAY_TEXT_LIMIT)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(scale.px(7.)))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgb(color))
+                            .when(is_connected || wanted || self.mesh_ui.stopped, |dot| {
+                                dot.bg(rgb(color))
+                            }),
+                    ),
+                clickable,
+                |button| button.when(clickable, |button| button.hover(|s| s.bg(rgb(0x242424)))),
+                {
+                    let id = id.clone();
+                    move |d, _, cx| d.mesh_toggle(id.clone(), cx)
+                },
+            )
+            .tooltip(move |_, cx| {
+                cx.new(|_| AgentTooltip(status.into(), scale.px(220.)))
+                    .into()
+            });
+            let mut item = div().child(row_button);
             for route in row
                 .mesh
                 .iter()

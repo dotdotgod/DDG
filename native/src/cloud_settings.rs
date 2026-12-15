@@ -53,6 +53,7 @@ struct Snapshot {
 #[derive(Clone, Copy)]
 pub(super) enum Action {
     Refresh,
+    ManualRefresh,
     Login,
     Logout,
     Enroll,
@@ -80,15 +81,22 @@ async fn work(action: Action, origin: Origin, events: &Events) -> Result<Snapsho
     );
     let admin = |method: &'static str, params| HostBridge::cloud_admin_local(method, params);
     match action {
-        Action::Refresh => {}
+        Action::Refresh | Action::ManualRefresh => {}
         Action::Login => {
             let login = operator.start_pkce("DDG Native").await.map_err(err)?;
             open(events, login.authorize_url().as_str().to_owned())?;
             login.finish().await.map_err(err)?;
         }
         Action::Logout => {
-            if let (Ok(run), Ok(state)) = (ddg_agents_os::paths::run_dir(), ddg_agents_os::paths::state_dir()) {
-                let mesh = ddg_agents_transport::mesh_operator::MeshOperator::new(operator.clone(), run, state);
+            if let (Ok(run), Ok(state)) = (
+                ddg_agents_os::paths::run_dir(),
+                ddg_agents_os::paths::state_dir(),
+            ) {
+                let mesh = ddg_agents_transport::mesh_operator::MeshOperator::new(
+                    operator.clone(),
+                    run,
+                    state,
+                );
                 let _ = mesh.leave_current().await;
             }
             if let Err(e) = operator.logout().await
@@ -188,9 +196,11 @@ async fn work(action: Action, origin: Origin, events: &Events) -> Result<Snapsho
 impl Desktop {
     pub(super) fn cloud_action(&mut self, action: Action, cx: &mut Context<Self>) {
         let origin = resolve_cloud_origin(None);
-        if origin.is_ok() && matches!(action, Action::Logout) {
-            self.mesh_signed_out();
-        }
+        let mesh_idle = if origin.is_ok() && matches!(action, Action::Logout) {
+            self.mesh_prepare_logout()
+        } else {
+            None
+        };
         let rt = self.bridge.cloud_runtime();
         let Some(settings) = self
             .settings_modal_mut()
@@ -210,7 +220,7 @@ impl Desktop {
             panel.snapshot = Snapshot::default();
         }
         panel.waiting = Some(match action {
-            Action::Refresh => "Checking Cloud status…",
+            Action::Refresh | Action::ManualRefresh => "Checking Cloud status…",
             Action::Login => "Approve sign-in in your browser…",
             Action::Logout => "Signing out…",
             Action::Enroll => "Confirm registration in your browser…",
@@ -218,6 +228,9 @@ impl Desktop {
         let id = REQUEST.fetch_add(1, Ordering::Relaxed);
         let (tx, mut rx) = mpsc::unbounded_channel();
         let handle = rt.spawn(async move {
+            if let Some(mut mesh_idle) = mesh_idle {
+                let _ = mesh_idle.changed().await;
+            }
             let result = work(action, origin, &tx).await;
             let _ = tx.send(Event::Result(result));
         });
@@ -244,7 +257,14 @@ impl Desktop {
                                         let signed_in = snapshot.account.is_some();
                                         panel.snapshot = snapshot;
                                         if signed_in {
-                                            d.mesh_refresh(cx);
+                                            if matches!(
+                                                action,
+                                                Action::Login | Action::ManualRefresh
+                                            ) {
+                                                d.mesh_resume(cx);
+                                            } else {
+                                                d.mesh_refresh(cx);
+                                            }
                                         } else {
                                             d.mesh_signed_out();
                                         }
@@ -347,7 +367,7 @@ impl Desktop {
             ));
         } else {
             for (action, id, label, visible) in [
-                (Action::Refresh, "cloud-refresh", "Refresh", true),
+                (Action::ManualRefresh, "cloud-refresh", "Refresh", true),
                 (
                     Action::Login,
                     "cloud-login",
