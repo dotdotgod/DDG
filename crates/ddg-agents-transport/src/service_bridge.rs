@@ -1925,12 +1925,12 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires local Node and sibling ddg-plugin-browser checkout"]
+    #[ignore = "requires local Node"]
     async fn node_service_sdk_uses_real_bridge_with_mock_upstream() {
         timeout(Duration::from_secs(8), async {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let port = listener.local_addr().unwrap().port();
-            let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../ddg-plugin-browser/service-sdk.mjs").canonicalize().unwrap();
+            let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../browser/service-sdk.mjs").canonicalize().unwrap();
             let mut node = Command::new("node")
                 .args(["--input-type=module", "-e", r#"
                     import { pathToFileURL } from 'node:url';

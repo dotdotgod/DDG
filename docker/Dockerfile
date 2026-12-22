@@ -63,6 +63,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         chromium-headless-shell fonts-liberation fonts-unifont patchelf \
     && rm -rf /var/lib/apt/lists/*
 COPY docker/host-browser/ /src/host-browser/
+COPY browser/host-browser.mjs browser/runtime.mjs browser/embedded.mjs /src/host-browser/
 RUN sh /src/host-browser/pack.sh
 
 FROM --platform=$BUILDPLATFORM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS host-browser-compressor

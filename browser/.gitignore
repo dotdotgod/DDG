@@ -1,0 +1,6 @@
+/target/
+/.dotdotgod/
+.DS_Store
+.env
+/profiles/
+/drafts/

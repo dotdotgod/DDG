@@ -266,7 +266,7 @@ async fn service_pool_delivers_final_error_after_stdin_breaks() {
 async fn service_pool_real_node_probes_two_contexts_and_exits() {
     let node = PathBuf::from(env::var_os("DDG_TEST_NODE").unwrap());
     let entry = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../ddg-plugin-browser/service-browser.mjs")
+        .join("../../browser/service-browser.mjs")
         .canonicalize()
         .unwrap();
     timeout(Duration::from_secs(25), async {

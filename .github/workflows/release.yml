@@ -86,6 +86,13 @@ jobs:
           rustc --version
           rustup target add "${{ matrix.target }}"
       - run: cargo build --locked --release --bins --target "${{ matrix.target }}"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+          architecture: ${{ matrix.native_smoke && 'arm64' || 'x64' }}
+          package-manager-cache: false
+      - name: Stage target Browser runtime
+        run: node browser/test/bundle-browser.mjs "$PWD/target/${{ matrix.target }}/release"
       - if: matrix.native_smoke
         run: target/${{ matrix.target }}/release/ddg-native --version
       - name: Sign, notarize and staple the app
@@ -128,7 +135,7 @@ jobs:
           security list-keychains -d user -s "$keychain"
           # Keep archive members' normal permissions; the secret directory is already private.
           umask 022
-          scripts/release/package-macos.sh --sign --platform "${{ matrix.platform }}" --bin-dir "target/${{ matrix.target }}/release" --version "$VERSION" --out-dir dist
+          DDG_REQUIRE_BROWSER=1 scripts/release/package-macos.sh --sign --platform "${{ matrix.platform }}" --bin-dir "target/${{ matrix.target }}/release" --version "$VERSION" --out-dir dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.platform }}

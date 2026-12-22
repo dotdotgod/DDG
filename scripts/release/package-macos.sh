@@ -66,7 +66,7 @@ done
 browser_src="$bin_dir/ddg-plugin-browser"
 browser_dest="$app/Contents/Resources/ddg-plugin-browser"
 stage_browser() (
-    # Match the shipped entries and imports in ddg-plugin-browser/test/bundle-browser.mjs.
+    # Match the shipped entries and imports in browser/test/bundle-browser.mjs.
     local files=(node service-browser.mjs local-browser.mjs host-browser.mjs policy.mjs proxy.mjs runtime.mjs service-sdk.mjs embedded.mjs)
     local name entry
     [[ -d $browser_src && ! -L $browser_src ]] || {

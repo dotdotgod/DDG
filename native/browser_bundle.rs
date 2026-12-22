@@ -39,7 +39,7 @@ fn watch(path: &Path) {
 
 pub(crate) fn stage_for_cargo(out: &Path) -> io::Result<()> {
     let native = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).canonicalize()?;
-    let source = native.ancestors().nth(2).unwrap().join(BUNDLE_DIR);
+    let source = native.parent().unwrap().join("browser");
     // Cargo sets OUT_DIR to <profile>/build/<unit>/out (or build/<pkg>/<unit>/out).
     let output = out
         .ancestors()
@@ -63,7 +63,7 @@ pub(crate) fn stage_for_cargo(out: &Path) -> io::Result<()> {
     if !directory_exists(&source)? {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("private Browser checkout missing: {}", source.display()),
+            format!("Browser source directory missing: {}", source.display()),
         ));
     }
     println!("cargo:rerun-if-env-changed=PATH");
@@ -195,7 +195,7 @@ fn validate_output(bundle: &Path) -> io::Result<Vec<(PathBuf, fs::Metadata)>> {
 
 pub(crate) fn stage(source: &Path, node: &Path, output: &Path) -> io::Result<()> {
     if !directory_exists(source)? {
-        return Err(unexpected(source, "a Browser checkout directory"));
+        return Err(unexpected(source, "a Browser source directory"));
     }
     let bundle = output.join(BUNDLE_DIR);
     let existing = directory_exists(&bundle)?;

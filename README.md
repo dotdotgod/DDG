@@ -13,6 +13,8 @@ DDG is a desktop terminal and agent workspace built with GPUI and native `libgho
 
 ## Browser
 
+[Browser sources, build instructions and tests](browser/README.md) are included in this checkout.
+
 In any connected room, choose **+ → Browser** to open a standalone browser tab on this device, even when the room is remote. Opening a browser does not discover or forward remote services.
 
 Choose **Browser** (`B`) in the terminal's **New split** menu to open a Local child of the terminal you selected when opening the picker, in either split direction. If that selection or its connection changes, reopen the picker. Local rooms use CEF when available or the bundled browser otherwise. With an eligible foreground local agent pinned to the tab, choose **Annotate**, click an element, type a comment, and **Send** it with a fresh screenshot of the visible page. When unavailable, **Annotate** explains what's missing. When a new local split or **+ → Browser** is pinned at creation to an eligible DDG-launched foreground agent, the toolbar names that agent and shows control as pending. The agent can read and control only the first settled HTTP(S) page. **Stop agent control** works even before that page opens. Navigation, switching, annotation, or a change in the pinned agent revokes access; **Agent control…** explicitly enables it again for the current page. Restored, Remote, CLI, service, and unlinked browsers never gain this permission by default. With an eligible Cloud parent, choose **Services** in the local browser toolbar and explicitly approve the ports to forward.
