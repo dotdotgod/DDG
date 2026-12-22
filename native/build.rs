@@ -75,7 +75,7 @@ fn main() {
     } else {
         None
     };
-    let result = if let Some(reason) = skipped {
+    let result: std::io::Result<()> = if let Some(reason) = skipped {
         Err(std::io::Error::other(reason))
     } else {
         #[cfg(unix)]
