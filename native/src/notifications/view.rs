@@ -116,11 +116,9 @@ pub(crate) fn notification_toasts<H: NotificationHost>(
                                     .iter()
                                     .any(|item| item.token == token)
                                 {
-                                    if !this.machine_installing() {
                                         this.notification_state_mut()
                                             .in_app_notifications
                                             .dismiss(&target, token);
-                                    }
                                     navigate_to_notification_target(this, &target, window, cx);
                                     cx.notify();
                                 }
@@ -156,71 +154,98 @@ pub(crate) fn settings_notification_body<H: NotificationHost>(
     let row = |cx: &mut Context<H>,
                id: &'static str,
                title: &'static str,
-               body: &'static str,
+               body: Div,
                enabled: bool,
                setter: fn(&mut NotificationPrefs, bool)| {
         div()
+            .debug_selector(move || format!("{id}-row"))
             .flex()
-            .flex_col()
-            .gap_1()
-            .pb_2()
+            .flex_none()
+            .items_start()
+            .gap_2()
+            .px_2()
+            .py_1p5()
             .border_b_1()
             .border_color(rgb(0x323740))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-            .child(div().text_xs().text_color(rgb(0xc6cbd2)).child(body))
-            .child(div().flex().gap_1().children([true, false].map(|value| {
-                let selected = enabled == value;
-                crate::widgets::action_button_with_style(
-                    cx,
-                    (id, usize::from(value)),
-                    if value { "On" } else { "Off" },
-                    !selected,
-                    |button| {
-                        crate::widgets::segmented_choice(button, selected, true, 0x394354)
-                            .when(!selected, |button| button.debug_selector(move || id.into()))
-                    },
-                    move |this, _, _| {
-                        update_notification_prefs(
-                            this,
-                            id == "settings-notif-os-toggle" && value,
-                            |prefs| setter(prefs, value),
-                        );
-                    },
-                )
-            })))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(body.text_xs().text_color(rgb(0xb6bbc1))),
+            )
+            .child(
+                div()
+                    .debug_selector(move || format!("{id}-choices"))
+                    .flex()
+                    .flex_none()
+                    .gap_0p5()
+                    .children([true, false].map(|value| {
+                        let selected = enabled == value;
+                        crate::widgets::action_button_with_style(
+                            cx,
+                            (id, usize::from(value)),
+                            if value { "On" } else { "Off" },
+                            !selected,
+                            |button| {
+                                button
+                                    .w_8()
+                                    .py_1()
+                                    .text_center()
+                                    .text_color(rgb(if selected { 0xdef0ff } else { 0xb6bbc1 }))
+                                    .bg(rgb(if selected { 0x30456b } else { 0x252a31 }))
+                                    .when(selected, |b| b.font_weight(FontWeight::SEMIBOLD))
+                                    .when(!selected, |b| {
+                                        b.debug_selector(move || id.into())
+                                            .hover(|s| s.bg(rgb(0x394354)))
+                                    })
+                            },
+                            move |this, _, _| {
+                                update_notification_prefs(
+                                    this,
+                                    id == "settings-notif-os-toggle" && value,
+                                    |prefs| setter(prefs, value),
+                                );
+                            },
+                        )
+                    })),
+            )
     };
-    let alert_sound = if app.notification_state().alert_sound_sink.supported() {
+    let sound_supported = app.notification_state().alert_sound_sink.supported();
+    let alert_sound = if sound_supported {
         "Play the system alert sound with notifications."
     } else {
-        "In-app alert sound is not supported on this platform."
+        "In-app alert sound is unavailable on this platform."
     };
     div()
         .id("settings-notifications-body")
+        .flex_1()
+        .min_w_0()
         .overflow_y_scroll()
         .min_h_0()
         .flex()
         .flex_col()
-        .gap_2()
-        .child(
-            div()
-                .text_lg()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("Notifications"),
-        )
         .child(row(
             cx,
             "settings-notif-os-toggle",
             "macOS Local Notifications",
-            "Send Notification Center alerts when the DDG window is inactive.",
+            div().child("Send Notification Center alerts when the DDG window is inactive."),
             prefs.background_os,
             |p, value| p.background_os = value,
         ))
         .child(
             div()
                 .flex()
+                .flex_none()
                 .flex_wrap()
                 .items_center()
-                .gap_1()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .bg(rgb(0x1b1e23))
                 .child(
                     div()
                         .debug_selector(|| "settings-notif-os-status".into())
@@ -235,9 +260,14 @@ pub(crate) fn settings_notification_body<H: NotificationHost>(
                         label,
                         true,
                         |button| {
-                            button
-                                .debug_selector(|| "settings-notif-permission-action".into())
-                                .hover(|style| style.bg(rgb(0x394354)))
+                            crate::widgets::primary_action(
+                                button
+                                    .debug_selector(|| "settings-notif-permission-action".into())
+                                    .px_2()
+                                    .py_1()
+                                    .bg(rgb(0x283449)),
+                                true,
+                            )
                         },
                         move |this, _, _| {
                             if open_settings {
@@ -255,7 +285,7 @@ pub(crate) fn settings_notification_body<H: NotificationHost>(
             cx,
             "settings-notif-inapp-toggle",
             "In-App Notifications",
-            "Show clickable alerts for other tabs while DDG is focused.",
+            div().child("Show clickable alerts for other tabs while DDG is focused."),
             prefs.foreground_in_app,
             |p, value| p.foreground_in_app = value,
         ))
@@ -263,20 +293,31 @@ pub(crate) fn settings_notification_body<H: NotificationHost>(
             cx,
             "settings-notif-sound-toggle",
             "Notification Sound",
-            alert_sound,
+            div()
+                .when(!sound_supported, |b| {
+                    b.debug_selector(|| "settings-notif-sound-unavailable".into())
+                })
+                .child(alert_sound),
             prefs.sound_enabled,
             |p, value| p.sound_enabled = value,
         ))
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(0xc6cbd2))
-                .child("Applies to Done, Blocked, and Error states."),
-        )
         .children(app.notification_notice().map(|notice| {
             div()
+                .debug_selector(|| "settings-notif-save-notice".into())
+                .flex_none()
+                .px_2()
+                .py_1p5()
                 .text_xs()
-                .text_color(rgb(0xf2ca80))
+                .text_color(rgb(0xffad9a))
                 .child(notice.to_owned())
         }))
+        .child(
+            div()
+                .flex_none()
+                .px_2()
+                .py_1p5()
+                .text_xs()
+                .text_color(rgb(0xb6bbc1))
+                .child("Alerts are sent for Done, Blocked, and Error states."),
+        )
 }

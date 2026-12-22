@@ -44,15 +44,16 @@ pub(super) fn is_method(method: &str) -> bool {
     )
 }
 
-fn operator(host: &HostService, session: &ClientSession) -> Result<(), RpcError> {
-    if session.closed.load(Ordering::Acquire)
-        || session.token_seen.load(Ordering::Acquire)
-        || session.relay_seen.load(Ordering::Acquire)
-        || is_plugin_peer(host, session)
-    {
+// Only the authenticated QUIC listener can supply a grant in place of OS credentials.
+fn operator(host: &HostService, session: &ClientSession) -> Result<Option<u32>, RpcError> {
+    check_flags(session)?;
+    if session.quic.is_some() && session.peer.is_none() {
+        return Ok(None);
+    }
+    if is_plugin_peer(host, session) {
         return Err(denied());
     }
-    Ok(())
+    Ok(Some(attachment_peer(session)?))
 }
 
 pub(super) fn plain_rejection(host: &HostService, session: &ClientSession) -> ReplyResult {
@@ -62,20 +63,21 @@ pub(super) fn plain_rejection(host: &HostService, session: &ClientSession) -> Re
     ))
 }
 
+fn attachment_peer(session: &ClientSession) -> Result<u32, RpcError> {
+    session.peer.as_ref()
+        .filter(|peer| ddg_agents_os::ipc::peer_is_current_user(peer))
+        .and_then(|peer| peer.pid)
+        .ok_or_else(denied)
+}
+
 async fn check_peer(
     host: &HostService,
     session: &ClientSession,
     term: &TermConn,
 ) -> Result<PtyListResult, RpcError> {
-    operator(host, session)?;
-    let peer = session
-        .peer
-        .as_ref()
-        .filter(|p| ddg_agents_os::ipc::peer_is_current_user(p))
-        .ok_or_else(denied)?;
-    let pid = peer.pid.ok_or_else(denied)?;
+    let local_pid = operator(host, session)?;
     let live = list(term).await.map_err(|_| denied())?;
-    if live.ptys.iter().any(|p| p.pid == pid) {
+    if local_pid.is_some_and(|pid| live.ptys.iter().any(|p| p.pid == pid)) {
         return Err(denied());
     }
     operator(host, session)?;
@@ -106,6 +108,7 @@ pub(super) fn start(
     len: usize,
     out: &mpsc::Sender<Reply>,
     failed: &Arc<Notify>,
+    work: &mut tokio::task::JoinSet<()>,
 ) {
     let id = response_id(&req.id);
     let admission = (|| {
@@ -144,7 +147,9 @@ pub(super) fn start(
             return;
         }
     };
-    tokio::spawn(async move {
+    let task_session = session.clone();
+    session.spawn_rpc(work, async move {
+        let session = task_session;
         let revoked = session.operator_revoked.notified();
         let result = async {
             let _gate = host.reload_gate.try_read().map_err(|_| admin::draining())?;
@@ -347,7 +352,7 @@ fn owner(host: &HostService, id: &str, operator: u64) -> Result<UploadOwner, Rpc
 }
 
 fn check_flags(session: &ClientSession) -> Result<(), RpcError> {
-    if session.closed.load(Ordering::Acquire)
+    if !session.live()
         || session.token_seen.load(Ordering::Acquire)
         || session.relay_seen.load(Ordering::Acquire)
     {

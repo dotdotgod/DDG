@@ -29,3 +29,14 @@ pub(crate) struct RecoveryState {
     tick: Option<Task<()>>,
     close: Option<bool>, // true: quit the application; false: close the window
 }
+
+#[cfg(debug_assertions)]
+impl RecoveryState {
+    pub(crate) fn blocks_dev_quit(&self) -> bool {
+        self.close.is_some()
+            || self.hosts.values().any(|s| {
+                (s.batch.presented_any || s.batch.submitted)
+                    && s.snapshot.as_ref().is_some_and(|snapshot| !snapshot.cancelled)
+            })
+    }
+}

@@ -98,35 +98,22 @@ set -eu
 : "${DDG_SESSION_ID:?}" "${DDG_ROOM_ID:?}" "${DDG_HOST_ID:?}" "${DDG_SESSION_TOKEN:?}"
 test -S "$DDG_HOST_SOCK" && test -S "$DDG_TERMINAL_SOCK"
 "$BRIDGE" host list > "$OUT/hosts"
-"$BRIDGE" msg recv --max 1 --wait-ms 10 > "$OUT/empty"
-printf '%s' 'hello from stdin' | "$BRIDGE" msg send --to "$DDG_SESSION_ID" --stdin > "$OUT/send"
-"$BRIDGE" msg recv > "$OUT/inbox"
-"$BRIDGE" msg send "$DDG_SESSION_ID" 'streamed' > /dev/null
-"$BRIDGE" msg subscribe > "$OUT/subscription" &
-sub=$!
-for n in 1 2 3 4 5 6 7 8 9 10; do
-    test ! -s "$OUT/subscription" || break
-    sleep 0.1
+for verb in send recv subscribe; do
+    if "$BRIDGE" msg "$verb"; then exit 1; fi
 done
-kill "$sub"
-wait "$sub" || true
-test -s "$OUT/subscription"
-"$BRIDGE" session create --host local --cwd "$OUT" --name 'Bridge alias' -- /bin/sh -c 'read input; printf "REPLIED:%s\n" "$input"; exec cat' > "$OUT/create"
+"$BRIDGE" session create --host local --cwd "$OUT" --name 'Bridge alias' -- /bin/cat > "$OUT/create"
 id=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["session"]["session_id"])' < "$OUT/create")
 "$BRIDGE" session list --include-hidden > "$OUT/list"
-printf 'cli write' | "$BRIDGE" session write "$id" --stdin --enter --expect-gen 1 > "$OUT/write"
-for n in 1 2 3 4 5 6 7 8 9 10; do
-    "$BRIDGE" session screen "$id" --lines 10 --max-bytes 4096 > "$OUT/screen"
-    grep -q 'REPLIED:cli write' "$OUT/screen" && break
-    sleep 0.1
-done
+if "$BRIDGE" session write "$id" 'must not reach shell' --enter --expect-gen 1; then exit 1; fi
+if printf '\r' | "$BRIDGE" session write "$id" --stdin; then exit 1; fi
+"$BRIDGE" session screen "$id" --lines 10 --max-bytes 4096 > "$OUT/screen"
 "$BRIDGE" session move "$id" --new-room 'promoted' > "$OUT/move"
 "$BRIDGE" session restart "$id" > "$OUT/restart"
 "$BRIDGE" session close "$id" > "$OUT/close"
 trap - EXIT
 echo ok > "$OUT/done"
 "#;
-    let room: RoomCreateResult = host
+    let _: RoomCreateResult = host
         .call(
             "host.room_create",
             json!({
@@ -150,12 +137,7 @@ echo ok > "$OUT/done"
     let read = |name| -> Value {
         serde_json::from_slice(&fs::read(sb.space.join(name)).unwrap()).unwrap()
     };
-    let id = &room.room.tabs[0].id;
-    assert_eq!(fs::read_to_string(sb.space.join("empty")).unwrap(), "[]\n");
     assert_eq!(read("hosts")["hosts"][0]["host_id"], host.hello["host_id"]);
-    assert_eq!(read("inbox")[0]["from_session_id"], *id);
-    assert_eq!(read("inbox")[0]["data_b64"], "aGVsbG8gZnJvbSBzdGRpbg==");
-    assert_eq!(read("subscription")["data_b64"], "c3RyZWFtZWQ=");
     let created = read("create");
     assert_eq!(created["session"]["title"], "Bridge alias");
     assert_eq!(created["session"]["name"], "Bridge alias");
@@ -163,14 +145,7 @@ echo ok > "$OUT/done"
     assert_eq!(read("restart")["session"]["name"], "Bridge alias");
     assert_eq!(created["session"]["visibility"], "hidden");
     assert_eq!(read("list")["sessions"].as_array().unwrap().len(), 2);
-    assert_eq!(read("write")["byte_len"], 10);
-    assert!(
-        read("screen")["text"]
-            .as_str()
-            .unwrap()
-            .contains("REPLIED:cli write")
-    );
-    assert_eq!(read("move")["session"]["visibility"], "visible");
+    assert!(!read("screen")["text"].as_str().unwrap().contains("must not reach shell"));
     assert_eq!(read("restart")["session"]["run_generation"], 2);
     assert_eq!(read("close")["removed_room"], false);
     let moved = read("move");

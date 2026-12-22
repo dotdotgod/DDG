@@ -49,6 +49,8 @@ pub(crate) enum NotificationEffect {
 #[derive(Clone, Copy)]
 pub(crate) struct NotificationTab<'a> {
     pub has_agent_profile: bool,
+    pub runtime_agent: Option<&'static str>,
+    pub legacy_activity: bool,
     pub profile_label: Option<&'a str>,
     pub alias: Option<&'a str>,
     pub host_label: &'a str,
@@ -159,7 +161,7 @@ impl NotificationTracker {
             tracked.last_state = effective_state(activity.agent_status.as_ref());
             tracked.last_activity_seq = activity.activity_seq;
             tracked.highest_seen_seq = activity.seen_seq.min(activity.activity_seq);
-            if has_signal(activity) {
+            if activity.foreground.is_none() && has_signal(activity) {
                 tracked.observed_agent_signal = true;
                 remember_signal(&mut self.evidence, identity, activity);
             }
@@ -256,21 +258,23 @@ impl NotificationTracker {
             .tabs
             .get_mut(&activity.tab_id)
             .filter(|t| t.run_generation == activity.run_generation)?;
-        if has_signal(activity) {
+        let legacy = tab.legacy_activity && activity.foreground.is_none();
+        if legacy && has_signal(activity) {
             tracked.observed_agent_signal = true;
             remember_signal(&mut self.evidence, identity, activity);
         }
         if activity.activity_seq <= tracked.last_activity_seq {
             return None;
         }
+        let eligible = tab.runtime_agent.is_some() || legacy && (tab.has_agent_profile || tracked.observed_agent_signal);
         let status = activity.agent_status.as_ref();
-        let next = effective_state(status);
+        let next = effective_state(status.filter(|_| legacy || eligible));
         let previous = std::mem::replace(&mut tracked.last_state, next);
         tracked.last_activity_seq = activity.activity_seq;
         tracked.highest_seen_seq = tracked
             .highest_seen_seq
             .max(activity.seen_seq.min(activity.activity_seq));
-        if (tab.has_agent_profile || tracked.observed_agent_signal)
+        if eligible
             && next != previous
             && matches!(
                 next,
@@ -346,6 +350,7 @@ pub(crate) fn route_notification(
     let agent = tab
         .profile_label
         .and_then(safe_label)
+        .or_else(|| tab.runtime_agent.map(|key| safe_app_label(key).unwrap_or(key)))
         .or_else(|| status.app.as_deref().and_then(safe_app_label))
         .or_else(|| {
             if window_active {

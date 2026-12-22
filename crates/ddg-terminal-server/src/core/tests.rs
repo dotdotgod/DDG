@@ -1,7 +1,7 @@
 use super::*;
-use ddg_agents_proto::frame::{FrameKind, INITIAL_CREDIT, decode_header, decode_resize};
+use ddg_agents_proto::frame::{FrameKind, decode_header, decode_resize};
 use ddg_agents_proto::id::encode_base64;
-use ddg_agents_proto::terminal::{ControlLease, SessionMessage, SessionMessagePayload};
+use ddg_agents_proto::terminal::ControlLease;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::mpsc::Receiver;
@@ -325,43 +325,59 @@ pub(crate) async fn spawn(
     result.unwrap().pty_id
 }
 
-fn message() -> SessionSendParams {
-    SessionSendParams {
-        to_session_id: SESSION.into(),
+fn write_session_input(core: &Core, generation: u64) -> Result<SessionWriteInputResult, RpcError> {
+    core.write_input(SessionWriteInputParams {
+        session_id: SESSION.into(),
+        data_b64: "Zg==".into(),
+        expect_run_generation: Some(generation),
         from_session_id: SESSION.into(),
         from_host_id: "test".into(),
         is_remote: false,
-        payload: SessionMessagePayload::Message {
-            data_b64: "Zg==".into(),
-        },
+    })
+}
+
+#[tokio::test]
+async fn guarded_input_serializes_lifecycle_and_checks_holder_outcome() {
+    use guarded_input::{Guard, Outcome};
+    let (core, holder) = core();
+    let id = spawn(&core, &holder, 7, false).await;
+    let input = |generation| SessionWriteInputParams {
+        session_id: SESSION.into(), data_b64: encode_base64(b"[DDG Agent: Test] prompt\r"),
+        expect_run_generation: Some(generation), from_session_id: SESSION.into(),
+        from_host_id: "test".into(), is_remote: false,
+    };
+    let guard = || Guard { pty_id: id, foreground_pid: 999 };
+    denied(core.write_guarded_input(input(7), guard()).await);
+    core.lock().guarded_input_supported = true;
+    core.handle_output(id, b"\x1b[?2004h");
+    assert_eq!(core.write_guarded_input(input(6), guard()).await.unwrap_err().data.code.as_deref(), Some("generation_mismatch"));
+    let owner = connection(&core);
+    force_claim(&core, &owner, id);
+    assert_eq!(core.write_guarded_input(input(7), guard()).await.unwrap_err().data.kind, ErrorKind::ControlDenied);
+    core.disconnect_conn(&owner);
+    for outcome in [Outcome::Written, Outcome::Written, Outcome::ForegroundChanged, Outcome::Conflict, Outcome::Uncertain] {
+        let expect_success = matches!(outcome, Outcome::Written);
+        let (result, ()) = tokio::join!(core.write_guarded_input(input(7), guard()), async {
+            let bytes = holder.try_recv().unwrap();
+            let (kind, target, payload) = hproto::read_frame(&mut bytes.as_slice()).unwrap().unwrap();
+            assert_eq!((kind, target), (guarded_input::WRITE, id));
+            let spec: guarded_input::Write = hproto::parse_json(&payload).unwrap();
+            assert_eq!((spec.foreground_pid, spec.run_generation), (999, 7));
+            assert_eq!(spec.text, "[DDG Agent: Test] prompt\r");
+            assert_eq!(core.write_guarded_input(input(7), guard()).await.unwrap_err().data.kind, ErrorKind::ControlDenied);
+            assert_eq!(core.kill_pty(PtyKillParams { pty_id: id }).await.unwrap_err().data.kind, ErrorKind::ControlDenied);
+            assert_eq!(core.spawn_pty(PtySpawnParams {
+                session_id: SESSION.into(), run_generation: 8, cols: 80, rows: 24,
+                default_size: false, argv: None, cwd: None, env: None,
+                auth_policy: SpawnAuthPolicy::SessionBridge,
+            }).await.unwrap_err().data.kind, ErrorKind::ControlDenied);
+            assert!(holder.try_recv().is_err());
+            core.handle_holder_frame(guarded_input::RESULT, id, serde_json::to_vec(&guarded_input::Result {
+                id: spec.id, outcome,
+            }).unwrap());
+        });
+        assert_eq!(result.is_ok(), expect_success);
     }
-}
-
-fn recv(wait_ms: u64) -> SessionRecvParams {
-    SessionRecvParams {
-        session_id: SESSION.into(),
-        max_messages: 256,
-        wait_ms,
-    }
-}
-
-fn inbox(core: &Core) -> (Arc<Conn>, u32) {
-    let conn = Arc::new(Conn::new(core.next_scoped_id().unwrap()));
-    let result = core
-        .inbox_subscribe(
-            &conn,
-            SessionInboxSubscribeParams {
-                session_id: SESSION.into(),
-            },
-        )
-        .unwrap();
-    conn.with_outbox(|out| out.resume(result.channel));
-    (conn, result.channel)
-}
-
-fn spend_credit(conn: &Conn, channel: u32, bytes: usize) {
-    conn.with_outbox(|out| assert!(out.data(channel, &vec![b'x'; bytes])));
-    while conn.next_frame().is_some() {}
 }
 
 fn frame(conn: &Conn, channel: u32, kind: FrameKind) -> Vec<u8> {
@@ -388,6 +404,11 @@ fn recovery_releases_exited_pty_and_preserves_live_metadata() {
         run_generation: 7,
     };
     let live = exited.clone();
+    let current = hproto::HeldPty {
+        pty_id: 10,
+        run_generation: 8,
+        ..live.clone()
+    };
     exited.pty_id = 11;
     exited.exit = Some(hproto::HolderExit {
         code: Some(0),
@@ -397,7 +418,7 @@ fn recovery_releases_exited_pty_and_preserves_live_metadata() {
         version: 1,
         instance: "test".into(),
         pid: 1,
-        ptys: vec![live, exited],
+        ptys: vec![live, current, exited],
         features: vec![],
     };
     // Wait for RELEASE before sending tails, so deferred release deadlocks/fails.
@@ -417,6 +438,9 @@ fn recovery_releases_exited_pty_and_preserves_live_metadata() {
             .write_all(&hproto::encode_frame(hproto::TAIL, 9, b"live"))
             .unwrap();
         holder
+            .write_all(&hproto::encode_frame(hproto::TAIL, 10, b"current"))
+            .unwrap();
+        holder
             .write_all(&hproto::encode_frame(hproto::TAIL, 11, b"exited"))
             .unwrap();
     });
@@ -424,7 +448,7 @@ fn recovery_releases_exited_pty_and_preserves_live_metadata() {
     assert_eq!(instance, "test");
     assert!(!holder_fg_pgrp);
     exchange.join().unwrap();
-    assert_eq!((ptys.len(), next_id), (1, 12));
+    assert_eq!((ptys.len(), next_id), (2, 12));
     assert_eq!(
         (&*ptys[&9].session_id, ptys[&9].run_generation),
         (SESSION, 7)
@@ -446,6 +470,15 @@ fn recovery_releases_exited_pty_and_preserves_live_metadata() {
         instance,
     );
     assert!(!core.list_ptys()[0].awaiting_initial_fit);
+    let screen = core
+        .read_screen(SessionReadScreenParams {
+            session_id: SESSION.into(),
+            lines: 24,
+            max_bytes: 1024,
+        })
+        .unwrap();
+    assert_eq!(screen.run_generation, 8);
+    assert!(screen.text.contains("current"));
     let (_, readonly) = viewport_attach(&core, 9, false, true, (132, 40));
     assert_eq!(
         (readonly.mode, readonly.cols, readonly.rows),
@@ -731,122 +764,48 @@ async fn validates_screen_and_input_and_preserves_gui_control() {
 }
 
 #[tokio::test]
-async fn mailbox_waits_and_purges_on_generation_bump_exit_and_kill() {
+async fn session_input_uses_current_pty_even_after_old_run_exits() {
     let (core, holder) = core();
+    let old = spawn(&core, &holder, 1, false).await;
+    let new = spawn(&core, &holder, 2, false).await;
+    let exit = hproto::HolderExit {
+        code: Some(0),
+        signal: None,
+    };
     assert_eq!(
-        core.session_send(message())
+        write_session_input(&core, 1)
+            .unwrap_err()
+            .data
+            .code
+            .as_deref(),
+        Some("generation_mismatch")
+    );
+    assert!(holder.try_recv().is_err());
+
+    core.handle_exited(old, exit);
+    assert_eq!(
+        holder.try_recv().unwrap(),
+        hproto::encode_frame(hproto::RELEASE, old, &[])
+    );
+    assert_eq!(write_session_input(&core, 2).unwrap().run_generation, 2);
+    assert_eq!(
+        holder.try_recv().unwrap(),
+        hproto::encode_frame(hproto::INPUT, new, b"f")
+    );
+    core.handle_exited(new, exit);
+    assert_eq!(
+        holder.try_recv().unwrap(),
+        hproto::encode_frame(hproto::RELEASE, new, &[])
+    );
+    assert_eq!(
+        write_session_input(&core, 2)
             .unwrap_err()
             .data
             .code
             .as_deref(),
         Some("session_not_found")
     );
-    let old = spawn(&core, &holder, 1, false).await;
-    let (result, ()) = tokio::join!(core.session_recv(recv(1000)), async {
-        core.session_send(message()).unwrap();
-    });
-    assert_eq!(result.unwrap().messages.len(), 1);
-    assert!(
-        core.session_recv(recv(1))
-            .await
-            .unwrap()
-            .messages
-            .is_empty()
-    );
-    assert_eq!(
-        core.session_recv(SessionRecvParams {
-            max_messages: 0,
-            ..recv(0)
-        })
-        .await
-        .unwrap_err()
-        .data
-        .code
-        .as_deref(),
-        Some("invalid_params")
-    );
-    assert_eq!(
-        core.session_send(SessionSendParams {
-            payload: SessionMessagePayload::Message {
-                data_b64: "!".into()
-            },
-            ..message()
-        })
-        .unwrap_err()
-        .data
-        .code
-        .as_deref(),
-        Some("invalid_params")
-    );
-
-    let (sub, ch) = inbox(&core);
-    spend_credit(&sub, ch, INITIAL_CREDIT);
-    let id = core.session_send(message()).unwrap().message_id;
-    assert!(sub.next_frame().is_none());
-    sub.with_outbox(|out| out.credit(ch, 512));
-    core.refill_inbox(&sub);
-    let bytes = frame(&sub, ch, FrameKind::Data);
-    let delivered: SessionMessage = serde_json::from_slice(&bytes).unwrap();
-    spend_credit(&sub, ch, 512 - bytes.len());
-    assert_eq!(delivered.message_id, id);
-    assert!(ddg_agents_proto::id::parse_message_id(&id).is_ok());
-    assert!(
-        core.session_recv(recv(0))
-            .await
-            .unwrap()
-            .messages
-            .is_empty()
-    );
-
-    let (wait, new) = tokio::join!(core.session_recv(recv(1000)), async {
-        // Leave a message in the old generation's queue behind the stalled stream.
-        core.session_send(message()).unwrap();
-        assert!(sub.next_frame().is_none());
-        spawn(&core, &holder, 2, false).await
-    });
-    assert!(wait.unwrap().messages.is_empty());
-    frame(&sub, ch, FrameKind::Close);
-    assert!(
-        core.session_recv(recv(0))
-            .await
-            .unwrap()
-            .messages
-            .is_empty()
-    );
-    core.session_send(message()).unwrap();
-    let exit = hproto::HolderExit {
-        code: Some(0),
-        signal: None,
-    };
-    core.handle_exited(old, exit);
-    assert_eq!(
-        holder.try_recv().unwrap(),
-        hproto::encode_frame(hproto::RELEASE, old, &[])
-    );
-    assert_eq!(core.session_recv(recv(0)).await.unwrap().messages.len(), 1);
-    let (sub, ch) = inbox(&core);
-    spend_credit(&sub, ch, INITIAL_CREDIT);
-    let (wait, ()) = tokio::join!(core.session_recv(recv(1000)), async {
-        core.session_send(message()).unwrap();
-        core.handle_exited(new, exit);
-    });
-    assert!(wait.unwrap().messages.is_empty());
-    frame(&sub, ch, FrameKind::Close);
-    assert_eq!(
-        holder.try_recv().unwrap(),
-        hproto::encode_frame(hproto::RELEASE, new, &[])
-    );
-
-    let pty_id = spawn(&core, &holder, 3, false).await;
-    let (sub, ch) = inbox(&core);
-    spend_credit(&sub, ch, INITIAL_CREDIT);
-    core.session_send(message()).unwrap();
-    let (result, ()) = tokio::join!(core.kill_pty(PtyKillParams { pty_id }), async {
-        frame(&sub, ch, FrameKind::Close);
-        assert!(core.session_send(message()).is_err());
-        core.handle_exited(pty_id, exit);
-    });
-    result.unwrap();
+    assert!(holder.try_recv().is_err());
 }
 
 fn kill_with_test_timeouts(
@@ -890,20 +849,17 @@ async fn expect_kill_signal(
 async fn kill_pty_sends_hangup_first_and_stops_when_child_exits() {
     let (core, holder) = core();
     let pty_id = spawn(&core, &holder, 1, false).await;
-    let (sub, channel) = inbox(&core);
-    spend_credit(&sub, channel, INITIAL_CREDIT);
-    core.session_send(message()).unwrap();
     let mut kill = std::pin::pin!(kill_with_test_timeouts(&core, pty_id));
     expect_kill_signal(kill.as_mut(), &holder, pty_id, crate::pty::HANGUP).await;
-    let reason: CloseReason =
-        serde_json::from_slice(&frame(&sub, channel, FrameKind::Close)).unwrap();
     assert_eq!(
-        reason,
-        CloseReason::Killed {
-            signal: Some(crate::pty::HANGUP)
-        }
+        write_session_input(&core, 1)
+            .unwrap_err()
+            .data
+            .code
+            .as_deref(),
+        Some("session_not_found")
     );
-    assert!(core.session_send(message()).is_err());
+    assert!(holder.try_recv().is_err());
     core.handle_exited(
         pty_id,
         hproto::HolderExit {

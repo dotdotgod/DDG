@@ -394,12 +394,7 @@ mod tests {
         HostProfile {
             id: id.into(),
             label: "private machine label".into(),
-            transport: HostTransport::Ssh {
-                target: "private-target".into(),
-                port: Some(22),
-                known_hosts_file: Some("/private/known_hosts_file".into()),
-                identity_file: Some("/private/identity_file".into()),
-            },
+            transport: HostTransport::CloudMesh { cloud_origin: "https://cloud.example.com".into(), organization_id: "org".into(), machine_id: "private-target".into() },
             expected_host_id: None,
         }
     }
@@ -445,8 +440,8 @@ mod tests {
             "repo",
             "icon",
             "executor",
-            "identity_file",
-            "known_hosts_file",
+            "cloud.example.com",
+            "private-target",
             "background",
             "Hidden",
         ] {

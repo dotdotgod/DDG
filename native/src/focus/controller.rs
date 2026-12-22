@@ -3,7 +3,7 @@ use super::{
     model::{FocusEffect, FocusTarget, FocusTargetKind, peek_release_allowed},
 };
 use crate::{
-    MachineView, PeekState, RoomView, TabView,
+    Desktop, MachineView, PeekState, RoomView, StreamPhase, TabView,
     layout::{pane_body_rect, pane_header_height, scaled_pane_grid},
 };
 use ddg_agents_proto::terminal::ControlMode;
@@ -102,7 +102,19 @@ pub(crate) fn terminal_channel_allowed<H: FocusHost>(app: &H, host: &str, tab: &
             .is_some_and(|(h, target)| h == host && std::ptr::eq(target, tab))
 }
 
-pub(crate) fn ensure_selected_attached<H: FocusHost>(app: &mut H) {
+pub(crate) trait AttachHost: FocusHost {
+    fn note_attach_request(&mut self, host: &str, request: u64);
+}
+
+impl AttachHost for Desktop {
+    fn note_attach_request(&mut self, host: &str, request: u64) {
+        if let Some(machine) = self.machine_mut(host) {
+            machine.latest_attach_request = Some(request);
+        }
+    }
+}
+
+pub(crate) fn ensure_selected_attached(app: &mut impl AttachHost) {
     app.observe_plugin_view();
     if app.has_plugin_overlay() {
         return;
@@ -115,7 +127,7 @@ pub(crate) fn ensure_selected_attached<H: FocusHost>(app: &mut H) {
         {
             let conn_id = app.connection_id(&host);
             let peek = app.peek_mut().unwrap();
-            if peek.tab.begin_attach() {
+            if peek.tab.stream_phase() == StreamPhase::Detached && peek.tab.begin_attach() {
                 peek.tab.control.conn_id = conn_id;
                 let (room, tab, generation) = (
                     peek.room.clone(),
@@ -132,6 +144,7 @@ pub(crate) fn ensure_selected_attached<H: FocusHost>(app: &mut H) {
                     false,
                     false,
                 );
+                app.note_attach_request(&host, request);
                 app.peek_mut().unwrap().tab.attach_request = Some(request);
             }
         }
@@ -197,13 +210,14 @@ pub(crate) fn ensure_selected_attached<H: FocusHost>(app: &mut H) {
             want_control,
             false,
         );
+        app.note_attach_request(&hid, request);
         if let Some(tab) = app.find_tab_mut(&hid, &tab_id) {
             tab.attach_request = Some(request);
         }
     }
 }
 
-pub(crate) fn focus_pane<H: FocusHost>(app: &mut H, tab_id: &str, window: &mut Window) -> bool {
+pub(crate) fn focus_pane(app: &mut impl AttachHost, tab_id: &str, window: &mut Window) -> bool {
     if app.peek().is_some_and(|peek| peek.tab.id == tab_id) {
         app.invalidate_find_if_stale(window);
         record_focus_control(app);
@@ -230,17 +244,26 @@ pub(crate) fn focus_pane<H: FocusHost>(app: &mut H, tab_id: &str, window: &mut W
     true
 }
 
-pub(crate) fn open_background_peek<H: FocusHost>(
-    app: &mut H,
+pub(crate) fn open_background_peek(
+    app: &mut impl AttachHost,
     host: &str,
     room: &str,
     tab_id: &str,
     window: &Window,
 ) -> bool {
+    if app.peek().is_some_and(|peek| {
+        peek.host == host
+            && peek.tab.id == tab_id
+            && !peek.tab.can_retry_peek(std::time::Instant::now())
+    }) {
+        return false;
+    }
     let Some(mut tab) = app
         .machine(host)
         .filter(|m| m.has_live_catalog())
-        .and_then(|m| m.background.iter().find(|(_, tab)| tab.id == tab_id))
+        .and_then(|m| {
+            m.background.iter().find(|(room_id, tab)| room_id == room && tab.id == tab_id)
+        })
         .map(|(_, tab)| tab.metadata_copy())
     else {
         return false;
@@ -248,9 +271,10 @@ pub(crate) fn open_background_peek<H: FocusHost>(
     if !tab.begin_attach() {
         return false;
     }
+    close_peek(app, false);
     tab.control.conn_id = app.connection_id(host);
     let (grid, measured) = app.measure_peek_viewport(host, window);
-    tab.attach_request = Some(app.bridge().attach_tab(
+    let request = app.bridge().attach_tab(
         host,
         tab.control.conn_id,
         room.to_owned(),
@@ -259,7 +283,9 @@ pub(crate) fn open_background_peek<H: FocusHost>(
         grid,
         false,
         measured && app.focus_state().window_active && !is_releasing(app, host, tab_id),
-    ));
+    );
+    app.note_attach_request(host, request);
+    tab.attach_request = Some(request);
     app.invalidate_tab_drag();
     app.cancel_attachment();
     app.cancel_pending_file_drop();
@@ -311,7 +337,7 @@ pub(crate) fn close_peek<H: FocusHost>(app: &mut H, promoted: bool) {
     }
 }
 
-pub(crate) fn dismiss_background_peek<H: FocusHost>(app: &mut H, window: &mut Window) {
+pub(crate) fn dismiss_background_peek(app: &mut impl AttachHost, window: &mut Window) {
     close_peek(app, false);
     app.root_focus().focus(window);
     record_focus_control(app);

@@ -1,13 +1,14 @@
 use crate::{
     agent,
-    args::Args,
-    attach, config_path, connect, dimensions,
+    args::{Action, Args, placement_split},
+    attach, config_path, connect, dimensions, session,
     output::{Error, Output, Result, cell, tab_error},
     selected,
 };
 use ddg_agents_proto::host::{
-    Catalog, RoomCreateParams, RoomVisibility, SessionCreateParams, SessionMoveTarget,
-    SessionSummary, TabCreateParams,
+    Catalog, DEFAULT_SPLIT_RATIO_BP, RoomCreateParams, RoomVisibility, SessionCreateParams,
+    SessionCreateResult, SessionMoveTarget, SessionSummary, TabCreateParams,
+    view_control::{FEATURE_VIEW_PLACEMENT_V2, VIEW_CHILD_CREATE, ViewChildCreateParams, ViewLayout},
 };
 use ddg_agents_proto::rpc::error_code::TOKEN_INVALID;
 use ddg_agents_transport::{HostClient, HostProfile};
@@ -40,18 +41,26 @@ fn caller_session_token(
     }
 }
 
-/// Only unnamed, unscoped creates may fall back after token rejection.
+/// Only legacy unnamed, unscoped creates may fall back after token rejection.
 pub(crate) async fn create_with_parent(
     client: &HostClient,
     params: &TabCreateParams,
     args: &Args<'_>,
 ) -> Result<Option<SessionSummary>> {
-    let Some(token) = client
-        .hello()
-        .and_then(|hello| caller_session_token(&hello.host_id, |key| std::env::var(key).ok()))
-    else {
-        return Ok(None);
+    let explicit_background = args.action == Action::Run && args.has("background");
+    let env = |key: &str| std::env::var(key).ok();
+    let invalid_token = || Error::new(TOKEN_INVALID, "invalid session token; rerun from an operator shell");
+    let Some(hello) = client.hello() else { return Ok(None) };
+    let token = if explicit_background
+        && env("DDG_HOST_ID").as_deref() == Some(&hello.host_id)
+        && (caller_session(&hello.host_id, env).is_some() || std::env::var_os("DDG_SESSION_TOKEN").is_some())
+    {
+        // A missing or malformed token in the current PTY is not an operator request.
+        Some(std::env::var("DDG_SESSION_TOKEN").map_err(|_| invalid_token())?)
+    } else {
+        caller_session_token(&hello.host_id, env)
     };
+    let Some(token) = token else { return Ok(None) };
     match client
         .session_create(SessionCreateParams {
             worktree_scope: params.worktree_scope.clone(),
@@ -72,11 +81,9 @@ pub(crate) async fn create_with_parent(
     {
         Ok(result) => Ok(Some(result.session)),
         Err(error) => match error.data.code.as_deref() {
-            Some(TOKEN_INVALID) if params.name.is_none() && params.worktree_scope.is_none() => Ok(None),
-            Some(TOKEN_INVALID) => Err(Error::new(
-                TOKEN_INVALID,
-                "invalid session token; rerun from an operator shell",
-            )),
+            Some(TOKEN_INVALID)
+                if !explicit_background && params.name.is_none() && params.worktree_scope.is_none() => Ok(None),
+            Some(TOKEN_INVALID) => Err(invalid_token()),
             _ => Err(error.into()),
         },
     }
@@ -93,8 +100,63 @@ fn current_visible_room<'a>(catalog: &'a Catalog, session_id: &str) -> Option<&'
         .map(|room| room.id.as_str())
 }
 
+fn child_layout(args: &Args<'_>) -> Option<ViewLayout> {
+    if args.has("tab") {
+        Some(ViewLayout::Tab)
+    } else if args.has("modal") {
+        Some(ViewLayout::Modal)
+    } else {
+        placement_split(args.value("split")).map(|axis| ViewLayout::Split {
+            axis,
+            ratio_bp: DEFAULT_SPLIT_RATIO_BP,
+        })
+    }
+}
+
+async fn run_child(args: &Args<'_>, out: Output, layout: ViewLayout) -> Result {
+    if args.host.is_some() || args.config.is_some() {
+        return Err(Error::usage("explicit child placement uses the current session; omit --host and --config"));
+    }
+    let (sock, token) = session::in_session_context().ok_or_else(|| {
+        Error::new("missing_env", "explicit child placement requires a managed DDG session")
+    })?;
+    let host = session::session_host_profile(sock);
+    let size = dimensions(args)?;
+    let launch = agent::resolve(&agent::load(args)?, args.pos.first().copied(), args, &host)?;
+    let (client, _events) = connect(&host).await?;
+    if !client.hello().is_some_and(|hello| {
+        std::env::var("DDG_HOST_ID").ok().as_deref() == Some(hello.host_id.as_str())
+    }) {
+        return Err(Error::new("host_id_mismatch", "explicit child placement requires the current session's host"));
+    }
+    if !client.supports_feature(FEATURE_VIEW_PLACEMENT_V2) {
+        return Err(Error::new("host_update_required", "host does not advertise view_placement_v2"));
+    }
+    let result: SessionCreateResult = client.call(VIEW_CHILD_CREATE, json!(ViewChildCreateParams {
+        session_token: token,
+        layout,
+        cwd: launch.cwd,
+        name: args.string("name"),
+        agent_profile: launch.agent_profile,
+        executor: launch.executor,
+        cols: args.has("cols").then_some(size.cols),
+        rows: args.has("rows").then_some(size.rows),
+    })).await?;
+    let session = result.session;
+    out.show(&json!({
+        "session_id": session.session_id,
+        "room_id": session.room_id,
+        "run_generation": session.run_generation,
+        "parent_session_id": session.parent_session_id,
+        "layout": layout,
+    }), || format!("{}\n", cell(&session.session_id)))
+}
+
 pub async fn run(args: &Args<'_>, out: Output, tty: bool) -> Result {
-    let background = args.has("bg");
+    if let Some(layout) = child_layout(args) {
+        return run_child(args, out, layout).await;
+    }
+    let background = args.has("bg") || args.has("background");
     check_attach(background, tty, args.json)?;
     let size = dimensions(args)?;
     let config = crate::load_selected_config(args, &config_path(args)?).await?;
@@ -205,6 +267,28 @@ pub async fn run(args: &Args<'_>, out: Output, tty: bool) -> Result {
 #[cfg(test)]
 mod agent_and_run_logic {
     #[test]
+    fn explicit_run_placement_is_distinct_from_attach_and_legacy_background() {
+        for (flags, expected) in [
+            (&["--tab"][..], Some(ViewLayout::Tab)),
+            (&["--modal"][..], Some(ViewLayout::Modal)),
+            (&["--split", "right"][..], Some(ViewLayout::Split {
+                axis: ddg_agents_proto::host::SplitAxis::Horizontal, ratio_bp: 5000,
+            })),
+            (&["--split", "bottom"][..], Some(ViewLayout::Split {
+                axis: ddg_agents_proto::host::SplitAxis::Vertical, ratio_bp: 5000,
+            })),
+            (&["--bg"][..], None),
+        ] {
+            let words = ["--json", "run", "pi"].into_iter().chain(flags.iter().copied())
+                .map(str::to_owned).collect::<Vec<_>>();
+            assert_eq!(child_layout(&parse(&words).unwrap()), expected);
+        }
+        for invalid in ["run pi --modal --tab", "run pi --tab --background", "run pi --bg --split right", "run pi --tab --room rm_demo", "run pi --split vertical"] {
+            assert!(parse(&invalid.split_whitespace().map(str::to_owned).collect::<Vec<_>>()).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn foreign_host_does_not_even_read_the_session_token() {
         let foreign = |key: &str| match key {
             "DDG_HOST_ID" => Some("other-host".into()),
@@ -236,11 +320,8 @@ mod agent_and_run_logic {
         let args = parse(&raw).unwrap();
         let mut host = HostProfile::local_default();
         host.id = "remote".into();
-        host.transport = ddg_agents_transport::HostTransport::DockerExec {
-            container: "demo".into(),
-            ssh_host: None,
-            known_hosts_file: None,
-            identity_file: None,
+        host.transport = ddg_agents_transport::HostTransport::CloudMesh {
+            machine_id: "demo".into(), organization_id: "org".into(), cloud_origin: "origin".into(),
         };
         assert_eq!(
             agent::resolve(&config, None, &args, &host)

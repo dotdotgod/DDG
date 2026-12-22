@@ -361,8 +361,6 @@ impl TermConn {
         }
         let timeout = match method {
             "pty.probe_bins" => Duration::from_secs(3),
-            "session.recv" => Duration::from_millis(req.params["wait_ms"].as_u64().unwrap_or(0))
-                .saturating_add(Duration::from_secs(15)),
             _ => Duration::from_secs(15),
         };
         let method = method.to_owned();

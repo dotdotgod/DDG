@@ -2,6 +2,7 @@
 //! per PTY, reaps children, and restarts `ddg-terminal-server core` if it
 //! crashes while PTYs are still alive. No VT parsing, no policy.
 
+use crate::guarded_input::{self, Outcome};
 use crate::paths::{self, Paths};
 use crate::pty::{self, PtyHandle};
 use ddg_agents_os::ipc::{LocalStream, connect};
@@ -121,12 +122,20 @@ fn probe_candidate(dir: &Path, bin: &str) -> proto::BinProbeStatus {
     }
 }
 
+enum Input {
+    User(Vec<u8>),
+    VtReply(Vec<u8>),
+    Guarded(u64, guarded_input::Write),
+}
+
 struct HeldTerm {
     pid: u32,
     session_id: String,
     run_generation: u64,
+    current: bool,
+    pi_launch: Option<guarded_input::PiLaunch>,
     pty: Arc<PtyHandle>,
-    input: Sender<Vec<u8>>,
+    input: Sender<Input>,
     cols: u16,
     rows: u16,
     tail: VecDeque<u8>,
@@ -351,6 +360,7 @@ impl Holder {
             let mut features = Vec::new();
             if cfg!(unix) {
                 features.push("fg_pgrp_v1".into());
+                features.push(guarded_input::FEATURE.into());
             }
             features.push(proto::FEATURE_PROBE_BINS_V1.into());
             features.push(proto::FEATURE_NO_SESSION_BRIDGE_V1.into());
@@ -463,9 +473,26 @@ impl Holder {
                     let spec: proto::HolderSpawn = proto::parse_json(&payload)?;
                     self.spawn(pty_id, spec);
                 }
-                proto::INPUT => {
+                proto::INPUT | guarded_input::VT_REPLY => {
                     if let Some(t) = self.lock().ptys.get(&pty_id) {
-                        let _ = t.input.send(payload);
+                        let input = if kind == proto::INPUT { Input::User(payload) } else { Input::VtReply(payload) };
+                        let _ = t.input.send(input);
+                    }
+                }
+                guarded_input::WRITE => {
+                    let write: guarded_input::Write = proto::parse_json(&payload)?;
+                    let st = self.lock();
+                    if st.core.as_ref().is_none_or(|c| c.generation != generation) {
+                        return Ok(());
+                    }
+                    let id = write.id;
+                    if !st.ptys.get(&pty_id).is_some_and(|t| {
+                        t.current && t.exit.is_none() && t.run_generation == write.run_generation
+                            && t.pid == write.foreground_pid
+                            && t.input.send(Input::Guarded(generation, write)).is_ok()
+                    }) {
+                        Self::send_core(&st, proto::encode_json(guarded_input::RESULT, pty_id,
+                            &guarded_input::Result { id, outcome: Outcome::ForegroundChanged }));
                     }
                 }
                 proto::RESIZE => {
@@ -479,8 +506,9 @@ impl Holder {
                 }
                 proto::SIGNAL => {
                     let sig: proto::HolderSignal = proto::parse_json(&payload)?;
-                    let st = self.lock();
-                    if let Some(t) = st.ptys.get(&pty_id).filter(|t| t.exit.is_none()) {
+                    let mut st = self.lock();
+                    if let Some(t) = st.ptys.get_mut(&pty_id).filter(|t| t.exit.is_none()) {
+                        t.current = false;
                         t.pty.signal_process_group(t.pid, sig.signal);
                     }
                 }
@@ -554,7 +582,7 @@ impl Holder {
         Ok(())
     }
 
-    fn spawn(self: &Arc<Self>, pty_id: u32, spec: proto::HolderSpawn) {
+    fn spawn(self: &Arc<Self>, pty_id: u32, mut spec: proto::HolderSpawn) {
         let mut st = self.lock();
         if let Some(t) = st.ptys.get(&pty_id) {
             Self::send_core(
@@ -563,6 +591,12 @@ impl Holder {
             );
             return;
         }
+        let pi_launch = guarded_input::PiLaunch::from_spawn(&spec, self.effective_path.as_deref()).filter(|pi| {
+            let Some(path) = pi.launcher.to_str() else { return false; };
+            // Disallow a different executable from an untrusted CWD or PATH lookup.
+            spec.argv[0] = path.into();
+            true
+        });
         let started = pty::spawn_pty(
             &spec.argv,
             &spec.env,
@@ -583,11 +617,36 @@ impl Holder {
             ),
             Ok((reader, mut writer, pty, child)) => {
                 let pid = child.id();
-                let (input, rx) = mpsc::channel::<Vec<u8>>();
+                let (input, rx) = mpsc::channel();
+                let holder = self.clone();
                 std::thread::spawn(move || {
-                    for bytes in rx {
-                        if writer.write_all(&bytes).is_err() {
-                            break;
+                    // The PTY cannot prove an editor draft was cleared after user input.
+                    let mut draft_possible = false;
+                    for input in rx {
+                        match input {
+                            Input::User(bytes) => {
+                                draft_possible = true;
+                                if writer.write_all(&bytes).is_err() { break; }
+                            }
+                            Input::VtReply(bytes) => {
+                                if writer.write_all(&bytes).is_err() { break; }
+                            }
+                            Input::Guarded(generation, spec) => {
+                                let outcome = if draft_possible {
+                                    Outcome::Conflict
+                                } else if !holder.safe_agent_foreground(generation, pty_id, &spec) {
+                                    Outcome::ForegroundChanged
+                                } else {
+                                    let wrote = writer.write_all(spec.text.as_bytes());
+                                    draft_possible = wrote.is_err() || !spec.text.ends_with('\r');
+                                    if wrote.is_ok() { Outcome::Written } else { Outcome::Uncertain }
+                                };
+                                let st = holder.lock();
+                                if st.core.as_ref().is_some_and(|c| c.generation == generation) {
+                                    Self::send_core(&st, proto::encode_json(guarded_input::RESULT, pty_id,
+                                        &guarded_input::Result { id: spec.id, outcome }));
+                                }
+                            }
                         }
                     }
                 });
@@ -595,6 +654,8 @@ impl Holder {
                     pid,
                     session_id: spec.session_id,
                     run_generation: spec.run_generation,
+                    current: true,
+                    pi_launch,
                     pty: Arc::new(pty),
                     input,
                     cols: spec.cols,
@@ -605,6 +666,11 @@ impl Holder {
                     reader_done: false,
                 };
                 let reply = proto::encode_json(proto::SPAWNED, pty_id, &held.spawned());
+                if !held.session_id.is_empty() {
+                    for prior in st.ptys.values_mut().filter(|t| t.session_id == held.session_id) {
+                        prior.current = false;
+                    }
+                }
                 st.ptys.insert(pty_id, held);
                 let pumper = self.clone();
                 let reaper = self.clone();
@@ -614,6 +680,22 @@ impl Holder {
             }
         };
         Self::send_core(&st, reply);
+    }
+
+    fn safe_agent_foreground(&self, generation: u64, pty_id: u32, spec: &guarded_input::Write) -> bool {
+        let st = self.lock();
+        let Some(t) = st.ptys.get(&pty_id) else { return false; };
+        st.core.as_ref().is_some_and(|c| c.generation == generation)
+            && t.current
+            && t.exit.is_none()
+            && t.run_generation == spec.run_generation
+            // Do not type into a child that can hand this PTY back to a shell.
+            && t.pid == spec.foreground_pid
+            && t.pty.foreground_pgrp() == Some(t.pid)
+            && t.pty.interactive_raw()
+            && crate::proc_info::inspect_foreground(t.pid, t.pid).is_some()
+            && t.pi_launch.as_ref().is_some_and(|launch| launch.matches_process(t.pid))
+            && t.pty.foreground_pgrp() == Some(t.pid)
     }
 
     fn pump(&self, pty_id: u32, mut reader: impl Read) {
@@ -931,6 +1013,7 @@ mod tests {
                 .features,
             [
                 "fg_pgrp_v1",
+                guarded_input::FEATURE,
                 proto::FEATURE_PROBE_BINS_V1,
                 proto::FEATURE_NO_SESSION_BRIDGE_V1,
             ]

@@ -94,7 +94,7 @@ fn invalid_origin_is_reported_before_store_or_ipc() {
     ] {
         for (args, code) in [
             (["cloud", "machine", "status"], "invalid_cloud_input"),
-            (["cloud", "mesh", "status"], "mesh_unavailable"),
+            (["cloud", "access", "status"], "cloud_access_unavailable"),
         ] {
             let mut command = Command::new(env!("CARGO_BIN_EXE_ddg"));
             command

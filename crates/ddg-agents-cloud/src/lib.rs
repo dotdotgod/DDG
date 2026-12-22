@@ -3,10 +3,8 @@ pub mod auth;
 pub mod client;
 pub mod control;
 pub mod enrollment;
-pub mod mesh;
-mod mesh_key;
-pub use mesh_key::MeshStateKey;
 pub mod origin;
+pub mod quic;
 pub mod store;
 
 #[cfg(all(test, unix))]
@@ -38,6 +36,8 @@ pub enum Error {
     SignedOut,
     #[error("Cloud session cannot be recovered; run ddg cloud login")]
     ReauthRequired,
+    #[error("Cloud request can be retried later")]
+    RetryLater,
     #[error("authorization denied")]
     Denied,
     #[error("authorization expired")]
@@ -56,6 +56,35 @@ pub enum Error {
     Store(#[from] store::StoreError),
 }
 
+impl Error {
+    /// The failure may resolve without signing in again. Not a guarantee that a write is safe to replay.
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::Transport
+                | Self::RetryLater
+                | Self::Api {
+                    status: 408 | 429 | 500..=599,
+                    ..
+                }
+                | Self::Api {
+                    status: 409,
+                    code: ApiCode::SessionRotationRequired | ApiCode::SessionRotatedRetry,
+                }
+        )
+    }
+
+    pub(crate) fn invalidates_operator_session(&self) -> bool {
+        matches!(
+            self,
+            Self::Api {
+                status: 401,
+                code: ApiCode::SessionRevoked | ApiCode::SessionExpired | ApiCode::TokenReuse,
+            }
+        )
+    }
+}
+
 // Only known codes may reach Display/Debug; unknown servers can echo secrets.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
@@ -72,6 +101,12 @@ pub enum ApiCode {
     AlreadyConsumed,
     #[error("invalid_request")]
     InvalidRequest,
+    #[error("machine_not_found")]
+    MachineNotFound,
+    #[error("host_endpoint_unavailable")]
+    HostEndpointUnavailable,
+    #[error("mesh_grant_limit")]
+    MeshGrantLimit,
     #[error("invalid_grant")]
     InvalidGrant,
     #[error("session_rotation_required")]
@@ -108,26 +143,6 @@ pub enum ApiCode {
     HostIdMismatch,
     #[error("mesh_personal_org_only")]
     MeshPersonalOrgOnly,
-    #[error("mesh_control_not_ready")]
-    MeshControlNotReady,
-    #[error("mesh_node_exists")]
-    MeshNodeExists,
-    #[error("mesh_node_not_found")]
-    MeshNodeNotFound,
-    #[error("mesh_node_not_joining")]
-    MeshNodeNotJoining,
-    #[error("mesh_promotion_revoked")]
-    MeshPromotionRevoked,
-    #[error("mesh_node_not_active")]
-    MeshNodeNotActive,
-    #[error("mesh_route_revision_conflict")]
-    MeshRouteRevisionConflict,
-    #[error("mesh_exposure_conflict")]
-    MeshExposureConflict,
-    #[error("mesh_observation_sequence_conflict")]
-    MeshObservationSequenceConflict,
-    #[error("mesh_observation_rate_limited")]
-    MeshObservationRateLimited,
     #[error("unrecognized error")]
     #[serde(other)]
     Unknown,

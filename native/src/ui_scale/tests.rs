@@ -428,12 +428,13 @@ fn modal_and_tooltip_widths_scale_once(cx: &mut TestAppContext) {
     std::fs::write(&bad, b"{").unwrap();
 
     for (percent, launcher, settings, height, rail, selector, tooltip) in [
-        (100, 472., 748., 572., 154., 122., 337.),
-        (150, 708., 1122., 858., 231., 183., 505.),
+        (100, 472., 946., 660., 180., 141., 337.),
+        (150, 708., 1419., 990., 271., 211., 505.),
     ] {
         let scale = UiScale::from_percent(percent);
         let (view, visual) = desktop(cx);
-        visual.simulate_resize(size(px(1400.), px(900.)));
+        // Measure zoom independently of viewport clamping.
+        visual.simulate_resize(size(px(1550.), px(1100.)));
         visual.update(|window, app| {
             view.update(app, |d, cx| {
                 d.apply_ui_scale(scale, window, cx);
@@ -476,7 +477,7 @@ fn modal_and_tooltip_widths_scale_once(cx: &mut TestAppContext) {
         }
 
         visual
-            .update(|window, app| view.update(app, |d, cx| d.open_update_modal(false, window, cx)));
+            .update(|window, app| view.update(app, |d, cx| d.open_update_modal(window, cx)));
         visual.run_until_parked();
         assert_eq!(
             visual.debug_bounds("settings-modal-panel").unwrap().size,

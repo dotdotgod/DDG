@@ -73,7 +73,7 @@ fn update(root: &Path, args: &[&str], code: Option<&str>) -> Value {
 }
 
 #[test]
-fn local_target_config_consent_and_container_policy() {
+fn local_target_config_consent_and_socket_policy() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path();
     let hosts = HostsConfig {
@@ -82,14 +82,9 @@ fn local_target_config_consent_and_container_policy() {
             HostProfile::local_default(),
             HostProfile {
                 id: "prod".into(),
-                label: "unreachable container by design".into(),
+                label: "another local runtime".into(),
                 expected_host_id: None,
-                transport: HostTransport::DockerExec {
-                    container: "prod".into(),
-                    ssh_host: None,
-                    known_hosts_file: None,
-                    identity_file: None,
-                },
+                transport: HostTransport::Local { sock_path: Some("other.sock".into()) },
             },
         ],
         ..HostsConfig::default()
@@ -127,7 +122,7 @@ fn local_target_config_consent_and_container_policy() {
         let blocked = update(
             path,
             &[sub, "-H", "prod", "--yes"],
-            Some("container_update_unsupported"),
+            Some("host_security_blocked"),
         );
         assert_eq!(
             blocked["error"]["message"]
@@ -210,20 +205,8 @@ fn managed_local_mutations_fail_offline_without_state_or_prompt() {
         }
         std::os::unix::fs::symlink("/usr/bin/dpkg-query", managed.join("ddg-host")).unwrap();
     }
-    let mut hosts = HostsConfig::default();
-    hosts.hosts.push(HostProfile {
-        id: "remote".into(),
-        label: "SSH".into(),
-        expected_host_id: Some("host_fixture".into()),
-        transport: HostTransport::Ssh {
-            target: "offline.invalid".into(),
-            port: None,
-            identity_file: None,
-            known_hosts_file: None,
-        },
-    });
     let profiles = path.join("hosts.json");
-    hosts.save(&profiles).unwrap();
+    HostsConfig::default().save(&profiles).unwrap();
     let trap = TcpListener::bind("127.0.0.1:0").unwrap();
     trap.set_nonblocking(true).unwrap();
     let proxy = format!("http://{}", trap.local_addr().unwrap());
@@ -246,7 +229,7 @@ fn managed_local_mutations_fail_offline_without_state_or_prompt() {
             assert!(output.stderr.is_empty(), "{output:?}");
             result(output, Some("managed_by_package_manager"));
         }
-        result(launch(&managed, &[sub, "-H", "remote"], false), Some("confirmation_required"));
+        result(launch(&managed, &[sub, "-H", "remote"], false), Some("host_not_found"));
     }
     result(launch(&managed, &["check"], true), Some("invalid_repo"));
     assert!(!path.join("state").exists());
@@ -304,11 +287,12 @@ fn token_is_never_echoed_and_other_commands_do_not_check_for_updates() {
         format!("ddg {}\n", env!("CARGO_PKG_VERSION")).as_bytes()
     );
     assert!(version.stderr.is_empty());
-    for cmd in [["machine", "ls"], ["agent", "ls"]] {
+    for cmd in [["skill", "device"], ["agent", "ls"]] {
         let output = launch(&["--json", cmd[0], cmd[1]]);
         assert!(output.status.success());
         assert!(output.stderr.is_empty());
-        assert!(!String::from_utf8_lossy(&output.stdout).contains("update"));
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(response.get("update").is_none());
     }
     assert!(!path.join("state/update-state.json").exists());
     assert_eq!(

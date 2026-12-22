@@ -44,9 +44,12 @@ fn strict_load<T>(path: &Path, parse: impl FnOnce(&[u8]) -> Option<T>) -> Load<T
 
 fn strict_load_hosts(path: &Path) -> Load<HostsConfig> {
     strict_load(path, |bytes| {
-        serde_json::from_slice::<HostsConfig>(bytes)
-            .ok()
-            .filter(|cfg| cfg.validate().is_ok() && !cfg.hosts.is_empty())
+        let mut cfg = HostsConfig::from_bytes(bytes).ok().filter(|cfg| !cfg.hosts.is_empty())?;
+        // Match native startup without changing strict CLI target resolution.
+        if cfg.find(&cfg.default_host_id).is_none() {
+            cfg.default_host_id = cfg.default_profile().id;
+        }
+        Some(cfg)
     })
 }
 
@@ -659,6 +662,48 @@ mod tests {
         assert_no_diff(state.reload_changed(), false);
     }
 
+    #[gpui::test]
+    fn legacy_reload_restores_local_on_cloud_signout_without_rewriting_hosts(cx: &mut gpui::TestAppContext) {
+        let root = Scratch::new();
+        let mut state = root.state("");
+        let path = state.hosts_path.clone().unwrap();
+        let expected = hosts("renamed");
+        let mut legacy = serde_json::to_value(&expected).unwrap();
+        legacy["default_host_id"] = serde_json::json!("retired");
+        legacy["hosts"].as_array_mut().unwrap().push(serde_json::json!({
+            "id":"retired", "transport":{"kind":"ssh"}
+        }));
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let diff = state.reload_changed();
+        assert!(!diff.had_invalid);
+        let loaded = diff.hosts.unwrap();
+        assert_eq!(loaded, expected);
+        assert_eq!(loaded, HostsConfig::load_or_default(&path));
+        assert_eq!(HostsConfig::from_bytes(&bytes).unwrap().default_host_id, "retired");
+        let (view, cx) = crate::tests::headless::desktop(cx);
+        cx.update(|_, app| view.update(app, |d, cx| {
+            let cloud = crate::HostProfile {
+                id: "cloud:fixture".into(),
+                label: "Cloud".into(),
+                expected_host_id: Some("pinned".into()),
+                transport: crate::HostTransport::CloudMesh {
+                    cloud_origin: "https://fixture.invalid".into(),
+                    organization_id: "org".into(),
+                    machine_id: "fixture".into(),
+                },
+            };
+            d.active_host_id = cloud.id.clone();
+            d.machines.push(crate::MachineView::new(cloud));
+            assert!(d.apply_hosts_config(loaded, cx));
+            assert_eq!(d.active_host_id, "cloud:fixture");
+            d.mesh_signed_out();
+            assert_eq!(d.active_host_id, "local");
+            assert_eq!(d.machine("local").unwrap().profile.label, "renamed");
+        }));
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
     #[test]
     fn reloads_only_valid_changes_and_resets_deleted_files() {
         let root = Scratch::new();
@@ -684,7 +729,9 @@ mod tests {
         assert_eq!(diff.ui_prefs, Some(next_ui));
         assert!(diff.had_invalid);
 
-        cfg.save(&path).unwrap();
+        assert!(cfg.save(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{");
+        fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
         let invalid_ui = br#"{"schema_version":1,"ui_scale_pct":90}"#;
         fs::write(&ui_path, invalid_ui).unwrap();
         assert_no_diff(state.reload_changed(), true);

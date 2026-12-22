@@ -2,10 +2,10 @@
 
 mod common;
 
-use common::{HostSandbox, code, control_note, eventually, executor};
+use common::{HostSandbox, code, eventually, executor};
 use ddg_agents_proto::host::{HostStatus, ListHostsResult, SessionListResult, TabAttachResult};
 use ddg_agents_proto::id::encode_base64;
-use ddg_agents_proto::terminal::{ControlMode, SessionMessagePayload, SessionRecvResult};
+use ddg_agents_proto::terminal::ControlMode;
 use ddg_agents_transport::{HostProfile, HostTransport, HostsConfig};
 use serde_json::{Value, json};
 use std::{fs, process::Command, time::Duration};
@@ -75,70 +75,17 @@ fn one_pinned_link_routes_both_directions_and_stops_after_replacement() {
     assert!(hosts.iter().all(|h| h.as_object().unwrap().len() == 3));
     assert!(!remote.config.join("hosts.json").exists());
 
-    let bulk = encode_base64(&vec![b'x'; 65536]);
-    // The encoded messages in each direction exceed the stream's initial credit window.
-    for _ in 0..4 {
-        let _: Value = primary.call("host.msg_send", json!({"session_token":token_a,"host_id":"leaf","to_session_id":b,"data_b64":bulk,"from_host_id":"forged","from_session_id":b})).unwrap();
-        let _: Value = leaf
-            .call(
-                "host.msg_send",
-                json!({"session_token":token_b,"host_id":hub_id,"to_session_id":a,"data_b64":bulk}),
-            )
-            .unwrap();
-    }
-    for (receiver, token, from_host, from_session) in [
-        (&mut leaf, &token_b, &hub_id, a),
-        (&mut primary, &token_a, &remote_id, b),
-    ] {
-        let inbox: SessionRecvResult = receiver
-            .call(
-                "host.msg_recv",
-                json!({"session_token":token,"max_messages":8,"wait_ms":100}),
-            )
-            .unwrap();
-        assert_eq!(inbox.messages.len(), 4);
-        for message in inbox.messages {
-            assert_eq!(
-                (
-                    &message.from_host_id,
-                    &message.from_session_id,
-                    message.is_remote
-                ),
-                (from_host, from_session, true)
-            );
-            assert!(
-                matches!(message.payload, SessionMessagePayload::Message { data_b64 } if data_b64 == bulk)
-            );
-        }
-    }
-
     let owner: TabAttachResult = leaf
         .call("host.tab_attach", json!({"tab_id":b,"cols":80,"rows":24}))
         .unwrap();
     assert_eq!(owner.mode, ControlMode::Control);
-    let _: Value = primary.call("host.session_write", json!({"session_token":token_a,"host_id":remote_id,"session_id":b,"expect_run_generation":1,"data_b64":encode_base64(b"hello leaf\n")})).unwrap();
-    let event =
-        leaf.read_where(|f| control_note(f).is_some_and(|n| n["method"] == "host.external_input"));
-    let metadata = &control_note(&event).unwrap()["params"];
-    assert_eq!(metadata["from_host_id"], hub_id);
-    assert_eq!(metadata["from_session_id"], *a);
-    assert_eq!(metadata["session_id"], *b);
-    assert_eq!(metadata["is_remote"], true);
-    assert!(metadata.get("data_b64").is_none());
+    let denied = primary.call::<Value>("host.session_write", json!({"session_token":token_a,"host_id":remote_id,"session_id":b,"expect_run_generation":1,"data_b64":encode_base64(b"hello leaf\r")})).unwrap_err();
+    assert_eq!(code(denied), "permission_denied");
     let control: TabAttachResult = remote
         .connect()
         .call("host.tab_attach", json!({"tab_id":b,"cols":80,"rows":24}))
         .unwrap();
     assert_eq!(control.mode, ControlMode::Readonly);
-    eventually(|| {
-        let screen: Value = primary.call("host.session_screen", json!({"session_token":token_a,"host_id":"leaf","session_id":b,"lines":24,"max_bytes":8192})).unwrap();
-        screen["text"]
-            .as_str()
-            .unwrap()
-            .contains("hello leaf")
-            .then_some(())
-    });
-
     for (caller, token, target) in [
         (&mut primary, &token_a, "leaf"),
         (&mut leaf, &token_b, hub_id.as_str()),

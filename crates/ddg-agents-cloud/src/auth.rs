@@ -2,6 +2,7 @@ use crate::{
     ApiCode, Error, Result, Secret,
     client::{Client, Wire},
     digest,
+    enrollment::Machine,
     origin::{Audience, OperatorKind},
     store::{Locked, Store},
 };
@@ -20,12 +21,21 @@ use tokio::{
 use url::Url;
 use uuid::Uuid;
 
+mod events;
+
 #[derive(Clone)]
 pub struct Operator {
     client: Client,
     store: Store,
     audience: Audience,
     kind: OperatorKind,
+}
+
+/// Credential identity from a failed remote logout. Contains no bearer token.
+pub struct LocalLogout {
+    audience: Audience,
+    session_id: Uuid,
+    generation: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -44,6 +54,12 @@ pub struct Session {
     pub client_type: OperatorKind,
     pub idle_expires_at: Option<String>,
     pub account: Account,
+}
+
+impl Session {
+    fn identity(&self) -> (Uuid, Uuid) {
+        (self.session_id, self.account.user_id)
+    }
 }
 
 async fn decode_operator_response<T: serde::de::DeserializeOwned>(wire: Wire, expected: u16) -> Result<T> {
@@ -78,20 +94,21 @@ pub struct Organization {
     pub created_at: String,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum RotationState {
-    Active,
-    RotationInFlight,
-    RotationUncertain,
-}
-
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Record {
     token: Secret,
     session: Session,
-    state: RotationState,
+    #[serde(default, rename = "state", serialize_with = "serialize_active")]
+    legacy_state: Option<String>,
+}
+
+// Older readers require this field; it never represents an in-progress rotation.
+fn serialize_active<S: serde::Serializer>(
+    _: &Option<String>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_str("active")
 }
 
 #[derive(Deserialize)]
@@ -124,32 +141,9 @@ impl Operator {
         &self.client
     }
 
-    async fn mesh_state_lock(&self) -> Result<Locked> {
-        let audience = Audience::mesh_state_operator(self.client.origin().clone(), self.kind);
-        self.store.lock(&audience).await
-    }
-
-    pub async fn mesh_state_key(
-        &self,
-        account_id: Uuid,
-        organization_id: Uuid,
-        operator_session_id: Uuid,
-        mesh_node_id: Uuid,
-    ) -> Result<crate::MeshStateKey> {
-        let origin = self.client.origin().as_str();
-        let info = format!("ddg-mesh-state-v1|op|{origin}|{account_id}|{organization_id}|{operator_session_id}|{mesh_node_id}");
-        crate::mesh_key::derive(&self.mesh_state_lock().await?, &info).await
-    }
-
-    async fn clear_session(&self, lock: &Locked) -> Result<()> {
-        // Erase first so a failed KEK deletion leaves a retryable credential.
-        self.mesh_state_lock().await?.clear().await?;
-        lock.clear().await
-    }
-
     pub async fn session(&self) -> Result<Session> {
         Ok(self
-            .active(&self.store.lock(&self.audience).await?)
+            .load_record(&self.store.lock(&self.audience).await?, None)
             .await?
             .session)
     }
@@ -166,39 +160,47 @@ impl Operator {
             .write(Record {
                 token: token.token,
                 session: token.session,
-                state: RotationState::Active,
+                legacy_state: None,
             })
             .await?;
         Ok(summary)
     }
 
-    async fn active(&self, lock: &Locked) -> Result<Record> {
-        let mut record: Record = lock.read().await?.ok_or(Error::SignedOut)?;
+    async fn read_record(&self, lock: &Locked, session: Option<Uuid>) -> Result<Record> {
+        let record: Record = lock.read().await?.ok_or(Error::SignedOut)?;
         if record.session.client_type != self.kind {
             return Err(Error::Audience);
         }
-        match record.state {
-            RotationState::Active => Ok(record),
-            RotationState::RotationInFlight => {
-                record.state = RotationState::RotationUncertain;
-                lock.write(record).await?;
-                Err(Error::ReauthRequired)
-            }
-            RotationState::RotationUncertain => Err(Error::ReauthRequired),
+        if session.is_some_and(|id| id != record.session.session_id) {
+            return Err(Error::ReauthRequired);
         }
+        Ok(record)
+    }
+
+    async fn load_record(&self, lock: &Locked, session: Option<Uuid>) -> Result<Record> {
+        let record = self.read_record(lock, session).await?;
+        if record.legacy_state.as_deref() != Some("active") {
+            lock.write(record.clone()).await?;
+        }
+        Ok(record)
     }
 
     async fn rotate_if_current(&self, snapshot: &Session) -> Result<Record> {
         let lock = self.store.lock(&self.audience).await?;
-        let mut record = self.active(&lock).await?;
-        if record.session.session_id != snapshot.session_id {
+        let record = self.load_record(&lock, Some(snapshot.session_id)).await?;
+        if record.session.identity() != snapshot.identity() {
             return Err(Error::ReauthRequired);
         }
         if record.session.generation > snapshot.generation {
             return Ok(record);
         }
-        record.state = RotationState::RotationInFlight;
-        lock.write(record.clone()).await?;
+        // Finish the credential update even if background relay work is canceled.
+        tokio::spawn(Self::finish_rotation(self.clone(), lock, record))
+            .await
+            .map_err(|_| Error::RetryLater)?
+    }
+
+    async fn finish_rotation(self, lock: Locked, record: Record) -> Result<Record> {
         let response = self
             .client
             .send::<()>(
@@ -217,30 +219,23 @@ impl Operator {
                 if record.session.generation.checked_add(1) == Some(next.generation)
                     && next.token.check("ddg_op_").is_ok() =>
             {
-                record = Record {
+                let record = Record {
                     token: next.token,
                     session: Session {
                         generation: next.generation,
                         idle_expires_at: next.idle_expires_at,
                         ..record.session
                     },
-                    state: RotationState::Active,
+                    legacy_state: None,
                 };
                 lock.write(record.clone()).await?;
                 Ok(record)
             }
-            Err(Error::Api {
-                status: 401,
-                code: ApiCode::SessionRevoked | ApiCode::TokenReuse | ApiCode::SessionExpired,
-            }) => {
-                self.clear_session(&lock).await?;
-                Err(Error::ReauthRequired)
+            Err(error) if error.invalidates_operator_session() => {
+                lock.clear().await?;
+                Err(Error::SignedOut)
             }
-            _ => {
-                record.state = RotationState::RotationUncertain;
-                lock.write(record).await?;
-                Err(Error::ReauthRequired)
-            }
+            _ => Err(Error::RetryLater),
         }
     }
 
@@ -250,9 +245,34 @@ impl Operator {
     }
 
     pub async fn logout(&self) -> Result<()> {
+        match self.try_logout(None).await? {
+            None => Ok(()),
+            Some((error, _)) => Err(error),
+        }
+    }
+
+    /// On remote failure, return the error and the exact credential that can
+    /// be removed separately if the user explicitly chooses local sign-out.
+    /// `wait` bounds only credential lookup, not revocation or removal.
+    pub async fn logout_with_recovery(&self, wait: Duration) -> Result<Option<(Error, LocalLogout)>> {
+        self.try_logout(Some(wait)).await
+    }
+
+    async fn logout_record(&self, session: Option<Uuid>) -> Result<(Locked, Record)> {
         let lock = self.store.lock(&self.audience).await?;
-        let record = self.active(&lock).await?;
-        match self
+        let record = self.read_record(&lock, session).await?;
+        Ok((lock, record))
+    }
+
+    async fn try_logout(&self, wait: Option<Duration>) -> Result<Option<(Error, LocalLogout)>> {
+        let lookup = self.logout_record(None);
+        let (lock, record) = match wait {
+            Some(wait) => time::timeout(wait, lookup)
+                .await
+                .map_err(|_| Error::RetryLater)?,
+            None => lookup.await,
+        }?;
+        let result = match self
             .client
             .send::<()>(
                 Method::POST,
@@ -260,17 +280,46 @@ impl Operator {
                 None,
                 Some((&self.audience, &record.token)),
             )
-            .await?
-            .no_content()
             .await
         {
-            Ok(())
-            | Err(Error::Api {
-                status: 401,
-                code: ApiCode::SessionRevoked | ApiCode::TokenReuse | ApiCode::SessionExpired,
-            }) => self.clear_session(&lock).await,
+            Ok(wire) => wire.no_content().await,
             Err(error) => Err(error),
+        };
+        match result {
+            Ok(()) => lock.clear().await?,
+            Err(error) if error.invalidates_operator_session() => lock.clear().await?,
+            Err(error) => {
+                return Ok(Some((
+                    error,
+                    LocalLogout {
+                        audience: self.audience.clone(),
+                        session_id: record.session.session_id,
+                        generation: record.session.generation,
+                    },
+                )));
+            }
         }
+        Ok(None)
+    }
+
+    /// Local-only sign-out never contacts Cloud or clears a changed credential.
+    /// `wait` bounds only lookup; a clear that starts must finish.
+    pub async fn logout_local(&self, target: LocalLogout, wait: Duration) -> Result<()> {
+        if self.audience != target.audience {
+            return Err(Error::Audience);
+        }
+        let (lock, record) = match time::timeout(wait, self.logout_record(Some(target.session_id)))
+            .await
+            .map_err(|_| Error::RetryLater)?
+        {
+            Ok(found) => found,
+            Err(Error::SignedOut) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if record.session.generation != target.generation {
+            return Err(Error::ReauthRequired);
+        }
+        lock.clear().await
     }
 
     pub(crate) async fn request<T: serde::de::DeserializeOwned, B: Serialize + ?Sized>(
@@ -284,62 +333,146 @@ impl Operator {
     }
 
     async fn request_scoped<T: serde::de::DeserializeOwned, B: Serialize + ?Sized>(
-        &self, method: Method, path: &str, body: Option<&B>, expected: u16, session: Option<Uuid>,
-    ) -> Result<T> {
-        let lock = self.store.lock(&self.audience).await?;
-        let record = self.active(&lock).await?;
-        drop(lock);
-        if session.is_some_and(|id| id != record.session.session_id) {
-            return Err(Error::ReauthRequired);
-        }
-        let wire = self.ordinary(&record, method.clone(), path, body).await?;
-        let next = if wire.status() == 409 {
-            match wire.error().await {
-                Error::Api {
-                    code: ApiCode::SessionRotationRequired,
-                    ..
-                } => self.rotate_if_current(&record.session).await?,
-                Error::Api {
-                    code: ApiCode::SessionRotatedRetry,
-                    ..
-                } => {
-                    let lock = self.store.lock(&self.audience).await?;
-                    let next = self.active(&lock).await?;
-                    if next.session.session_id != record.session.session_id
-                        || next.session.generation <= record.session.generation
-                    {
-                        return Err(Error::ReauthRequired);
-                    }
-                    next
-                }
-                error => return Err(error),
-            }
-        } else {
-            let rotate = wire.status() == expected && wire.rotation_required();
-            let value = decode_operator_response(wire, expected).await?;
-            if rotate {
-                // An ordinary write may already have committed. Do not make it
-                // look failed or repeat it because maintenance rotation failed.
-                let _ = self.rotate_if_current(&record.session).await;
-            }
-            return Ok(value);
-        };
-        if session.is_some_and(|id| id != next.session.session_id) {
-            return Err(Error::ReauthRequired);
-        }
-        decode_operator_response(self.ordinary(&next, method, path, body).await?, expected).await
-    }
-
-    async fn ordinary<B: Serialize + ?Sized>(
         &self,
-        record: &Record,
         method: Method,
         path: &str,
         body: Option<&B>,
-    ) -> Result<Wire> {
-        self.client
-            .send(method, path, body, Some((&self.audience, &record.token)))
+        expected: u16,
+        session: Option<Uuid>,
+    ) -> Result<T> {
+        let record = self
+            .load_record(&self.store.lock(&self.audience).await?, session)
+            .await?;
+        self.request_with_record(method, path, body, expected, session.is_some(), record)
             .await
+    }
+
+    async fn request_with_record<T: serde::de::DeserializeOwned, B: Serialize + ?Sized>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+        expected: u16,
+        session_scoped: bool,
+        mut record: Record,
+    ) -> Result<T> {
+        let read_only = matches!(method, Method::GET | Method::HEAD);
+        let unscoped_read = read_only && !session_scoped;
+        let replacement = || {
+            if unscoped_read {
+                Error::RetryLater
+            } else {
+                Error::ReauthRequired
+            }
+        };
+        let recheck = |error| {
+            if error == Error::ReauthRequired {
+                replacement()
+            } else {
+                error
+            }
+        };
+        let mut retried = false;
+        loop {
+            let response = self
+                .client
+                .send(
+                    method.clone(),
+                    path,
+                    body,
+                    Some((&self.audience, &record.token)),
+                )
+                .await;
+            let error = match response {
+                Ok(wire) => {
+                    let rotate = wire.status() == expected && wire.rotation_required();
+                    match decode_operator_response(wire, expected).await {
+                        Ok(value) => {
+                            if rotate {
+                                // Maintenance failure must not turn a committed write into a failure.
+                                let rotated = self.rotate_if_current(&record.session).await;
+                                if unscoped_read
+                                    && let Err(error @ (Error::SignedOut | Error::ReauthRequired)) =
+                                        rotated
+                                {
+                                    return Err(recheck(error));
+                                }
+                            }
+                            return Ok(value);
+                        }
+                        Err(error) => error,
+                    }
+                }
+                Err(error) => error,
+            };
+            let next = match &error {
+                _ if error.invalidates_operator_session() => {
+                    let lock = self.store.lock(&self.audience).await?;
+                    if let Some(current) = lock.read::<Record>().await? {
+                        if current.session.identity() != record.session.identity() {
+                            return Err(replacement());
+                        }
+                        if current.session.generation != record.session.generation {
+                            return Err(if unscoped_read {
+                                Error::RetryLater
+                            } else {
+                                error
+                            });
+                        }
+                        lock.clear().await?;
+                    }
+                    return Err(if unscoped_read {
+                        Error::SignedOut
+                    } else {
+                        error
+                    });
+                }
+                Error::Api {
+                    status: 409,
+                    code: ApiCode::SessionRotationRequired,
+                } if !retried => {
+                    // This gate rejects the request before execution, including writes.
+                    self.rotate_if_current(&record.session)
+                        .await
+                        .map_err(recheck)?
+                }
+                Error::Api {
+                    status: 409,
+                    code: ApiCode::SessionRotatedRetry,
+                } => {
+                    let lock = self.store.lock(&self.audience).await?;
+                    let current = self
+                        .load_record(&lock, Some(record.session.session_id))
+                        .await
+                        .map_err(recheck)?;
+                    if current.session.generation <= record.session.generation {
+                        return Err(Error::RetryLater);
+                    }
+                    if !read_only || retried {
+                        return Err(error);
+                    }
+                    current
+                }
+                // Leave rate-limit timing to the caller's backoff.
+                Error::Transport
+                | Error::Api {
+                    status: 408 | 500..=599,
+                    ..
+                } if read_only && !retried => self
+                    .load_record(
+                        &self.store.lock(&self.audience).await?,
+                        Some(record.session.session_id),
+                    )
+                    .await
+                    .map_err(recheck)?,
+                _ => return Err(error),
+            };
+            if record.session.identity() != next.session.identity() {
+                return Err(replacement());
+            }
+            retried = true;
+            record = next;
+        }
     }
 
     pub async fn me(&self) -> Result<CurrentUser> {
@@ -367,24 +500,73 @@ impl Operator {
         .await
     }
 
-    pub async fn mesh_join(&self, org: Uuid, session: Uuid, label: &str) -> Result<crate::mesh::Join> {
-        self.mesh_request(org, session, "operator-join", &serde_json::json!({"clientKind": self.kind, "clientLabel": label}), 200).await
+    /// Fetch the personal owner's mesh inventory. `previous` pins the (session, account).
+    /// Credentials are read fresh before each request and the identity is rechecked before publishing.
+    pub async fn personal_mesh_inventory(
+        &self,
+        previous: Option<(Uuid, Uuid)>,
+    ) -> Result<Option<(Session, Organization, Vec<Machine>)>> {
+        let record = match self
+            .load_record(&self.store.lock(&self.audience).await?, None)
+            .await
+        {
+            Ok(record) => record,
+            Err(Error::SignedOut) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let identity = record.session.identity();
+        if previous.is_some_and(|previous| previous != identity) {
+            return Err(Error::ReauthRequired);
+        }
+        let orgs: Vec<Organization> = self
+            .request_with_record::<_, ()>(Method::GET, "/v1/organizations", None, 200, false, record)
+            .await?;
+        let Some(org) = orgs
+            .into_iter()
+            .find(|org| org.kind == "personal" && org.role == "owner")
+        else {
+            return Ok(None);
+        };
+        let record = self
+            .load_record(&self.store.lock(&self.audience).await?, Some(identity.0))
+            .await?;
+        if record.session.identity() != identity {
+            return Err(Error::ReauthRequired);
+        }
+        let rows = self
+            .request_with_record::<_, ()>(
+                Method::GET,
+                &format!("/v1/organizations/{}/machines", org.id),
+                None,
+                200,
+                false,
+                record,
+            )
+            .await?;
+        let session = self.session().await?;
+        if session.identity() != identity {
+            return Err(Error::ReauthRequired);
+        }
+        Ok(Some((session, org, rows)))
     }
 
-    pub async fn mesh_confirm(&self, org: Uuid, session: Uuid, mesh_node_id: Uuid, node_public_key: &str) -> Result<crate::mesh::ConfirmedNode> {
-        self.mesh_request(org, session, "operator-confirm", &crate::mesh::Confirm { mesh_node_id, node_public_key }, 200).await
+    /// Register (or renew) a Native endpoint for relay admission only.
+    pub async fn quic_register_relay(
+        &self, session: Uuid, endpoint_id: &str,
+    ) -> Result<crate::quic::OperatorRelay> {
+        if self.kind != OperatorKind::Native
+            || endpoint_id.len() != 64
+            || !endpoint_id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(Error::Input);
+        }
+        self.request_scoped(Method::POST, "/v1/operator/relay",
+            Some(&serde_json::json!({"operatorEndpointId": endpoint_id})), 200, Some(session)).await
     }
 
-    pub async fn mesh_leave(&self, org: Uuid, session: Uuid, mesh_node_id: Uuid) -> Result<()> {
-        self.mesh_request(org, session, "operator-leave", &crate::mesh::Leave { mesh_node_id }, 204).await
-    }
-
-    pub async fn mesh_observe(&self, org: Uuid, session: Uuid, observation: &crate::mesh::Observation) -> Result<crate::mesh::ObservationReceipt> {
-        self.mesh_request(org, session, "observations", observation, 200).await
-    }
-
-    async fn mesh_request<T: serde::de::DeserializeOwned, B: Serialize + ?Sized>(&self, org: Uuid, session: Uuid, operation: &str, body: &B, status: u16) -> Result<T> {
-        self.request_scoped(Method::POST, &format!("/v1/organizations/{org}/mesh/{operation}"), Some(body), status, Some(session)).await
+    pub async fn quic_connect(&self, machine: Uuid, session: Uuid, endpoint_id: &str) -> Result<crate::quic::Grant> {
+        self.request_scoped(Method::POST, &format!("/v1/operator/machines/{machine}/connect"),
+            Some(&serde_json::json!({"operatorEndpointId": endpoint_id})), 200, Some(session)).await
     }
 
     pub async fn start_device(&self, label: &str) -> Result<DeviceLogin> {
@@ -764,7 +946,7 @@ use zeroize::Zeroizing;
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::tests::{ID, ORG, Server, callback_request, fixture_store, grant, redacted, token};
+    use crate::tests::{ID, Server, callback_request, fixture_store, grant, redacted, token};
     use serde_json::json;
 
     fn operator(server: &Server, store: &Store) -> Operator {
@@ -777,30 +959,133 @@ mod tests {
             .unwrap();
     }
 
+    fn personal_orgs() -> serde_json::Value {
+        json!([{
+            "id": crate::tests::ORG, "kind": "personal", "displayName": "Personal",
+            "slug": "personal", "role": "owner", "createdAt": "fixture"
+        }])
+    }
+
     #[tokio::test]
-    async fn mesh_wire_is_session_scoped_and_redacts_pre_auth_key() {
+    async fn mesh_inventory_reads_credentials_three_times_per_successful_poll() {
+        let server = Server::new().await;
+        let (_directory, store) = fixture_store();
+        let op = Operator::new(server.client(), store.clone(), OperatorKind::Native);
+        let mut native = grant();
+        native["clientType"] = json!("native");
+        op.save_grant(serde_json::from_value(native).unwrap()).await.unwrap();
+        for previous in [None, Some((ID, ID)), Some((ID, ID))] {
+            let before = store.read_count();
+            let (result, ()) = tokio::join!(op.personal_mesh_inventory(previous), async {
+                let orgs = server.next().await;
+                assert_eq!(orgs.path, "/v1/organizations");
+                orgs.bearer(&token(1));
+                orgs.reply(200, personal_orgs()).await;
+                let machines = server.next().await;
+                assert_eq!(machines.path, format!("/v1/organizations/{}/machines", crate::tests::ORG));
+                machines.bearer(&token(1));
+                machines.reply(200, json!([])).await;
+            });
+            let (session, org, rows) = result.unwrap().unwrap();
+            assert_eq!(session.identity(), (ID, ID));
+            assert_eq!(org.id, crate::tests::ORG);
+            assert!(rows.is_empty());
+            assert_eq!(store.read_count() - before, 3);
+        }
+        for wrong in [(crate::tests::ORG, ID), (ID, crate::tests::ORG)] {
+            assert!(matches!(op.personal_mesh_inventory(Some(wrong)).await, Err(Error::ReauthRequired)));
+        }
+        server.assert_quiet();
+    }
+
+    #[tokio::test]
+    async fn mesh_inventory_stops_before_using_a_replacement_account() {
+        let server = Server::new().await;
+        let (directory, store) = fixture_store();
+        let op = operator(&server, &store);
+        seed(&op).await;
+        let other = operator(&server, &Store::fixture(directory.path().canonicalize().unwrap()));
+        let (result, ()) = tokio::join!(op.personal_mesh_inventory(Some((ID, ID))), async {
+            let orgs = server.next().await;
+            orgs.bearer(&token(1));
+            let mut replacement = grant();
+            replacement["account"]["userId"] = json!(crate::tests::ORG);
+            other.save_grant(serde_json::from_value(replacement).unwrap()).await.unwrap();
+            orgs.reply(200, personal_orgs()).await;
+        });
+        assert!(matches!(result, Err(Error::ReauthRequired)));
+        server.assert_quiet();
+    }
+
+    #[tokio::test]
+    async fn mesh_inventory_uses_rotated_token_and_rechecks_after_last_response() {
+        let server = Server::new().await;
+        let (directory, store) = fixture_store();
+        let op = operator(&server, &store);
+        seed(&op).await;
+        let other = operator(&server, &Store::fixture(directory.path().canonicalize().unwrap()));
+        let (result, ()) = tokio::join!(op.personal_mesh_inventory(Some((ID, ID))), async {
+            let orgs = server.next().await;
+            orgs.bearer(&token(1));
+            let (rotated, ()) = tokio::join!(other.rotate(), async {
+                let rotate = server.next().await;
+                assert_eq!(rotate.path, "/v1/auth/operator/rotate");
+                rotate.bearer(&token(1));
+                rotate.reply(200, json!({"token": token(2), "generation": 2})).await;
+            });
+            assert_eq!(rotated.unwrap().generation, 2);
+            orgs.reply(200, personal_orgs()).await;
+            let machines = server.next().await;
+            assert_eq!(machines.path, format!("/v1/organizations/{}/machines", crate::tests::ORG));
+            machines.bearer(&token(2));
+            let (lock, _) = other.logout_record(Some(ID)).await.unwrap();
+            lock.clear().await.unwrap();
+            drop(lock);
+            machines.reply(200, json!([])).await;
+        });
+        assert!(matches!(result, Err(Error::SignedOut)));
+        assert!(op.personal_mesh_inventory(Some((ID, ID))).await.unwrap().is_none());
+        server.assert_quiet();
+    }
+
+    #[tokio::test]
+    async fn quic_grant_rejects_stale_session_before_sending() {
         let server = Server::new().await;
         let (_directory, store) = fixture_store();
         let op = operator(&server, &store);
         seed(&op).await;
-        let org = crate::tests::ORG;
-        assert_eq!(op.mesh_join(org, org, "CLI").await.unwrap_err(), Error::ReauthRequired);
+        assert!(matches!(
+            op.quic_connect(ID, crate::tests::ORG, "fixture-endpoint").await,
+            Err(Error::ReauthRequired)
+        ));
         server.assert_quiet();
-        let (joined, ()) = tokio::join!(op.mesh_join(org, ID, "CLI"), async {
-            let call = server.next().await;
-            assert_eq!(call.path, format!("/v1/organizations/{org}/mesh/operator-join"));
-            call.bearer(&token(1));
-            assert_eq!(call.body, json!({"clientKind":"cli","clientLabel":"CLI"}));
-            call.reply(200, json!({"meshNodeId":ID,"controlUrl":"https://fixture.invalid","meshGeneration":1,"preAuthKey":"opaque-fixture","expiresAt":"2026-01-01T00:00:00Z"})).await;
-        });
-        redacted(&format!("{:?}", joined.unwrap()));
-        let (left, ()) = tokio::join!(op.mesh_leave(org, ID, ID), async {
-            let call = server.next().await;
-            assert_eq!(call.path, format!("/v1/organizations/{org}/mesh/operator-leave"));
-            assert_eq!(call.body, json!({"meshNodeId": ID}));
-            call.reply(204, serde_json::Value::Null).await;
-        });
-        left.unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_registration_is_native_scoped_and_relay_only() {
+        let server = Server::new().await;
+        let (_directory, store) = fixture_store();
+        let op = Operator::new(server.client(), store.clone(), OperatorKind::Native);
+        let mut native = grant();
+        native["clientType"] = json!("native");
+        op.save_grant(serde_json::from_value(native).unwrap()).await.unwrap();
+        let key = "ab".repeat(32);
+        assert!(matches!(op.quic_register_relay(ID, &key.to_uppercase()).await, Err(Error::Input)));
+        assert!(matches!(operator(&server, &store).quic_register_relay(ID, &key).await, Err(Error::Input)));
+        assert!(matches!(op.quic_register_relay(crate::tests::ORG, &key).await, Err(Error::ReauthRequired)));
+        server.assert_quiet();
+
+        for _ in 0..2 {
+            let (registration, ()) = tokio::join!(op.quic_register_relay(ID, &key), async {
+                let req = server.next().await;
+                assert_eq!(req.path, "/v1/operator/relay");
+                req.bearer(&token(1));
+                assert_eq!(req.body, json!({"operatorEndpointId": key}));
+                req.reply(200, json!({"relayUrl": "https://relay.fixture.invalid/"})).await;
+            });
+            assert_eq!(registration.unwrap().relay_url, "https://relay.fixture.invalid/");
+        }
+        server.assert_quiet();
     }
 
     #[tokio::test]
@@ -957,7 +1242,7 @@ mod tests {
         let native = Operator::new(a.client(), store.clone(), OperatorKind::Native);
         assert_eq!(native.me().await.unwrap_err(), Error::SignedOut);
         let record = op_a
-            .active(&store.lock(&op_a.audience).await.unwrap())
+            .load_record(&store.lock(&op_a.audience).await.unwrap(), None)
             .await
             .unwrap();
         let rejected = b
@@ -1001,93 +1286,462 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropped_rotate_response_and_crash_never_replay_old_generation() {
+    async fn legacy_records_migrate_offline_and_use_normal_requests() {
         let server = Server::new().await;
         let (_directory, store) = fixture_store();
         let op = operator(&server, &store);
         seed(&op).await;
+
+        for state in ["active", "rotation_in_flight", "rotation_uncertain"] {
+            let lock = store.lock(&op.audience).await.unwrap();
+            let mut legacy: serde_json::Value = lock.read().await.unwrap().unwrap();
+            legacy["state"] = json!(state);
+            lock.write(legacy).await.unwrap();
+            drop(lock);
+
+            assert_eq!(op.session().await.unwrap().generation, 1);
+            server.assert_quiet();
+            let lock = store.lock(&op.audience).await.unwrap();
+            let migrated: serde_json::Value = lock.read().await.unwrap().unwrap();
+            assert_eq!(migrated["state"], "active");
+            drop(lock);
+
+            let (result, ()) = tokio::join!(op.me(), async {
+                let req = server.next().await;
+                assert_eq!(req.path, "/v1/auth/me");
+                req.bearer(&token(1));
+                req.reply(200, json!({"roles":[],"stepUpProviders":[]})).await;
+            });
+            result.unwrap();
+            server.assert_quiet();
+        }
+    }
+
+    #[tokio::test]
+    async fn inconclusive_rotation_keeps_token_until_success_or_explicit_rejection() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let server = Server::new().await;
+        let (_directory, store) = fixture_store();
+        seed(&operator(&server, &store)).await;
+        let writes = Arc::new(AtomicUsize::new(0));
+        let store = store.with_write_hook({
+            let writes = writes.clone();
+            move || {
+                writes.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let op = operator(&server, &store);
+
+        for response in [
+            None,
+            Some((503, json!({"code":"session_revoked"}))),
+            Some((200, json!({"token":token(2),"generation":3}))),
+        ] {
+            let (result, ()) = tokio::join!(op.rotate(), async {
+                let req = server.next().await;
+                assert_eq!(req.path, "/v1/auth/operator/rotate");
+                req.bearer(&token(1));
+                assert_eq!(writes.load(Ordering::Relaxed), 0);
+                if let Some((status, body)) = response {
+                    req.reply(status, body).await;
+                }
+            });
+            assert_eq!(result.unwrap_err(), Error::RetryLater);
+            assert_eq!(op.session().await.unwrap().generation, 1);
+            assert_eq!(writes.load(Ordering::Relaxed), 0);
+            server.assert_quiet();
+        }
+
+        let (result, ()) = tokio::join!(op.me(), async {
+            let req = server.next().await;
+            assert_eq!(req.path, "/v1/auth/me");
+            req.bearer(&token(1));
+            req.reply(409, json!({"code":"session_rotated_retry"})).await;
+        });
+        assert_eq!(result.unwrap_err(), Error::RetryLater);
+        assert_eq!(writes.load(Ordering::Relaxed), 0);
+        server.assert_quiet();
+
+        let (result, ()) = tokio::join!(op.me(), async {
+            let req = server.next().await;
+            assert_eq!(req.path, "/v1/auth/me");
+            req.bearer(&token(1));
+            req.reply(200, json!({"roles":[],"stepUpProviders":[]})).await;
+        });
+        result.unwrap();
+        assert_eq!(op.session().await.unwrap().generation, 1);
+        assert_eq!(writes.load(Ordering::Relaxed), 0);
+
         let (result, ()) = tokio::join!(op.rotate(), async {
             let req = server.next().await;
             assert_eq!(req.path, "/v1/auth/operator/rotate");
             req.bearer(&token(1));
-            drop(req);
+            req.reply(200, json!({"token":token(2),"generation":2})).await;
         });
-        assert_eq!(result.unwrap_err(), Error::ReauthRequired);
-        let lock = store.lock(&op.audience).await.unwrap();
-        let mut record: Record = lock.read().await.unwrap().unwrap();
-        assert!(record.state == RotationState::RotationUncertain);
-        record.state = RotationState::RotationInFlight;
-        lock.write(record).await.unwrap();
-        drop(lock);
-        let restarted = operator(&server, &store);
-        assert_eq!(restarted.me().await.unwrap_err(), Error::ReauthRequired);
-        let record: Record = store
-            .lock(&op.audience)
-            .await
-            .unwrap()
-            .read()
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(record.state == RotationState::RotationUncertain);
+        assert_eq!(result.unwrap().generation, 2);
+        assert_eq!(writes.load(Ordering::Relaxed), 1);
+
+        let (result, ()) = tokio::join!(op.me(), async {
+            let req = server.next().await;
+            assert_eq!(req.path, "/v1/auth/me");
+            req.bearer(&token(2));
+            req.reply(401, json!({"code":"token_reuse"})).await;
+        });
+        assert_eq!(result.unwrap_err(), Error::SignedOut);
+        assert_eq!(op.session().await.unwrap_err(), Error::SignedOut);
         server.assert_quiet();
     }
 
     #[tokio::test]
-    async fn logout_erases_only_the_matching_mesh_kek() {
+    async fn logout_clears_only_on_success_or_definitive_rejection() {
         let server = Server::new().await;
-        let other_origin = Server::new().await;
         let (_directory, store) = fixture_store();
         let op = operator(&server, &store);
-        let sibling = operator(&server, &store);
-        let other = operator(&other_origin, &store);
-        let native = Operator::new(server.client(), store, OperatorKind::Native);
-        seed(&op).await;
-        let (a, b) = tokio::join!(op.mesh_state_key(ID, ORG, ID, ID), sibling.mesh_state_key(ID, ORG, ID, ID));
-        let old = a.unwrap().to_hex();
-        assert!(*old == *b.unwrap().to_hex());
-        for (account, org, session, node) in [(ORG, ORG, ID, ID), (ID, ID, ID, ID), (ID, ORG, ORG, ID), (ID, ORG, ID, ORG)] {
-            assert!(*old != *op.mesh_state_key(account, org, session, node).await.unwrap().to_hex());
+        for (status, expected) in [
+            (
+                503,
+                Err(Error::Api {
+                    status: 503,
+                    code: ApiCode::SessionRevoked,
+                }),
+            ),
+            (401, Ok(())),
+            (204, Ok(())),
+        ] {
+            seed(&op).await;
+            let (result, ()) = tokio::join!(op.logout(), async {
+                let req = server.next().await;
+                assert_eq!(req.path, "/v1/auth/operator/logout");
+                req.bearer(&token(1));
+                req.reply(status, json!({"code":"session_revoked"})).await;
+            });
+            assert_eq!(result, expected);
+            assert_eq!(op.session().await.is_ok(), status == 503);
+            server.assert_quiet();
         }
-        let native_key = native.mesh_state_key(ID, ORG, ID, ID).await.unwrap().to_hex();
-        assert!(*old != *native_key);
-        assert!(*old != *other.mesh_state_key(ID, ORG, ID, ID).await.unwrap().to_hex());
-        let (result, ()) = tokio::join!(op.logout(), async {
+    }
+
+    const LOGOUT_TEST_WAIT: Duration = Duration::from_secs(2);
+
+    async fn failed_logout(op: &Operator, server: &Server) -> LocalLogout {
+        let (result, ()) = tokio::join!(op.logout_with_recovery(LOGOUT_TEST_WAIT), async {
             let req = server.next().await;
             assert_eq!(req.path, "/v1/auth/operator/logout");
             req.bearer(&token(1));
-            req.reply(204, json!(null)).await;
+            drop(req); // Simulate losing the connection without a response.
         });
-        result.unwrap();
-        assert_eq!(op.session().await.unwrap_err(), Error::SignedOut);
-        assert!(op.mesh_state_lock().await.unwrap().read::<serde_json::Value>().await.unwrap().is_none());
-        assert!(*old != *op.mesh_state_key(ID, ORG, ID, ID).await.unwrap().to_hex());
-        assert!(*native_key == *native.mesh_state_key(ID, ORG, ID, ID).await.unwrap().to_hex());
+        let (error, target) = result.unwrap().unwrap();
+        assert!(error.is_retryable());
+        assert_eq!(op.session().await.unwrap().session_id, ID);
+        target
     }
 
     #[tokio::test]
-    async fn rotate_header_keeps_success_and_revocation_clears_matching_session() {
+    async fn failed_logout_leaves_an_explicit_local_only_option_for_that_audience() {
+        let a = Server::new().await;
+        let b = Server::new().await;
+        let (_directory, store) = fixture_store();
+        let op = operator(&a, &store);
+        let other = operator(&b, &store);
+        seed(&op).await;
+        seed(&other).await;
+        let native = Operator::new(a.client(), store, OperatorKind::Native);
+        let mut grant = grant();
+        grant["clientType"] = json!("native");
+        native
+            .save_grant(serde_json::from_value(grant).unwrap())
+            .await
+            .unwrap();
+
+        for wrong in [&other, &native] {
+            assert_eq!(
+                wrong
+                    .logout_local(failed_logout(&op, &a).await, LOGOUT_TEST_WAIT)
+                    .await,
+                Err(Error::Audience)
+            );
+            assert_eq!(wrong.session().await.unwrap().session_id, ID);
+        }
+        op.logout_local(failed_logout(&op, &a).await, LOGOUT_TEST_WAIT)
+            .await
+            .unwrap();
+        assert_eq!(op.session().await.unwrap_err(), Error::SignedOut);
+        assert_eq!(other.session().await.unwrap().session_id, ID);
+        assert_eq!(native.session().await.unwrap().session_id, ID);
+        a.assert_quiet();
+        b.assert_quiet();
+    }
+
+    #[tokio::test]
+    async fn logout_does_not_mutate_when_credential_store_is_busy() {
+        let server = Server::new().await;
+        let (_directory, store) = fixture_store();
+        let op = operator(&server, &store);
+        seed(&op).await;
+        let target = failed_logout(&op, &server).await;
+        let held = store.lock(&op.audience).await.unwrap();
+        let wait = Duration::from_millis(30);
+
+        assert!(matches!(
+            op.logout_with_recovery(wait).await,
+            Err(Error::RetryLater)
+        ));
+        assert_eq!(op.logout_local(target, wait).await, Err(Error::RetryLater));
+        assert_eq!(
+            op.read_record(&held, None).await.unwrap().session.session_id,
+            ID
+        );
+        drop(held);
+        assert_eq!(op.session().await.unwrap().session_id, ID);
+        server.assert_quiet();
+    }
+
+    #[tokio::test]
+    async fn local_logout_accepts_already_expired_credential() {
+        let server = Server::new().await;
+        let (_directory, store) = fixture_store();
+        let op = operator(&server, &store);
+        seed(&op).await;
+        let target = failed_logout(&op, &server).await;
+        let (expired, ()) = tokio::join!(op.me(), async {
+            server
+                .next()
+                .await
+                .reply(401, json!({"code":"session_expired"}))
+                .await;
+        });
+        assert_eq!(expired.unwrap_err(), Error::SignedOut);
+        assert_eq!(op.logout_local(target, LOGOUT_TEST_WAIT).await, Ok(()));
+        server.assert_quiet();
+    }
+
+    #[tokio::test]
+    async fn remote_logout_failure_does_not_rewrite_legacy_records() {
+        let server = Server::new().await;
+        let (_directory, store) = fixture_store();
+        let op = operator(&server, &store);
+        seed(&op).await;
+        let lock = store.lock(&op.audience).await.unwrap();
+        let mut legacy: serde_json::Value = lock.read().await.unwrap().unwrap();
+        legacy["state"] = json!("rotation_uncertain");
+        lock.write(legacy).await.unwrap();
+        drop(lock);
+        let (result, ()) = tokio::join!(op.logout_with_recovery(LOGOUT_TEST_WAIT), async {
+            let req = server.next().await;
+            req.bearer(&token(1));
+            req.reply(503, json!(null)).await;
+        });
+        assert!(result.unwrap().is_some());
+        let lock = store.lock(&op.audience).await.unwrap();
+        let saved: serde_json::Value = lock.read().await.unwrap().unwrap();
+        assert_eq!(saved["state"], "rotation_uncertain");
+        server.assert_quiet();
+    }
+
+    #[tokio::test]
+    async fn local_logout_rejects_replacement_and_rotated_credentials() {
+        let server = Server::new().await;
+        let (_directory, store) = fixture_store();
+        let op = operator(&server, &store);
+        seed(&op).await;
+        let before_rotation = failed_logout(&op, &server).await;
+        let before_replacement = failed_logout(&op, &server).await;
+
+        let (rotated, ()) = tokio::join!(op.rotate(), async {
+            let req = server.next().await;
+            assert_eq!(req.path, "/v1/auth/operator/rotate");
+            req.bearer(&token(1));
+            req.reply(200, json!({"token":token(2),"generation":2})).await;
+        });
+        assert_eq!(rotated.unwrap().generation, 2);
+        assert_eq!(
+            op.logout_local(before_rotation, LOGOUT_TEST_WAIT).await,
+            Err(Error::ReauthRequired)
+        );
+        assert_eq!(op.session().await.unwrap().generation, 2);
+
+        let replacement_id = crate::tests::ORG;
+        let mut replacement = grant();
+        replacement["sessionId"] = json!(replacement_id);
+        op.save_grant(serde_json::from_value(replacement).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            op.logout_local(before_replacement, LOGOUT_TEST_WAIT).await,
+            Err(Error::ReauthRequired)
+        );
+        assert_eq!(op.session().await.unwrap().session_id, replacement_id);
+        server.assert_quiet();
+    }
+
+    #[tokio::test]
+    async fn retries_once_for_safe_reads_or_explicit_rotation_gate_only() {
         let server = Server::new().await;
         let (_directory, store) = fixture_store();
         let op = operator(&server, &store);
         seed(&op).await;
         let (result, ()) = tokio::join!(op.me(), async {
             let req = server.next().await;
-            req.bearer(&token(1));
-            req.reply_with(
-                200,
-                json!({"userId":ID,"sessionId":ID,"roles":[],"stepUpProviders":[]}),
-                "X-DDG-Session-Rotate: required\r\n",
-            )
-            .await;
+            assert_eq!(req.path, "/v1/auth/me");
+            drop(req);
             let req = server.next().await;
-            assert_eq!(req.path, "/v1/auth/operator/rotate");
             req.bearer(&token(1));
-            req.reply(401, json!({"code":"session_revoked"})).await;
+            req.reply(503, json!(null)).await;
         });
-        assert_eq!(result.unwrap().session_id, Some(ID));
+        assert!(result.unwrap_err().is_retryable());
+
+        for (status, code) in [
+            (408, ""),
+            (429, ""),
+            (503, ""),
+            (409, "session_rotated_retry"),
+            (409, "session_rotation_required"),
+        ] {
+            let (result, ()) = tokio::join!(op.quic_connect(ID, ID, "fixture-endpoint"), async {
+                let req = server.next().await;
+                assert_eq!(req.path, format!("/v1/operator/machines/{ID}/connect"));
+                req.bearer(&token(1));
+                req.reply(status, json!({"code":code})).await;
+                if code == "session_rotation_required" {
+                    let req = server.next().await;
+                    assert_eq!(req.path, "/v1/auth/operator/rotate");
+                    req.bearer(&token(1));
+                    req.reply(200, json!({"token":token(2),"generation":2}))
+                        .await;
+                    let retry = server.next().await;
+                    assert_eq!(retry.path, format!("/v1/operator/machines/{ID}/connect"));
+                    retry.bearer(&token(2));
+                    retry.reply(409, json!({"code":code})).await;
+                }
+            });
+            assert!(result.err().unwrap().is_retryable());
+            assert_eq!(
+                op.session().await.unwrap().generation,
+                if code == "session_rotation_required" { 2 } else { 1 }
+            );
+            server.assert_quiet();
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_invalidation_clears_only_the_requested_session_and_generation() {
+        let server = Server::new().await;
+        let (_directory, store) = fixture_store();
+        let op = operator(&server, &store);
+        seed(&op).await;
+
+        for (session, generation) in [(ID, 2), (crate::tests::ORG, 2)] {
+            let (result, ()) = tokio::join!(op.me(), async {
+                let req = server.next().await;
+                let lock = store.lock(&op.audience).await.unwrap();
+                let mut current: Record = lock.read().await.unwrap().unwrap();
+                current.session.session_id = session;
+                current.session.generation = generation;
+                lock.write(current).await.unwrap();
+                req.reply(401, json!({"code":"session_expired"})).await;
+            });
+            assert_eq!(result.unwrap_err(), Error::RetryLater);
+            let current = op.session().await.unwrap();
+            assert_eq!(
+                (current.session_id, current.generation),
+                (session, generation)
+            );
+        }
+
+        for (code, expected) in [
+            (
+                "unknown",
+                Error::Api {
+                    status: 401,
+                    code: ApiCode::Unknown,
+                },
+            ),
+            ("session_revoked", Error::SignedOut),
+        ] {
+            let (result, ()) = tokio::join!(op.me(), async {
+                server.next().await.reply(401, json!({"code":code})).await;
+            });
+            assert_eq!(result.unwrap_err(), expected);
+            assert_eq!(op.session().await.is_ok(), code == "unknown");
+        }
         assert_eq!(op.session().await.unwrap_err(), Error::SignedOut);
         server.assert_quiet();
+    }
+
+    #[tokio::test]
+    async fn rotation_revocation_reports_signed_out_but_keeps_committed_write_success() {
+        let server = Server::new().await;
+        let (_directory, store) = fixture_store();
+        let op = operator(&server, &store);
+        for (method, gated) in [
+            (Method::GET, true),
+            (Method::GET, false),
+            (Method::POST, false),
+        ] {
+            seed(&op).await;
+            let (result, ()) = tokio::join!(
+                op.request::<CurrentUser, ()>(method.clone(), "/fixture", None, 200),
+                async {
+                    let req = server.next().await;
+                    req.bearer(&token(1));
+                    if gated {
+                        req.reply(409, json!({"code":"session_rotation_required"}))
+                            .await;
+                    } else {
+                        req.reply_with(
+                            200,
+                            json!({"userId":ID,"sessionId":ID,"roles":[],"stepUpProviders":[]}),
+                            "X-DDG-Session-Rotate: required\r\n",
+                        )
+                        .await;
+                    }
+                    let req = server.next().await;
+                    assert_eq!(req.path, "/v1/auth/operator/rotate");
+                    req.bearer(&token(1));
+                    req.reply(401, json!({"code":"session_revoked"})).await;
+                }
+            );
+            if method == Method::GET {
+                assert_eq!(result.unwrap_err(), Error::SignedOut);
+            } else {
+                assert_eq!(result.unwrap().session_id, Some(ID));
+            }
+            assert_eq!(op.session().await.unwrap_err(), Error::SignedOut);
+            server.assert_quiet();
+        }
+    }
+
+    #[tokio::test]
+    async fn rotation_gate_never_retries_with_a_replacement_session() {
+        let server = Server::new().await;
+        let (_directory, store) = fixture_store();
+        let op = operator(&server, &store);
+        for (method, scope, expected) in [
+            (Method::GET, None, Error::RetryLater),
+            (Method::POST, Some(ID), Error::ReauthRequired),
+        ] {
+            seed(&op).await;
+            let (result, ()) = tokio::join!(
+                op.request_scoped::<CurrentUser, ()>(method, "/fixture", None, 200, scope),
+                async {
+                    let req = server.next().await;
+                    let mut new_grant = grant();
+                    new_grant["sessionId"] = json!(crate::tests::ORG);
+                    op.save_grant(serde_json::from_value(new_grant).unwrap())
+                        .await
+                        .unwrap();
+                    req.reply(409, json!({"code":"session_rotation_required"}))
+                        .await;
+                }
+            );
+            assert_eq!(result.unwrap_err(), expected);
+            assert_eq!(op.session().await.unwrap().session_id, crate::tests::ORG);
+            server.assert_quiet();
+        }
     }
 
     #[tokio::test]

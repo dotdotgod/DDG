@@ -1,5 +1,5 @@
 use crate::{
-    Desktop, MachineModal,
+    Desktop,
     notifications::{NotificationHost, NotificationState, NotificationTabInfo, NotificationTarget},
     ui_scale::{UiPrefs, UiScale},
 };
@@ -36,20 +36,17 @@ impl NotificationHost for Desktop {
     fn window_active(&self) -> bool {
         self.focus_ctl.window_active
     }
-    fn machine_installing(&self) -> bool {
-        self.any_machine_modal()
-            .is_some_and(MachineModal::is_installing)
-    }
     fn is_tab_visible_and_active(&self, host: &str, tab: &str) -> bool {
         self.tab_is_visible(host, tab)
     }
-    fn resolve_notification_tab(&self, host: &str, id: &str) -> Option<NotificationTabInfo> {
+    fn resolve_notification_tab(&self, host: &str, id: &str, activity: Option<&crate::TabActivity>) -> Option<NotificationTabInfo> {
         let machine = self.machine(host)?;
         let crate::ConnectionState::Connected { host_id, .. } = &machine.conn_state else {
             return None;
         };
         machine.catalog_seq?;
         let (room, room_label, tab, background) = machine.notification_tab(id)?;
+        if activity.is_some() && tab.plugin_owned { return None; }
         Some(NotificationTabInfo {
             identity: host_id.clone(),
             room: room.to_owned(),
@@ -59,6 +56,8 @@ impl NotificationHost for Desktop {
             closing: tab.closing,
             run_generation: tab.run_generation,
             has_agent_profile: tab.agent_profile.is_some(),
+            runtime_agent: tab.runtime_agent_for(activity),
+            legacy_activity: !tab.foreground_observed,
             alias: tab.name.clone(),
             profile_label: tab
                 .agent_profile
@@ -77,6 +76,9 @@ impl NotificationHost for Desktop {
     ) {
         self.dismiss_rename(false, cx);
         self.close_settings_modal(window, cx);
+        if self.settings_modal().is_some() {
+            return;
+        }
         self.active_overlay = None;
         self.cancel_terminal_mouse();
         self.pending_paste = None;

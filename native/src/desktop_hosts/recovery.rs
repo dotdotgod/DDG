@@ -57,7 +57,11 @@ impl RecoveryHost for Desktop {
     }
     fn close_window_or_quit(&mut self, quit: bool, window: &mut Window, cx: &mut Context<Self>) {
         if quit {
-            cx.quit();
+            if self.hold_update_quit() || crate::update::schedule::apply_on_quit(self) {
+                cx.notify();
+            } else {
+                cx.quit();
+            }
         } else {
             window.remove_window();
         }

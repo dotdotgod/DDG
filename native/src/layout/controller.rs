@@ -70,27 +70,24 @@ pub(crate) fn can_split<H: LayoutHost>(app: &H) -> bool {
         })
 }
 
-pub(crate) fn split_focused<H: LayoutHost>(app: &mut H, axis: SplitAxis) {
+pub(crate) fn child_split<H: LayoutHost>(app: &H, axis: SplitAxis) -> Option<(PaneRect, TabSplitParams)> {
     if !can_split(app) {
-        return;
+        return None;
     }
-    let Some(room) = app.room() else {
-        return;
-    };
-    let (Some(group), Some(anchor)) = (room.projected_active_group(), room.focused_tab_id()) else {
-        return;
-    };
+    let room = app.room()?;
+    let group = room.projected_active_group()?;
+    let anchor = room.focused_tab_id()?;
     let divider = app.ui_scale().px(PANE_DIVIDER);
     let (panes, _) = compute_layout(&group, canvas_bounds(app), divider);
-    let Some((_, mut rect)) = panes.into_iter().find(|(id, _)| id == anchor) else {
-        return;
-    };
-    let extent = match axis {
-        SplitAxis::Horizontal => &mut rect.w,
-        SplitAxis::Vertical => &mut rect.h,
+    let (_, mut rect) = panes.into_iter().find(|(id, _)| id == anchor)?;
+    let (origin, extent) = match axis {
+        SplitAxis::Horizontal => (&mut rect.x, &mut rect.w),
+        SplitAxis::Vertical => (&mut rect.y, &mut rect.h),
     };
     let avail = (*extent - divider).max(0.);
-    *extent = (avail - (avail / 2.).round()).max(0.);
+    let first = (avail / 2.).round();
+    *origin += first + divider;
+    *extent = (avail - first).max(0.);
     let (_, font_w, font_h) = app.font_grid();
     let (cols, rows) = scaled_pane_grid(
         pane_body_rect(rect, pane_header_height(app.ui_scale(), true)),
@@ -98,23 +95,20 @@ pub(crate) fn split_focused<H: LayoutHost>(app: &mut H, axis: SplitAxis) {
         font_h,
         app.ui_scale(),
     );
-    if room.repo.is_some() {
-        app.start_scoped_tab_in_split(TabSplitParams {
-            agent_profile: None,
-            request_id: None,
-            anchor_tab_id: anchor.to_owned(),
-            default_size: false,
-            axis,
-            ratio_bp: None,
-            space_cwd: None,
-            title: None,
-            executor: ExecutorSpec::DefaultShell,
-            cols,
-            rows,
-        });
-    } else {
-        app.split_tab(app.active_host_id(), anchor.to_owned(), axis, cols, rows);
-    }
+    Some((rect, TabSplitParams {
+        as_child: true,
+        agent_profile: None,
+        request_id: None,
+        anchor_tab_id: anchor.to_owned(),
+        default_size: false,
+        axis,
+        ratio_bp: None,
+        space_cwd: None,
+        title: None,
+        executor: ExecutorSpec::DefaultShell,
+        cols,
+        rows,
+    }))
 }
 
 pub(crate) fn unsplit_focused<H: LayoutHost>(app: &mut H) {

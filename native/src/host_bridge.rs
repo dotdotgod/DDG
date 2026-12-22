@@ -29,9 +29,8 @@ use ddg_attachment_validate::Snapshot;
 use ddg_agents_transport::agent::{AgentsConfig, ResolvedAgent};
 use ddg_agents_transport::programs::ProgramsConfig;
 use ddg_agents_transport::{
-    ConnectionState, DialErrorKind, HostClient, HostEvent, HostProfile, HostTransport, HostsConfig,
-    InstallProgress, PresetDetectOutcome, TabStreamHandle, dial_and_handshake, discover_docker_containers,
-    discover_ssh_config_hosts,
+    ConnectionState, HostClient, HostEvent, HostProfile, HostTransport, HostsConfig,
+    PresetDetectOutcome, TabStreamHandle,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -130,7 +129,15 @@ async fn ensure_launch_hook(client: &HostClient, provider: &str, live: impl Fn()
     }).await.is_ok_and(|result| result.providers.iter().any(|p| p.provider == provider && p.state == ResumeHookState::Installed))
 }
 
+use ddg_agents_proto::host::view_control::*;
+
 pub enum BridgeEvent {
+    ViewControl {
+        connection: ddg_agents_transport::NativeConnection,
+        deadline: std::time::Instant,
+        job: ViewControlJob,
+        reply: tokio::sync::oneshot::Sender<Result<ViewControlResult, ddg_agents_proto::rpc::RpcError>>,
+    },
     Recovery(RecoveryConnection, u64, Result<RecoveryReply, String>),
     RecoveryPresets(RecoveryConnection, Vec<String>),
     StateChanged(ConnectionState),
@@ -144,6 +151,7 @@ pub enum BridgeEvent {
         result: Result<PresetDetectOutcome, String>,
     },
     VersionInfo(crate::update::VersionInfo),
+    LocalViewControlReady(ddg_agents_transport::NativeConnection),
     CatalogSubscribed {
         conn_id: u64,
         seq: u64,
@@ -322,7 +330,6 @@ pub enum BridgeMessage {
     Worktree(WorktreeTicket, Result<WorktreeReply, ddg_agents_proto::rpc::RpcError>),
     UpdateResult {
         req_id: u64,
-        machine_id: Option<String>,
         result: crate::update::UpdateResult,
     },
     RoomIcon(RoomRpcTarget, RoomRpcReply),
@@ -344,24 +351,6 @@ pub enum BridgeMessage {
     UiPrefsReloaded(UiPrefs),
     AgentsReloaded(Result<AgentsConfig, String>),
     ProgramsReloaded(Result<ProgramsConfig, String>),
-    DiscoveredCandidates {
-        ssh_hosts: Vec<String>,
-        docker_containers: Vec<String>,
-    },
-    TestConnectionResult {
-        req_id: u64,
-        result: Result<String, (DialErrorKind, String)>,
-    },
-    InstallProgress {
-        req_id: u64,
-        machine_id: Option<String>,
-        progress: InstallProgress,
-    },
-    InstallResult {
-        req_id: u64,
-        machine_id: Option<String>,
-        result: Result<String, (DialErrorKind, String)>,
-    },
     Error(String),
 }
 
@@ -703,43 +692,6 @@ impl BridgeInbox {
     }
 }
 
-async fn resolve_cross_darwin_daemons(
-    platform: ddg_agents_transport::RemotePlatform,
-    step_index: u8,
-    total_steps: Option<u8>,
-    progress: Option<mpsc::UnboundedSender<InstallProgress>>,
-) -> Result<ddg_agents_transport::VerifiedDaemonPair, ddg_agents_transport::DialError> {
-    let rt = Handle::current();
-    let (tx, rx) = oneshot::channel();
-    // The updater's streaming futures are !Send. Drive them on the existing runtime without blocking its GUI bridge thread.
-    std::thread::Builder::new()
-        .name("ddg-verified-bootstrap".into())
-        .spawn(move || {
-            let result = rt.block_on(
-                ddg_agents_update::bootstrap::resolve_verified_darwin_daemons_with_progress(
-                    platform.slug(),
-                    env!("CARGO_PKG_VERSION"),
-                    step_index,
-                    total_steps,
-                    progress.as_ref(),
-                ),
-            );
-            let _ = tx.send(result);
-        })
-        .map_err(|e| {
-            ddg_agents_transport::DialError::new(DialErrorKind::Unavailable, e.to_string())
-        })?;
-    let pair = rx.await.map_err(|_| {
-        ddg_agents_transport::DialError::new(DialErrorKind::Unavailable, "release verifier stopped")
-    })??;
-    Ok(ddg_agents_transport::VerifiedDaemonPair {
-        host_bin: pair.host_bin,
-        host_sha256: pair.host_sha256,
-        terminal_server_bin: pair.terminal_server_bin,
-        terminal_server_sha256: pair.terminal_server_sha256,
-    })
-}
-
 pub struct HostBridge {
     rt: Handle,
     _shutdown: Option<oneshot::Sender<()>>,
@@ -966,11 +918,13 @@ impl HostBridge {
         let catalog = Arc::new(Mutex::new(None));
         let latest = catalog.clone();
         let plugin_client = Arc::downgrade(&client);
+        let local = matches!(client.profile().transport, HostTransport::Local { .. });
         let plugin_refresh = Arc::new(tokio::sync::Notify::new());
         let refresh = plugin_refresh.clone();
         let forward = rt.spawn(async move {
             let mut plugins: Option<PluginSubscriptionTask> = None;
             let mut event_conn = None;
+            let catalog_watermark = tokio::sync::watch::Sender::new(None);
             while let Some(ev) = ev_rx.recv().await {
                 let mapped = match ev {
                     HostEvent::StateChanged(state) => {
@@ -1029,25 +983,53 @@ impl HostBridge {
                         }
                         BridgeEvent::StateChanged(state)
                     }
+                    HostEvent::ViewControlPending(connection, ticket) => {
+                        if local && event_conn == Some(ticket.conn_id)
+                            && connection.identity().is_some_and(|(_, id)| id == ticket.conn_id)
+                        {
+                            let (out, profile) = (out_tx.clone(), host_id.clone());
+                            let mut catalog = catalog_watermark.subscribe();
+                            tokio::spawn(async move {
+                                let started = std::time::Instant::now();
+                                let Ok(job): Result<ViewControlJob, _> = connection.view_control_rpc(VIEW_CONTROL_CLAIM, serde_json::json!(ticket)).await else { return };
+                                let deadline = started + std::time::Duration::from_millis(job.ttl_ms.min(5000));
+                                if let Some(min_seq) = job.min_catalog_seq {
+                                    // The subscription and control notification travel on separate channels.
+                                    let ready = catalog.wait_for(|stamp| {
+                                        !connection.is_current() || stamp.is_some_and(|(conn, seq)| {
+                                            conn == ticket.conn_id && seq >= min_seq
+                                        })
+                                    });
+                                    if !matches!(tokio::time::timeout_at(deadline.into(), ready).await, Ok(Ok(_)))
+                                        || !connection.is_current()
+                                    { return; }
+                                }
+                                let (reply, response) = tokio::sync::oneshot::channel();
+                                if out.send(BridgeMessage::Host(profile, Some(generation), BridgeEvent::ViewControl {
+                                    connection: connection.clone(), deadline, job, reply,
+                                })).is_err() { return; }
+                                let Ok(Ok(outcome)) = tokio::time::timeout_at(deadline.into(), response).await else { return };
+                                let _: Result<serde_json::Value, _> = connection.view_control_rpc(VIEW_CONTROL_ACK,
+                                    serde_json::json!(ViewControlAck { ticket, outcome })).await;
+                            });
+                        }
+                        continue;
+                    }
                     HostEvent::VersionInfo {
                         app_version,
-                        platform,
                         terminal_server_version,
                         #[cfg(target_os = "macos")]
                         holder_protocol_version,
                         #[cfg(target_os = "macos")]
                         active_pty_count,
-                        rollback_version,
                         ..
                     } => BridgeEvent::VersionInfo(crate::update::VersionInfo {
                         app_version,
-                        platform,
                         terminal_server_version,
                         #[cfg(target_os = "macos")]
                         holder_protocol_version,
                         #[cfg(target_os = "macos")]
                         active_pty_count,
-                        rollback_version,
                     }),
                     HostEvent::CatalogSubscribed {
                         seq,
@@ -1177,6 +1159,12 @@ impl HostBridge {
                     }
                     _ => {}
                 }
+                let stamp = match &mapped {
+                    BridgeEvent::CatalogSubscribed { conn_id, seq, .. }
+                    | BridgeEvent::CatalogUpdated { conn_id, seq, .. } => Some(Some((*conn_id, *seq))),
+                    BridgeEvent::StateChanged(_) => Some(None),
+                    _ => None,
+                };
                 if out_tx
                     .send(BridgeMessage::Host(
                         host_id.clone(),
@@ -1186,6 +1174,9 @@ impl HostBridge {
                     .is_err()
                 {
                     break;
+                }
+                if let Some(stamp) = stamp {
+                    catalog_watermark.send_replace(stamp);
                 }
             }
         });
@@ -1367,7 +1358,7 @@ impl HostBridge {
         use ddg_agents_proto::rpc::{Request, Response, JSONRPC_VERSION};
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let path = ddg_agents_os::paths::run_dir().map_err(|_| "Cannot locate local DDG host")?.join("host-admin.sock");
-        tokio::time::timeout(std::time::Duration::from_secs(if method == "mesh.enable" { 150 } else { 35 }), async {
+        tokio::time::timeout(std::time::Duration::from_secs(35), async {
             let stream = ddg_agents_os::ipc::connect_async(&path).await.map_err(|_| "Start the local ddg-host to manage registration")?;
             let mut stream = BufReader::new(stream);
             let mut bytes = serde_json::to_vec(&Request::new(1, method, params)).map_err(|_| "Invalid Cloud request")?;
@@ -1649,21 +1640,8 @@ impl HostBridge {
         });
     }
 
-    pub fn discover_candidates(&self) {
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let ssh_hosts = discover_ssh_config_hosts();
-            let docker_containers = discover_docker_containers();
-            let _ = tx.send(BridgeMessage::DiscoveredCandidates {
-                ssh_hosts,
-                docker_containers,
-            });
-        });
-    }
-
     pub fn run_update<F: std::future::Future<Output = crate::update::UpdateResult>>(
         &self,
-        machine_id: Option<String>,
         work: impl FnOnce() -> F + Send + 'static,
     ) -> u64 {
         let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
@@ -1673,59 +1651,6 @@ impl HostBridge {
             let result = rt.block_on(work());
             let _ = tx.send(BridgeMessage::UpdateResult {
                 req_id,
-                machine_id,
-                result,
-            });
-        });
-        req_id
-    }
-
-    pub fn test_connection(&self, profile: HostProfile) -> u64 {
-        let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
-        let tx = self.tx.clone();
-        self.rt.spawn(async move {
-            let result = match dial_and_handshake(&profile, "ddg-native-test").await {
-                Ok(t) => Ok(t.hello.host_id),
-                Err(err) => Err((err.kind, err.message)),
-            };
-            let _ = tx.send(BridgeMessage::TestConnectionResult { req_id, result });
-        });
-        req_id
-    }
-
-    pub fn install_remote_host(&self, profile: HostProfile, machine_id: Option<String>) -> u64 {
-        let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
-        let tx = self.tx.clone();
-        self.rt.spawn(async move {
-            let (progress_tx, mut progress_rx) = mpsc::unbounded_channel();
-            let forward_progress = async {
-                while let Some(mut progress) = progress_rx.recv().await {
-                    while let Ok(next) = progress_rx.try_recv() {
-                        progress = next;
-                    }
-                    if tx.send(BridgeMessage::InstallProgress {
-                        req_id,
-                        machine_id: machine_id.clone(),
-                        progress,
-                    }).is_err() {
-                        break;
-                    }
-                }
-            };
-            let (result, ()) = tokio::join!(
-                ddg_agents_transport::install_remote_host_with_progress(
-                    &profile,
-                    Some(progress_tx),
-                    resolve_cross_darwin_daemons,
-                ),
-                forward_progress,
-            );
-            let result = result
-                .map(|info| info.host_id)
-                .map_err(|err| (err.kind, err.message));
-            let _ = tx.send(BridgeMessage::InstallResult {
-                req_id,
-                machine_id,
                 result,
             });
         });
@@ -1737,7 +1662,28 @@ impl HostBridge {
         format!("{prefix}-{}-{n}", std::process::id())
     }
 
-    fn client(&self, host_id: &str) -> Option<Arc<HostClient>> {
+    pub fn view_control_ready(&self, profile: &str, host: String, conn_id: u64) {
+        let Some(client) = self.client(profile).filter(|c| {
+            matches!(c.profile().transport, HostTransport::Local { .. }) && c.supports_feature(FEATURE_VIEW_CONTROL_V1)
+        }) else { return };
+        let Some(connection) = client.pin_native_connection(&host, conn_id) else { return };
+        let profile = profile.to_owned();
+        let generation = self.generation(&profile);
+        let tx = self.tx.clone();
+        let params = if client.supports_feature(FEATURE_VIEW_PLACEMENT_V2) {
+            serde_json::json!({"placement_v2": true})
+        } else {
+            serde_json::json!({})
+        };
+        self.rt.spawn(async move {
+            let result: Result<serde_json::Value, _> = connection.view_control_rpc(VIEW_CONTROL_READY, params).await;
+            if result.is_ok() {
+                let _ = tx.send(BridgeMessage::Host(profile, generation, BridgeEvent::LocalViewControlReady(connection)));
+            }
+        });
+    }
+
+    pub(super) fn client(&self, host_id: &str) -> Option<Arc<HostClient>> {
         self.clients.get(host_id).map(|state| state.client.clone())
     }
 
@@ -1837,13 +1783,17 @@ impl HostBridge {
                             .first()
                             .map(|tab| (res.room.id.clone(), tab.id.clone()))
                     }),
-                LaunchTarget::Split(anchor_tab_id) => client
+                LaunchTarget::Split(ref anchor_tab_id) | LaunchTarget::ChildSplit(ref anchor_tab_id, _) => client
                     .tab_split_with_agent(TabSplitParams {
+                        as_child: true,
                         default_size: false,
                         agent_profile,
                         request_id,
-                        anchor_tab_id,
-                        axis: SplitAxis::Horizontal,
+                        anchor_tab_id: anchor_tab_id.clone(),
+                        axis: match target {
+                            LaunchTarget::ChildSplit(_, axis) => axis,
+                            _ => SplitAxis::Horizontal,
+                        },
                         ratio_bp: None,
                         space_cwd,
                         title: None,
@@ -1987,7 +1937,10 @@ impl HostBridge {
         let host = host.to_owned();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
+            // The catalog update refocuses the surviving pane, not the hidden room.
+            let parking = matches!(target, SessionMoveTarget::BackgroundChild { .. });
             let message = match client.tab_move(tab.clone(), target).await {
+                Ok(_) if parking => return,
                 Ok(res) => BridgeMessage::Host(
                     host,
                     generation,
@@ -1996,7 +1949,7 @@ impl HostBridge {
                         tab_id: tab,
                     },
                 ),
-                Err(_) => BridgeMessage::Error("Failed to move background session".into()),
+                Err(e) => BridgeMessage::Error(format!("Failed to move session: {}", e.message)),
             };
             let _ = tx.send(message);
         });
@@ -2246,10 +2199,7 @@ impl HostBridge {
     pub fn split_tab(
         &self,
         host_id: &str,
-        anchor_tab_id: TabId,
-        axis: SplitAxis,
-        cols: u16,
-        rows: u16,
+        mut params: TabSplitParams,
     ) {
         let Some(client) = self.client(host_id) else {
             return;
@@ -2257,23 +2207,9 @@ impl HostBridge {
         let generation = self.generation(host_id);
         let host_id = host_id.to_owned();
         let tx = self.tx.clone();
-        let req_id = self.next_req_id("tab-split");
+        params.request_id = Some(self.next_req_id("tab-split"));
         self.rt.spawn(async move {
-            let message = match client
-                .tab_split(TabSplitParams {
-                    default_size: false,
-                    agent_profile: None,
-                    request_id: Some(req_id),
-                    anchor_tab_id,
-                    axis,
-                    ratio_bp: None,
-                    space_cwd: None,
-                    title: None,
-                    executor: ExecutorSpec::DefaultShell,
-                    cols,
-                    rows,
-                })
-                .await
+            let message = match client.tab_split_with_agent(params).await
             {
                 Ok(res) => BridgeMessage::Host(
                     host_id,
@@ -2285,7 +2221,7 @@ impl HostBridge {
                 ),
                 Err(e) if e.data.kind == ErrorKind::NotFound && e.data.code.is_none() => {
                     BridgeMessage::Error(
-                        "Failed to split pane: remote host upgrade required (ddg machine install)"
+                        "Failed to split pane: remote host upgrade required"
                             .into(),
                     )
                 }
@@ -2528,7 +2464,7 @@ impl HostBridge {
         &self,
         target: &crate::attachment_paste::PasteDestination,
     ) -> Result<AttachmentStager, AttachmentStageError> {
-        let client = self.client(&target.input.0).ok_or(AttachmentStageError::NotPublished)?;
+        let client = self.client(&target.input.host).ok_or(AttachmentStageError::NotPublished)?;
         let stager = client.attachment_stager()?;
         let hello = stager.hello();
         if hello.conn_id != target.conn_id || hello.host_id != target.host_id {
@@ -2560,7 +2496,7 @@ impl HostBridge {
         expected == observed
             && stager.hello().conn_id == expected.conn_id
             && stager.hello().host_id == expected.host_id
-            && stager.enqueue_input(&expected.input.1, expected.input.3, bytes)
+            && stager.enqueue_input(&expected.input.tab_id, expected.input.channel, bytes)
     }
 
     pub fn send_input(&self, host_id: &str, conn_id: Option<u64>, channel: u32, bytes: &[u8]) -> bool {

@@ -84,7 +84,7 @@ pub(super) fn activity_effect<H: NotificationHost>(
     host: &str,
     activity: &TabActivity,
 ) -> NotificationEffect {
-    let Some(tab) = app.resolve_notification_tab(host, &activity.tab_id) else {
+    let Some(tab) = app.resolve_notification_tab(host, &activity.tab_id, Some(activity)) else {
         return NotificationEffect::None;
     };
     if tab.closing || tab.run_generation != activity.run_generation {
@@ -92,6 +92,8 @@ pub(super) fn activity_effect<H: NotificationHost>(
     }
     let meta = NotificationTab {
         has_agent_profile: tab.has_agent_profile,
+        runtime_agent: tab.runtime_agent,
+        legacy_activity: tab.legacy_activity,
         profile_label: tab.profile_label.as_deref(),
         alias: tab.alias.as_deref(),
         host_label: &tab.host_label,
@@ -188,14 +190,8 @@ pub(crate) fn navigate_to_notification_target<H: NotificationHost>(
     window: &mut Window,
     cx: &mut Context<H>,
 ) {
-    if app.machine_installing() {
-        app.set_notification_notice(Some(
-            "Finish the machine installation before opening the notification.".into(),
-        ));
-        return;
-    }
     let destination = app
-        .resolve_notification_tab(&target.host_id, &target.tab_id)
+        .resolve_notification_tab(&target.host_id, &target.tab_id, None)
         .and_then(|tab| {
             (tab.identity == target.host_identity
                 && tab.run_generation == target.run_generation

@@ -1,5 +1,6 @@
 use super::{NotificationState, NotificationTarget};
 use crate::ui_scale::{NotificationPrefs, UiPrefs, UiScale};
+use ddg_agents_proto::host::TabActivity;
 use gpui::{Context, Window};
 use std::path::Path;
 
@@ -14,6 +15,8 @@ pub(crate) struct NotificationTabInfo {
     pub closing: bool,
     pub run_generation: u64,
     pub has_agent_profile: bool,
+    pub runtime_agent: Option<&'static str>,
+    pub legacy_activity: bool,
 }
 
 pub(crate) trait NotificationHost: Sized + 'static {
@@ -27,9 +30,8 @@ pub(crate) trait NotificationHost: Sized + 'static {
     fn ui_scale(&self) -> UiScale;
     fn notification_top(&self) -> f32;
     fn window_active(&self) -> bool;
-    fn machine_installing(&self) -> bool;
     fn is_tab_visible_and_active(&self, host: &str, tab: &str) -> bool;
-    fn resolve_notification_tab(&self, host: &str, tab: &str) -> Option<NotificationTabInfo>;
+    fn resolve_notification_tab(&self, host: &str, tab: &str, activity: Option<&TabActivity>) -> Option<NotificationTabInfo>;
     fn open_notification_destination(
         &mut self,
         target: &NotificationTarget,

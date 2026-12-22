@@ -10,6 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 ddg-agents-cloud = { path = "../ddg-agents-cloud" }
+ddg-agents-mesh = { path = "../ddg-agents-mesh" }
+url = "2"
 uuid = { version = "1", features = ["v4"] }
 ddg-attachment-validate = { path = "../ddg-attachment-validate" }
 ddg-agents-os = { path = "../ddg-agents-os" }
@@ -25,6 +27,7 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+ddg-agents-mesh = { path = "../ddg-agents-mesh", features = ["test-support"] }
 tempfile = "3"
 ddg-agents-cloud = { path = "../ddg-agents-cloud", features = ["test-store"] }
 ddg-agents-vt = { path = "../ddg-agents-vt" }

@@ -1063,7 +1063,7 @@ fn verified_pid(stream: &LocalStream) -> io::Result<u32> {
     }
 }
 
-fn socket_pid(path: &Path) -> io::Result<Option<u32>> {
+pub(crate) fn socket_pid(path: &Path) -> io::Result<Option<u32>> {
     match connect(path) {
         Ok(stream) => Ok(Some(verified_pid(&stream)?)),
         Err(e)

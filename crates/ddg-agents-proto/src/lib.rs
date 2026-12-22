@@ -2,6 +2,7 @@
 //! and `ddg-host` contracts, plugin extension types, and OpenRPC schema
 //! generation for DDG Agents.
 
+pub mod app;
 pub mod frame;
 pub mod holder;
 pub mod host;

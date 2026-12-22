@@ -30,6 +30,7 @@ const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(12);
 #[derive(Debug)]
 pub struct Caller {
     pub session_id: String,
+    pub sender_name: Option<String>,
     pub host_id: String,
     pub is_remote: bool,
 }
@@ -67,8 +68,7 @@ pub fn allowed(method: &str) -> bool {
     // Catalog subscriptions and their activity/seen RPCs are operator-only.
     matches!(
         method,
-        "host.msg_send"
-            | "host.session_create"
+        "host.session_create"
             | "host.session_list"
             | "host.session_move"
             | "host.session_close"
@@ -108,7 +108,8 @@ fn validate_relay(
     if envelope.hop != 1 {
         return Err(RpcError::invalid_params("relay hop must be 1"));
     }
-    if !allowed(&envelope.method) {
+    let guarded_write = envelope.method == "host.relay_session_write_v1";
+    if !guarded_write && (envelope.method == "host.session_write" || !allowed(&envelope.method)) {
         return Err(RpcError::permission_denied(
             "method is not allowed over relay",
         ));
@@ -130,8 +131,13 @@ fn validate_relay(
     if envelope.from_host_id.trim().is_empty() {
         return Err(RpcError::invalid_params("relay requires a caller host ID"));
     }
+    let sender_name = params.remove("sender_name").and_then(|v| v.as_str().map(str::to_owned));
+    if guarded_write {
+        envelope.method = "host.session_write".into();
+    }
     Ok(Caller {
         session_id,
+        sender_name,
         host_id: envelope.from_host_id.clone(),
         is_remote: true,
     })
@@ -531,6 +537,14 @@ impl Link {
             fields.remove("host_id");
         }
         fields.insert("from_session_id".into(), json!(caller.session_id));
+        fields.remove("sender_name");
+        // Old peers must reject this instead of treating it as a raw write.
+        let method = if method == "host.session_write" {
+            fields.insert("sender_name".into(), json!(caller.sender_name));
+            "host.relay_session_write_v1"
+        } else {
+            method
+        };
         RelayEnvelope {
             hop: 1,
             request_id: self.next_id.fetch_add(1, Ordering::Relaxed).to_string(),

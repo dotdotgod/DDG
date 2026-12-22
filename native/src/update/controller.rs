@@ -9,7 +9,7 @@ use ddg_agents_transport::HostTransport;
 use ddg_agents_update::{
     ApplyOutcome, UpdateError, UpdateErrorCode as Code,
     manager::{UpdateManager, UpdatePaths},
-    state::{AutoRolledBackNotice, UpdateStateStore},
+    state::UpdateStateStore,
     version::ReleaseTag,
 };
 use gpui::{Context, Window};
@@ -17,17 +17,10 @@ use std::sync::atomic::Ordering;
 
 pub(crate) fn open_update_modal<H: UpdateHost>(
     host: &mut H,
-    guide: bool,
     window: &mut Window,
     cx: &mut Context<H>,
 ) -> bool {
-    if !host.open_update_settings(window, cx) {
-        return false;
-    }
-    if let Some(modal) = host.active_update_modal_mut() {
-        modal.container_guide_expanded |= guide;
-    }
-    true
+    host.open_update_settings(window, cx)
 }
 
 pub(crate) fn close_update_modal<H: UpdateHost>(
@@ -39,14 +32,16 @@ pub(crate) fn close_update_modal<H: UpdateHost>(
 }
 
 pub(crate) fn check_updates<H: UpdateHost>(host: &mut H, background: bool) {
-    let machine_installing = host.machine_installing();
     let Some(CheckCommand { paths, background }) = host
         .update_state_mut()
-        .begin_check(background, machine_installing)
+        .begin_check(background)
     else {
         return;
     };
-    let req_id = host.run_update(None, move || async move {
+    let schedule = &mut host.update_state_mut().schedule;
+    schedule.checked = Some(std::time::Instant::now());
+    schedule.wake();
+    let req_id = host.run_update(move || async move {
         UpdateResult::Check(
             UpdateManager::new(paths)
                 .check_for_updates(background)
@@ -74,22 +69,21 @@ pub(crate) fn configure_update<H: UpdateHost>(
         .and_then(|paths| UpdateManager::new(paths).save_config(&config))
     {
         Ok(()) => {
-            let source_changed = host.update_state_mut().controller.config.channel
-                != config.channel
-                || host.update_state_mut().controller.config.repo != config.repo;
-            host.update_state_mut().controller.config = config;
+            let state = host.update_state_mut();
+            let old = &state.controller.config;
+            if old.channel != config.channel || old.repo != config.repo {
+                state.schedule.clear_download();
+                state.schedule.checked = None;
+                if matches!(state.controller.phase, UpdatePhase::UpdateAvailable(_)) {
+                    state.controller.phase = UpdatePhase::Idle;
+                }
+            }
+            state.controller.config = config;
+            state.schedule.wake();
             if let Some(modal) = host.any_update_modal_mut() {
                 modal.cancel_confirmation();
             }
             if check {
-                if source_changed
-                    && matches!(
-                        host.update_state_mut().controller.phase,
-                        UpdatePhase::UpdateAvailable(_)
-                    )
-                {
-                    host.update_state_mut().controller.phase = UpdatePhase::Idle;
-                }
                 check_updates(host, true);
             }
         }
@@ -113,11 +107,10 @@ pub(crate) fn confirm_change<H: UpdateHost>(host: &mut H, confirmation: Confirma
     }
 }
 
-pub(crate) fn request_rollback<H: UpdateHost>(host: &mut H, target: Option<String>) {
+pub(crate) fn request_rollback<H: UpdateHost>(host: &mut H) {
     confirm_change(
         host,
         Confirmation {
-            target,
             change: Change::Rollback,
             restart: false,
             downgrade: false,
@@ -126,30 +119,15 @@ pub(crate) fn request_rollback<H: UpdateHost>(host: &mut H, target: Option<Strin
     );
 }
 
-pub(crate) fn run_change<H: UpdateHost>(
+pub(super) fn run_change<H: UpdateHost>(
     host: &mut H,
-    target: Option<String>,
     change: Change,
-    restart: bool,
-    downgrade: bool,
+    policy: super::model::ApplyPolicy,
 ) {
-    let (profile, version) = if let Some(id) = &target {
-        let Some(machine) = host.machine(id).filter(|m| {
-            m.install_req_id.is_none()
-                && m.remote_update.req_id.is_none()
-                && matches!(m.profile.transport, HostTransport::Ssh { .. })
-        }) else {
-            return;
-        };
-        (
-            Some(machine.profile.clone()),
-            machine.remote_update.version.clone(),
-        )
-    } else {
         if host.update_state().controller.active_req_id.is_some() {
             return;
         }
-        let info = host
+    let version = host
             .machine("local")
             .filter(|m| {
                 matches!(
@@ -157,10 +135,8 @@ pub(crate) fn run_change<H: UpdateHost>(
                     HostTransport::Local { sock_path: None }
                 )
             })
-            .map(|m| m.remote_update.version.clone())
+            .map(|m| m.version.clone())
             .unwrap_or_default();
-        (None, info)
-    };
     let paths = match host.update_state().controller.paths.clone() {
         Ok(paths) => paths,
         Err(error) => {
@@ -173,57 +149,45 @@ pub(crate) fn run_change<H: UpdateHost>(
     }
     let label = match &change {
         Change::LocalApply { tag, .. } => tag.clone(),
-        Change::ApplyRemote => "Update Remote Host".into(),
         Change::Rollback => "Previous Version".into(),
     };
+    let prepared = {
+        let schedule = &mut host.update_state_mut().schedule;
+        schedule.on_quit = false;
+        schedule
+            .prepared
+            .take()
+            .filter(|_| matches!(change, Change::LocalApply { .. }))
+    };
     let operation = change.clone();
-    if target.is_none() {
         host.update_state_mut()
             .controller
             .applying_guard
             .store(true, Ordering::Release);
-    }
-    let applying = target
-        .is_none()
-        .then(|| host.update_state_mut().controller.applying_guard.clone());
-    let req_id = host.run_update(target.clone(), move || async move {
-        let result =
-            super::apply::apply(paths, profile, version, operation, restart, downgrade).await;
-        if let Some(applying) = applying {
+    let applying = host.update_state_mut().controller.applying_guard.clone();
+    let req_id = host.run_update(move || async move {
+        let result = super::apply::apply(
+            paths,
+            version,
+            operation,
+            policy,
+            prepared.as_ref(),
+        )
+        .await;
             applying.store(false, Ordering::Release);
-        }
-        UpdateResult::Apply(result)
+        UpdateResult::applied(result, prepared)
     });
-    if let Some(id) = target {
-        if let Some(machine) = host.machine_mut(&id) {
-            machine.remote_update.req_id = Some(req_id);
-            machine.remote_update.phase = UpdatePhase::Applying(label);
-            machine.remote_update.last_change = Some(change);
-        }
-    } else {
         host.update_state_mut().controller.phase = UpdatePhase::Applying(label);
         host.update_state_mut().controller.active_req_id = Some(req_id);
         host.update_state_mut().last_local_change = Some(change);
-    }
 }
 
 pub(crate) fn finish_update<H: UpdateHost>(
     host: &mut H,
     req_id: u64,
-    target: Option<String>,
     result: UpdateResult,
     cx: &mut Context<H>,
 ) {
-    let last_change = if let Some(id) = &target {
-        let Some(machine) = host
-            .machine_mut(id)
-            .filter(|m| m.remote_update.req_id == Some(req_id))
-        else {
-            return;
-        };
-        machine.remote_update.req_id = None;
-        machine.remote_update.last_change.clone()
-    } else {
         if host.update_state_mut().controller.active_req_id != Some(req_id) {
             return;
         }
@@ -232,21 +196,33 @@ pub(crate) fn finish_update<H: UpdateHost>(
             .controller
             .applying_guard
             .store(false, Ordering::Release);
-        host.update_state_mut().last_local_change.clone()
-    };
+    let last_change = host.update_state_mut().last_local_change.clone();
     let result = match result {
         UpdateResult::Check(result) => {
-            host.update_state_mut().controller.finish_check(result);
+            if host.update_state_mut().finish_check(result) {
+                host.set_update_notice(Some(
+                    "Could not refresh updates. Your verified download is still available.".into(),
+                ));
+            }
             return;
         }
-        UpdateResult::Apply(result) => result,
+        UpdateResult::Prepared(result) => {
+            let schedule = &mut host.update_state_mut().schedule;
+            match result {
+                Ok(prepared) => schedule.prepared = Some(prepared),
+                Err(error) => schedule.failure = Some(card(&error).title.into()),
+            }
+            return;
+        }
+        UpdateResult::Apply(result, prepared) => {
+                host.update_state_mut().schedule.prepared = prepared;
+            result
+        }
     };
     let result = match result {
         Ok(ApplyOutcome::PendingHolderRestart { to_version, .. }) => {
-            if target.is_none() {
                 host.update_state_mut().controller.phase =
                     UpdatePhase::PendingHolderRestart(to_version);
-            }
             Err(UpdateError::new(
                 Code::HolderRestartRequired,
                 "Confirmation is required to stop running sessions.",
@@ -259,11 +235,10 @@ pub(crate) fn finish_update<H: UpdateHost>(
     {
         let restart = error.code == Code::HolderRestartRequired;
         let downgrade = error.code == Code::DowngradeDenied;
-        if (restart || downgrade) && target.as_ref().is_none_or(|id| id == host.active_host_id()) {
+        if restart || downgrade {
             confirm_change(
                 host,
                 Confirmation {
-                    target: target.clone(),
                     change,
                     restart,
                     downgrade,
@@ -276,31 +251,6 @@ pub(crate) fn finish_update<H: UpdateHost>(
             );
         }
     }
-    if let Some(id) = target {
-        if let Some(machine) = host.machine_mut(&id) {
-            let reconnect = matches!(
-                result,
-                Ok(ApplyOutcome::Completed { .. } | ApplyOutcome::AutoRolledBack { .. })
-            );
-            machine.remote_update.phase = match result {
-                Ok(ApplyOutcome::AutoRolledBack {
-                    attempted_version,
-                    restored_version,
-                    reason,
-                }) => UpdatePhase::AutoRolledBack(AutoRolledBackNotice {
-                    attempted_version,
-                    restored_version,
-                    reason,
-                }),
-                Ok(_) => UpdatePhase::UpToDate,
-                Err(error) => UpdatePhase::Error(card(&error)),
-            };
-            if reconnect {
-                let profile = machine.profile.clone();
-                host.reconnect_updated_machine(profile);
-            }
-        }
-    } else {
         let wanted_quit = std::mem::take(
             &mut host
                 .update_state_mut()
@@ -308,7 +258,12 @@ pub(crate) fn finish_update<H: UpdateHost>(
                 .quit_requested_during_apply,
         );
         if wanted_quit {
-            host.set_update_notice(None);
+            host.set_update_notice(result.as_ref().err().map(|e| {
+                format!(
+                    "Update paused: {}. Quit again to exit without installing.",
+                    card(e).title
+                )
+            }));
         }
         match result {
             Ok(outcome) => {
@@ -336,7 +291,6 @@ pub(crate) fn finish_update<H: UpdateHost>(
                 host.update_state_mut().controller.phase = UpdatePhase::Error(card(&error))
             }
         }
-    }
 }
 
 pub(crate) fn acknowledge_update_rollback<H: UpdateHost>(host: &mut H) {

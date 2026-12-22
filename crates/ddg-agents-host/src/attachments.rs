@@ -168,11 +168,11 @@ impl Store {
         })
     }
 
-    fn generation_dir(&self, owner: &UploadOwner) -> PathBuf {
+    fn generation_dir(&self, session: &str, generation: u64) -> PathBuf {
         self.path
             .join("live")
-            .join(&owner.session)
-            .join(generation_name(owner.generation))
+            .join(session)
+            .join(generation_name(generation))
     }
 
     pub fn owner(&self, id: &str, operator: u64) -> Result<UploadOwner, RpcError> {
@@ -195,9 +195,6 @@ impl Store {
                 None,
             )
         };
-        if self.dirty_staging {
-            return Err(storage_error(io::ErrorKind::Other.into()));
-        }
         if self.uploads.len() >= MAX_ATTACHMENT_UPLOADS_PER_HOST
             || self
                 .uploads
@@ -208,13 +205,32 @@ impl Store {
         {
             return Err(conflict());
         }
-        let mut generation = Usage {
-            bytes: manifest.iter().map(|i| i.byte_len).sum(),
-            items: manifest.len(),
-        };
+        self.reserve_live(
+            &owner.session,
+            owner.generation,
+            Usage {
+                bytes: manifest.iter().map(|i| i.byte_len).sum(),
+                items: manifest.len(),
+            },
+        )
+    }
+
+    fn reserve_live(
+        &self,
+        session_id: &str,
+        run_generation: u64,
+        mut generation: Usage,
+    ) -> Result<(), RpcError> {
+        if self.dirty_staging {
+            return Err(storage_error(io::ErrorKind::Other.into()));
+        }
         let mut global = generation.bytes;
         for upload in self.uploads.values() {
-            global = global.saturating_add(upload.usage().bytes);
+            let usage = upload.usage();
+            global = global.saturating_add(usage.bytes);
+            if upload.owner.session == session_id && upload.owner.generation == run_generation {
+                generation.add(&usage);
+            }
         }
         for session in self.live.names().map_err(storage_error)? {
             let dir = self.live.child(&session).map_err(storage_error)?;
@@ -231,7 +247,7 @@ impl Store {
                     }
                 }
                 global = global.saturating_add(usage.bytes);
-                if session == owner.session && name == generation_name(owner.generation) {
+                if session == session_id && name == generation_name(run_generation) {
                     generation.add(&usage);
                 }
             }
@@ -240,7 +256,11 @@ impl Store {
             || generation.bytes > MAX_ATTACHMENT_GENERATION_BYTES
             || generation.items > MAX_ATTACHMENT_GENERATION_ITEMS
         {
-            return Err(conflict());
+            return Err(RpcError::new(
+                ErrorKind::Conflict,
+                "attachment storage quota exceeded",
+                None,
+            ));
         }
         Ok(())
     }
@@ -253,7 +273,9 @@ impl Store {
         self.expire();
         self.reserve(&owner, &manifest)?;
         let upload_id = new_id("upl").map_err(storage_error)?;
-        let prefix = self.generation_dir(&owner).join("");
+        let prefix = self
+            .generation_dir(&owner.session, owner.generation)
+            .join("");
         let dir = self.staging.create(&upload_id).map_err(storage_error)?;
         let items = manifest
             .into_iter()
@@ -374,7 +396,9 @@ impl Store {
             .ensure(&owner.session)
             .and_then(|dir| dir.ensure(&generation_name(owner.generation)))
             .map_err(storage_error)?;
-        let path = self.generation_dir(owner).join(&staged_batch_id);
+        let path = self
+            .generation_dir(&owner.session, owner.generation)
+            .join(&staged_batch_id);
         let result = AttachmentStageCommitResult {
             client_request_id: owner.correlation.clone(),
             staged_batch_id,

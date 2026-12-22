@@ -1,6 +1,6 @@
 ---
 name: ddg-host
-description: Use the authenticated in-session bridge to manage DDG terminal sessions and Git worktrees, write PTY input, and exchange inbox messages.
+description: Use the authenticated in-session bridge to manage DDG terminal sessions and Git worktrees and write PTY input.
 ---
 
 # DDG in-session bridge
@@ -48,22 +48,12 @@ A visible room automatically follows the Git repository of its first tab, includ
 - `session create --room <room_id> --repo <repo_id> --worktree <registered_path> [--cwd <dir>] [-- <cmd...>]`: start a session scoped to a linked worktree. The worktree path is the default working directory. The primary worktree cannot be scoped, but an unscoped Room General session can use it as `--cwd`.
 - `worktree rm --room <room_id> --repo <repo_id> <registered_path> [--force-level <0|1|2>]`: remove a linked worktree with Git, without deleting the branch or stopping sessions. The primary worktree cannot be removed, even with force. The nested `repo_worktrees` lists only linked worktrees. Inspect the target and obtain authorization before removal. Use an explicit force level only when authorized; level 1 passes one `-f`, level 2 passes two. Use `worktree ls` to reconcile if `git_removed` is true but `catalog_saved` is false. Do not repeat the removal.
 
-## Inbox messages (not terminal input)
+## Write input and collect results
 
-When `ddg` is available, `ddg msg send`, `ddg msg recv`, and `ddg msg subscribe` also use this bridge inside a session. Use `ddg --json msg ...` for JSON. An explicit `-H` or `--config` on `ddg msg send` selects the operator route instead; keep using `ddg-host msg send --host <id>` for authenticated session-to-session relay.
+`ddg-host session write` authenticates as the current session run using its injected bridge credentials. `ddg session send` is a separate operator write over the selected machine connection, even inside a managed PTY. A successful write is not proof that the target read or executed the input. Use `--enter` only when you intend to submit.
 
-- `msg send <session_id> <text>` or `msg send --to <session_id> --stdin`: send bytes to a session's inbox. Either form accepts `--host <id>`. The host determines the sender identity from the token.
-- `msg recv [--max <n>] [--wait-ms <n>]`: drain messages for the current session as a JSON array, returning `[]` if none arrives before the timeout. Use a blocking wait, not sleeps and repeated zero-wait polls.
-- `msg subscribe`: stream one message per line from the current inbox. Message IDs use `msg_*`; decode message bytes from `data_b64`.
+Omitting `--host` targets the current host. Cross-host commands require a serving host configured with `DDG_HUB_ENABLED=1` and a pinned peer profile; check `host list` first.
 
-Example:
-
-```sh
-ddg-host session list --include-hidden
-ddg-host msg send --to "$PEER_SESSION_ID" "ready"
-ddg-host msg recv --wait-ms 5000
-```
-
-Omitting `--host` targets the current host. Cross-host commands require a serving host configured with `DDG_HUB_ENABLED=1` and a pinned peer profile; check `host list` first. Receive and subscribe always target the caller's own inbox.
+For task reporting, give the worker a unique marker per turn in two pieces; keep the joined marker out of the prompt. The worker ends its own session report with the joined marker on its own line. The lead uses `ddg --json session wait <session_id> --output <marker> --timeout 180` and then `ddg --json session read <session_id> --lines 80` on the same host. Verify the report, generation, turn, and actual work; a marker match is only a signal to inspect. See `ddg --skill` for the operator workflow.
 
 Check exit status and stderr. Bridge errors are prefixed with `ddg-host:`, followed by details (JSON for RPC errors). If credentials are missing or stale, run from the live session; do not supply a token on the command line. On a generation mismatch or a stopped target, read the session list again before attempting another write. Do not bypass permission or control errors.

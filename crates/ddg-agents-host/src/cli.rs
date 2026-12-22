@@ -1,7 +1,9 @@
-use ddg_agents_proto::host::{MsgRecvParams, MsgSubscribeParams, SessionCreateParams, SessionMoveTarget};
+use ddg_agents_proto::host::SessionMoveTarget;
 use ddg_agents_proto::id::encode_base64;
+#[cfg(test)]
+use ddg_agents_proto::host::SessionCreateParams;
 use ddg_agents_proto::rpc::RpcError;
-use ddg_agents_transport::{HostClient, HostProfile, HostTransport, StreamError};
+use ddg_agents_transport::{HostClient, HostProfile, HostTransport};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -15,7 +17,7 @@ struct Command {
     enter: bool,
 }
 
-const USAGE: &str = "usage: ddg-host <serve|connect|health|host list|session <create|list|move|close|restart|screen|write|bind-agent|unbind-agent>|worktree <ls|add|rm>|msg <send|recv|subscribe>>; Agent? Run: ddg-host --skill";
+const USAGE: &str = "usage: ddg-host <serve|connect|health|host list|session <create|list|move|close|restart|screen|write|bind-agent|unbind-agent>|worktree <ls|add|rm>>; Agent? Run: ddg-host --skill";
 const SKILL: &str = include_str!("SKILL.md");
 const MAX_INPUT: usize = 65536;
 
@@ -77,9 +79,6 @@ fn parse(args: &[String]) -> Result<Command, RpcError> {
             &["host", "expect-gen"],
             &["enter", "stdin"],
         ),
-        ("msg", "send") => ("host.msg_send", &["host", "to"], &["stdin"]),
-        ("msg", "recv") => ("host.msg_recv", &["max", "wait-ms"], &[]),
-        ("msg", "subscribe") => ("host.msg_subscribe", &[], &[]),
         _ => return Err(RpcError::invalid_params(USAGE)),
     };
     let mut flags = HashMap::new();
@@ -281,19 +280,9 @@ fn parse(args: &[String]) -> Result<Command, RpcError> {
                 params["expect_run_generation"] = json!(generation);
             }
         }
-        "host.msg_send" => {
-            params["to_session_id"] =
-                json!(flag("to").or_else(|| positional.next()).ok_or_else(|| {
-                    RpcError::invalid_params("expected a destination session ID")
-                })?);
-        }
-        "host.msg_recv" => {
-            params["max_messages"] = json!(number("max", flag("max"))?.unwrap_or(256_u32));
-            params["wait_ms"] = json!(number("wait-ms", flag("wait-ms"))?.unwrap_or(0_u64));
-        }
         _ => {}
     }
-    let takes_text = matches!(method, "host.msg_send" | "host.session_write");
+    let takes_text = method == "host.session_write";
     let text = if takes_text {
         positional.next().map(str::to_owned)
     } else {
@@ -351,13 +340,19 @@ pub fn run(args: &[String]) -> io::Result<()> {
     let mut command = parse(args).map_err(error)?;
     let token = required_env("DDG_SESSION_TOKEN")?;
     let socket = required_env("DDG_HOST_SOCK")?;
-    if matches!(command.method, "host.session_write" | "host.msg_send") {
+    if command.method == "host.session_write" {
         let mut data = command.text.take().unwrap_or_default().into_bytes();
         if command.stdin {
             io::stdin()
                 .take((MAX_INPUT + 1) as u64)
                 .read_to_end(&mut data)?;
         }
+        let text = std::str::from_utf8(&data)
+            .map_err(|_| error(RpcError::invalid_params("input must be UTF-8")))?;
+        if text.chars().any(|c| (c.is_control() && c != '\n') || matches!(c, '\u{2028}' | '\u{2029}')) {
+            return Err(error(RpcError::invalid_params("invalid character in session input")));
+        }
+        data.iter_mut().filter(|b| **b == b'\n').for_each(|b| *b = b' ');
         if command.enter {
             data.push(b'\r');
         }
@@ -381,48 +376,30 @@ pub fn run(args: &[String]) -> io::Result<()> {
                 .await
                 .map_err(|e| error(e.into()))?;
             drop(events);
+            if command.method == "host.session_write" && !client.hello().is_some_and(|hello| {
+                hello.features.iter().any(|feature| feature == crate::host_service::GUARDED_AGENT_WRITE)
+            }) {
+                return Err(error(RpcError::permission_denied("Host does not support guarded agent input")));
+            }
             let mut out = io::stdout().lock();
             macro_rules! typed {
                 ($method:ident) => {{
                     let params = serde_json::from_value(command.params)?;
                     let result = client.$method(params).await.map_err(error)?;
-                    print_result(&mut out, command.method, json!(result))?;
+                    print_result(&mut out, json!(result))?;
                 }};
             }
             match command.method {
                 "host.session_worktree_list" => typed!(session_worktree_list),
                 "host.session_worktree_create" => typed!(session_worktree_create),
                 "host.session_worktree_remove" => typed!(session_worktree_remove),
-                "host.session_create" if command.params.get("worktree_scope").is_some() => {
-                    typed!(session_create)
-                }
-                "host.msg_subscribe" => {
-                    let params: MsgSubscribeParams = serde_json::from_value(command.params)?;
-                    let mut stream = client.msg_subscribe(params).await.map_err(error)?;
-                    loop {
-                        match stream.recv().await {
-                            Ok(message) => print_result(&mut out, command.method, json!(message))?,
-                            Err(StreamError::Closed(_) | StreamError::Disconnected) => break,
-                            Err(e) => return Err(io::Error::other(e)),
-                        }
-                    }
-                }
-                "host.msg_recv" => {
-                    let params: MsgRecvParams = serde_json::from_value(command.params)?;
-                    let result = client.msg_recv(params).await.map_err(error)?;
-                    print_result(&mut out, command.method, json!(result))?;
-                }
-                "host.session_create" => {
-                    let params: SessionCreateParams = serde_json::from_value(command.params)?;
-                    let result = client.session_create(params).await.map_err(error)?;
-                    print_result(&mut out, command.method, json!(result))?;
-                }
+                "host.session_create" => typed!(session_create),
                 method => {
                     let result = client
                         .call_raw(method, command.params)
                         .await
                         .map_err(error)?;
-                    print_result(&mut out, method, result)?;
+                    print_result(&mut out, result)?;
                 }
             }
             client.close();
@@ -430,13 +407,8 @@ pub fn run(args: &[String]) -> io::Result<()> {
         })
 }
 
-fn print_result(out: &mut impl Write, method: &str, result: Value) -> io::Result<()> {
-    let value = if method == "host.msg_recv" {
-        &result["messages"]
-    } else {
-        &result
-    };
-    serde_json::to_writer(&mut *out, value)?;
+fn print_result(out: &mut impl Write, result: Value) -> io::Result<()> {
+    serde_json::to_writer(&mut *out, &result)?;
     writeln!(out)?;
     out.flush()
 }

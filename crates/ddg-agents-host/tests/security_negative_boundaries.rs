@@ -101,7 +101,6 @@ fn pinning_tokens_hidden_pty_and_audit_boundaries_are_enforced() {
         "host.session_move",
         "host.session_restart",
         "host.session_write",
-        "host.msg_send",
     ] {
         assert_eq!(
             code(
@@ -145,19 +144,18 @@ fn pinning_tokens_hidden_pty_and_audit_boundaries_are_enforced() {
     assert_eq!(list["ptys"].as_array().unwrap().len(), 1);
     assert_eq!(list["ptys"][0]["session_id"], a);
     let secret = "c2VjcmV0LWJvZHk=";
-    let _: Value = admin
-        .call(
-            "host.msg_send",
-            json!({"session_token":token,"to_session_id":b,"data_b64":secret}),
-        )
-        .unwrap();
+    let denied = admin.call::<Value>(
+        "host.session_write",
+        json!({"session_token":token,"session_id":b,"data_b64":secret}),
+    ).unwrap_err();
+    assert_eq!(code(denied), "permission_denied");
     let log = sb.state.join("host.log");
     assert_eq!(
         fs::metadata(&log).unwrap().permissions().mode() & 0o777,
         0o600
     );
     let audit = fs::read_to_string(log).unwrap();
-    assert!(audit.contains("msg_send") && !audit.contains(&token) && !audit.contains(secret));
+    assert!(!audit.contains(&token) && !audit.contains(secret));
 }
 
 #[test]

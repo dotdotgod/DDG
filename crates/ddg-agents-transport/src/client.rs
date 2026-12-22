@@ -4,7 +4,7 @@
 
 use crate::AGENT_ACTIVITY_V1;
 use crate::dial::{
-    DialError, DialErrorKind, DialPolicy, FramedTransport,
+    CATALOG_SUBSCRIBE, DialError, DialErrorKind, DialPolicy, FramedTransport, INITIAL_CATALOG_ID,
     sanitize_dial_error,
 };
 use crate::presets::BUILTIN_AGENT_PRESETS;
@@ -16,14 +16,16 @@ use ddg_agents_proto::frame::{
 use ddg_agents_proto::host::{
     AgentPresetDetection, FEATURE_AGENT_PRESETS_V1, FEATURE_DEFAULT_SIZE_FIT_V1,
     FEATURE_PLUGINS_V1, FEATURE_ROOM_ICONS_V1, FEATURE_TAB_CREATE_NAME_V1,
+    FEATURE_TAB_SPLIT_AS_CHILD_V1,
     HostAgentPresetsDetectParams, HostAgentPresetsDetectResult, PresetDetectStatus,
 };
 use ddg_agents_proto::host::{
+    BrowserAgentCompletion, BrowserAgentMode, BrowserAgentResult, BrowserAgentSendParams,
+    BrowserPointerPollParams, BrowserPointerPollResult, BrowserPointerSendParams, BrowserPointerSendResult,
     Catalog, CatalogSubscribeResult, ExecutorSpec,
     FEATURE_ROOM_DELETE_V1, RoomDeleteParams, RoomDeleteResult,
     HostEvent as WireHostEvent, HostHelloResult,
-    ListHostsParams, ListHostsResult, MsgRecvParams, MsgRecvResult, MsgSendParams, MsgSendResult,
-    MsgSubscribeParams, MsgSubscribeResult, PluginActionRunParams, PluginActionRunResult,
+    ListHostsParams, ListHostsResult, PluginActionRunParams, PluginActionRunResult,
     PluginBadgesGetParams, PluginBadgesGetResult, PluginOverlayCloseParams, PluginOverlayCloseResult,
     PluginOverlayPromoteParams, PluginOverlayPromoteResult, PluginStreamEvent, PluginSubscribeResult,
     RelayAttachResult, ResetNotice, RoomCreateParams,
@@ -35,7 +37,7 @@ use ddg_agents_proto::host::{
     SessionScreenParams, SessionScreenResult, SessionWriteParams, SessionWriteResult, TabActivity,
     TabAttachParams, TabAttachResult, TabCloseCascadeParams, TabCloseCascadeResult, TabCloseParams,
     TabCloseResult, TabCreateParams,
-    TabCreateResult, TabId, TabMarkSeenParams, TabMarkSeenResult, TabMoveParams, TabMsgSendParams,
+    TabCreateResult, TabId, TabMarkSeenParams, TabMarkSeenResult, TabMoveParams,
     TabRenameParams, TabRenameResult, TabRestartParams, TabRestartResult, TabScreenParams,
     TabSplitParams, TabSplitResult, TabWriteParams,
 };
@@ -77,7 +79,7 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 
 #[path = "stream.rs"]
 mod stream;
-pub use stream::{MessageStreamHandle, RelayStreamHandle, StreamError};
+pub use stream::{RelayStreamHandle, StreamError};
 use stream::{NdjsonStream, StreamIngress, send_close};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -148,6 +150,7 @@ pub enum ConnectionState {
 
 #[derive(Clone, Debug)]
 pub enum HostEvent {
+    ViewControlPending(NativeConnection, ddg_agents_proto::host::view_control::ViewControlTicket),
     StateChanged(ConnectionState),
     VersionInfo {
         app_version: Option<String>,
@@ -399,6 +402,7 @@ enum PendingAttach {
 }
 
 type PendingCalls = Mutex<HashMap<u64, (oneshot::Sender<Response>, PendingAttach)>>;
+type InitialCatalog = (Arc<PendingCalls>, oneshot::Receiver<Response>);
 
 struct PendingCallGuard {
     pending: Arc<PendingCalls>,
@@ -414,10 +418,55 @@ impl Drop for PendingCallGuard {
     }
 }
 
+const BROWSER_STREAM_NOTIFICATION: &str = "host.browser_stream";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrowserStreamRecord {
+    room_id: String,
+    tab_id: String,
+    view: crate::service_bridge::BrowserFrame,
+}
+
+type BrowserStreamFrames = watch::Sender<Option<Arc<crate::service_bridge::BrowserFrame>>>;
+
+struct BrowserStreamSink {
+    room_id: String,
+    tab_id: String,
+    scope: (u32, u32, u64),
+    private: bool,
+    frames: Arc<BrowserStreamFrames>,
+}
+
+pub(crate) struct BrowserStreamSubscription {
+    conn: Weak<ActiveConn>,
+    sink: Weak<BrowserStreamFrames>,
+    pub(crate) frames: watch::Receiver<Option<Arc<crate::service_bridge::BrowserFrame>>>,
+}
+
+impl BrowserStreamSubscription {
+    pub(crate) fn registered(&self) -> bool {
+        self.sink.strong_count() != 0
+    }
+}
+
+impl Drop for BrowserStreamSubscription {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.upgrade() {
+            let mut slot = conn.browser_stream.lock().unwrap_or_else(|p| p.into_inner());
+            if slot.as_ref().is_some_and(|sink| Weak::ptr_eq(&self.sink, &Arc::downgrade(&sink.frames))) {
+                slot.take();
+            }
+        }
+    }
+}
+
 struct ActiveConn {
     hello: HostHelloResult,
     tx: mpsc::UnboundedSender<Vec<u8>>,
     pending: Arc<PendingCalls>,
+    browser_stream: Mutex<Option<BrowserStreamSink>>,
+    browser_stream_control: Arc<tokio::sync::Mutex<()>>,
     channels: Arc<Mutex<HashMap<u32, ChannelKind>>>,
     next_id: AtomicU64,
     shutdown: Arc<Notify>,
@@ -450,6 +499,220 @@ impl ActiveConn {
             ));
         }
         Ok(())
+    }
+}
+
+/// Authority pinned to one installed local transport, not a reusable numeric connection ID.
+#[derive(Clone, Debug)]
+pub struct NativeConnection {
+    client: Weak<HostClient>,
+    conn: Weak<ActiveConn>,
+}
+
+impl NativeConnection {
+    pub async fn send_to_agent(
+        &self, tab_id: TabId, generation: u64, pid: u32, input: &[u8],
+    ) -> Result<SessionWriteResult, RpcError> {
+        let conn = self.connection()?;
+        if !conn.supports_feature("tab_write_guarded_v1") {
+            return Err(RpcError::permission_denied("Host needs guarded tab input"));
+        }
+        HostClient::call_typed_on(conn, "host.tab_write", json!(TabWriteParams {
+            tab_id, data_b64: encode_base64(input),
+            expect_run_generation: Some(generation), expect_agent_pid: Some(pid),
+        })).await
+    }
+
+    fn connection(&self) -> Result<Arc<ActiveConn>, RpcError> {
+        self.client
+            .upgrade()
+            .and_then(|client| client.connection())
+            .filter(|conn| Weak::ptr_eq(&self.conn, &Arc::downgrade(conn)))
+            .ok_or_else(|| RpcError::new(ErrorKind::Unavailable, "Native connection changed", None))
+    }
+
+    pub fn is_current(&self) -> bool { self.connection().is_ok() }
+
+    pub fn same_connection(&self, other: &Self) -> bool { Weak::ptr_eq(&self.conn, &other.conn) }
+
+    pub fn bind_browser_parent(&self, parent_id: TabId, generation: u64) -> Option<BrowserParent> {
+        if generation == 0 { return None; }
+        let conn = self.connection().ok()?;
+        Some(BrowserParent {
+            connection: self.clone(),
+            host_id: conn.hello.host_id.clone(),
+            parent_id,
+            generation,
+        })
+    }
+
+    pub fn identity(&self) -> Option<(String, u64)> {
+        let conn = self.connection().ok()?;
+        Some((conn.hello.host_id.clone(), conn.hello.conn_id))
+    }
+
+    async fn call<T: DeserializeOwned>(&self, feature: &str, method: &str, params: Value) -> Result<T, RpcError> {
+        let conn = self.connection()?;
+        if !conn.supports_feature(feature) {
+            return Err(RpcError::with_code(ErrorKind::Unavailable, "host_update_required", format!("host does not advertise {feature}"), None));
+        }
+        HostClient::call_typed_on(conn, method, params).await
+    }
+
+    pub(crate) async fn lock_browser_stream(&self) -> Result<tokio::sync::OwnedMutexGuard<()>, RpcError> {
+        // Order stops and replacements on this connection, even when two views overlap.
+        let guard = self.connection()?.browser_stream_control.clone().lock_owned().await;
+        self.connection()?;
+        Ok(guard)
+    }
+
+    pub(crate) fn register_browser_stream(
+        &self,
+        room_id: &str,
+        tab_id: &str,
+        scope: (u32, u32, u64),
+        private: bool,
+    ) -> Result<BrowserStreamSubscription, RpcError> {
+        let conn = self.connection()?;
+        let (send, frames) = watch::channel(None);
+        let send = Arc::new(send);
+        let sink = Arc::downgrade(&send);
+        *conn.browser_stream.lock().unwrap_or_else(|p| p.into_inner()) = Some(BrowserStreamSink {
+            room_id: room_id.into(),
+            tab_id: tab_id.into(),
+            scope,
+            private,
+            frames: send,
+        });
+        Ok(BrowserStreamSubscription { conn: self.conn.clone(), sink, frames })
+    }
+
+    pub(crate) fn abandon_browser_stream(
+        &self,
+        _order: &tokio::sync::OwnedMutexGuard<()>,
+        subscription: BrowserStreamSubscription,
+    ) {
+        use ddg_agents_proto::host::browser_live::{BROWSER_LIVE, BrowserLiveOp, BrowserLiveParams};
+        let Ok(conn) = self.connection() else { return; };
+        if !Weak::ptr_eq(&self.conn, &subscription.conn) { return; }
+        let slot = conn.browser_stream.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(sink) = slot.as_ref().filter(|sink| Weak::ptr_eq(&subscription.sink, &Arc::downgrade(&sink.frames))) else { return; };
+        // Queue the stop before releasing the subscription and its ordering lock. Waiting
+        // for another acknowledgement could stall a subsequent ownership operation.
+        let request = Request::new(conn.next_id.fetch_add(1, Ordering::Relaxed), BROWSER_LIVE,
+            json!(BrowserLiveParams {
+                room_id: sink.room_id.clone(), tab_id: sink.tab_id.clone(),
+                op: BrowserLiveOp::View { view: json!({"op":"unstream"}) },
+            }));
+        if let Ok(bytes) = serde_json::to_vec(&request)
+            && let Ok(frame) = encode_frame(CONTROL_CHANNEL, FrameKind::Data, &bytes)
+        {
+            let _ = conn.tx.send(frame);
+        }
+    }
+
+    fn browser_stream_notification(&self, params: Value) {
+        let Ok(conn) = self.connection() else { return; };
+        let slot = conn.browser_stream.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(sink) = slot.as_ref() else { return; };
+        let Ok(record) = serde_json::from_value::<BrowserStreamRecord>(params) else { return; };
+        if record.room_id == sink.room_id && record.tab_id == sink.tab_id
+            && let Some(frame) = crate::service_bridge::live::checked_stream_frame(record.view, sink.scope, sink.private)
+        {
+            sink.frames.send_replace(Some(Arc::new(frame)));
+        }
+    }
+
+    pub async fn browser_live_rpc(
+        &self,
+        params: ddg_agents_proto::host::browser_live::BrowserLiveParams,
+    ) -> Result<ddg_agents_proto::host::browser_live::BrowserLiveReply, RpcError> {
+        use ddg_agents_proto::host::browser_live::{BROWSER_LIVE, FEATURE_BROWSER_LIVE_V1};
+        let result = tokio::time::timeout(
+            Duration::from_secs(22),
+            self.call(FEATURE_BROWSER_LIVE_V1, BROWSER_LIVE, json!(params)),
+        ).await.map_err(|_| RpcError::new(ErrorKind::Unavailable, "Browser request timed out", None))?;
+        self.connection()?;
+        result
+    }
+
+    pub(crate) async fn wait_disconnected(&self) {
+        if let Ok(conn) = self.connection() {
+            conn.tx.closed().await;
+        }
+    }
+
+    pub async fn view_control_rpc<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T, RpcError> {
+        self.call(ddg_agents_proto::host::view_control::FEATURE_VIEW_CONTROL_V1, method, params).await
+    }
+
+    pub async fn browser_tabs_rpc<T: DeserializeOwned>(
+        &self,
+        save: bool,
+        params: Value,
+    ) -> Result<T, RpcError> {
+        use ddg_agents_proto::host::browser_tabs::{BROWSER_TABS_LIST, BROWSER_TABS_SAVE};
+        let method = if save { BROWSER_TABS_SAVE } else { BROWSER_TABS_LIST };
+        let result = tokio::time::timeout(
+            Duration::from_secs(22),
+            HostClient::call_typed_on(self.connection()?, method, params),
+        ).await.map_err(|_| RpcError::new(ErrorKind::Unavailable, "Browser tabs request timed out", None))?;
+        self.connection()?;
+        result
+    }
+}
+
+/// Browser authority captured from the Native operator's current parent view.
+#[derive(Clone)]
+pub struct BrowserParent {
+    connection: NativeConnection,
+    host_id: String,
+    parent_id: TabId,
+    generation: u64,
+}
+
+impl BrowserParent {
+    pub fn connection(&self) -> &NativeConnection { &self.connection }
+
+    pub fn is_current(&self) -> bool { self.connection.is_current() }
+
+    pub fn same_parent(&self, other: &Self) -> bool {
+        self.parent_id == other.parent_id && self.generation == other.generation
+            && self.connection.is_current() && other.connection.is_current()
+            && self.connection.same_connection(&other.connection)
+    }
+    /// Poll only while the current page has consent. Each consent needs a fresh
+    /// random grant; the caller must discard a reply if consent ends in flight.
+    pub async fn pointer_poll(
+        &self,
+        grant: &str,
+        mode: Option<BrowserAgentMode>,
+        completed: Option<BrowserAgentCompletion>,
+        stop: bool,
+    ) -> Result<BrowserPointerPollResult, RpcError> {
+        let conn = self.connection.connection()?;
+        let params = BrowserPointerPollParams {
+            host_id: self.host_id.clone(),
+            parent_id: self.parent_id.clone(),
+            generation: self.generation.try_into().expect("binding requires nonzero generation"),
+            grant: grant.to_owned(),
+            mode,
+            completed,
+            stop,
+        };
+        let result: BrowserPointerPollResult = HostClient::call_typed_on(
+            conn, "host.browser_pointer_poll", json!(params),
+        ).await?;
+        self.connection.connection()?;
+        if result.action.is_some_and(|action| !action.is_normalized() || mode == Some(BrowserAgentMode::Observe))
+            || result.request.as_ref().is_some_and(|work| {
+                !(1..=ddg_agents_proto::host::BROWSER_AGENT_MAX_SEQUENCE).contains(&work.id)
+                    || !work.request.allowed(mode) || !work.request.valid()
+            })
+        {
+            return Err(RpcError::new(ErrorKind::Internal, "invalid browser poll response", None));
+        }
+        Ok(result)
     }
 }
 
@@ -517,7 +780,7 @@ impl HostClient {
             deferred_tab_credit,
             event_tx,
         });
-        let done_rx = client.install_transport(transport);
+        let (done_rx, _) = client.install_transport(transport, false);
         let c = client.clone();
         tokio::spawn(async move {
             let reason = done_rx.await.unwrap_or_else(|_| "connection closed".into());
@@ -576,10 +839,10 @@ impl HostClient {
                 let result = tokio::select! {
                     biased;
                     _ = c.closed_signal.notified() => break,
-                    result = crate::dial::dial_scoped(&pinned_profile, &client_id, DialPolicy::Standard, operator.as_ref()) => result,
+                    result = crate::dial::dial_scoped_inner(&pinned_profile, &client_id, DialPolicy::Standard, operator.as_ref(), true) => result,
                 };
                 match result {
-                    Ok(transport) => {
+                    Ok((transport, catalog_sent)) => {
                         if c.closed.load(Ordering::Relaxed) {
                             break;
                         }
@@ -588,21 +851,8 @@ impl HostClient {
                         if pinned_profile.expected_host_id.is_none() {
                             pinned_profile.expected_host_id = Some(transport.hello.host_id.clone());
                         }
-                        let mut done_rx = c.install_transport(transport);
-                        let subscribe = async {
-                            let mut delays = [250, 500].into_iter();
-                            while !c.closed.load(Ordering::Relaxed) {
-                                // The reader publishes the initial catalog in wire order.
-                                match c.catalog_subscribe().await {
-                                    Ok(_) => return Ok(()),
-                                    Err(err) => match delays.next() {
-                                        Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
-                                        None => return Err(err),
-                                    },
-                                }
-                            }
-                            Ok(())
-                        };
+                        let (mut done_rx, initial_catalog) = c.install_transport(transport, catalog_sent);
+                        let subscribe = c.subscribe_managed_catalog(initial_catalog);
                         let reason = tokio::select! {
                             biased;
                             reason = &mut done_rx => reason.unwrap_or_else(|_| "disconnected".into()),
@@ -663,6 +913,7 @@ impl HostClient {
                                 break;
                             }
                             DialErrorKind::Unavailable => {
+                                backoff = backoff.max(err.retry_floor);
                                 attempt += 1;
                                 c.set_state(ConnectionState::Reconnecting {
                                     attempt,
@@ -769,6 +1020,18 @@ impl HostClient {
             .ok_or_else(|| RpcError::new(ErrorKind::Unavailable, "not connected to host", None))
     }
 
+    pub fn pin_native_connection(self: &Arc<Self>, host_id: &str, conn_id: u64) -> Option<NativeConnection> {
+        let conn = self.connection()?;
+        if conn.hello.host_id != host_id || conn.hello.conn_id != conn_id { return None; }
+        Some(NativeConnection { client: Arc::downgrade(self), conn: Arc::downgrade(&conn) })
+    }
+
+    pub fn bind_browser_parent(
+        self: &Arc<Self>, host_id: &str, conn_id: u64, parent_id: TabId, generation: u64,
+    ) -> Option<BrowserParent> {
+        self.pin_native_connection(host_id, conn_id)?.bind_browser_parent(parent_id, generation)
+    }
+
     /// Capture the connection before asking for approval. Never obtain a new
     /// stager for an already approved batch after a reconnect.
     pub fn attachment_stager(self: &Arc<Self>) -> Result<AttachmentStager, AttachmentStageError> {
@@ -819,15 +1082,24 @@ impl HostClient {
     fn install_transport(
         self: &Arc<Self>,
         transport: FramedTransport,
-    ) -> oneshot::Receiver<String> {
+        catalog_sent: bool,
+    ) -> (oneshot::Receiver<String>, Option<InitialCatalog>) {
         let FramedTransport {
             hello,
             mut reader,
             mut writer,
-            guard,
         } = transport;
         let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let pending = Arc::new(PendingCalls::default());
+        // A catalog reply may already be buffered behind the validated hello.
+        let initial_catalog = catalog_sent.then(|| {
+            let (tx, rx) = oneshot::channel();
+            let (events, _) = broadcast::channel(16);
+            pending.lock().unwrap_or_else(|p| p.into_inner()).insert(
+                INITIAL_CATALOG_ID, (tx, PendingAttach::CatalogSub(events, true)),
+            );
+            (pending.clone(), rx)
+        });
         let channels: Arc<Mutex<HashMap<u32, ChannelKind>>> = Arc::new(Mutex::new(HashMap::new()));
         let shutdown = Arc::new(Notify::new());
 
@@ -835,8 +1107,10 @@ impl HostClient {
             hello: hello.clone(),
             tx: tx.clone(),
             pending: pending.clone(),
+            browser_stream: Mutex::new(None),
+            browser_stream_control: Arc::default(),
             channels: channels.clone(),
-            next_id: AtomicU64::new(2),
+            next_id: AtomicU64::new(INITIAL_CATALOG_ID + u64::from(catalog_sent)),
             shutdown: shutdown.clone(),
         });
         let conn = Arc::downgrade(&active);
@@ -858,6 +1132,7 @@ impl HostClient {
 
         let (done_tx, done_rx) = oneshot::channel();
         let event_tx = self.event_tx.clone();
+        let native_conn = NativeConnection { client: Arc::downgrade(self), conn: conn.clone() };
 
         let mut writer_task = tokio::spawn(async move {
             while let Some(frame) = rx.recv().await {
@@ -918,10 +1193,20 @@ impl HostClient {
                                         send_close(&tx, ch);
                                     }
                                 }
-                            } else if let Ok(note) = serde_json::from_value::<Notification>(val)
-                                && let Some(event) = host_notification(note, false)
-                            {
-                                let _ = event_tx.send(event);
+                            } else if let Ok(note) = serde_json::from_value::<Notification>(val) {
+                                if note.method == BROWSER_STREAM_NOTIFICATION {
+                                    if note.jsonrpc == JSONRPC_VERSION {
+                                        native_conn.browser_stream_notification(note.params);
+                                    }
+                                    continue;
+                                }
+                                let event = if note.method == ddg_agents_proto::host::view_control::VIEW_CONTROL_PENDING {
+                                    serde_json::from_value(note.params).ok()
+                                        .map(|ticket| HostEvent::ViewControlPending(native_conn.clone(), ticket))
+                                } else {
+                                    host_notification(note, false)
+                                };
+                                if let Some(event) = event { let _ = event_tx.send(event); }
                             }
                         }
                         continue;
@@ -1077,6 +1362,9 @@ impl HostClient {
                 _ = &mut writer_task => None,
             };
             pending.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            if let Some(conn) = conn.upgrade() {
+                conn.browser_stream.lock().unwrap_or_else(|p| p.into_inner()).take();
+            }
             channels.lock().unwrap_or_else(|p| p.into_inner()).clear();
             let reason = if let Some(reason) = reason {
                 writer_task.abort();
@@ -1086,11 +1374,10 @@ impl HostClient {
                 "stream writer closed".into()
             };
             drop(reader);
-            drop(guard);
             let _ = done_tx.send(reason);
         });
 
-        done_rx
+        (done_rx, initial_catalog)
     }
 
     /// Explicitly grants consumed or discarded bytes, up to the receipt's remaining bytes.
@@ -1243,10 +1530,20 @@ impl HostClient {
             ));
         }
         on_enqueued();
+        Self::wait_for_response(&conn.pending, id, method, timeout, rx).await
+    }
+
+    async fn wait_for_response(
+        pending: &PendingCalls,
+        id: u64,
+        method: &str,
+        timeout: Duration,
+        rx: oneshot::Receiver<Response>,
+    ) -> Result<Response, RpcError> {
         tokio::time::timeout(timeout, rx)
             .await
             .map_err(|_| {
-                conn.pending
+                pending
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(&id);
@@ -1327,6 +1624,20 @@ impl HostClient {
         decode_result(value)
     }
 
+    pub async fn session_write(&self, params: SessionWriteParams) -> Result<SessionWriteResult, RpcError> {
+        let conn = self.require_connection()?;
+        if !conn.supports_feature("session_write_guarded_v1") {
+            return Err(RpcError::with_code(
+                ErrorKind::PermissionDenied,
+                "host_update_required",
+                "host does not advertise session_write_guarded_v1; no input was sent",
+                None,
+            ));
+        }
+        // Use the connection whose hello was checked; never retry on a replacement.
+        Self::call_typed_on(conn, "host.session_write", json!(params)).await
+    }
+
     pub async fn call<T: DeserializeOwned>(
         &self,
         method: &str,
@@ -1342,6 +1653,31 @@ impl HostClient {
 
     pub async fn discover(&self) -> Result<Value, RpcError> {
         self.call_raw("rpc.discover", json!({})).await
+    }
+
+    async fn subscribe_managed_catalog(
+        &self,
+        mut initial_catalog: Option<InitialCatalog>,
+    ) -> Result<(), RpcError> {
+        let mut delays = [250, 500].into_iter();
+        while !self.closed.load(Ordering::Relaxed) {
+            // The reader attaches the stream and publishes the snapshot in wire order.
+            let result = if let Some((pending, rx)) = initial_catalog.take() {
+                Self::wait_for_response(&pending, INITIAL_CATALOG_ID, CATALOG_SUBSCRIBE, RPC_TIMEOUT, rx)
+                    .await
+                    .and_then(|response| response.error.map_or(Ok(()), Err))
+            } else {
+                self.catalog_subscribe().await.map(|_| ())
+            };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(err) => match delays.next() {
+                    Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+                    None => return Err(err),
+                },
+            }
+        }
+        Ok(())
     }
 
     pub async fn catalog_subscribe(&self) -> Result<CatalogSubscription, RpcError> {
@@ -1369,7 +1705,7 @@ impl HostClient {
     async fn catalog_subscribe_on(conn: Arc<ActiveConn>, publish: bool) -> Result<CatalogSubscription, RpcError> {
         let (events, updates) = broadcast::channel(16);
         let (_, value) = Self::call_on(
-            conn, "host.catalog_subscribe", json!({}), PendingAttach::CatalogSub(events, publish), RPC_TIMEOUT,
+            conn, CATALOG_SUBSCRIBE, json!({}), PendingAttach::CatalogSub(events, publish), RPC_TIMEOUT,
         ).await?;
         let CatalogSubscribeResult {
             seq,
@@ -1417,16 +1753,6 @@ impl HostClient {
         .await
     }
 
-    pub async fn msg_subscribe(
-        &self,
-        params: MsgSubscribeParams,
-    ) -> Result<MessageStreamHandle, RpcError> {
-        self.open_ndjson("host.msg_subscribe", json!(params), |value| {
-            decode_result::<MsgSubscribeResult>(value).map(|result| result.channel)
-        })
-        .await
-    }
-
     async fn open_ndjson<T>(
         &self,
         method: &str,
@@ -1438,14 +1764,6 @@ impl HostClient {
             .call_internal(method, params, PendingAttach::Ndjson(ingress), RPC_TIMEOUT)
             .await?;
         Ok(NdjsonStream::new(connection, channel(value)?, rx))
-    }
-
-    pub async fn msg_recv(&self, params: MsgRecvParams) -> Result<MsgRecvResult, RpcError> {
-        let timeout = RPC_TIMEOUT + Duration::from_millis(params.wait_ms);
-        let (_, value) = self
-            .call_internal("host.msg_recv", json!(params), PendingAttach::None, timeout)
-            .await?;
-        decode_result(value)
     }
 
     pub async fn room_create(
@@ -1582,6 +1900,7 @@ impl HostClient {
         let conn = self.require_connection()?;
         conn.check_agent_profile(params.agent_profile.is_some())?;
         params.default_size &= conn.supports_feature(FEATURE_DEFAULT_SIZE_FIT_V1);
+        params.as_child &= conn.supports_feature(FEATURE_TAB_SPLIT_AS_CHILD_V1);
         Self::call_typed_on(conn, "host.tab_split", json!(params)).await
     }
 
@@ -1728,24 +2047,10 @@ impl HostClient {
         self.call(
             "host.tab_write",
             json!(TabWriteParams {
+                expect_agent_pid: None,
                 tab_id,
                 data_b64,
                 expect_run_generation,
-            }),
-        )
-        .await
-    }
-
-    pub async fn tab_msg_send(
-        &self,
-        to_session_id: TabId,
-        data_b64: String,
-    ) -> Result<MsgSendResult, RpcError> {
-        self.call(
-            "host.tab_msg_send",
-            json!(TabMsgSendParams {
-                to_session_id,
-                data_b64,
             }),
         )
         .await
@@ -1994,8 +2299,8 @@ host_rpc_methods! { call;
     session_close: SessionCloseParams => SessionCloseResult,
     session_restart: SessionRestartParams => SessionRestartResult,
     session_screen: SessionScreenParams => SessionScreenResult,
-    session_write: SessionWriteParams => SessionWriteResult,
-    msg_send: MsgSendParams => MsgSendResult,
+    browser_pointer_send: BrowserPointerSendParams => BrowserPointerSendResult,
+    browser_agent_request: BrowserAgentSendParams => BrowserAgentResult,
     plugin_badges_get: PluginBadgesGetParams => PluginBadgesGetResult,
     plugin_action_run: PluginActionRunParams => PluginActionRunResult,
     plugin_overlay_close: PluginOverlayCloseParams => PluginOverlayCloseResult,
@@ -2092,7 +2397,7 @@ impl AttachmentStager {
             || approved.items.len() != bytes.len()
             || approved.items.iter().zip(bytes).any(|(item, bytes)| {
                 item.byte_len != bytes.len() as u64
-                    || item.sha256 != crate::install::sha256_hex(bytes)
+                    || ddg_agents_update::integrity::verify_sha256(&bytes[..], &item.sha256).is_err()
             })
         {
             return Err(Stage::InvalidBatch);
@@ -2488,7 +2793,6 @@ fn host_notification(note: Notification, catalog_channel: bool) -> Option<HostEv
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dial::TransportGuard;
     use ddg_agents_proto::frame::{Frame, INITIAL_CREDIT};
     use ddg_agents_proto::host::RelayFrame;
     use ddg_agents_proto::terminal::CloseReason;
@@ -2645,6 +2949,65 @@ mod tests {
         std::fs::remove_dir(dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn managed_pipelined_catalog_delivers_buffered_events_and_retries_errors() {
+        for fail_initial in [false, true] {
+            let (client, mut events, _old_peer) = mock_client();
+            let hello = client.hello().unwrap();
+            client.clear_active();
+            let (io, mut peer) = duplex(4096);
+            let (reader, writer) = split(io);
+            let catalog = Catalog::empty("peer");
+            let reply = if fail_initial {
+                Response::err(json!(2), RpcError::new(ErrorKind::Internal, "retry", None))
+            } else {
+                Response::ok(json!(2), json!({"catalog": catalog, "seq": 1, "channel": 5}))
+            };
+            peer.write_all(&Frame::data(CONTROL_CHANNEL, serde_json::to_vec(&reply).unwrap()).encode().unwrap())
+                .await.unwrap();
+            if !fail_initial {
+                notify(&mut peer, 5, "host.catalog_changed", json!({"catalog": catalog, "seq": 2})).await;
+            }
+            let (_done, initial) = client.install_transport(FramedTransport {
+                hello,
+                reader: BufReader::new(Box::new(reader)),
+                writer: Box::new(writer),
+            }, true);
+            assert!(matches!(event(&mut events).await, HostEvent::StateChanged(ConnectionState::Connected { .. })));
+            assert!(matches!(event(&mut events).await, HostEvent::VersionInfo { .. }));
+            let check = async {
+                if fail_initial {
+                    let frame = read_frame(&mut peer).await;
+                    let request: Request = serde_json::from_slice(&frame.payload).unwrap();
+                    assert_eq!((request.id, request.method.as_str(), request.params), (json!(3), CATALOG_SUBSCRIBE, json!({})));
+                    let reply = Response::ok(json!(3), json!({"catalog": catalog, "seq": 1, "channel": 5}));
+                    peer.write_all(&Frame::data(CONTROL_CHANNEL, serde_json::to_vec(&reply).unwrap()).encode().unwrap())
+                        .await.unwrap();
+                    notify(&mut peer, 5, "host.catalog_changed", json!({"catalog": catalog, "seq": 2})).await;
+                }
+                assert!(matches!(event(&mut events).await, HostEvent::CatalogSubscribed { seq: 1, .. }));
+                assert!(matches!(event(&mut events).await, HostEvent::CatalogChanged { seq: 2, .. }));
+                let credit = read_frame(&mut peer).await;
+                assert_eq!((credit.channel, credit.kind), (5, FrameKind::Credit));
+            };
+            let (result, ()) = tokio::join!(client.subscribe_managed_catalog(initial), check);
+            result.unwrap();
+            let ping = client.call_raw("ping", json!({}));
+            let serve = async {
+                let frame = read_frame(&mut peer).await;
+                let request: Request = serde_json::from_slice(&frame.payload).unwrap();
+                assert_eq!(request.method, "ping");
+                assert_eq!(request.id, json!(if fail_initial { 4 } else { 3 }));
+                let reply = Response::ok(request.id, json!(true));
+                peer.write_all(&Frame::data(CONTROL_CHANNEL, serde_json::to_vec(&reply).unwrap()).encode().unwrap())
+                    .await.unwrap();
+            };
+            let (result, ()) = tokio::join!(ping, serve);
+            assert_eq!(result.unwrap(), json!(true));
+            client.close();
+        }
+    }
+
     fn mock_client() -> (
         Arc<HostClient>,
         mpsc::UnboundedReceiver<HostEvent>,
@@ -2714,7 +3077,7 @@ mod tests {
     fn install_mock_connection_with_id(client: &Arc<HostClient>, features: Vec<String>, conn_id: u64) -> DuplexStream {
         let (client_io, peer) = duplex(32 * 1024);
         let (reader, writer) = split(client_io);
-        let _done = client.install_transport(FramedTransport {
+        let (_done, _) = client.install_transport(FramedTransport {
             hello: HostHelloResult {
                 protocol_version: 1,
                 host_id: client
@@ -2734,8 +3097,7 @@ mod tests {
             },
             reader: BufReader::new(Box::new(reader)),
             writer: Box::new(writer),
-            guard: TransportGuard::default(),
-        });
+        }, false);
         peer
     }
 
@@ -2754,6 +3116,304 @@ mod tests {
         })
         .await
         .expect("frame timed out")
+    }
+
+
+    #[tokio::test]
+    async fn session_write_requires_guarded_feature_on_the_current_connection() {
+        let (client, _events, mut peer) =
+            mock_client_with_features(vec!["session_write_guarded_v1".into()]);
+        let params = SessionWriteParams {
+            session_token: "mock-credential".into(),
+            session_id: "ses_test".into(),
+            host_id: None,
+            data_b64: "aGk=".into(),
+            expect_run_generation: Some(7),
+        };
+        let (result, ()) = tokio::join!(
+            client.session_write(params.clone()),
+            rpc_reply(&mut peer, "host.session_write", json!(params),
+                json!({"byte_len":2,"run_generation":7})),
+        );
+        assert_eq!(result.unwrap(), SessionWriteResult { byte_len: 2, run_generation: 7 });
+
+        client.clear_active();
+        let mut legacy = install_mock_connection(&client, vec![]);
+        let error = client.session_write(params).await.unwrap_err();
+        assert_eq!(error.data.code.as_deref(), Some("host_update_required"));
+        assert!(tokio::time::timeout(Duration::from_millis(20), legacy.read_u8()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn view_control_and_browser_binding_reject_a_reused_numeric_connection_id() {
+        use ddg_agents_proto::host::view_control::*;
+        let (client, mut events, mut peer) = mock_client();
+        let browser = client.bind_browser_parent("peer", 1, "ses_bound".into(), 7).unwrap();
+        let ticket = ViewControlTicket { conn_id: 1, request: "test".into() };
+        let note = Notification::new(VIEW_CONTROL_PENDING, json!(ticket));
+        peer.write_all(&encode_frame(CONTROL_CHANNEL, FrameKind::Data, &serde_json::to_vec(&note).unwrap()).unwrap()).await.unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), events.recv()).await.unwrap().unwrap();
+        let HostEvent::ViewControlPending(old, _) = event else { panic!("unexpected event: {event:?}") };
+        client.clear_active();
+        let _replacement = install_mock_connection(&client, vec![FEATURE_VIEW_CONTROL_V1.into()]);
+        let fresh = client.pin_native_connection("peer", 1).unwrap();
+        assert!(fresh.is_current());
+        assert!(!fresh.same_connection(&old));
+        assert!(old.view_control_rpc::<Value>(VIEW_CONTROL_CLAIM, json!(ticket)).await.is_err());
+        assert!(old.view_control_rpc::<Value>(VIEW_CONTROL_ACK, json!({})).await.is_err());
+        let fresh_browser = client.bind_browser_parent("peer", 1, "ses_bound".into(), 7).unwrap();
+        assert!(!browser.is_current());
+        assert!(!browser.same_parent(&fresh_browser));
+        assert!(fresh_browser.same_parent(&fresh_browser));
+    }
+
+    #[tokio::test]
+    async fn service_bridge_host_live_needs_feature_and_explicit_private_takeover() {
+        use crate::service_bridge::{BrowserViewOp, browser_control, live::{LiveMode, LiveTab, host_view}};
+        use ddg_agents_proto::host::browser_live::*;
+        let (client, _events, _peer) = mock_client();
+        let old = client.pin_native_connection("peer", 1).unwrap();
+        let params = || BrowserLiveParams { room_id: "rm_test".into(), tab_id: "browser_test".into(), op: BrowserLiveOp::Attach };
+        assert_eq!(old.browser_live_rpc(params()).await.err().unwrap().data.code.as_deref(), Some("host_update_required"));
+        let mut peer = install_mock_connection(&client, vec![FEATURE_BROWSER_LIVE_V1.into()]);
+        assert!(old.browser_live_rpc(params()).await.is_err());
+        let tab = LiveTab { connection: client.pin_native_connection("peer", 1).unwrap(), room_id: "rm_test".into(), tab_id: "browser_test".into() };
+        let wire = |fields: Value| {
+            let mut params = json!({"room_id":"rm_test","tab_id":"browser_test"});
+            params.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            params
+        };
+        let (browser, commands) = browser_control();
+        let (stop, stopped) = oneshot::channel();
+        let (mut live, run) = host_view(tab, false, stopped, commands);
+        let task = tokio::spawn(run);
+        rpc_reply(&mut peer, BROWSER_LIVE, wire(json!({"op":"attach"})), json!({"mode":"private"})).await;
+        live.status.changed().await.unwrap();
+        assert_eq!(live.status.borrow().mode, LiveMode::Private);
+        assert!(!live.status.borrow().viewable);
+        assert!(live.submit(BrowserLiveOp::Private).is_some());
+        rpc_reply(&mut peer, BROWSER_LIVE, wire(json!({"op":"private"})), json!({"mode":"private"})).await;
+        live.status.wait_for(|status| status.viewable && !status.busy).await.unwrap();
+        browser.view(BrowserViewOp::Key { target: "page", key: "Enter", modifiers: 0 }).unwrap();
+        rpc_reply(&mut peer, BROWSER_LIVE, wire(json!({"op":"view","view":{"op":"key","target":"page","key":"Enter","modifiers":0}})), json!({"mode":"private","rtc":true})).await;
+        // A malformed action acknowledgement may retire RTC, but never resends the key.
+        rpc_reply(&mut peer, BROWSER_LIVE, wire(json!({"op":"stop"})), json!({"mode":"private"})).await;
+        live.status.wait_for(|status| status.error.is_some_and(|error| error.contains("not retried"))).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(20), peer.read_u8()).await.is_err());
+        stop.send(()).unwrap();
+        task.await.unwrap();
+    }
+
+    mod service_bridge {
+        use super::*;
+        use crate::service_bridge::{BrowserViewOp, browser_control, live::{LiveTab, host_view}};
+        use ddg_agents_proto::host::browser_live::*;
+
+        fn browser_wire(op: Value) -> Value {
+            let mut params = json!({"room_id":"rm_test","tab_id":"browser_test"});
+            params.as_object_mut().unwrap().extend(op.as_object().unwrap().clone());
+            params
+        }
+
+        fn view_wire(view: Value) -> Value {
+            browser_wire(json!({"op":"view", "view":view}))
+        }
+
+        fn stream_record(capture_id: u64) -> Value {
+            json!({"room_id":"rm_test", "tab_id":"browser_test", "view":{
+                "target":"page", "url":"https://secret.example/", "title":"secret", "width":640, "height":480,
+                "jpeg":"/9j/2Q==", "tabs":[{"target":"page","title":"secret"}], "captureId":capture_id,
+                "pointer_epoch":5, "annotation_revision":7,
+            }})
+        }
+
+        async fn reply_frame(peer: &mut DuplexStream, id: Value, result: Value) {
+            let reply = Response::ok(id, result);
+            peer.write_all(&encode_frame(CONTROL_CHANNEL, FrameKind::Data, &serde_json::to_vec(&reply).unwrap()).unwrap()).await.unwrap();
+        }
+
+        async fn stream_note(peer: &mut DuplexStream, params: Value) {
+            notify(peer, CONTROL_CHANNEL, BROWSER_STREAM_NOTIFICATION, params).await;
+        }
+
+        #[tokio::test]
+        async fn private_stream_keeps_initial_frame_and_renders_during_sustained_slow_moves() {
+            let (client, _, _) = mock_client();
+            let mut peer = install_mock_connection(&client, vec![FEATURE_BROWSER_LIVE_V1.into()]);
+            let tab = LiveTab { connection: client.pin_native_connection("peer", 1).unwrap(), room_id: "rm_test".into(), tab_id: "browser_test".into() };
+            let (browser, commands) = browser_control();
+            let (stop, stopped) = oneshot::channel();
+            let (mut live, run) = host_view(tab, false, stopped, commands);
+            let task = tokio::spawn(run);
+            let mut frames = browser.frames.clone();
+            rpc_reply(&mut peer, BROWSER_LIVE, browser_wire(json!({"op":"attach"})), json!({"mode":"private"})).await;
+            live.status.wait_for(|s| !s.busy).await.unwrap();
+            assert!(!live.status.borrow().viewable);
+            live.submit(BrowserLiveOp::Private).unwrap();
+            rpc_reply(&mut peer, BROWSER_LIVE, browser_wire(json!({"op":"private"})), json!({"mode":"private"})).await;
+            live.status.wait_for(|s| s.viewable && !s.busy).await.unwrap();
+
+            browser.view(BrowserViewOp::Stream { width: 640, height: 480, capture_id: 12 }).unwrap();
+            let request: Request = serde_json::from_slice(&read_frame(&mut peer).await.payload).unwrap();
+            assert_eq!(request.method, BROWSER_LIVE);
+            assert_eq!(request.params, view_wire(json!({"op":"stream","width":640,"height":480,"captureId":12})));
+            stream_note(&mut peer, stream_record(12)).await;
+            assert!(tokio::time::timeout(Duration::from_millis(20), frames.wait_for(|s| s.frame.is_some())).await.is_err());
+            reply_frame(&mut peer, request.id, json!({"mode":"private"})).await;
+            for i in 0..=6 {
+                if i != 0 {
+                    // The next move is already queued when this one starts, and its RPC will
+                    // not complete until after the frame has been rendered.
+                    let request: Request = serde_json::from_slice(&read_frame(&mut peer).await.payload).unwrap();
+                    assert_eq!(request.params["view"]["op"], "move");
+                    let mut wrong_width = stream_record(12);
+                    wrong_width["view"]["width"] = json!(641);
+                    let mut wrong_room = stream_record(12);
+                    wrong_room["room_id"] = json!("rm_other");
+                    let mut wrong_tab = stream_record(12);
+                    wrong_tab["tab_id"] = json!("browser_other");
+                    for wrong in [stream_record(99), wrong_width, wrong_room, wrong_tab] {
+                        stream_note(&mut peer, wrong).await;
+                    }
+                    assert!(tokio::time::timeout(Duration::from_millis(10), frames.wait_for(|s| s.frame.is_some())).await.is_err());
+                    stream_note(&mut peer, stream_record(12)).await;
+                    let slot = tokio::time::timeout(Duration::from_secs(2), frames.wait_for(|s| s.frame.is_some())).await.unwrap().unwrap();
+                    assert_eq!(slot.frame.as_ref().unwrap().capture_id, Some(12));
+                    drop(slot);
+                    reply_frame(&mut peer, request.id, json!({"mode":"private"})).await;
+                }
+                let frame = tokio::time::timeout(Duration::from_secs(2), frames.wait_for(|s| s.frame.is_some())).await.unwrap().unwrap().frame.clone().unwrap();
+                assert!(frame.url.is_empty() && frame.title.is_empty() && frame.tabs.is_empty());
+                assert!(frame.annotation_revision.is_none() && frame.pointer_epoch.is_none());
+                browser.release_frame(&frame);
+                if i == 0 {
+                    for _ in 0..6 {
+                        browser.view(BrowserViewOp::Move { target: "page", x: 1., y: 1. }).unwrap();
+                    }
+                }
+            }
+            browser.view(BrowserViewOp::Unstream).unwrap();
+            rpc_reply(&mut peer, BROWSER_LIVE, view_wire(json!({"op":"unstream"})), json!({"mode":"private"})).await;
+            stream_note(&mut peer, stream_record(12)).await;
+            assert!(tokio::time::timeout(Duration::from_millis(20), frames.wait_for(|s| s.frame.is_some())).await.is_err());
+            stop.send(()).unwrap();
+            task.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn queued_hide_and_arm_explicitly_stop_without_disarming_handoff() {
+            let (client, _, _) = mock_client();
+            let mut peer = install_mock_connection(&client, vec![FEATURE_BROWSER_LIVE_V1.into()]);
+            let tab = LiveTab { connection: client.pin_native_connection("peer", 1).unwrap(), room_id: "rm_test".into(), tab_id: "browser_test".into() };
+            let (browser, commands) = browser_control();
+            let (stop, stopped) = oneshot::channel();
+            let (mut live, run) = host_view(tab, true, stopped, commands);
+            let task = tokio::spawn(run);
+            rpc_reply(&mut peer, BROWSER_LIVE, browser_wire(json!({"op":"attach"})), json!({"mode":"user"})).await;
+            live.status.wait_for(|s| s.viewable).await.unwrap();
+            browser.view(BrowserViewOp::Stream { width: 640, height: 480, capture_id: 13 }).unwrap();
+            rpc_reply(&mut peer, BROWSER_LIVE, view_wire(json!({"op":"stream","width":640,"height":480,"captureId":13})), json!({"mode":"user"})).await;
+            let sequence = live.submit(BrowserLiveOp::Arm { session_id: "ses_test".into(), run_generation: 1, this_device: false, resume_url: None }).unwrap();
+            browser.view(BrowserViewOp::Unstream).unwrap();
+            rpc_reply(&mut peer, BROWSER_LIVE, view_wire(json!({"op":"unstream"})), json!({"mode":"user"})).await;
+            rpc_reply(&mut peer, BROWSER_LIVE, browser_wire(json!({"op":"arm","session_id":"ses_test","run_generation":1,"this_device":false,"resume_url":null})), json!({"mode":"armed"})).await;
+            live.status.wait_for(|s| s.completed == sequence && s.viewable).await.unwrap();
+            stop.send(()).unwrap();
+            task.await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(20), peer.read_u8()).await.is_err());
+        }
+
+        #[tokio::test]
+        async fn failed_or_malformed_start_queues_stop_without_waiting_for_its_ack() {
+            let (client, _, _) = mock_client();
+            let mut peer = install_mock_connection(&client, vec![FEATURE_BROWSER_LIVE_V1.into()]);
+            let tab = LiveTab { connection: client.pin_native_connection("peer", 1).unwrap(), room_id: "rm_test".into(), tab_id: "browser_test".into() };
+            let (browser, commands) = browser_control();
+            let (stop, stopped) = oneshot::channel();
+            let (mut live, run) = host_view(tab, false, stopped, commands);
+            let task = tokio::spawn(run);
+            rpc_reply(&mut peer, BROWSER_LIVE, browser_wire(json!({"op":"attach"})), json!({"mode":"user"})).await;
+            live.status.wait_for(|s| s.viewable).await.unwrap();
+            for (capture_id, malformed) in [(15, false), (16, true)] {
+                browser.view(BrowserViewOp::Stream { width: 640, height: 480, capture_id }).unwrap();
+                let req: Request = serde_json::from_slice(&read_frame(&mut peer).await.payload).unwrap();
+                assert_eq!(req.params["view"]["captureId"], capture_id);
+                stream_note(&mut peer, stream_record(capture_id)).await;
+                let response = if malformed {
+                    Response::ok(req.id, json!({"mode":"user","rtc":true}))
+                } else {
+                    Response::err(req.id, RpcError::new(ErrorKind::Unavailable, "start outcome unknown", None))
+                };
+                peer.write_all(&encode_frame(CONTROL_CHANNEL, FrameKind::Data, &serde_json::to_vec(&response).unwrap()).unwrap()).await.unwrap();
+                let cleanup: Request = serde_json::from_slice(&read_frame(&mut peer).await.payload).unwrap();
+                assert_eq!(cleanup.method, BROWSER_LIVE);
+                assert_eq!(cleanup.params, view_wire(json!({"op":"unstream"})));
+                assert!(browser.frames.borrow().frame.is_none());
+                // Withhold the cleanup ack on purpose. Ownership RPCs still make progress.
+                let sequence = live.submit(BrowserLiveOp::User).unwrap();
+                rpc_reply(&mut peer, BROWSER_LIVE, browser_wire(json!({"op":"user"})), json!({"mode":"user"})).await;
+                live.status.wait_for(|s| s.completed == sequence).await.unwrap();
+                assert!(browser.frames.borrow().frame.is_none());
+            }
+            stop.send(()).unwrap();
+            task.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn reused_numeric_connection_id_cannot_deliver_or_unregister_replacement_stream() {
+            let (client, _, mut old_peer) = mock_client();
+            let old = client.pin_native_connection("peer", 1).unwrap();
+            let old_stream = old.register_browser_stream("rm_test", "browser_test", (640, 480, 14), false).unwrap();
+            let mut replacement = install_mock_connection(&client, vec![FEATURE_BROWSER_LIVE_V1.into()]);
+            let fresh = client.pin_native_connection("peer", 1).unwrap();
+            let mut stream = fresh.register_browser_stream("rm_test", "browser_test", (640, 480, 14), false).unwrap();
+            drop(old_stream);
+            stream_note(&mut old_peer, stream_record(14)).await;
+            assert!(tokio::time::timeout(Duration::from_millis(20), stream.frames.changed()).await.is_err());
+            stream_note(&mut replacement, stream_record(14)).await;
+            tokio::time::timeout(Duration::from_secs(2), stream.frames.changed()).await.unwrap().unwrap();
+            assert!(stream.frames.borrow().is_some());
+            drop(replacement);
+            assert!(tokio::time::timeout(Duration::from_secs(2), stream.frames.changed()).await.unwrap().is_err());
+            assert!(!stream.registered());
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_pointer_poll_is_bound_and_validates_coordinates() {
+        let (client, _events, mut peer) = mock_client();
+        assert!(client.bind_browser_parent("wrong", 1, "ses_bound".into(), 7).is_none());
+        assert!(client.bind_browser_parent("peer", 2, "ses_bound".into(), 7).is_none());
+        assert!(client.bind_browser_parent("peer", 1, "ses_bound".into(), 0).is_none());
+        let binding = client.bind_browser_parent("peer", 1, "ses_bound".into(), 7).unwrap().clone();
+        let params = json!({"hostId": "peer", "parentId": "ses_bound", "generation": 7, "grant": "random-grant"});
+        for (action, want) in [
+            (Value::Null, None),
+            (json!({"click": true, "x": 0.375, "y": 0.75}), Some((true, 0.375, 0.75))),
+        ] {
+            let (result, ()) = tokio::join!(
+                binding.pointer_poll("random-grant", None, None, false),
+                rpc_reply(&mut peer, "host.browser_pointer_poll", params.clone(), json!({"action": action})),
+            );
+            assert_eq!(result.unwrap().action.map(|a| (a.click, a.x, a.y)), want);
+        }
+        let (result, ()) = tokio::join!(
+            binding.pointer_poll("random-grant", None, None, false),
+            rpc_reply(&mut peer, "host.browser_pointer_poll", params.clone(), json!({"action": {"click": false, "x": 1, "y": 0}})),
+        );
+        assert!(result.is_err());
+
+        let (result, mut replacement) = tokio::join!(binding.pointer_poll("random-grant", None, None, false), async {
+            let frame = read_frame(&mut peer).await;
+            let request: Request = serde_json::from_slice(&frame.payload).unwrap();
+            let replacement = install_mock_connection(&client, vec![]);
+            let response = Response::ok(request.id, json!({"action": {"click": true, "x": 0, "y": 0}}));
+            peer.write_all(&Frame::data(CONTROL_CHANNEL, serde_json::to_vec(&response).unwrap()).encode().unwrap()).await.unwrap();
+            replacement
+        });
+        assert!(result.is_err());
+        assert!(binding.pointer_poll("random-grant", None, None, false).await.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(20), replacement.read_u8()).await.is_err());
     }
 
     async fn rpc_reply(
@@ -3519,19 +4179,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn identical_worktree_paths_are_isolated_on_mock_ssh_and_docker_hosts() {
+    async fn identical_worktree_paths_are_isolated_on_mock_local_and_cloud_hosts() {
         let profiles: Vec<HostProfile> = serde_json::from_value(json!([
-            {"id":"ssh", "label":"SSH", "expected_host_id":"ssh-host", "transport":{"kind":"ssh", "target":"example"}},
-            {"id":"docker", "label":"Docker", "expected_host_id":"docker-host", "transport":{"kind":"docker_exec", "container":"example"}}
+            {"id":"local", "label":"Local", "expected_host_id":"local-host", "transport":{"kind":"local"}},
+            {"id":"cloud", "label":"Cloud", "expected_host_id":"cloud-host", "transport":{"kind":"cloud_mesh","organization_id":"org","machine_id":"id","cloud_origin":"example"}}
         ])).unwrap();
         let mut hosts = profiles.into_iter().map(|profile| {
             mock_profile_client(profile, vec![], false)
         });
-        let (ssh, _ssh_events, mut ssh_peer) = hosts.next().unwrap();
-        let (docker, _docker_events, mut docker_peer) = hosts.next().unwrap();
+        let (local, _local_events, mut local_peer) = hosts.next().unwrap();
+        let (cloud, _cloud_events, mut cloud_peer) = hosts.next().unwrap();
         assert_ne!(
-            ssh.hello().unwrap().host_id,
-            docker.hello().unwrap().host_id
+            local.hello().unwrap().host_id,
+            cloud.hello().unwrap().host_id
         );
         let params = WorktreeRemoveParams {
             room_id: WORKTREE_TEST_ROOM.into(),
@@ -3539,35 +4199,35 @@ mod tests {
             worktree_path: WORKTREE_TEST_PATH.into(),
             force_level: 0,
         };
-        let ssh_result = json!({
+        let local_result = json!({
             "removed_path":WORKTREE_TEST_PATH,"git_removed":true,"catalog_saved":false,
             "catalog_save_error":"test partial success","reclassified_tabs":[],
             "repo_worktrees":{"repo_id":WORKTREE_TEST_REPO,"status":{"kind":"ok","items":[]}}
         });
-        let mut docker_result = ssh_result.clone();
-        docker_result["catalog_saved"] = json!(true);
-        docker_result
+        let mut cloud_result = local_result.clone();
+        cloud_result["catalog_saved"] = json!(true);
+        cloud_result
             .as_object_mut()
             .unwrap()
             .remove("catalog_save_error");
         let (a, b, _, _) = tokio::join!(
-            ssh.worktree_remove(params.clone()),
-            docker.worktree_remove(params.clone()),
+            local.worktree_remove(params.clone()),
+            cloud.worktree_remove(params.clone()),
             rpc_reply(
-                &mut ssh_peer,
+                &mut local_peer,
                 "host.worktree_remove",
                 json!(params),
-                ssh_result.clone()
+                local_result.clone()
             ),
             rpc_reply(
-                &mut docker_peer,
+                &mut cloud_peer,
                 "host.worktree_remove",
                 json!(params),
-                docker_result.clone()
+                cloud_result.clone()
             ),
         );
-        assert_eq!(json!(a.unwrap()), ssh_result);
-        assert_eq!(json!(b.unwrap()), docker_result);
+        assert_eq!(json!(a.unwrap()), local_result);
+        assert_eq!(json!(b.unwrap()), cloud_result);
     }
 
     #[tokio::test]
@@ -3915,6 +4575,61 @@ mod tests {
         let handle = result.unwrap();
         assert_eq!(handle.channel, 3);
         assert_eq!(handle.run_generation, 8);
+    }
+
+    #[tokio::test]
+    async fn tab_split_as_child_is_only_sent_to_a_negotiated_peer_and_never_retried() {
+        for supported in [false, true] {
+            let mut features = vec![AGENT_ACTIVITY_V1.into()];
+            if supported {
+                features.push("tab_split_as_child_v1".into());
+            }
+            let (client, _events, mut peer) = mock_client_with_features(features);
+            let mut wire = json!({
+                "anchor_tab_id": TAB_ID, "axis": "horizontal", "request_id": "split",
+                "ratio_bp": null, "space_cwd": null, "title": null, "agent_profile": "pi",
+                "executor": {"kind": "default_shell"}, "cols": 80, "rows": 24,
+                "as_child": true,
+            });
+            let params = serde_json::from_value(wire.clone()).unwrap();
+            if !supported {
+                wire.as_object_mut().unwrap().remove("as_child");
+            }
+
+            let serve = async {
+                let frame = read_frame(&mut peer).await;
+                assert_eq!((frame.channel, frame.kind), (CONTROL_CHANNEL, FrameKind::Data));
+                let request: Request = serde_json::from_slice(&frame.payload).unwrap();
+                assert_eq!(request.method, "host.tab_split");
+                assert_eq!(request.params, wire);
+                let response = Response::err(
+                    request.id,
+                    RpcError::new(ErrorKind::InvalidParams, "split rejected", None),
+                );
+                peer.write_all(
+                    &Frame::data(CONTROL_CHANNEL, serde_json::to_vec(&response).unwrap())
+                        .encode()
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+                // The next request must be ping, not a retry of the split.
+                rpc_reply(
+                    &mut peer,
+                    "ping",
+                    json!({}),
+                    json!({"ok": true, "server_id": "peer", "boot_generation": 1}),
+                )
+                .await;
+            };
+            let call = async {
+                let error = client.tab_split_with_agent(params).await.unwrap_err();
+                assert_eq!(error.data.kind, ErrorKind::InvalidParams);
+                assert_eq!(error.message, "split rejected");
+                client.ping().await.unwrap();
+            };
+            tokio::join!(serve, call);
+        }
     }
 
     #[tokio::test]
@@ -4272,58 +4987,6 @@ mod tests {
         assert!(matches!(&*new.recv().await.unwrap(), PluginStreamEvent::Snapshot { plugins_rev: 2, .. }));
         drop(new);
         assert_eq!(read_frame(&mut peer).await, Frame::close(3, Vec::new()));
-    }
-
-    #[tokio::test]
-    async fn msg_subscribe_reads_coalesced_records_and_detaches_on_drop() {
-        let (client, _events, mut peer) = mock_client();
-        let message = json!({
-            "message_id": "msg_00000000000000000000000001",
-            "to_session_id": TAB_ID, "from_session_id": SENDER_ID,
-            "from_host_id": "peer", "is_remote": false, "kind": "message", "data_b64": "aGk=",
-        });
-        let messages = format!("{message}\n{message}\n");
-        let (detached, wait_detached) = oneshot::channel();
-        let peer_task = tokio::spawn(async move {
-            rpc_reply(
-                &mut peer,
-                "host.msg_subscribe",
-                json!({"session_token": "test-token"}),
-                json!({"channel": 4}),
-            )
-            .await;
-            let len = messages.len() as u32;
-            peer.write_all(&Frame::data(4, messages.into_bytes()).encode().unwrap())
-                .await
-                .unwrap();
-            assert_eq!(read_frame(&mut peer).await, Frame::credit(4, len));
-            assert_eq!(read_frame(&mut peer).await, Frame::close(4, Vec::new()));
-            detached.send(()).unwrap();
-            let mut byte = [0];
-            assert_eq!(
-                tokio::time::timeout(Duration::from_secs(2), peer.read(&mut byte))
-                    .await
-                    .unwrap()
-                    .unwrap(),
-                0
-            );
-        });
-        let mut inbox = client
-            .msg_subscribe(MsgSubscribeParams {
-                session_token: "test-token".into(),
-            })
-            .await
-            .unwrap();
-        let first = tokio::time::timeout(Duration::from_secs(2), inbox.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(first.from_session_id, SENDER_ID);
-        assert_eq!(inbox.recv().await.unwrap(), first);
-        drop(inbox);
-        wait_detached.await.unwrap();
-        client.close();
-        peer_task.await.unwrap();
     }
 
     #[test]

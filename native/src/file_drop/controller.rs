@@ -1,20 +1,19 @@
 use super::{
     FileDropHost, PlatformDropEvent,
-    model::{
-        DeliveryStep, DropTargetStatus, FILE_DROP_DELIVERY_TIMEOUT, PendingDropTarget,
-        PendingFileDropDelivery, format_dropped_paths, is_safe_file_drop_path,
-    },
+    model::{DropAuthority, FILE_DROP_DELIVERY_TIMEOUT, PendingDropTarget, PendingFileDropDelivery,
+        format_dropped_paths, is_safe_file_drop_path},
     platform::{self, StagedDropDir},
 };
+use crate::{Desktop, HostTransport};
 use ddg_agents_proto::host::TabId;
 use gpui::{Context, Window};
 use std::path::PathBuf;
 
-pub(crate) fn start_platform_file_drops<H: FileDropHost>(
-    app: &mut H,
+pub(crate) fn start_platform_file_drops(
+    app: &mut Desktop,
     mut events: tokio::sync::mpsc::UnboundedReceiver<PlatformDropEvent>,
     window: &Window,
-    cx: &mut Context<H>,
+    cx: &mut Context<Desktop>,
 ) {
     app.file_drop_state_mut()._platform_file_drop_task =
         Some(cx.spawn_in(window, async move |entity, cx| {
@@ -42,11 +41,11 @@ pub(crate) fn set_platform_drop_hover<H: FileDropHost>(
     }
 }
 
-pub(crate) fn on_platform_file_drop<H: FileDropHost>(
-    app: &mut H,
+pub(crate) fn on_platform_file_drop(
+    app: &mut Desktop,
     event: PlatformDropEvent,
     window: &mut Window,
-    cx: &mut Context<H>,
+    cx: &mut Context<Desktop>,
 ) {
     match event {
         PlatformDropEvent::Hover { x, y } => {
@@ -55,119 +54,65 @@ pub(crate) fn on_platform_file_drop<H: FileDropHost>(
         }
         PlatformDropEvent::Exited => set_platform_drop_hover(app, None, cx),
         PlatformDropEvent::Started { drop_id, x, y } => {
-            cancel_pending_file_drop(app, None);
             set_platform_drop_hover(app, None, cx);
-            let Some(target) = app
-                .pane_target_at_point(x, y)
-                .and_then(|tab_id| pin_file_drop_target(app, &tab_id))
-                .filter(|target| eligible_file_drop_tab(app, target, false).is_some())
-            else {
+            if app.pending_paste.is_some() || app.pending_attachment.is_some() {
                 return;
-            };
-            if app.file_drop_state().pending_platform_drops.len() == 16
-                && let Some(oldest) = app
-                    .file_drop_state()
-                    .pending_platform_drops
-                    .keys()
-                    .min()
-                    .copied()
-            {
-                app.file_drop_state_mut()
-                    .pending_platform_drops
-                    .remove(&oldest);
             }
-            app.file_drop_state_mut()
-                .pending_platform_drops
-                .insert(drop_id, target);
+            cancel_pending_file_drop(app, None);
+            let Some(target) = app.pane_target_at_point(x, y)
+                .and_then(|tab| app.capture_drop_target(&tab))
+            else { return };
+            let drops = &mut app.file_drop_state_mut().pending_platform_drops;
+            if drops.len() == 16 && let Some(oldest) = drops.keys().min().copied() {
+                drops.remove(&oldest);
+            }
+            drops.insert(drop_id, target);
         }
-        PlatformDropEvent::Completed {
-            drop_id,
-            paths,
-            staged_dir,
-        } => {
-            let target = app
-                .file_drop_state_mut()
-                .pending_platform_drops
-                .remove(&drop_id);
+        PlatformDropEvent::Completed { drop_id, paths, staged_dir } => {
+            let target = app.file_drop_state_mut().pending_platform_drops.remove(&drop_id);
             submit_file_drop(app, target, paths, staged_dir, window, cx);
         }
         PlatformDropEvent::Cancelled { drop_id } => {
-            app.file_drop_state_mut()
-                .pending_platform_drops
-                .remove(&drop_id);
+            app.file_drop_state_mut().pending_platform_drops.remove(&drop_id);
         }
     }
 }
 
-pub(crate) fn handle_file_drop<H: FileDropHost>(
-    app: &mut H,
+pub(crate) fn handle_file_drop(
+    app: &mut Desktop,
     tab_id: &str,
     paths: &[PathBuf],
     window: &mut Window,
-    cx: &mut Context<H>,
+    cx: &mut Context<Desktop>,
 ) -> bool {
-    submit_file_drop(
-        app,
-        pin_file_drop_target(app, tab_id),
-        paths.to_vec(),
-        StagedDropDir::new(None),
-        window,
-        cx,
-    )
+    submit_file_drop(app, app.capture_drop_target(tab_id), paths.to_vec(), StagedDropDir::new(None), window, cx)
 }
 
-pub(crate) fn pin_file_drop_target<H: FileDropHost>(
-    app: &H,
-    tab_id: &str,
-) -> Option<PendingDropTarget> {
-    app.capture_drop_target(tab_id)
-}
-
-pub(crate) fn eligible_file_drop_tab<H: FileDropHost>(
-    app: &H,
-    target: &PendingDropTarget,
-    active: bool,
-) -> Option<DropTargetStatus> {
-    if app.is_file_drop_blocked() || app.connection_id(&target.host_id) != target.conn_id {
-        return None;
-    }
-    let status = app.validate_drop_target(target)?;
-    status.eligible(target, active).then_some(status)
-}
-
-pub(crate) fn submit_file_drop<H: FileDropHost>(
-    app: &mut H,
+fn submit_file_drop(
+    app: &mut Desktop,
     target: Option<PendingDropTarget>,
     paths: Vec<PathBuf>,
     staged_dir: StagedDropDir,
     window: &mut Window,
-    cx: &mut Context<H>,
+    cx: &mut Context<Desktop>,
 ) -> bool {
     if paths.is_empty() {
         return false;
     }
     if paths.iter().any(|path| !is_safe_file_drop_path(path)) {
-        app.set_drop_notice(
-            "Dropped file path contains unsupported characters and was ignored.".into(),
-        );
+        app.set_drop_notice("Dropped file path contains unsupported characters and was ignored.".into());
         cx.notify();
         return false;
     }
-    let active = app.window_active() && window.is_window_active();
-    let Some(target) =
-        target.filter(|target| eligible_file_drop_tab(app, target, active).is_some())
-    else {
+    let Some(target) = target.filter(|target| app.drop_target_is_current(target)) else { return false };
+    if app.pending_paste.is_some() || app.pending_attachment.is_some() {
         return false;
-    };
+    }
     supersede_file_drops(app);
     app.file_drop_state_mut().next_file_drop_delivery_id += 1;
     let id = app.file_drop_state().next_file_drop_delivery_id;
     app.file_drop_state_mut().pending_file_drop_delivery = Some(PendingFileDropDelivery {
-        id,
-        target,
-        paths,
-        staged_dir,
-        activated: false,
+        id, target, paths, staged_dir,
         deadline: cx.background_executor().now() + FILE_DROP_DELIVERY_TIMEOUT,
     });
     if try_deliver_pending_file_drop(app, window, cx) {
@@ -176,20 +121,10 @@ pub(crate) fn submit_file_drop<H: FileDropHost>(
     if let Some(drop) = &app.file_drop_state().pending_file_drop_delivery {
         let executor = cx.background_executor();
         let timer = executor.timer(drop.deadline.saturating_duration_since(executor.now()));
-        app.file_drop_state_mut().file_drop_delivery_timeout =
-            Some(cx.spawn_in(window, async move |entity, cx| {
-                timer.await;
-                let _ = cx.update(|window, app| {
-                    entity.update(app, |this, cx| {
-                        expire_file_drop(
-                            this,
-                            id,
-                            this.window_active() && window.is_window_active(),
-                            cx,
-                        );
-                    })
-                });
-            }));
+        app.file_drop_state_mut().file_drop_delivery_timeout = Some(cx.spawn_in(window, async move |entity, cx| {
+            timer.await;
+            let _ = cx.update(|_, app| entity.update(app, |this, cx| expire_file_drop(this, id, cx)));
+        }));
     }
     false
 }
@@ -207,120 +142,87 @@ pub(crate) fn cancel_pending_file_drop<H: FileDropHost>(app: &mut H, notice: Opt
     }
 }
 
-pub(crate) fn pending_file_drop_matches<H: FileDropHost>(
-    app: &H,
-    host: &str,
-    tab: &str,
-    run_generation: u64,
-) -> bool {
-    app.file_drop_state()
-        .pending_file_drop_delivery
-        .as_ref()
-        .is_some_and(|drop| {
-            let target = &drop.target;
-            target.host_id == host
-                && target.tab_id == tab
-                && target.run_generation == run_generation
-                && app.connection_id(host) == target.conn_id
-        })
+pub(crate) fn pending_file_drop_matches(app: &Desktop, host: &str, tab: &str, run_generation: u64) -> bool {
+    app.file_drop_state().pending_file_drop_delivery.as_ref().is_some_and(|drop| {
+        let target = &drop.target;
+        target.host_id == host && target.tab_id == tab && target.run_generation == run_generation
+            && app.connection_id(host) == Some(target.conn_id)
+    })
 }
 
 pub(crate) fn cancel_stale_file_drop<H: FileDropHost>(app: &mut H) {
-    // Run at terminal interaction boundaries, including render for overlays opened by other modules.
-    if app
-        .file_drop_state()
-        .pending_file_drop_delivery
-        .as_ref()
-        .is_some_and(|drop| {
-            eligible_file_drop_tab(app, &drop.target, drop.activated).is_none()
-                || drop.activated && !app.is_drop_target_focused(&drop.target)
-        })
+    let mut platform = std::mem::take(&mut app.file_drop_state_mut().pending_platform_drops);
+    platform.retain(|_, target| app.drop_target_is_current(target));
+    app.file_drop_state_mut().pending_platform_drops = platform;
+    if app.file_drop_state().pending_file_drop_delivery.as_ref()
+        .is_some_and(|drop| !app.drop_target_is_current(&drop.target))
     {
         cancel_pending_file_drop(app, None);
     }
 }
 
-pub(crate) fn expire_file_drop<H: FileDropHost>(
-    app: &mut H,
-    id: u64,
-    active: bool,
-    cx: &mut Context<H>,
-) {
-    if app
-        .file_drop_state()
-        .pending_file_drop_delivery
-        .as_ref()
-        .is_some_and(|drop| drop.id == id)
-    {
-        cancel_pending_file_drop(
-            app,
-            Some(if active {
-                "Dropped file was not inserted because the terminal did not gain control."
-            } else {
-                "Dropped file was not inserted because the window did not become active."
-            }),
-        );
+// Only an accepted response to the captured request may advance an asynchronous drop.
+pub(crate) fn advance_file_drop_authority(app: &mut Desktop, host: &str, tab: &str, from: DropAuthority) {
+    let Some(current) = app.capture_drop_target(tab).filter(|target| target.host_id == host) else { return };
+    let DropAuthority::Controlled { channel, pty, .. } = current.authority else { return };
+    let same_stream = match from {
+        DropAuthority::Attaching { pty: previous, .. } => pty == previous,
+        DropAuthority::Claiming { channel: previous, pty: previous_pty, .. } => {
+            channel == previous && pty == previous_pty
+        }
+        DropAuthority::Controlled { .. } => false,
+    };
+    if !same_stream {
+        return;
+    }
+    let original = PendingDropTarget { authority: from, ..current.clone() };
+    let state = app.file_drop_state_mut();
+    for target in state.pending_platform_drops.values_mut().chain(
+        state.pending_file_drop_delivery.iter_mut().map(|drop| &mut drop.target),
+    ) {
+        if *target == original {
+            target.authority = current.authority;
+        }
+    }
+}
+
+pub(crate) fn expire_file_drop<H: FileDropHost>(app: &mut H, id: u64, cx: &mut Context<H>) {
+    if app.file_drop_state().pending_file_drop_delivery.as_ref().is_some_and(|drop| drop.id == id) {
+        cancel_pending_file_drop(app, Some("Dropped file was not inserted because the terminal did not gain control."));
         cx.notify();
     }
 }
 
-pub(crate) fn try_deliver_pending_file_drop<H: FileDropHost>(
-    app: &mut H,
-    window: &mut Window,
-    cx: &mut Context<H>,
-) -> bool {
+pub(crate) fn try_deliver_pending_file_drop(app: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>) -> bool {
     cancel_stale_file_drop(app);
-    let Some(mut drop) = app.file_drop_state_mut().pending_file_drop_delivery.take() else {
+    let Some(mut drop) = app.file_drop_state_mut().pending_file_drop_delivery.take() else { return false };
+    if app.pending_paste.is_some() || app.pending_attachment.is_some() {
+        cancel_pending_file_drop(app, None);
+        return false;
+    }
+    if cx.background_executor().now() >= drop.deadline {
+        let id = drop.id;
+        app.file_drop_state_mut().pending_file_drop_delivery = Some(drop);
+        expire_file_drop(app, id, cx);
+        return false;
+    }
+    let Some(input) = drop.target.input() else {
+        app.file_drop_state_mut().pending_file_drop_delivery = Some(drop);
         return false;
     };
-    let active = app.window_active() && window.is_window_active();
-    let now = cx.background_executor().now();
-    let eligible = now < drop.deadline
-        && active
-        && eligible_file_drop_tab(app, &drop.target, drop.activated).is_some();
-    match drop.next_step(now, active, eligible) {
-        DeliveryStep::Expire => {
-            let id = drop.id;
-            app.file_drop_state_mut().pending_file_drop_delivery = Some(drop);
-            expire_file_drop(app, id, active, cx);
-            return false;
-        }
-        DeliveryStep::WaitForActivation => {
-            app.file_drop_state_mut().pending_file_drop_delivery = Some(drop);
-            return false;
-        }
-        DeliveryStep::Cancel => {
-            cancel_pending_file_drop(app, None);
-            return false;
-        }
-        DeliveryStep::Focus => {
-            if !app.focus_drop_target(&drop.target, window) {
-                cancel_pending_file_drop(app, None);
-                return false;
-            }
-            drop.activated = true;
-            cx.notify();
-        }
-        DeliveryStep::Deliver => {}
+    cancel_pending_file_drop(app, None);
+    match app.machine(&drop.target.host_id).map(|m| &m.profile.transport) {
+        Some(HostTransport::Local { .. }) => {}
+        Some(transport) => return app.stage_remote_drop(transport.clone(), drop, window, cx),
+        None => return false,
     }
-    if let Some(target) = app.drop_target(&drop.target.tab_id) {
-        let delivered = app.deliver_terminal_text(&target, &format_dropped_paths(&drop.paths), cx);
-        if delivered && drop.staged_dir.commit() {
-            cx.background_executor()
-                .spawn(async { platform::prune() })
-                .detach();
-        }
-        cancel_pending_file_drop(
-            app,
-            (!delivered).then_some("Could not insert dropped file into terminal."),
-        );
-        cx.notify();
-        return delivered;
+    let delivered = app.send_file_drop_text(&drop.target, &input, &format_dropped_paths(&drop.paths));
+    if delivered && drop.staged_dir.commit() {
+        cx.background_executor().spawn(async { platform::prune() }).detach();
     }
-    if eligible_file_drop_tab(app, &drop.target, true).is_some_and(|tab| tab.waiting_for_control) {
-        app.file_drop_state_mut().pending_file_drop_delivery = Some(drop);
-    } else {
-        cancel_pending_file_drop(app, None);
+    if !delivered {
+        app.set_drop_notice("Could not insert dropped file into terminal.".into());
     }
-    false
+    cx.notify();
+    delivered
 }

@@ -90,7 +90,7 @@ pub fn tab_error(error: RpcError, host: &str) -> Error {
     let mut result = Error::from(error);
     if missing_method {
         result.message.push_str(&format!(
-            "; remote host may need upgrade (run ddg machine install {} or restart local ddg-host)",
+            "; check the installed DDG version on {} and restart its host if needed",
             diagnostic(host)
         ));
     }
@@ -244,7 +244,7 @@ mod tests {
         assert!(
             tab_error(RpcError::not_found("method not found"), "work")
                 .message
-                .contains("ddg machine install work")
+                .contains("DDG version on work")
         );
         assert!(
             !tab_error(RpcError::session_not_found("session not found"), "work")

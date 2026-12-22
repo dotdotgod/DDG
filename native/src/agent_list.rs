@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Clone)]
 pub struct AgentEntry {
+    pub browser: Option<u64>,
     pub key: String,
     pub host: String,
     pub room: String,
@@ -118,11 +119,7 @@ pub fn build_agent_tree(entries: Vec<AgentEntry>, prefs: &UiPrefs) -> Vec<Row> {
     }
     let mut subtree = vec![StatusGroup::Idle; entries.len()];
     let mut descendants = vec![None; entries.len()];
-    let mut latest: Vec<_> = entries.iter().map(|e| e.status_ms.unwrap_or(0)).collect();
     for i in walk.into_iter().rev() {
-        for &j in &children[i] {
-            latest[i] = latest[i].max(latest[j]);
-        }
         descendants[i] = children[i].iter().map(|&j| subtree[j]).min();
         let own = StatusGroup::from_state(entries[i].state);
         subtree[i] = own.min(descendants[i].unwrap_or(own));
@@ -140,10 +137,21 @@ pub fn build_agent_tree(entries: Vec<AgentEntry>, prefs: &UiPrefs) -> Vec<Row> {
             (i, section)
         })
         .collect();
-    let recent = |i: usize| (std::cmp::Reverse(latest[i]), &entries[i].key);
-    roots.sort_by_key(|&(i, section)| (section, recent(i)));
+    let sidebar_order = |i: usize| {
+        let entry = &entries[i];
+        // Sidebar priority is independent of keyboard jump priority.
+        let bucket = match entry.state {
+            AgentState::Done if entry.unread => 0,
+            AgentState::Blocked => 1,
+            AgentState::Error => 2,
+            AgentState::Working => 3,
+            AgentState::Done | AgentState::Idle => 4,
+        };
+        (bucket, std::cmp::Reverse(entry.status_ms), &entry.key)
+    };
+    roots.sort_by_key(|&(i, section)| (section, sidebar_order(i)));
     for siblings in &mut children {
-        siblings.sort_by_key(|&i| recent(i));
+        siblings.sort_by_key(|&i| sidebar_order(i));
     }
     let mut stack: Vec<_> = roots
         .iter()
@@ -232,6 +240,7 @@ mod tests {
 
     fn entry(key: &str, state: AgentState, parent: Option<&str>) -> AgentEntry {
         AgentEntry {
+            browser: None,
             key: key.into(),
             host: "local".into(),
             room: "room".into(),
@@ -259,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn families_keep_their_tree_and_sort_by_latest_descendant() {
+    fn families_keep_their_tree_and_sort_by_own_status_and_time() {
         use AgentState::*;
         let mut child = entry("child", Blocked, Some("root"));
         child.host = "a-remote".into();
@@ -270,7 +279,7 @@ mod tests {
             entry("root", Working, None),
             child,
             entry("grandchild", Done, Some("child")),
-            entry("sibling", Error, Some("root")),
+            entry("sibling", Blocked, Some("root")),
             entry("working", Working, None),
             read_done,
             entry("idle", Idle, None),
@@ -283,22 +292,22 @@ mod tests {
         assert_eq!(
             keys,
             [
+                "working",
                 "root",
+                "sibling",
                 "child",
                 "grandchild",
-                "sibling",
-                "working",
                 "done",
                 "idle"
             ]
         );
-        assert_eq!(rows[0].entry.state, Working);
-        assert_eq!(rows[0].descendant_urgent, Some(StatusGroup::NeedsAttention));
-        assert_eq!(rows[1].entry.state, Blocked);
-        assert!(!rows[1].pinned && rows[1].has_children && !rows[1].is_last_sibling);
-        assert_eq!(rows[1].descendant_urgent, Some(StatusGroup::Done));
-        assert_eq!(rows[2].ancestor_has_next, [true, true]);
-        assert!(rows[2].is_last_sibling);
+        assert_eq!(rows[1].entry.state, Working);
+        assert_eq!(rows[1].descendant_urgent, Some(StatusGroup::NeedsAttention));
+        assert_eq!(rows[3].entry.state, Blocked);
+        assert!(!rows[3].pinned && rows[3].has_children && rows[3].is_last_sibling);
+        assert_eq!(rows[3].descendant_urgent, Some(StatusGroup::Done));
+        assert_eq!(rows[4].ancestor_has_next, [true, false]);
+        assert!(rows[4].is_last_sibling);
         let items = visible_agent_items(
             &rows,
             &BTreeSet::from(["status:done".into(), "group:local:room".into()]),
@@ -314,10 +323,10 @@ mod tests {
                 VisibleAgentItem::Agent(row) => keys.push(row.entry.key.as_str()),
             }
         }
-        assert_eq!(keys, ["root", "child", "sibling", "working", "done", "idle"]);
+        assert_eq!(keys, ["working", "root", "sibling", "child", "done", "idle"]);
         assert_eq!(headers, [(AgentSection::Recent, false)]);
         assert!(matches!(
-            visible_agent_items(&rows[..4], &BTreeSet::new(), &HashSet::from(["root".into()])).as_slice(),
+            visible_agent_items(&rows[1..5], &BTreeSet::new(), &HashSet::from(["root".into()])).as_slice(),
             [
                 VisibleAgentItem::GroupHeader {
                     section: AgentSection::Recent, collapsed: false
@@ -389,23 +398,23 @@ mod tests {
     }
 
     #[test]
-    fn pinned_section_uses_recency_without_status_splitting() {
+    fn pinned_section_uses_status_then_recency_then_key() {
         use AgentState::*;
         let mut entries: Vec<_> = [
-            ("a", Idle, "a", "a"),
-            ("d", Done, "b", "a"),
-            ("u", Done, "a", "b"),
-            ("w", Working, "a", "b"),
-            ("e", Error, "a", "a"),
-            ("b", Blocked, "b", "b"),
+            ("idle", Idle, 90),
+            ("checked", Done, 80),
+            ("unread", Done, 10),
+            ("working", Working, 70),
+            ("error", Error, 60),
+            ("blocked-b", Blocked, 50),
+            ("blocked-a", Blocked, 50),
+            ("blocked-new", Blocked, 55),
         ]
         .into_iter()
-        .map(|(key, state, host, room)| {
+        .map(|(key, state, ms)| {
             let mut e = entry(key, state, None);
-            e.host = host.into();
-            e.room = room.into();
-            e.unread = key != "d";
-            e.status_ms = Some(if key == "u" { 10 } else { 1 });
+            e.unread = key != "checked";
+            e.status_ms = Some(ms);
             e
         })
         .collect();
@@ -419,9 +428,16 @@ mod tests {
             entry("omega", Idle, Some("root")),
         ]);
         let rows = build_agent_tree(entries, &prefs);
-        assert_eq!(keys(&rows[..6]), ["u", "a", "b", "d", "e", "w"]);
-        assert!(rows[..6].iter().all(|r| r.section == AgentSection::Pinned));
-        assert_eq!(keys(&rows[6..]), ["root", "alpha", "omega"]);
+        let (pinned, recent) = rows.split_at(8);
+        assert_eq!(
+            keys(pinned),
+            [
+                "unread", "blocked-new", "blocked-a", "blocked-b", "error", "working", "idle",
+                "checked",
+            ]
+        );
+        assert!(pinned.iter().all(|r| r.section == AgentSection::Pinned));
+        assert_eq!(keys(recent), ["root", "alpha", "omega"]);
     }
 
     #[test]
@@ -493,7 +509,7 @@ mod tests {
         prefs.pinned_agents = vec!["R".into()];
         entries.push(entry("late", Error, Some("R")));
         let rows = build_agent_tree(entries, &prefs);
-        assert_eq!(keys(&rows), ["R", "C", "G", "S", "late", "T"]);
+        assert_eq!(keys(&rows), ["R", "C", "G", "late", "S", "T"]);
         assert_eq!(
             (rows[3].section, rows[3].pinned, rows[3].depth),
             (Pinned, true, 1)
@@ -517,7 +533,7 @@ mod tests {
         );
         assert_eq!(
             visible(BTreeSet::new(), HashSet::new()),
-            ["R", "C", "G", "S", "late", "T"]
+            ["R", "C", "G", "late", "S", "T"]
         );
     }
 
@@ -556,7 +572,7 @@ mod tests {
         let mut prefs = UiPrefs::default();
         let keys = |rows: &[Row]| rows.iter().map(|r| r.entry.key.clone()).collect::<Vec<_>>();
         let rows = build_agent_tree(entries.clone(), &prefs);
-        assert_eq!(keys(&rows), ["b", "c", "d", "e", "i", "w"]);
+        assert_eq!(keys(&rows), ["d", "b", "c", "e", "w", "i"]);
         let mut urgent: Vec<_> = rows.iter().filter(|row| row.entry.urgent() < 4).collect();
         urgent.sort_by_key(|row| row.entry.urgent());
         assert_eq!(
@@ -565,7 +581,7 @@ mod tests {
         );
         prefs.pinned_agents.push("b".into());
         let rows = build_agent_tree(entries, &prefs);
-        assert_eq!(keys(&rows), ["b", "c", "d", "e", "i", "w"]);
+        assert_eq!(keys(&rows), ["b", "c", "d", "e", "w", "i"]);
         assert_eq!(rows[1].section, AgentSection::Pinned);
         assert_eq!(rows[1].entry.parent.as_deref(), Some("b"));
         prefs.pinned_agents = ["a", "b", "orphan"].map(str::to_owned).into();

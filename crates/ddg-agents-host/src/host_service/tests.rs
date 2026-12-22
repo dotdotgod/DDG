@@ -71,6 +71,7 @@ impl Fixture {
                 reset_notice: None,
                 subs: vec![],
                 clients: vec![],
+                view_control: Default::default(),
                 tokens: TokenStore::default(),
                 resume: crate::resume_store::ResumeStore::load(&root.join("agent_resume.json"), "test").unwrap(),
                 recovery: crate::resume_policy::RecoveryState::new("test"),
@@ -86,10 +87,16 @@ impl Fixture {
             icon_ops: Arc::new(Semaphore::new(8)),
             icon_writes: Arc::new(Semaphore::new(2)),
             icon_blob_stage: Arc::new(tokio::sync::Mutex::new(())),
+            browser_live: Default::default(),
         });
         host.attachments.initialize(&host.paths.state_dir);
         HostService::restore_activities(&mut host.lock(), &[]);
         Self { host, peer, root }
+    }
+
+    pub(crate) async fn accept_attachment_client(listener: &UnixListener) -> BufReader<UnixStream> {
+        let _probe = listener.accept().await.unwrap();
+        terminal_hello_with_features(listener, vec![FEATURE_LEASE_FENCE_V1.into()]).await
     }
 
     pub(crate) async fn expect(&mut self, method: &str) -> Request {
@@ -122,6 +129,13 @@ impl Fixture {
 }
 
 async fn terminal_hello(listener: &UnixListener) -> BufReader<UnixStream> {
+    terminal_hello_with_features(listener, Vec::new()).await
+}
+
+async fn terminal_hello_with_features(
+    listener: &UnixListener,
+    features: Vec<String>,
+) -> BufReader<UnixStream> {
     let (peer, _) = listener.accept().await.unwrap();
     let mut peer = BufReader::new(peer);
     let mut line = String::new();
@@ -135,7 +149,7 @@ async fn terminal_hello(listener: &UnixListener) -> BufReader<UnixStream> {
             server_id: "test".into(),
             boot_generation: 1,
             conn_id: 1,
-            features: Vec::new(),
+            features,
             app_version: None,
             platform: None,
             holder_protocol_version: None,
@@ -1056,7 +1070,7 @@ async fn cascade_snapshot_has_barriers_and_is_not_rescanned() {
     let create = tokio::spawn(async move {
         host.session_local(
             "host.session_create", json!({}),
-            &Caller { session_id: PARENT.into(), host_id: "test".into(), is_remote: false },
+            &Caller { session_id: PARENT.into(), sender_name: None, host_id: "test".into(), is_remote: false },
         ).await.unwrap()
     });
     let list = f.expect("pty.list").await;
@@ -1113,11 +1127,6 @@ async fn cascade_propagates_failed_branch_and_reconciles_deferred_exits() {
         f.reply(parent, json!({})).await;
         let child = cascade_kill(&mut f, 11).await;
         f.respond(Response::err(child.id, internal("é".repeat(CLOSE_CASCADE_ERROR_BYTES)))).await;
-        if deferred {
-            let notice = f.expect("session.send").await;
-            assert_eq!(notice.params["to_session_id"], CHILD);
-            f.reply(notice, json!({})).await;
-        }
         let sibling_leaf = cascade_kill(&mut f, 15).await;
         f.reply(sibling_leaf, json!({})).await;
         let result = task.await.unwrap().unwrap();
@@ -1160,11 +1169,6 @@ async fn cascade_failure_or_cancellation_drains_exits_and_blocks_new_ids() {
             f.respond(Response::err(kill.id, internal("parent kill refused"))).await;
             Some(task)
         };
-        let notice = f.expect("session.send").await;
-        assert_eq!(notice.params["to_session_id"], PARENT);
-        assert!(f.host.tab_close_cascade(TabCloseCascadeParams { request_id: "new".into(), ..cascade() })
-            .await.unwrap_err().message.contains(if cancel { "uncertain" } else { "in flight" }));
-        f.reply(notice, json!({})).await;
         if let Some(task) = task {
             let error = task.await.unwrap().unwrap_err();
             assert!(error.message.contains("no descendant close requests sent"));
@@ -1471,6 +1475,85 @@ async fn ambiguous_spawn_failure_is_compensated_by_session_and_generation() {
 }
 
 #[tokio::test]
+async fn parent_split_promotes_only_the_matching_live_background_child() {
+    let f = Fixture::new(fixture_catalog()).await;
+    let target = |generation| SessionMoveTarget::ParentSplit {
+        parent_id: PARENT.into(),
+        expected_run_generation: generation,
+        axis: SplitAxis::Horizontal,
+    };
+    let promote = |generation| {
+        f.host.tab_move(TabMoveParams {
+            tab_id: CHILD.into(),
+            target: target(generation),
+        })
+    };
+    assert!(f.host.session_move(CHILD, target(1)).is_err());
+    assert!(promote(2).is_err());
+    let before = f.host.lookup_tab_any(CHILD).unwrap();
+    assert_eq!(promote(1).unwrap().session.room_id, VISIBLE);
+    let st = f.host.lock();
+    let (room, tab) = find_tab(&st.catalog, CHILD).unwrap();
+    assert_eq!(
+        (tab.pty_id, tab.run_generation),
+        (before.pty_id, before.run_generation)
+    );
+    assert_eq!(tab.parent_session_id.as_deref(), Some(PARENT));
+    let layout = room.layout.as_ref().unwrap();
+    assert_eq!(layout.groups.len(), 1);
+    assert!(layout.groups[0].contains(CHILD) && layout.groups[0].contains(PARENT));
+    drop(st);
+    let park = SessionMoveTarget::BackgroundChild {
+        parent_id: PARENT.into(),
+        expected_run_generation: 1,
+    };
+    assert!(f.host.session_move(CHILD, park.clone()).is_err());
+    let hidden = f
+        .host
+        .tab_move(TabMoveParams {
+            tab_id: CHILD.into(),
+            target: park,
+        })
+        .unwrap();
+    assert_eq!(hidden.session.room_id, BACKGROUND);
+    assert_eq!(promote(1).unwrap().session.room_id, VISIBLE);
+    assert_eq!(f.host.lookup_tab_any(CHILD).unwrap().pty_id, before.pty_id);
+}
+
+#[tokio::test]
+async fn split_records_the_anchor_as_parent_only_when_requested() {
+    let mut f = Fixture::new(fixture_catalog()).await;
+    let mut anchor = PARENT.to_owned();
+    for (pty_id, as_child) in [(42, true), (43, true), (44, false)] {
+        let params = TabSplitParams {
+            default_size: false,
+            agent_profile: None,
+            request_id: None,
+            anchor_tab_id: anchor.clone(),
+            as_child,
+            axis: SplitAxis::Horizontal,
+            ratio_bp: None,
+            space_cwd: None,
+            title: None,
+            executor: ExecutorSpec::DefaultShell,
+            cols: 80,
+            rows: 24,
+        };
+        let host = f.host.clone();
+        let attempt = tokio::spawn(async move { host.tab_split(params).await });
+        let spawn = f.expect("pty.spawn").await;
+        f.reply(spawn, json!({"pty_id": pty_id, "pid": 99})).await;
+        let result = attempt.await.unwrap().unwrap();
+        assert_eq!(
+            result.tab.parent_session_id.as_deref(),
+            as_child.then_some(anchor.as_str())
+        );
+        assert_eq!(result.tab.parent_host_id, None);
+        anchor = result.tab.id;
+    }
+}
+
+#[tokio::test]
 async fn split_checks_depth_before_spawn_and_compensates_if_layout_changes() {
     let mut catalog = fixture_catalog();
     let room = &mut catalog.rooms[0];
@@ -1494,6 +1577,7 @@ async fn split_checks_depth_before_spawn_and_compensates_if_layout_changes() {
         agent_profile: None,
         request_id: Some("split".into()),
         anchor_tab_id: PARENT.into(),
+        as_child: false,
         axis: SplitAxis::Vertical,
         ratio_bp: None,
         space_cwd: None,
@@ -1565,7 +1649,7 @@ async fn background_reservations_enforce_64_and_close_restart_exclude_each_other
 async fn q2_notifies_before_deletion_and_revokes_after_catalog_update() {
     let mut catalog = fixture_catalog();
     catalog.rooms[1].tabs[0].parent_host_id = Some("test".into());
-    let mut f = Fixture::new(catalog).await;
+    let f = Fixture::new(catalog).await;
     let token = f.host.lock().tokens.issue(CHILD, 1).unwrap();
     let (notices, mut events) = mpsc::unbounded_channel();
     f.host.register_client(1, notices);
@@ -1577,37 +1661,11 @@ async fn q2_notifies_before_deletion_and_revokes_after_catalog_update() {
             pty_id: 11, session_id: CHILD.into(), run_generation: 1, exit_code: Some(7), signal: None,
         }}),
     );
-    let host = f.host.clone();
-    let exiting = tokio::spawn(async move {
-        host.handle_pty_event_line(&host.term().unwrap(), &serde_json::to_vec(&event).unwrap())
-            .await;
-    });
-    let send = f.expect("session.send").await;
-    assert_eq!(send.params["to_session_id"], PARENT);
-    assert_eq!(send.params["kind"], "session_exited");
-    assert_eq!(send.params["exit_code"], 7);
+    f.host.handle_pty_event_line(&f.host.term().unwrap(), &serde_json::to_vec(&event).unwrap()).await;
     let event = events.try_recv().unwrap();
     let payload: Notification = serde_json::from_slice(&event[HEADER_LEN..]).unwrap();
     assert_eq!(payload.method, "host.session_exited");
-    assert!(catalog.try_recv().is_err());
-    assert!(f.host.lock().tokens.verify(&token).is_ok());
-    assert_eq!(f.host.lock().catalog.rooms[1].tabs[0].id, CHILD);
-    assert!(!f.host.lock().activities.contains_key(CHILD));
-    let err = f
-        .host
-        .tab_mark_seen(TabMarkSeenParams {
-            tab_id: CHILD.into(),
-            run_generation: 1,
-            seen_seq: 0,
-        })
-        .unwrap_err();
-    assert_eq!(err.data.code.as_deref(), Some("session_not_found"));
-    f.reply(
-        send,
-        json!({"message_id": "msg_00000000000000000000000001"}),
-    )
-    .await;
-    exiting.await.unwrap();
+    assert_eq!(payload.params["exit_code"], 7);
     let change: Notification = serde_json::from_slice(&catalog.try_recv().unwrap()).unwrap();
     assert_eq!(change.method, "host.catalog_changed");
     assert_eq!(change.params["catalog"]["rooms"][1]["tabs"], json!([]));
@@ -2222,6 +2280,7 @@ async fn lifecycle_and_security_derives_remote_parent_and_never_notifies_local_c
             }),
             &Caller {
                 session_id: PARENT.into(),
+                sender_name: None,
                 host_id: "remote".into(),
                 is_remote: true,
             },
@@ -2243,6 +2302,7 @@ async fn lifecycle_and_security_derives_remote_parent_and_never_notifies_local_c
                 json!({"idempotency_key":key, "name":name}),
                 &Caller {
                     session_id: PARENT.into(),
+                    sender_name: None,
                     host_id: "remote".into(),
                     is_remote: true,
                 },
@@ -2269,7 +2329,7 @@ async fn lifecycle_and_security_derives_remote_parent_and_never_notifies_local_c
         }),
     )
     .await
-    .expect("must not call session.send to the matching local ID");
+    .expect("hidden exit must not wait for a parent delivery");
     assert!(f.host.lookup_tab_any(id).is_err());
     assert!(!f.host.lock().activities.contains_key(id));
 }
@@ -2321,19 +2381,73 @@ async fn lifecycle_and_security_rejects_invalid_executor_and_profile() {
 }
 
 #[tokio::test]
+async fn guarded_write_binds_authenticated_name_and_only_targets_the_live_direct_pi_run() {
+    let mut catalog = fixture_catalog();
+    catalog.rooms[0].tabs[0].name = Some("Lead | ]\n".into());
+    catalog.rooms[1].tabs[0].executor = ExecutorSpec::Command {
+        argv: vec!["pi".into()], env: Default::default(),
+    };
+    let mut f = Fixture::new(catalog).await;
+    Arc::get_mut(&mut f.host.lock().term).unwrap().hello.features.push(GUARDED_AGENT_WRITE.into());
+    let token = f.host.lock().tokens.issue(PARENT, 1).unwrap();
+    let params = |bytes: &[u8], generation| json!({
+        "session_token":token,"session_id":CHILD,"data_b64":encode_base64(bytes),
+        "expect_run_generation":generation,"from_session_id":CHILD,"from_host_id":"forged",
+        "sender_name":"forged","guarded_agent":false,
+    });
+    for bytes in [&b"x\nx"[..], &b"x\r\r"[..], &b"x\x1b[201~"[..], &[0xff][..], &vec![b'x'; 65_536]] {
+        assert_eq!(f.host.session_rpc("host.session_write", params(bytes, 1)).await.unwrap_err().data.kind, ErrorKind::InvalidParams);
+    }
+    assert_eq!(f.host.session_rpc("host.session_write", params(b"x", 2)).await.unwrap_err().data.code.as_deref(), Some("generation_mismatch"));
+    assert_eq!(f.host.session_rpc("host.session_write", params(b"x", 1)).await.unwrap_err().data.kind, ErrorKind::PermissionDenied);
+    f.event(PtyEvent::ForegroundChanged {
+        session_id: CHILD.into(), pty_id: 11, run_generation: 1,
+        foreground: Some(ForegroundHint { pid: 111, comm: "node".into(), script_hint: Some("cli.js".into()) }),
+    }).await;
+    let mut input = TabWriteParams {
+        tab_id: CHILD.into(), data_b64: encode_base64(b"{}\r"),
+        expect_run_generation: Some(1), expect_agent_pid: Some(112),
+    };
+    assert!(f.host.tab_write(input.clone()).await.is_err());
+    input.expect_agent_pid = Some(111);
+    let host = f.host.clone();
+    let send = tokio::spawn(async move { host.tab_write(input).await });
+    let req = f.expect("session.write_input").await;
+    assert_eq!(req.params["guarded_agent"]["foreground_pid"], 111);
+    assert_eq!(req.params["data_b64"], encode_base64(b"{}\r"));
+    f.reply(req, json!({"byte_len":3,"run_generation":1})).await;
+    send.await.unwrap().unwrap();
+    for (body, expected_body) in [(&b"First\r"[..], "First\r"), (&b"Second\r"[..], "Second\r")] {
+        let host = f.host.clone();
+        let wire = params(body, 1);
+        let send = tokio::spawn(async move { host.session_rpc("host.session_write", wire).await });
+        let req = f.expect("session.write_input").await;
+        assert_eq!(req.params["guarded_agent"], json!({"pty_id":11,"foreground_pid":111}));
+        assert_eq!(req.params["expect_run_generation"], 1);
+        assert_eq!(req.params["from_session_id"], PARENT);
+        assert_eq!(req.params["from_host_id"], "test");
+        assert!(req.params.get("session_token").is_none());
+        let expected = format!("[DDG Agent: Lead | {PARENT}] {expected_body}");
+        assert_eq!(req.params["data_b64"], encode_base64(expected.as_bytes()));
+        f.reply(req, json!({"byte_len":expected.len(),"run_generation":1})).await;
+        assert_eq!(send.await.unwrap().unwrap()["byte_len"], expected.len());
+    }
+}
+
+#[tokio::test]
 async fn audit_log_is_private_and_only_records_metadata() {
     let mut f = Fixture::new(fixture_catalog()).await;
     let token = f.host.lock().tokens.issue(PARENT, 1).unwrap();
     let host = f.host.clone();
-    let params = json!({"session_token": token, "to_session_id": CHILD, "data_b64": "c2VjcmV0LXBheWxvYWQ=", "from_session_id": CHILD});
-    let send = tokio::spawn(async move { host.session_rpc("host.msg_send", params).await });
-    let req = f.expect("session.send").await;
-    assert_eq!(req.params["from_session_id"], PARENT);
+    let params = TabWriteParams { expect_agent_pid: None, tab_id: CHILD.into(), data_b64: "c2VjcmV0LXBheWxvYWQ=".into(), expect_run_generation: Some(1) };
+    let send = tokio::spawn(async move { host.tab_write(params).await });
+    let req = f.expect("session.write_input").await;
+    assert_eq!(req.params["from_session_id"], "operator");
     assert_eq!(req.params["from_host_id"], "test");
     assert!(req.params.get("session_token").is_none());
-    f.reply(req, json!({"message_id": "msg_00000000000000000000000001"}))
-        .await;
+    f.reply(req, json!({"byte_len":14,"run_generation":1})).await;
     send.await.unwrap().unwrap();
+    f.host.audit("unit", "a\nb\u{202e}c");
     f.host.audit("unit", "a\nb\u{202e}c");
     let path = f.root.join("host.log");
     assert_eq!(
@@ -2341,7 +2455,7 @@ async fn audit_log_is_private_and_only_records_metadata() {
         0o600
     );
     let audit = std::fs::read_to_string(path).unwrap();
-    assert!(audit.contains(&format!("msg_send {PARENT}\n")));
+    assert!(audit.contains("tab_write operator\n"));
     assert!(audit.ends_with("unit abc\n"));
     assert!(
         !audit.contains(&token)

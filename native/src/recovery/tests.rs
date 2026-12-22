@@ -220,7 +220,7 @@ fn countdown_and_remote_resume_now_emit_distinct_intents(cx: &mut TestAppContext
         let s = d.recovery.hosts.get_mut("local").unwrap();
         s.batch = Default::default();
         s.mutation = None;
-        d.machines[0].profile.transport = ddg_agents_transport::HostTransport::Ssh { target: "fixture".into(), port: None, identity_file: None, known_hosts_file: None };
+        d.machines[0].profile.transport = ddg_agents_transport::HostTransport::CloudMesh { cloud_origin: "https://cloud.example.com".into(), organization_id: "org".into(), machine_id: "fixture".into() };
         present(d, window, cx);
         assert!(d.recovery.presentation.as_ref().unwrap().deadline.is_none());
     }));
@@ -257,6 +257,45 @@ fn older_host_has_no_recovery_ui_or_requests(cx: &mut TestAppContext) {
             assert!(d.recovery_view(window, cx).is_none());
         })
     });
+}
+
+#[gpui::test]
+fn settings_recovery_remote_opt_in_waits_for_host_ack(cx: &mut TestAppContext) {
+    use crate::{HostTransport, SettingsTab};
+    let (view, cx) = session(ResumePolicy::DefaultNativeBatch, cx);
+    cx.update(|window, app| {
+        view.update(app, |d, cx| {
+            assert!(d.open_settings_modal(SettingsTab::Recovery, window, cx));
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("recovery-settings-host").is_some());
+    assert!(cx.debug_bounds("recovery-settings-hooks").is_some());
+    assert!(cx.debug_bounds("recovery-remote-approval").is_none());
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            d.machines[0].profile.transport = HostTransport::CloudMesh { cloud_origin: "https://cloud.example.com".into(), organization_id: "org".into(), machine_id: "fixture".into() };
+            cx.notify();
+        })
+    });
+    click(cx, "recovery-remote-approval");
+    assert!(cx.debug_bounds("recovery-settings-waiting").is_some());
+    cx.update(|_, app| {
+        let d = view.read(app);
+        let sent = requests(d);
+        assert!(matches!(sent.as_slice(), [(_, Command::SetPolicy(p))]
+            if p.remote_auto_resume_approved == Some(true) && p.policy.is_none()));
+        assert!(
+            !live_recovery(d, "local")
+                .unwrap()
+                .policy
+                .as_ref()
+                .unwrap()
+                .remote_auto_resume_approved
+        );
+    });
+    click(cx, "recovery-remote-approval");
+    cx.update(|_, app| assert!(requests(view.read(app)).is_empty()));
 }
 
 #[test]

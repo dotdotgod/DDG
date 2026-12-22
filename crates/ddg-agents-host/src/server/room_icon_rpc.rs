@@ -46,7 +46,7 @@ fn authorized(session: &ClientSession) -> Result<(), RpcError> {
         Err(RpcError::permission_denied(
             "room icons require an operator connection",
         ))
-    } else if session.closed.load(Ordering::Acquire) {
+    } else if !session.live() {
         Err(RpcError::new(
             ErrorKind::Unavailable,
             "client disconnected",
@@ -124,6 +124,7 @@ pub(super) fn start_icon_rpc(
     len: usize,
     tx: &mpsc::Sender<IconOutput>,
     output_failed: &Arc<Notify>,
+    jobs: &mut tokio::task::JoinSet<()>,
 ) {
     let admit = || {
         authorized(session)?;
@@ -193,9 +194,10 @@ pub(super) fn start_icon_rpc(
     match work {
         Ok(work) => {
             let host = host.clone();
-            let session = session.clone();
+            let task_session = session.clone();
             let deadline = Instant::now() + TIMEOUT;
-            tokio::spawn(async move {
+            session.spawn_rpc(jobs, async move {
+                let session = task_session;
                 let result = until_revoked_or_timeout(
                     &session,
                     deadline,

@@ -24,14 +24,13 @@ fn hub_requires_exact_opt_in() {
 #[test]
 fn relay_checks_hop_allowlist_self_and_replaces_origin() {
     for method in [
-        "host.msg_send",
         "host.session_create",
         "host.session_list",
         "host.session_move",
         "host.session_close",
         "host.session_restart",
         "host.session_screen",
-        "host.session_write",
+        "host.relay_session_write_v1",
         "host.list_hosts",
     ] {
         let mut envelope = request(method);
@@ -42,7 +41,7 @@ fn relay_checks_hop_allowlist_self_and_replaces_origin() {
         assert!(caller.is_remote);
         assert!(envelope.params.get("session_token").is_none());
     }
-    let mut envelope = request("host.msg_send");
+    let mut envelope = request("host.session_list");
     for hop in [0, 2, 255] {
         envelope.hop = hop;
         assert_eq!(
@@ -63,7 +62,7 @@ fn relay_checks_hop_allowlist_self_and_replaces_origin() {
         Some("permission_denied")
     );
     assert_eq!(
-        validate_relay(&mut request("host.msg_send"), "hub", Some("hub"))
+        validate_relay(&mut request("host.session_list"), "hub", Some("hub"))
             .unwrap_err()
             .data
             .code
@@ -76,6 +75,7 @@ fn relay_checks_hop_allowlist_self_and_replaces_origin() {
 fn outbound_relay_strips_credentials_and_canonicalizes_destination() {
     let caller = Caller {
         session_id: SESSION.into(),
+        sender_name: Some("Real name".into()),
         host_id: "authenticated".into(),
         is_remote: false,
     };
@@ -103,6 +103,7 @@ async fn named_remote_create_never_reaches_an_older_relay_peer() {
     let f = Fixture::new(fixture_catalog()).await;
     let caller = || Caller {
         session_id: SESSION.into(),
+        sender_name: None,
         host_id: f.host.host_id.clone(),
         is_remote: false,
     };

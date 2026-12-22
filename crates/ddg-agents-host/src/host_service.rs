@@ -44,7 +44,15 @@ use std::time::Duration;
 use tokio::sync::{Notify, RwLock, Semaphore, mpsc, watch};
 
 pub(crate) mod worktrees;
+mod browser;
+pub(crate) mod browser_live;
+mod browser_tabs;
+pub(crate) mod view_control;
 mod resume;
+pub(crate) mod service_registry;
+
+pub(crate) const GUARDED_AGENT_WRITE: &str = "session_write_guarded_v1";
+const MAX_PTY_INPUT: usize = 65_536;
 
 struct CatalogSub {
     conn_id: u64,
@@ -61,6 +69,10 @@ struct ClientNoticeSink {
 #[derive(Default)]
 struct Operations {
     plugin: PluginState,
+    browser_children: HashMap<String, browser::Registration>,
+    browser_pointer: HashMap<TabId, browser::PointerLease>,
+    browser_live_runs: HashMap<(TabId, u64), watch::Sender<()>>,
+    services: service_registry::SessionServices,
     in_flight_creates: HashMap<String, usize>,
     in_flight_restarts: HashSet<String>,
     in_flight_attachment_commits: usize,
@@ -355,6 +367,7 @@ struct HostState {
     reset_notice: Option<ResetNotice>,
     subs: Vec<CatalogSub>,
     clients: Vec<ClientNoticeSink>,
+    view_control: view_control::ViewControlState,
     tokens: TokenStore,
     resume: crate::resume_store::ResumeStore,
     recovery: crate::resume_policy::RecoveryState,
@@ -390,6 +403,7 @@ pub struct HostService {
     pub icon_ops: Arc<Semaphore>,
     pub icon_writes: Arc<Semaphore>,
     pub icon_blob_stage: Arc<tokio::sync::Mutex<()>>,
+    browser_live: browser_live::BrowserLiveRuntime,
 }
 
 pub(crate) struct RoomUpdatePlan {
@@ -498,6 +512,7 @@ impl HostService {
         let (term, ptys, ch, rx) = Self::connect_terminal(&paths, !restoring).await?;
         let host_id = term.hello.server_id.clone();
         let (mut catalog, reset_notice) = load_snapshot(&paths.catalog_file, &host_id, snapshot)?;
+        let verified_roots = service_registry::verified_pty_roots(&term, &paths.run_dir, &ptys).await;
         if !restoring {
             Self::kill_legacy_ptys(&term, &ptys).await?;
         }
@@ -518,7 +533,12 @@ impl HostService {
                 room.tabs.retain(|tab| !is_overlay(tab));
             }
         }
+        let before = catalog.clone();
         reconcile_with_live_ptys(&mut catalog, &ptys);
+        let ops = Operations {
+            services: service_registry::SessionServices::from_startup_roots(&before, &catalog, verified_roots),
+            ..Operations::default()
+        };
         let resume_adapters = crate::resume_store::ResumeAdapterRegistry::with_builtin_adapters();
         let mut resume = crate::resume_store::ResumeStore::load(&paths.resume_file(), &host_id)?;
         if resume.prune(&catalog) {
@@ -562,10 +582,11 @@ impl HostService {
                 reset_notice,
                 subs: Vec::new(),
                 clients: Vec::new(),
+                view_control: view_control::ViewControlState::default(),
                 tokens,
                 resume,
                 recovery,
-                ops: Operations::default(),
+                ops,
                 term: term.clone(),
             }),
             audit: Mutex::new(audit),
@@ -578,6 +599,7 @@ impl HostService {
             icon_ops: Arc::new(Semaphore::new(8)),
             icon_writes: Arc::new(Semaphore::new(2)),
             icon_blob_stage: Arc::new(tokio::sync::Mutex::new(())),
+            browser_live: Default::default(),
         });
         Self::restore_activities(&mut service.lock(), &ptys);
         if !restoring {
@@ -654,6 +676,12 @@ impl HostService {
                     );
                 }
                 term.close();
+                if let Some(host) = weak.upgrade() {
+                    let st = host.lock();
+                    if Arc::ptr_eq(&st.term, &term) {
+                        st.ops.services.clear_bindings();
+                    }
+                }
                 loop {
                     let Some(host) = weak.upgrade() else { return };
                     let watch = host.reload_gate.read().await;
@@ -662,9 +690,15 @@ impl HostService {
                         && next.hello.server_id == host.host_id
                         && Self::kill_legacy_ptys(&next, &ptys).await.is_ok()
                     {
+                        let verified_roots =
+                            service_registry::verified_pty_roots(&next, &host.paths.run_dir, &ptys).await;
                         let mut st = host.lock();
+                        let core_changed = st.term.hello.boot_generation != next.hello.boot_generation;
+                        let before = st.catalog.clone();
                         host.reconcile(&mut st, &ptys);
-                        if st.term.hello.boot_generation != next.hello.boot_generation {
+                        let HostState { catalog, ops, .. } = &mut *st;
+                        ops.services.revalidate_roots(&before, catalog, verified_roots, core_changed);
+                        if core_changed {
                             for client in &mut st.clients {
                                 client.term_conn_id = None;
                             }
@@ -839,6 +873,9 @@ impl HostService {
     }
 
     fn catalog_changed(&self, st: &mut HostState) {
+        st.prune_browser_children();
+        st.prune_browser_pointer();
+        st.prune_services();
         self.observe_first_tab_changes(st);
         if has_visible_room(&st.catalog) {
             st.reset_notice = None;
@@ -970,6 +1007,7 @@ impl HostService {
         let mut st = self.lock();
         st.subs.retain(|s| s.conn_id != conn_id);
         st.clients.retain(|s| s.conn_id != conn_id);
+        st.view_control.revoke_connection(conn_id);
     }
 
     pub fn detach_sub_channel(&self, conn_id: u64, channel: u32) {
@@ -988,6 +1026,9 @@ impl HostService {
             st.catalog = catalog;
         }
         self.publish_observed_if_changed(st, changed);
+        if !changed {
+            st.prune_services();
+        }
         Self::restore_activities(st, ptys);
     }
 
@@ -1017,12 +1058,20 @@ impl HostService {
                     activity.foreground = None;
                 }
                 if old.as_ref() != Some(&activity) {
-                    changed.push((room.id.clone(), tab.id.clone()));
+                    let foreground_changed = old.as_ref().and_then(|a| a.foreground.as_ref())
+                        != activity.foreground.as_ref();
+                    changed.push((room.id.clone(), tab.id.clone(), tab.run_generation, foreground_changed));
                 }
                 st.activities.insert(tab.id.clone(), activity);
             }
         }
-        for (room, tab) in changed {
+        st.ops.browser_live_runs.retain(|(id, generation), _| {
+            live.contains_key(&(id.as_str(), *generation))
+        });
+        for (room, tab, generation, foreground_changed) in changed {
+            if foreground_changed {
+                st.revoke_browser_foreground(&tab, generation);
+            }
             Self::activity_changed(st, &room, &tab);
         }
     }
@@ -1119,10 +1168,15 @@ impl HostService {
                 let Ok((_, tab)) = find_tab(&st.catalog, session_id) else {
                     return;
                 };
-                if tab.pty_id != Some(pty_id)
-                    || tab.run_generation != generation
-                    || st.ops.in_flight_restarts.contains(session_id)
-                {
+                if tab.pty_id != Some(pty_id) || tab.run_generation != generation {
+                    return;
+                }
+                let tab = tab.clone();
+                st.revoke_browser_foreground(&tab.id, generation);
+                st.revoke_browser_children(&tab.id, generation);
+                st.ops.services.revoke_run(&tab.id, generation);
+                st.prune_services();
+                if st.ops.in_flight_restarts.contains(session_id) {
                     return;
                 }
                 if st.ops.in_flight_closes.contains(session_id) {
@@ -1132,7 +1186,6 @@ impl HostService {
                     );
                     return;
                 }
-                let tab = tab.clone();
                 st.ops.in_flight_closes.insert(session_id.clone());
                 (Guard(self, Reservation::Close(session_id.clone())), tab)
             };
@@ -1168,11 +1221,9 @@ impl HostService {
                 ..
             } => {
                 let room_id = room.id.clone();
-                let Some(activity) = st.activities.get_mut(&session_id) else {
-                    return;
-                };
-                activity.foreground = foreground;
-                Self::activity_changed(&mut st, &room_id, &session_id);
+                if st.set_browser_foreground(&session_id, foreground) {
+                    Self::activity_changed(&mut st, &room_id, &session_id);
+                }
             }
             PtyEvent::CwdChanged { cwd, .. } => {
                 // The decoded path is used for spawning, not just display. Only sanitize its label.
@@ -1268,31 +1319,15 @@ impl HostService {
         result: PtyKillResult,
         close: bool,
     ) -> Result<TabCloseResult, RpcError> {
-        let parent_notice = {
+        {
             let mut st = self.lock();
+            st.revoke_browser_children(&tab.id, tab.run_generation);
+            st.ops.services.revoke_run(&tab.id, tab.run_generation);
+            st.prune_services();
             let (room, _) = find_tab(&st.catalog, &tab.id)?;
             let room_id = room.id.clone();
             let background = room.kind == RoomKind::Background;
-            let parent = tab.parent_session_id.as_ref().filter(|id| {
-                tab.parent_host_id
-                    .as_ref()
-                    .is_none_or(|host_id| host_id == &self.host_id)
-                    && find_tab(&st.catalog, id).is_ok_and(|(_, parent)| parent.pty_id.is_some())
-            });
-            let parent_notice = parent.filter(|_| background).map(|id| SessionSendParams {
-                to_session_id: id.clone(),
-                from_session_id: tab.id.clone(),
-                from_host_id: self.host_id.clone(),
-                is_remote: false,
-                payload: SessionMessagePayload::SessionExited {
-                    session_id: tab.id.clone(),
-                    room_id: room_id.clone(),
-                    run_generation: tab.run_generation,
-                    exit_code: result.exit_code,
-                },
-            });
             if background {
-                // Activity ends now; Q2 still sends the parent notice before catalog deletion.
                 st.activities.remove(&tab.id);
                 Self::notify(
                     &mut st,
@@ -1305,61 +1340,62 @@ impl HostService {
                     }),
                 );
             }
-            parent_notice
-        };
-        if let Some(notice) = parent_notice
-            && term
-                .call_value("session.send", json!(notice))
-                .await
-                .is_err()
-        {
-            self.audit("parent_notice_failed", &tab.id);
         }
-        let mut st = self.lock();
-        let (r, t) = tab_position(&st.catalog, &tab.id)?;
-        let deleting_room = st.ops.in_flight_room_deletes.contains(&st.catalog.rooms[r].id);
-        let room = &mut st.catalog.rooms[r];
-        let background = room.kind == RoomKind::Background;
-        let room_id = room.id.clone();
-        let mut removed_room = false;
-        if close || background {
-            remove_room_tab(room, t);
-            if !deleting_room && room.tabs.is_empty() && !background && room.name.is_none() && room.icon.is_none() {
-                st.catalog.rooms.remove(r);
-                removed_room = true;
-            }
-        } else {
-            let tab = &mut room.tabs[t];
-            tab.pty_id = None;
-            tab.runtime = TabRuntimeState::Exited {
-                status: exit_status(&result),
-            };
-        }
-        if close || background {
-            st.activities.remove(&tab.id);
-        } else {
-            record_exit_activity(&mut st, &tab.id, result.exit_code);
-        }
-        let mut catalog = st.catalog.clone();
-        let private_saved = self.prune_resume(&mut st, &mut catalog);
-        st.catalog = catalog;
-        let saved = self.publish_observed(&mut st);
-        if !close && !background {
-            Self::activity_changed(&mut st, &room_id, &tab.id);
-        }
-        st.tokens.revoke(&tab.id, tab.run_generation);
-        self.audit(
-            if close {
-                "session_close"
+        let mut browser_live = self.browser_live.lock().await;
+        let (saved, removed_room, room_id, clean_browser) = {
+            let mut st = self.lock();
+            let (r, t) = tab_position(&st.catalog, &tab.id)?;
+            let deleting_room = st.ops.in_flight_room_deletes.contains(&st.catalog.rooms[r].id);
+            let room = &mut st.catalog.rooms[r];
+            let background = room.kind == RoomKind::Background;
+            let room_id = room.id.clone();
+            let mut removed_room = false;
+            if close || background {
+                remove_room_tab(room, t);
+                if !deleting_room && room.tabs.is_empty() && !background && room.name.is_none() && room.icon.is_none() {
+                    st.catalog.rooms.remove(r);
+                    removed_room = true;
+                }
             } else {
-                "session_exit"
-            },
-            &tab.id,
-        );
-        let saved = saved.and(private_saved);
-        if !close || saved.is_ok() {
-            self.reap_attachments(&st, term, tab);
-        }
+                let tab = &mut room.tabs[t];
+                tab.pty_id = None;
+                tab.runtime = TabRuntimeState::Exited {
+                    status: exit_status(&result),
+                };
+            }
+            if close || background {
+                st.activities.remove(&tab.id);
+            } else {
+                record_exit_activity(&mut st, &tab.id, result.exit_code);
+            }
+            let mut catalog = st.catalog.clone();
+            let private_saved = self.prune_resume(&mut st, &mut catalog);
+            st.catalog = catalog;
+            let saved = self.publish_observed(&mut st);
+            let clean_browser = removed_room && saved.is_ok();
+            if clean_browser {
+                self.remove_browser_tabs(&room_id);
+            }
+            if !close && !background {
+                Self::activity_changed(&mut st, &room_id, &tab.id);
+            }
+            st.tokens.revoke(&tab.id, tab.run_generation);
+            self.supersede_live_agent();
+            self.audit(
+                if close {
+                    "session_close"
+                } else {
+                    "session_exit"
+                },
+                &tab.id,
+            );
+            let saved = saved.and(private_saved);
+            if !close || saved.is_ok() {
+                self.reap_attachments(&st, term, tab);
+            }
+            (saved, removed_room, room_id, clean_browser)
+        };
+        if clean_browser { browser_live.remove_room(self, &room_id).await; }
         saved.map(|()| TabCloseResult { removed_room })
     }
 
@@ -1468,6 +1504,9 @@ impl HostService {
             st.ops.in_flight_closes.insert(id.to_owned());
             Reservation::Close(id.to_owned())
         };
+        st.prune_services();
+        st.revoke_browser_foreground(&tab.id, tab.run_generation);
+        self.supersede_live_agent();
         Ok((Guard(self, reservation), room_id, tab))
     }
 
@@ -1674,7 +1713,7 @@ impl HostService {
         default_size: bool,
         visible_only: bool,
     ) -> Result<RoomRecord, RpcError> {
-        self.create_checked(target, tab, size, default_size, visible_only, |_| Ok(())).await
+        self.create_checked(target, tab, size, default_size, visible_only, None, |_| Ok(())).await
     }
 
     async fn create_checked(
@@ -1684,6 +1723,7 @@ impl HostService {
         size: (u16, u16),
         default_size: bool,
         visible_only: bool,
+        service_parent: Option<TabRecord>,
         before_spawn: impl FnOnce(&HostState) -> Result<(), RpcError>,
     ) -> Result<RoomRecord, RpcError> {
         let _create = self.reserve_create(&target, &tab.id, visible_only)?;
@@ -1749,6 +1789,10 @@ impl HostService {
                 room
             };
             self.commit(&mut st, catalog)?;
+            st.ops.services.capture_root(&tab);
+            if let Some(parent) = &service_parent {
+                st.record_service_child(&tab, parent);
+            }
             st.activities.insert(tab.id.clone(), blank_activity(&tab));
             Self::activity_changed(&mut st, &room.id, &tab.id);
             Ok(room)
@@ -2132,13 +2176,16 @@ impl HostService {
                 .or_else(|| anchor.last_cwd.clone().or_else(|| anchor.space_cwd.clone()));
             (room.id.clone(), cwd)
         };
+        let mut tab = new_tab(cwd, params.executor, params.title, params.agent_profile, None)?;
+        if params.as_child {
+            tab.parent_session_id = Some(params.anchor_tab_id.clone());
+        }
         let target = CreateTarget::Split {
             room_id,
             anchor: params.anchor_tab_id,
             axis: params.axis,
             ratio_bp,
         };
-        let tab = new_tab(cwd, params.executor, params.title, params.agent_profile, None)?;
         let room = self
             .create(
                 target,
@@ -2169,42 +2216,29 @@ impl HostService {
     }
 
     pub async fn tab_write(&self, params: TabWriteParams) -> Result<SessionWriteResult, RpcError> {
-        self.write_input(
-            SessionWriteInputParams {
+        let input = SessionWriteInputParams {
                 session_id: params.tab_id,
                 data_b64: params.data_b64,
                 expect_run_generation: params.expect_run_generation,
                 from_session_id: "operator".into(),
                 from_host_id: self.host_id.clone(),
                 is_remote: false,
-            },
-            "tab_write",
-        )
-        .await
-    }
-
-    pub async fn tab_msg_send(&self, params: TabMsgSendParams) -> Result<MsgSendResult, RpcError> {
-        if decode_base64_bounded(&params.data_b64, 65536)
-            .map_err(|e| RpcError::invalid_params(e.to_string()))?
-            .is_empty()
-        {
-            return Err(RpcError::invalid_params("message must not be empty"));
-        }
-        self.audit("tab_msg_send", "operator");
-        self.term()?
-            .call(
-                "session.send",
-                json!(SessionSendParams {
-                    to_session_id: params.to_session_id,
-                    from_session_id: "operator".into(),
-                    from_host_id: self.host_id.clone(),
-                    is_remote: false,
-                    payload: SessionMessagePayload::Message {
-                        data_b64: params.data_b64,
-                    },
-                }),
-            )
-            .await
+        };
+        let Some(pid) = params.expect_agent_pid else {
+            return self.write_input(input, "tab_write").await;
+        };
+        let term;
+        let pending = {
+            let st = self.lock();
+            let wire = guarded_agent_params(&st, input)?;
+            if wire["guarded_agent"]["foreground_pid"] != pid {
+                return Err(conflict("target agent changed"));
+            }
+            self.audit("tab_write", "operator");
+            term = st.term.clone();
+            term.begin_call::<SessionWriteResult>("session.write_input", wire)?
+        };
+        pending.await
     }
 
     pub fn tab_move(&self, params: TabMoveParams) -> Result<SessionMoveResult, RpcError> {
@@ -2308,6 +2342,7 @@ impl HostService {
             ops.close_cascade_requests.requests.insert(
                 request_id.clone(), (params, CloseCascadeState::InFlight),
             );
+            st.prune_services();
             let batch = CloseBatchGuard {
                 host: self.clone(),
                 term: st.term.clone(),
@@ -2439,6 +2474,7 @@ impl HostService {
             st.ops.in_flight_closes.extend(remaining.keys().cloned());
             st.ops.in_flight_room_deletes.insert(room_id.clone());
             st.ops.room_delete_requests.insert(request_id.clone(), (params, RoomDeleteState::InFlight));
+            st.prune_services();
             let batch = CloseBatchGuard {
                 host: self.clone(), term: st.term.clone(), request_id: request_id.clone(),
                 namespace: CloseRequestNamespace::RoomDelete(room_id.clone()), remaining,
@@ -2464,21 +2500,26 @@ impl HostService {
             }
         }
         self.close_cascade_descendants(&mut batch, &mut result.descendants, descendants, blocked).await;
-        let mut st = self.lock();
-        let room = st.catalog.rooms.iter().find(|room| room.id == room_id);
-        if !result.failed_tabs.is_empty() || room.is_some_and(|room| !room.tabs.is_empty()) {
-            let _ = self.publish_observed(&mut st);
-        } else {
-            if room.is_some() {
-                let mut catalog = st.catalog.clone();
-                catalog.rooms.retain(|room| room.id != room_id);
-                self.prune_resume(&mut st, &mut catalog)?;
-                self.commit(&mut st, catalog)?;
+        let mut browser_live = self.browser_live.lock().await;
+        {
+            let mut st = self.lock();
+            let room = st.catalog.rooms.iter().find(|room| room.id == room_id);
+            if !result.failed_tabs.is_empty() || room.is_some_and(|room| !room.tabs.is_empty()) {
+                let _ = self.publish_observed(&mut st);
+            } else {
+                if room.is_some() {
+                    let mut catalog = st.catalog.clone();
+                    catalog.rooms.retain(|room| room.id != room_id);
+                    self.prune_resume(&mut st, &mut catalog)?;
+                    self.commit(&mut st, catalog)?;
+                }
+                self.remove_browser_tabs(&room_id);
+                self.audit("room_delete", &room_id);
+                result.deleted = true;
             }
-            self.audit("room_delete", &room_id);
-            result.deleted = true;
+            st.ops.finish_room_delete_request(&request_id, RoomDeleteState::Completed(result.clone()));
         }
-        st.ops.finish_room_delete_request(&request_id, RoomDeleteState::Completed(result.clone()));
+        if result.deleted { browser_live.remove_room(self, &room_id).await; }
         Ok(result)
     }
 
@@ -2599,6 +2640,7 @@ impl HostService {
             let room = catalog.rooms[r].clone();
             self.commit(&mut st, catalog)?;
             self.reap_attachments(&st, &term, &old);
+            st.ops.services.capture_root(&tab);
             st.activities.insert(tab.id.clone(), blank_activity(&tab));
             Self::activity_changed(&mut st, &room.id, id);
             Ok((room, tab.clone()))
@@ -2650,8 +2692,23 @@ impl HostService {
             params.as_object_mut().expect("authenticated params").remove("session_token");
             return self.worktree_rpc(operator_method, params).await;
         }
+        let sender_name = if method == "host.session_write" {
+            let st = self.lock();
+            let (_, tab) = find_tab(&st.catalog, &local.session_id)
+                .map_err(|_| RpcError::token_revoked("sender is no longer running"))?;
+            if tab.run_generation != local.run_generation || !running_close_target(tab) || busy(&st.ops, &tab.id) {
+                return Err(RpcError::token_revoked("sender is no longer running"));
+            }
+            if is_overlay(tab) {
+                return Err(RpcError::permission_denied("plugin sessions cannot write agent messages"));
+            }
+            tab.name.clone()
+        } else {
+            None
+        };
         let caller = Caller {
             session_id: local.session_id,
+            sender_name,
             host_id: self.host_id.clone(),
             is_remote: false,
         };
@@ -2763,7 +2820,9 @@ impl HostService {
                 let default_size = params.cols.is_none()
                     && params.rows.is_none()
                     && parent.is_none_or(|pty| pty.awaiting_initial_fit);
-                let room = self.create(target, tab, size, default_size, false).await?;
+                let service_parent = params.session_token.as_deref()
+                    .and_then(|token| self.lock().session_service_parent(caller, token));
+                let room = self.create_checked(target, tab, size, default_size, false, service_parent, |_| Ok(())).await?;
                 let result = json!(SessionCreateResult {
                     session: self.summary(&room, room.tabs.last().expect("created session"))
                 });
@@ -2818,37 +2877,24 @@ impl HostService {
             }
             "host.session_write" => {
                 let p: SessionWriteParams = parse(params)?;
-                self.write_input(
-                    SessionWriteInputParams {
+                let header = agent_input_header(caller);
+                let data_b64 = labeled_pty_input(&p.data_b64, &header, true)?;
+                let term;
+                let pending = {
+                    let st = self.lock();
+                    let wire = guarded_agent_params(&st, SessionWriteInputParams {
                         session_id: p.session_id,
-                        data_b64: p.data_b64,
+                        data_b64,
                         expect_run_generation: p.expect_run_generation,
                         from_session_id: caller.session_id.clone(),
                         from_host_id: caller.host_id.clone(),
                         is_remote: caller.is_remote,
-                    },
-                    "session_write",
-                )
-                .await
-                .map(|r| json!(r))
-            }
-            "host.msg_send" => {
-                let p: MsgSendParams = parse(params)?;
-                self.audit("msg_send", &caller.session_id);
-                self.term()?
-                    .call_value(
-                        "session.send",
-                        json!(SessionSendParams {
-                            to_session_id: p.to_session_id,
-                            from_session_id: caller.session_id.clone(),
-                            from_host_id: caller.host_id.clone(),
-                            is_remote: caller.is_remote,
-                            payload: SessionMessagePayload::Message {
-                                data_b64: p.data_b64
-                            },
-                        }),
-                    )
-                    .await
+                    })?;
+                    self.audit("session_write", &caller.session_id);
+                    term = st.term.clone();
+                    term.begin_call::<SessionWriteResult>("session.write_input", wire)?
+                };
+                pending.await.map(|r| json!(r))
             }
             "host.list_hosts" => Ok(json!(self.relay.summaries(&self.host_id))),
             _ => Err(RpcError::not_found("unknown session method")),
@@ -2907,13 +2953,22 @@ impl HostService {
         id: &str,
         target: SessionMoveTarget,
     ) -> Result<SessionMoveResult, RpcError> {
+        if matches!(
+            target,
+            SessionMoveTarget::ParentSplit { .. } | SessionMoveTarget::BackgroundChild { .. }
+        ) {
+            return Err(RpcError::permission_denied(
+                "child placement requires the operator",
+            ));
+        }
         let result = self.move_tab(id, target)?;
         self.audit("session_move", id);
         Ok(result)
     }
 
     fn move_tab(&self, id: &str, target: SessionMoveTarget) -> Result<SessionMoveResult, RpcError> {
-        self.move_tab_checked(id, target, None).map(|(result, _)| result)
+        self.move_tab_checked(id, target, None)
+            .map(|(result, _)| result)
     }
 
     fn move_tab_checked(
@@ -2922,7 +2977,16 @@ impl HostService {
         target: SessionMoveTarget,
         overlay_generation: Option<u64>,
     ) -> Result<(SessionMoveResult, TabRecord), RpcError> {
-        let mut st = self.lock();
+        self.move_tab_locked(&mut self.lock(), id, target, overlay_generation)
+    }
+
+    fn move_tab_locked(
+        &self,
+        st: &mut HostState,
+        id: &str,
+        target: SessionMoveTarget,
+        overlay_generation: Option<u64>,
+    ) -> Result<(SessionMoveResult, TabRecord), RpcError> {
         if busy(&st.ops, id) {
             return Err(conflict("session lifecycle operation in flight"));
         }
@@ -2937,26 +3001,87 @@ impl HostService {
         } else if is_overlay(source) {
             return Err(conflict("use plugin_overlay_promote to move an overlay"));
         }
-        if catalog.rooms[src].kind != RoomKind::Background {
+        if !matches!(target, SessionMoveTarget::BackgroundChild { .. })
+            && catalog.rooms[src].kind != RoomKind::Background
+        {
             return Err(RpcError::permission_denied(
                 "only background sessions can be promoted",
             ));
         }
+        let mut split_layout = None;
         let dst = match target {
+            SessionMoveTarget::BackgroundChild {
+                ref parent_id,
+                expected_run_generation,
+            }
+            | SessionMoveTarget::ParentSplit {
+                ref parent_id,
+                expected_run_generation,
+                ..
+            } => {
+                if source.run_generation != expected_run_generation
+                    || !running_close_target(source)
+                    || source.parent_session_id.as_ref() != Some(parent_id)
+                    || source
+                        .parent_host_id
+                        .as_ref()
+                        .is_some_and(|h| h != &catalog.host_id)
+                    || source.worktree_scope.is_some()
+                {
+                    return Err(conflict("child or parent changed"));
+                }
+                let (idx, parent_idx) = tab_position(&catalog, parent_id)?;
+                let room = &catalog.rooms[idx];
+                ensure_visible(room)?;
+                st.ops.check_room_delete(&room.id)?;
+                let anchor = &room.tabs[parent_idx];
+                if busy(&st.ops, parent_id)
+                    || !running_close_target(anchor)
+                    || anchor.worktree_scope.is_some()
+                {
+                    return Err(conflict("parent is not available for this split"));
+                }
+                if let SessionMoveTarget::ParentSplit { axis, .. } = target {
+                    split_layout = CreateTarget::Split {
+                        room_id: room.id.clone(),
+                        anchor: parent_id.clone(),
+                        axis,
+                        ratio_bp: DEFAULT_SPLIT_RATIO_BP,
+                    }
+                    .split_layout(room, id)?;
+                    idx
+                } else {
+                    if idx != src
+                        || !room.layout.as_ref().is_some_and(|layout| {
+                            layout
+                                .groups
+                                .iter()
+                                .any(|group| group.contains(id) && group.contains(parent_id))
+                        })
+                    {
+                        return Err(conflict("child is no longer split with its parent"));
+                    }
+                    if let Some(idx) = catalog
+                        .rooms
+                        .iter()
+                        .position(|r| r.kind == RoomKind::Background)
+                    {
+                        idx
+                    } else {
+                        catalog
+                            .rooms
+                            .push(self.create_target(None)?.new_room(None)?);
+                        catalog.rooms.len() - 1
+                    }
+                }
+            }
             SessionMoveTarget::ExistingRoom { room_id } => {
-                st.ops.check_room_delete(&room_id)?;
                 let idx = catalog
                     .rooms
                     .iter()
                     .position(|r| r.id == room_id)
                     .ok_or_else(room_not_found)?;
-                let room = &catalog.rooms[idx];
-                ensure_visible(room)?;
-                if room.tabs.len() + st.ops.in_flight_creates.get(&room.id).copied().unwrap_or(0)
-                    >= MAX_TABS_PER_ROOM
-                {
-                    return Err(tab_limit());
-                }
+                ensure_visible(&catalog.rooms[idx])?;
                 idx
             }
             SessionMoveTarget::NewRoom { name } => {
@@ -2969,6 +3094,16 @@ impl HostService {
                 catalog.rooms.len() - 1
             }
         };
+        let room = &catalog.rooms[dst];
+        st.ops.check_room_delete(&room.id)?;
+        let limit = if room.kind == RoomKind::Background {
+            MAX_BACKGROUND_TABS
+        } else {
+            MAX_TABS_PER_ROOM
+        };
+        if room.tabs.len() + st.ops.in_flight_creates.get(&room.id).copied().unwrap_or(0) >= limit {
+            return Err(tab_limit());
+        }
         // Room membership is the live catalog metadata; an existing process's environment is immutable.
         let mut tab = remove_room_tab(&mut catalog.rooms[src], tab_idx);
         if overlay_generation.is_some()
@@ -2977,12 +3112,15 @@ impl HostService {
             *mode = PluginTuiMode::Tab;
         }
         append_room_tab(&mut catalog.rooms[dst], tab.clone());
+        if let Some(layout) = split_layout {
+            catalog.rooms[dst].layout = Some(layout);
+        }
         let session = self.summary(&catalog.rooms[dst], &tab);
-        self.commit(&mut st, catalog)?;
+        self.commit(st, catalog)?;
         st.activities
             .entry(tab.id.clone())
             .or_insert_with(|| blank_activity(&tab));
-        Self::activity_changed(&mut st, &session.room_id, id);
+        Self::activity_changed(st, &session.room_id, id);
         Ok((SessionMoveResult { session }, tab))
     }
 
@@ -2991,7 +3129,10 @@ impl HostService {
         p: PluginOverlayCloseParams,
     ) -> Result<PluginOverlayCloseResult, RpcError> {
         let (_close, _, tab) = self.reserve_checked_lifecycle(
-            &p.tab_id, false, false, Some(p.expected_run_generation),
+            &p.tab_id,
+            false,
+            false,
+            Some(p.expected_run_generation),
         )?;
         self.close_reserved(&tab).await
     }
@@ -3117,6 +3258,7 @@ impl HostService {
             (p.cols.unwrap_or(80), p.rows.unwrap_or(24)),
             false,
             mode == PluginTuiMode::Tab,
+            None,
             |st| {
                 require_active()?;
                 Self::plugin_action_scope_locked(st, &p, scope).map(|_| ())
@@ -4234,6 +4376,63 @@ fn parse<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
 
 fn internal(error: impl std::fmt::Display) -> RpcError {
     RpcError::new(ErrorKind::Internal, error.to_string(), None)
+}
+
+fn agent_input_header(caller: &Caller) -> String {
+    let label = |value: &str, limit| {
+        sanitize_display_text(value, limit).replace(['[', ']', '|', '\u{2028}', '\u{2029}'], " ")
+    };
+    let name = caller.sender_name.as_deref().map(|s| label(s, 80));
+    let name = name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Agent");
+    if caller.is_remote {
+        format!("[DDG Agent: {name} | {} | host: {}] ", caller.session_id, label(&caller.host_id, 128))
+    } else {
+        format!("[DDG Agent: {name} | {}] ", caller.session_id)
+    }
+}
+
+fn labeled_pty_input(data_b64: &str, header: &str, allow_enter: bool) -> Result<String, RpcError> {
+    let data = decode_base64_bounded(data_b64, MAX_PTY_INPUT)
+        .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let text = std::str::from_utf8(&data).map_err(|_| RpcError::invalid_params("input must be UTF-8"))?;
+    let body = if allow_enter { text.strip_suffix('\r').unwrap_or(text) } else { text };
+    if body.trim().is_empty() || body.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
+        return Err(RpcError::invalid_params("input must be nonempty single-line text"));
+    }
+    if header.len() + text.len() > MAX_PTY_INPUT {
+        return Err(RpcError::invalid_params("input and sender header exceed 65536 bytes"));
+    }
+    Ok(encode_base64(format!("{header}{text}").as_bytes()))
+}
+
+fn guarded_agent_params(st: &HostState, mut params: SessionWriteInputParams) -> Result<Value, RpcError> {
+    let (_, tab) = find_tab(&st.catalog, &params.session_id)?;
+    if params.expect_run_generation.is_some_and(|generation| generation != tab.run_generation) {
+        return Err(RpcError::generation_mismatch("target run changed"));
+    }
+    let activity = st.activities.get(&tab.id);
+    let Some(pty_id) = tab.pty_id.filter(|_| {
+        running_close_target(tab) && !busy(&st.ops, &tab.id) && !is_overlay(tab)
+    }) else {
+        return Err(conflict("target is not an active agent run"));
+    };
+    let foreground = activity.filter(|a| a.run_generation == tab.run_generation)
+        .and_then(|a| a.foreground.as_ref());
+    let direct_pi = matches!(&tab.executor, ExecutorSpec::Command { argv, .. }
+        if argv.first().and_then(|arg| Path::new(arg).file_name()).is_some_and(|name| name == "pi" || name == "pi-coding-agent"));
+    let foreground_pid = foreground.filter(|fg| {
+        direct_pi && matches!(tab.runtime, TabRuntimeState::Running { pid, .. } if pid == fg.pid)
+            && (runtime_agent(&tab.id, tab.run_generation, activity) == Some("pi")
+                || matches!(fg.comm.as_str(), "node" | "nodejs" | "bun"))
+    }).map(|fg| fg.pid).filter(|pid| *pid != 0)
+        .ok_or_else(|| RpcError::permission_denied("cannot verify a supported interactive Pi target"))?;
+    if !st.term.supports_feature(GUARDED_AGENT_WRITE) {
+        return Err(RpcError::new(ErrorKind::Unavailable, "Terminal does not support guarded agent input", None));
+    }
+    params.expect_run_generation = Some(tab.run_generation);
+    let mut wire = json!(params);
+    wire["guarded_agent"] = json!({"pty_id":pty_id, "foreground_pid":foreground_pid});
+    Ok(wire)
 }
 
 fn conflict(message: &str) -> RpcError {

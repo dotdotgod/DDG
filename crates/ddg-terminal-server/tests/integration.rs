@@ -9,8 +9,7 @@ use ddg_agents_proto::rpc::{Request, Response};
 use ddg_agents_proto::terminal::{
     ControlMode, FEATURE_NO_SESSION_BRIDGE_V1, HelloParams, HelloResult, PROTOCOL_VERSION,
     PtyAttachParams, PtyAttachResult, PtyClaimControlParams, PtyClaimControlResult, PtyKillParams,
-    PtyKillResult, PtyListResult, PtySpawnParams, PtySpawnResult, SessionInboxSubscribeResult,
-    SessionMessage, SessionReadScreenResult, SessionRecvResult, SessionSendResult,
+    PtyKillResult, PtyListResult, PtySpawnParams, PtySpawnResult, SessionReadScreenResult,
     SessionWriteInputResult, SpawnAuthPolicy,
 };
 use ddg_agents_vt::Vt;
@@ -1147,69 +1146,44 @@ fn core_detach_and_sigkill_recovery_preserve_same_pid_and_screen_via_holder() {
 }
 
 #[test]
-fn session_inbox_requires_framing_and_delivers_ndjson_until_kill() {
-    let sb = Sandbox::new("inbox");
-    let mut sender = sb.connect_stdio();
-    let session = "ses_00000000000000000000000001";
-    let child: PtySpawnResult = sender.call("pty.spawn", json!({
-        "session_id": session, "run_generation": 1, "cols": 80, "rows": 24, "argv": ["/bin/sh"],
-    })).unwrap();
-
-    let params = json!({"session_id": session});
-    let mut socket = UnixStream::connect(sb.run.join("terminal.sock")).unwrap();
+fn removed_session_rpc_methods_are_unknown_in_both_modes() {
+    let sb = Sandbox::new("removed-session-rpcs");
+    let mut framed = sb.connect_stdio();
+    let socket = UnixStream::connect(sb.run.join("terminal.sock")).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let req = Request::new(1, "session.inbox_subscribe", params.clone());
-    writeln!(socket, "{}", serde_json::to_string(&req).unwrap()).unwrap();
-    let mut response = String::new();
-    BufReader::new(socket).read_line(&mut response).unwrap();
-    let response: Response = serde_json::from_str(&response).unwrap();
-    assert_eq!(
-        response.error.unwrap().data.code.as_deref(),
-        Some("invalid_params")
-    );
+    let mut plain = BufReader::new(socket);
+    for method in [
+        "session.send",
+        "session.send_guarded",
+        "session.recv",
+        "session.inbox_subscribe",
+    ] {
+        let req = Request::new(1, method, json!({}));
+        writeln!(plain.get_mut(), "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        let mut line = String::new();
+        plain.read_line(&mut line).unwrap();
+        let response: Response = serde_json::from_str(&line).unwrap();
+        let message = format!("unknown method {method:?}");
+        let error = response.error.unwrap();
+        assert_eq!(error.code, -32001);
+        assert_eq!(error.message, message);
 
-    let mut receiver = sb.connect_stdio();
-    let inbox: SessionInboxSubscribeResult =
-        receiver.call("session.inbox_subscribe", params).unwrap();
-    assert_ne!(inbox.channel, 0);
-    let msg: SessionSendResult = sender
+        let error = framed.call_raw(method, json!({})).unwrap_err();
+        assert_eq!(error["code"], -32001);
+        assert_eq!(error["message"], message);
+    }
+    let hello: HelloResult = framed
         .call(
-            "session.send",
-            json!({
-                "to_session_id": session, "from_session_id": session, "from_host_id": "test",
-                "is_remote": false, "kind": "message", "data_b64": "aGk=",
-            }),
+            "hello",
+            json!({"protocol_version": PROTOCOL_VERSION, "framed": true}),
         )
         .unwrap();
-    let frame = read_frame(&mut receiver.stdout).unwrap().unwrap();
-    assert_eq!(
-        (frame.channel, frame.kind),
-        (inbox.channel, FrameKind::Data)
-    );
-    assert_eq!(frame.payload.last(), Some(&b'\n'));
-    let record: SessionMessage = serde_json::from_slice(&frame.payload).unwrap();
-    assert_eq!(
-        (record.message_id, record.to_session_id.as_str()),
-        (msg.message_id, session)
-    );
-    let empty: SessionRecvResult = sender
-        .call(
-            "session.recv",
-            json!({
-                "session_id": session, "max_messages": 1, "wait_ms": 5,
-            }),
-        )
-        .unwrap();
-    assert!(empty.messages.is_empty());
-
-    sender
-        .call::<Value>("pty.kill", json!({"pty_id": child.pty_id}))
-        .unwrap();
-    let closed = read_frame(&mut receiver.stdout).unwrap().unwrap();
-    assert_eq!(
-        (closed.channel, closed.kind),
-        (inbox.channel, FrameKind::Close)
+    assert!(
+        !hello
+            .features
+            .iter()
+            .any(|f| f == "session_send_guarded_v1")
     );
 }

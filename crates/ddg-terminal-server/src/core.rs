@@ -360,8 +360,7 @@ mod core_activity_and_lifecycle {
 }
 
 use crate::control::{ControlState, LeaseFence};
-use crate::holder;
-use crate::mailbox::{self, MAX_MESSAGE_BYTES, MAX_MESSAGES, Mailboxes};
+use crate::{guarded_input, holder};
 use crate::outbox::Conn;
 use crate::paths::{self, Paths};
 use crate::proc_info;
@@ -375,9 +374,8 @@ use ddg_agents_proto::terminal::{
     PtyLeaseFenceAcquireParams, PtyLeaseFenceAcquireResult, PtyLeaseFenceCommitAndReleaseParams,
     PtyLeaseFenceCommitAndReleaseResult, PtyProbeBinsResult, PtyReleaseControlParams,
     PtyReleaseControlResult, PtySpawnParams, PtySpawnResult, PtySubscribeResult,
-    SessionInboxSubscribeParams, SessionInboxSubscribeResult, SessionReadScreenParams,
-    SessionReadScreenResult, SessionRecvParams, SessionRecvResult, SessionSendParams,
-    SessionSendResult, SessionWriteInputParams, SessionWriteInputResult, SpawnAuthPolicy,
+    SessionReadScreenParams, SessionReadScreenResult, SessionWriteInputParams,
+    SessionWriteInputResult, SpawnAuthPolicy,
 };
 use ddg_agents_vt::{Relay, Vt};
 use serde::{Deserialize, Serialize};
@@ -390,6 +388,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, oneshot};
 
+const MAX_INPUT_BYTES: usize = 65_536;
 const STATUS_DELAY: Duration = Duration::from_millis(200);
 const FOREGROUND_INTERVAL: Duration = Duration::from_secs(1);
 const FOREGROUND_TTL: Duration = Duration::from_millis(1500);
@@ -546,6 +545,7 @@ impl LivePty {
 }
 
 struct PendingSpawn {
+    session_id: String,
     cols: u16,
     rows: u16,
     default_size: bool,
@@ -561,13 +561,16 @@ struct EventSub {
 struct CoreState {
     next_pty_id: u32,
     ptys: HashMap<u32, LivePty>,
-    mailboxes: Mailboxes,
+    // A superseded or stopping PTY can remain live until Holder reaps it.
+    current_ptys: HashMap<String, u32>,
     pending_spawns: HashMap<u32, PendingSpawn>,
     probe_bins_supported: bool,
     no_session_bridge_supported: bool,
     next_probe_id: u32,
     pending_probe: Option<(u32, oneshot::Sender<PtyProbeBinsResult>)>,
     pending_kills: HashMap<u32, Vec<oneshot::Sender<hproto::HolderExit>>>,
+    guarded_input_supported: bool,
+    pending_guarded_input: HashMap<u32, (u64, oneshot::Sender<guarded_input::Outcome>)>,
     event_seq: u64,
     event_subs: Vec<EventSub>,
 }
@@ -646,6 +649,7 @@ impl Core {
         let fg_pgrp = supports("fg_pgrp_v1");
         let probe_bins = supports(hproto::FEATURE_PROBE_BINS_V1);
         let no_session_bridge = supports(hproto::FEATURE_NO_SESSION_BRIDGE_V1);
+        let guarded_input = supports(guarded_input::FEATURE);
         let core = Self::new(
             identity,
             holder_tx,
@@ -658,6 +662,7 @@ impl Core {
             let mut st = core.lock();
             st.probe_bins_supported = probe_bins;
             st.no_session_bridge_supported = no_session_bridge;
+            st.guarded_input_supported = guarded_input;
         }
         Ok(core)
     }
@@ -670,14 +675,12 @@ impl Core {
         holder_fg_pgrp: bool,
         holder_instance: String,
     ) -> Self {
-        let mut mailboxes = Mailboxes::default();
-        for pty in ptys.values() {
-            if mailboxes
-                .owner(&pty.session_id)
-                .is_none_or(|id| id < pty.pty_id)
-            {
-                mailboxes.open(&pty.session_id, pty.pty_id);
-            }
+        let mut current_ptys = HashMap::new();
+        for pty in ptys.values().filter(|pty| !pty.session_id.is_empty()) {
+            let id = current_ptys
+                .entry(pty.session_id.clone())
+                .or_insert(pty.pty_id);
+            *id = (*id).max(pty.pty_id);
         }
         let first_id = (u64::from(identity.core_generation) << 32) | 1;
         Self {
@@ -691,10 +694,12 @@ impl Core {
             state: Mutex::new(CoreState {
                 next_pty_id,
                 ptys,
-                mailboxes,
+                current_ptys,
                 pending_spawns: HashMap::new(),
                 probe_bins_supported: false,
                 no_session_bridge_supported: false,
+                guarded_input_supported: false,
+                pending_guarded_input: HashMap::new(),
                 next_probe_id: 1,
                 pending_probe: None,
                 pending_kills: HashMap::new(),
@@ -711,6 +716,10 @@ impl Core {
 
     pub fn supports_no_session_bridge(&self) -> bool {
         self.lock().no_session_bridge_supported
+    }
+
+    pub fn supports_guarded_input(&self) -> bool {
+        self.lock().guarded_input_supported
     }
 
     pub fn next_scoped_id(&self) -> io::Result<u64> {
@@ -754,6 +763,8 @@ impl Core {
             st.no_session_bridge_supported = false;
             st.pending_probe = None;
             st.pending_kills.clear();
+            st.guarded_input_supported = false;
+            st.pending_guarded_input.clear();
         }
         // Holder exited or handed ownership to a newer Core: shut down cleanly.
         self.stop.notify_one();
@@ -796,6 +807,16 @@ impl Core {
                     && let Ok(result) = hproto::parse_json(&payload)
                 {
                     let _ = reply.send(result);
+                }
+            }
+            guarded_input::RESULT => {
+                if let Ok(result) = hproto::parse_json::<guarded_input::Result>(&payload) {
+                    let mut st = self.lock();
+                    if st.pending_guarded_input.get(&pty_id).is_some_and(|(id, _)| *id == result.id)
+                        && let Some((_, reply)) = st.pending_guarded_input.remove(&pty_id)
+                    {
+                        let _ = reply.send(result.outcome);
+                    }
                 }
             }
             hproto::BYE => self.holder_bye.notify_one(),
@@ -952,15 +973,15 @@ impl Core {
             initial_viewport_fitted: !pending.default_size,
             viewers: Vec::new(),
         };
-        if let Some(old) = st.mailboxes.owner(&pty.session_id) {
-            let old_pty = st.ptys.get_mut(&old).expect("mailbox has a live PTY");
-            old_pty.control.fence = None;
-            if old_pty.run_generation != pty.run_generation {
-                st.mailboxes
-                    .purge_session(&pty.session_id, &CloseReason::Detached);
-            }
+        if !pty.session_id.is_empty()
+            && let Some(old) = st.current_ptys.insert(pty.session_id.clone(), pty_id)
+        {
+            st.ptys
+                .get_mut(&old)
+                .expect("current PTY exists")
+                .control
+                .fence = None;
         }
-        st.mailboxes.open(&pty.session_id, pty_id);
         let info = pty.info();
         let was_empty = st.ptys.is_empty();
         st.ptys.insert(pty_id, pty);
@@ -977,6 +998,7 @@ impl Core {
 
     fn handle_output_at(&self, pty_id: u32, bytes: &[u8], now: Instant) {
         let mut st = self.lock();
+        let reply_kind = if st.guarded_input_supported { guarded_input::VT_REPLY } else { hproto::INPUT };
         let Some(pty) = st.ptys.get_mut(&pty_id) else {
             return;
         };
@@ -988,7 +1010,7 @@ impl Core {
             .relay
             .feed_with_events(&mut pty.vt, bytes, unix_now_ms(), false);
         if !output.replies.is_empty() {
-            self.send_holder(hproto::encode_frame(hproto::INPUT, pty_id, &output.replies));
+            self.send_holder(hproto::encode_frame(reply_kind, pty_id, &output.replies));
         }
         let status_event = if output.status_changed {
             let status = pty.relay.agent_status();
@@ -1109,8 +1131,8 @@ impl Core {
                 exit_code: exit.code,
                 signal: exit.signal,
             };
-            if st.mailboxes.owner(&pty.session_id) == Some(pty_id) {
-                st.mailboxes.purge_session(&pty.session_id, &reason);
+            if st.current_ptys.get(&pty.session_id) == Some(&pty_id) {
+                st.current_ptys.remove(&pty.session_id);
             }
             let reason = serde_json::to_vec(&reason).expect("serializable");
             for viewer in pty.viewers {
@@ -1182,6 +1204,9 @@ impl Core {
         let rows = params.rows.clamp(1, 300);
         let (pty_id, rx) = {
             let mut st = self.lock();
+            if st.current_ptys.get(&params.session_id).is_some_and(|id| st.pending_guarded_input.contains_key(id)) {
+                return Err(RpcError::control_denied("guarded input is in flight"));
+            }
             if params.auth_policy == SpawnAuthPolicy::NoSessionBridge
                 && !st.no_session_bridge_supported
             {
@@ -1200,6 +1225,7 @@ impl Core {
             st.pending_spawns.insert(
                 id,
                 PendingSpawn {
+                    session_id: params.session_id.clone(),
                     cols,
                     rows,
                     default_size: params.default_size,
@@ -1250,60 +1276,6 @@ impl Core {
         Ok(PtySpawnResult { pty_id, pid })
     }
 
-    pub fn session_send(&self, params: SessionSendParams) -> Result<SessionSendResult, RpcError> {
-        self.lock().mailboxes.send(params)
-    }
-
-    pub async fn session_recv(
-        &self,
-        params: SessionRecvParams,
-    ) -> Result<SessionRecvResult, RpcError> {
-        let max = (params.max_messages as usize).min(MAX_MESSAGES);
-        if max == 0 {
-            return Err(RpcError::invalid_params("max_messages must be positive"));
-        }
-        let session = &params.session_id;
-        let signal = self.lock().mailboxes.signal(session)?;
-        let receive = async {
-            loop {
-                // Arm before checking the queue so an arrival or purge cannot be missed.
-                let notified = signal.notified();
-                {
-                    let mut st = self.lock();
-                    if !st
-                        .mailboxes
-                        .signal(session)
-                        .is_ok_and(|s| Arc::ptr_eq(&s, &signal))
-                    {
-                        return Vec::new();
-                    }
-                    let messages = st.mailboxes.take(session, max);
-                    if !messages.is_empty() || params.wait_ms == 0 {
-                        return messages;
-                    }
-                }
-                notified.await;
-            }
-        };
-        let messages = tokio::time::timeout(Duration::from_millis(params.wait_ms), receive)
-            .await
-            .unwrap_or_default();
-        Ok(SessionRecvResult { messages })
-    }
-
-    pub fn inbox_subscribe(
-        &self,
-        conn: &Arc<Conn>,
-        params: SessionInboxSubscribeParams,
-    ) -> Result<SessionInboxSubscribeResult, RpcError> {
-        let channel = self.lock().mailboxes.subscribe(&params.session_id, conn)?;
-        Ok(SessionInboxSubscribeResult { channel })
-    }
-
-    pub fn refill_inbox(&self, conn: &Conn) {
-        self.lock().mailboxes.refill(conn);
-    }
-
     pub fn read_screen(
         &self,
         params: SessionReadScreenParams,
@@ -1336,7 +1308,7 @@ impl Core {
         &self,
         params: SessionWriteInputParams,
     ) -> Result<SessionWriteInputResult, RpcError> {
-        let bytes = decode_base64_bounded(&params.data_b64, MAX_MESSAGE_BYTES)
+        let bytes = decode_base64_bounded(&params.data_b64, MAX_INPUT_BYTES)
             .map_err(|e| RpcError::invalid_params(e.to_string()))?;
         if bytes.is_empty() {
             return Err(RpcError::invalid_params("input must not be empty"));
@@ -1375,6 +1347,63 @@ impl Core {
             byte_len,
             run_generation,
         })
+    }
+
+    pub async fn write_guarded_input(
+        &self,
+        params: SessionWriteInputParams,
+        guard: guarded_input::Guard,
+    ) -> Result<SessionWriteInputResult, RpcError> {
+        use guarded_input::Outcome;
+        let bytes = decode_base64_bounded(&params.data_b64, MAX_INPUT_BYTES)
+            .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+        let text = String::from_utf8(bytes).map_err(|_| RpcError::invalid_params("input must be UTF-8"))?;
+        if !guarded_input::valid_text(&text) {
+            return Err(RpcError::invalid_params("input must be nonempty single-line text"));
+        }
+        let byte_len = text.len() as u32;
+        let (pty_id, run_generation, reply) = {
+            let mut st = self.lock();
+            if !st.guarded_input_supported {
+                return Err(RpcError::permission_denied("Holder cannot guard agent input"));
+            }
+            let pty = session_pty(&st, &params.session_id)?;
+            let (pty_id, run_generation) = (pty.pty_id, pty.run_generation);
+            if params.expect_run_generation != Some(run_generation) || guard.pty_id != pty_id {
+                return Err(RpcError::generation_mismatch("guarded target run or PTY changed"));
+            }
+            if pty.control.current().is_some() || st.pending_guarded_input.contains_key(&pty_id)
+                || st.pending_spawns.values().any(|spawn| spawn.session_id == params.session_id)
+            {
+                return Err(RpcError::control_denied("conflicting PTY input"));
+            }
+            if guard.foreground_pid != pty.pid || !pty.vt.bracketed_paste() {
+                return Err(RpcError::permission_denied("cannot verify an interactive agent foreground"));
+            }
+            let id = self.next_scoped_id().map_err(|_| RpcError::permission_denied("Core ID namespace exhausted"))?;
+            let (tx, rx) = oneshot::channel();
+            st.pending_guarded_input.insert(pty_id, (id, tx));
+            let frame = hproto::encode_json(guarded_input::WRITE, pty_id, &guarded_input::Write {
+                id, run_generation, foreground_pid: guard.foreground_pid, text,
+            });
+            if !self.send_holder(frame) {
+                st.pending_guarded_input.remove(&pty_id);
+                return Err(RpcError::new(ErrorKind::Unavailable, "Holder disconnected before guarded input", None));
+            }
+            (pty_id, run_generation, rx)
+        };
+        match tokio::time::timeout(Duration::from_secs(3), reply).await {
+            Ok(Ok(Outcome::Written)) => {},
+            Ok(Ok(Outcome::Conflict)) => return Err(RpcError::control_denied("prior input may still be in the editor")),
+            Ok(Ok(Outcome::ForegroundChanged)) => return Err(RpcError::permission_denied("verified interactive foreground changed")),
+            _ => return Err(RpcError::new(ErrorKind::Unavailable, "agent input delivery uncertain; do not retry automatically", None)),
+        }
+        self.emit_event(&mut self.lock(), PtyEvent::ExternalInput {
+            session_id: params.session_id, pty_id, run_generation, byte_len,
+            from_session_id: params.from_session_id, from_host_id: params.from_host_id,
+            is_remote: params.is_remote,
+        });
+        Ok(SessionWriteInputResult { byte_len, run_generation })
     }
 
     pub fn list_ptys(&self) -> Vec<PtyInfo> {
@@ -1426,6 +1455,9 @@ impl Core {
         params: PtyAttachParams,
     ) -> Result<PtyAttachResult, RpcError> {
         let mut st = self.lock();
+        if params.want_control && st.pending_guarded_input.contains_key(&params.pty_id) {
+            return Err(RpcError::control_denied("guarded input is in flight"));
+        }
         let pty = st
             .ptys
             .get_mut(&params.pty_id)
@@ -1491,6 +1523,9 @@ impl Core {
         params: PtyClaimControlParams,
     ) -> Result<PtyClaimControlResult, RpcError> {
         let mut st = self.lock();
+        if st.pending_guarded_input.contains_key(&params.pty_id) {
+            return Err(RpcError::control_denied("guarded input is in flight"));
+        }
         let pty = st
             .ptys
             .get_mut(&params.pty_id)
@@ -1533,7 +1568,7 @@ impl Core {
         if self.stopping.load(Ordering::Acquire)
             || conn.gone.load(Ordering::SeqCst)
             || conn.id != params.conn_id
-            || st.mailboxes.owner(&params.session_id) != Some(params.pty_id)
+            || st.current_ptys.get(&params.session_id) != Some(&params.pty_id)
         {
             return Err(fence_denied());
         }
@@ -1572,7 +1607,7 @@ impl Core {
             return Err(fence_denied());
         }
         let CoreState {
-            ptys, mailboxes, ..
+            ptys, current_ptys, ..
         } = &mut *st;
         // The fence resides on the exact LivePty and in this Core only.
         let pty = ptys
@@ -1587,7 +1622,7 @@ impl Core {
         let fence = pty.control.fence.as_ref().unwrap();
         if fence.lease.conn_id != conn.id
             || pty.control.current() != Some(fence.lease)
-            || mailboxes.owner(&pty.session_id) != Some(pty.pty_id)
+            || current_ptys.get(&pty.session_id) != Some(&pty.pty_id)
             || self.fence_now() >= fence.deadline
         {
             return Err(fence_denied());
@@ -1671,6 +1706,9 @@ impl Core {
         let signal = crate::pty::TERMINATE;
         let mut rx = {
             let mut st = self.lock();
+            if st.pending_guarded_input.contains_key(&pty_id) {
+                return Err(RpcError::control_denied("guarded input is in flight"));
+            }
             let pty = st
                 .ptys
                 .get_mut(&pty_id)
@@ -1680,13 +1718,8 @@ impl Core {
                 return Err(disconnected());
             }
             pty.control.fence = None;
-            if st.mailboxes.owner(&session_id) == Some(pty_id) {
-                st.mailboxes.purge_session(
-                    &session_id,
-                    &CloseReason::Killed {
-                        signal: Some(signal),
-                    },
-                );
+            if st.current_ptys.get(&session_id) == Some(&pty_id) {
+                st.current_ptys.remove(&session_id);
             }
             let (tx, rx) = oneshot::channel();
             st.pending_kills.entry(pty_id).or_default().push(tx);
@@ -1780,7 +1813,6 @@ impl Core {
         let mut st = self.lock();
         st.event_subs
             .retain(|s| !(s.conn.id == conn.id && s.channel == channel));
-        st.mailboxes.unsubscribe(conn, Some(channel));
         let mut events = Vec::new();
         for pty in st.ptys.values_mut() {
             let before = pty.viewers.len();
@@ -1804,7 +1836,6 @@ impl Core {
         let mut st = self.lock();
         conn.gone.store(true, Ordering::SeqCst);
         st.event_subs.retain(|s| s.conn.id != conn.id);
-        st.mailboxes.unsubscribe(conn, None);
         let mut events = Vec::new();
         for pty in st.ptys.values_mut() {
             pty.viewers.retain(|v| v.conn.id != conn.id);
@@ -1920,10 +1951,10 @@ fn recover_holder(
 
 fn session_pty<'a>(st: &'a CoreState, session: &str) -> Result<&'a LivePty, RpcError> {
     let id = st
-        .mailboxes
-        .owner(session)
-        .ok_or_else(|| mailbox::missing(session))?;
-    Ok(&st.ptys[&id])
+        .current_ptys
+        .get(session)
+        .ok_or_else(|| RpcError::session_not_found(format!("no live PTY for session {session}")))?;
+    Ok(&st.ptys[id])
 }
 
 fn find_viewer(st: &CoreState, conn_id: u64, channel: u32) -> Option<(u32, &LivePty, &Viewer)> {

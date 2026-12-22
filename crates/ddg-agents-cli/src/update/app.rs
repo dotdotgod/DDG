@@ -678,7 +678,7 @@ pub(super) async fn run_helper(args: &Args<'_>) -> Result<ApplyOutcome> {
         state_dir.clone()
     };
     let install = target.join(cli).parent().ok_or_else(|| security("Missing app executable directory"))?.to_owned();
-    ddg_agents_transport::remote_update::preflight_local_update(&paths, &install).await?;
+    ddg_agents_transport::local_update::preflight_local_update(&paths, &install).await?;
     let runtime = active_runtime(&run_dir)?;
     if runtime && manifest.is_none() {
         return Err(security(

@@ -12,8 +12,7 @@ use ddg_agents_proto::{host::HostHelloResult, terminal::PROTOCOL_VERSION};
 use ddg_agents_transport::{
     HostProfile, HostTransport, HostsConfig,
     dial::{DialPolicy, dial_with_policy},
-    install::RemotePlatform,
-    remote_update::{RemoteUpdateOptions, apply_remote_update, check_remote_rollback_set, preflight_local_update, preflight_remote_update, rollback_remote_update},
+    local_update::preflight_local_update,
 };
 use ddg_agents_update::{
     ApplyOutcome, UpdateErrorCode as Code,
@@ -44,7 +43,11 @@ const CORE: &str = "ddg-terminal-server";
 #[cfg(target_os = "macos")]
 const CLI: &str = "ddg";
 const STAGING_PREFIX: &str = ".ddg-cli-";
-const CONTAINER_GUIDE: &str = "Update the container image in its original Docker or Compose configuration, then recreate the container.";
+struct UpdateOptions {
+    allow_downgrade: bool,
+    restart_sessions: bool,
+    force: bool,
+}
 
 pub async fn run(args: &Args<'_>, out: Output) -> Result {
     if args.action == Action::UpdateApplyHelper {
@@ -239,18 +242,7 @@ async fn status(
             None,
         )
     } else {
-        let mut hello = hello(target, false).await?;
-        if matches!(target.transport, HostTransport::Ssh { .. }) && hello.rollback_version.is_some() {
-            if target.expected_host_id.is_some() {
-                match check_remote_rollback_set(target).await {
-                    Ok(()) => (),
-                    Err(error) if error.code == Code::LegacyMigrationRequired => hello.rollback_version = None,
-                    Err(error) => return Err(error.into()),
-                }
-            } else {
-                hello.rollback_version = None;
-            }
-        }
+        let hello = hello(target, false).await?;
         (
             hello.app_version,
             hello.platform,
@@ -351,37 +343,17 @@ async fn change(
     config: UpdateConfig,
     target: &HostProfile,
 ) -> Result {
-    let local = match &target.transport {
-        HostTransport::CloudMesh { .. } => return Err(Error::update(Code::HostSecurityBlocked, "updates require local or SSH access")),
-        HostTransport::Local { sock_path: None } => true,
-        HostTransport::Local {
-            sock_path: Some(path),
-        } => {
-            if Path::new(path) != ddg_agents_os::paths::run_dir()?.join("host.sock") {
-                return Err(Error::update(
-                    Code::HostSecurityBlocked,
-                    "Updates cannot target another local runtime via a custom socket",
-                ));
-            }
-            true
+    match &target.transport {
+        HostTransport::CloudMesh { .. } => return Err(Error::update(Code::HostSecurityBlocked, "updates require local access")),
+        HostTransport::Local { sock_path: Some(path) } if Path::new(path) != ddg_agents_os::paths::run_dir()?.join("host.sock") => {
+            return Err(Error::update(Code::HostSecurityBlocked, "Updates cannot target another local runtime via a custom socket"));
         }
-        HostTransport::Ssh { .. } => false,
-        HostTransport::ContainerSsh { .. } | HostTransport::DockerExec { .. } => {
-            return Err(Error::update(
-                Code::ContainerUpdateUnsupported,
-                CONTAINER_GUIDE,
-            ));
-        }
-    };
-    let install = if local {
-        let install = install_dir()?;
-        if let Some(managed) = check_managed_target(&install, DAEMON_TARGETS)? {
-            return Err(managed.into_error().into());
-        }
-        Some(install)
-    } else {
-        None
-    };
+        HostTransport::Local { .. } => {}
+    }
+    let install = install_dir()?;
+    if let Some(managed) = check_managed_target(&install, DAEMON_TARGETS)? {
+        return Err(managed.into_error().into());
+    }
     let expected = args.value("expected-manifest-sha256");
     if expected.is_some_and(|hex| hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit())) {
         return Err(Error::update(
@@ -391,46 +363,19 @@ async fn change(
     }
     let restart = args.has("restart-sessions");
     confirm(args)?;
-    let (state, info) = if let Some(install) = &install {
-        let (state, hello) = preflight_local_update(manager.paths(), install).await?;
-        (Some(state), hello)
-    } else if args.action == Action::UpdateApply {
-        (None, Some(preflight_remote_update(target).await?))
-    } else {
-        (None, None)
-    };
-    require_restart(
-        restart,
-        state
-            .as_ref()
-            .is_some_and(|state| state.pending_holder_restart.is_some()),
-    )?;
+    let (state, info) = preflight_local_update(manager.paths(), &install).await?;
+    require_restart(restart, state.pending_holder_restart.is_some())?;
 
     if args.action == Action::UpdateRollback {
-        let outcome = if let Some(install) = &install {
-            local_rollback(
-                install,
-                manager.paths(),
-                state.as_ref().expect("local update state"),
-                restart,
-            )
-            .await?
-        } else {
-            rollback_remote_update(target, restart).await?
-        };
+        let outcome = local_rollback(&install, manager.paths(), &state, restart).await?;
         return show_outcome(out, &target.id, None, outcome);
     }
 
     let current = info.as_ref().and_then(|h| h.app_version.as_deref())
-        .or_else(|| state.as_ref().map(|s| s.current_version.as_str()))
-        .expect("preflight checked current version");
-    let platform = if local {
-        local_platform()
-            .ok_or_else(|| Error::update(Code::AssetNotFound, "Unsupported local platform"))?
-            .to_owned()
-    } else {
-        info.as_ref().and_then(|h| h.platform.clone()).expect("preflight checked platform")
-    };
+        .unwrap_or(&state.current_version);
+    let platform = local_platform()
+        .ok_or_else(|| Error::update(Code::AssetNotFound, "Unsupported local platform"))?
+        .to_owned();
     let (repo, origin) = config.effective_repo()?;
     let channel = channel(args).unwrap_or(config.channel);
     if !out.0 {
@@ -467,9 +412,7 @@ async fn change(
         allow_downgrade,
         restart,
     )?;
-    if let Some(state) = &state {
-        state.should_attempt(tag.as_str(), force)?;
-    }
+    state.should_attempt(tag.as_str(), force)?;
     eprintln!("ddg: verifying release {}", tag.as_str());
     let verified = fetch_release(&repo, &tag, &platform, expected, fetch_bytes).await?;
     let manifest = &verified.manifest;
@@ -498,7 +441,8 @@ async fn change(
     let staged = stage_release(manager.paths(), &verified, github::download_archive).await?;
     #[cfg(target_os = "macos")]
     let bundle = app::verified_bundle(&staged.unpacked, verified.artifact())?;
-    let outcome = if let Some(install) = &install {
+    let outcome = {
+        let install = &install;
         #[cfg(target_os = "macos")]
         if let Some(bundle) = bundle
             && let Some(target_app) = app::enclosing_app(install)
@@ -524,20 +468,7 @@ async fn change(
             &staged.unpacked,
             &verified,
             &tag,
-            RemoteUpdateOptions {
-                allow_downgrade,
-                restart_sessions: restart,
-                force,
-            },
-        )
-        .await?
-    } else {
-        apply_remote_update(
-            target,
-            tag.as_str(),
-            &staged.unpacked,
-            &verified.digest(),
-            RemoteUpdateOptions {
+            UpdateOptions {
                 allow_downgrade,
                 restart_sessions: restart,
                 force,
@@ -576,11 +507,15 @@ fn artifact_binary<'a>(
     })
 }
 
-fn local_platform() -> Option<&'static str> {
-    if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        return Some("windows-x86_64");
+pub(crate) fn local_platform() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Some("windows-x86_64"),
+        ("macos", "aarch64") => Some("darwin-arm64"),
+        ("macos", "x86_64") => Some("darwin-x86_64"),
+        ("linux", "x86_64") => Some("linux-x86_64"),
+        ("linux", "aarch64") => Some("linux-aarch64"),
+        _ => None,
     }
-    RemotePlatform::current().map(|platform| platform.slug())
 }
 
 async fn latest_tag(repo: &RepoSlug, channel: UpdateChannel) -> Result<Option<ReleaseTag>> {
@@ -805,7 +740,7 @@ async fn local_apply(
     stage: &Path,
     verified: &VerifiedRelease,
     tag: &ReleaseTag,
-    options: RemoteUpdateOptions,
+    options: UpdateOptions,
 ) -> Result<ApplyOutcome> {
     let mut command = daemon_apply(
         paths,

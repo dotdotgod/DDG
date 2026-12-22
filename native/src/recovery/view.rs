@@ -518,48 +518,96 @@ pub(crate) fn recovery_settings_visible<H: RecoveryHost>(app: &H) -> bool {
 
 pub(crate) fn recovery_settings<H: RecoveryHost>(app: &H, cx: &mut Context<H>) -> Div {
     let host = app.active_host_id();
-    let mut body = div()
+    let machine = app.machine(host);
+    let label = machine.map_or(host, |m| m.profile.label.as_str());
+    let remote =
+        machine.is_some_and(|m| !matches!(m.profile.transport, HostTransport::Local { .. }));
+    let heading = |label: &'static str| div().font_weight(FontWeight::SEMIBOLD).child(label);
+    let help = |text: &'static str| div().text_xs().text_color(rgb(0xb6bbc1)).child(text);
+    let body = div()
         .id("recovery-settings")
+        .debug_selector(|| "recovery-settings".into())
         .overflow_y_scroll()
+        .flex_1()
         .min_h_0()
+        .min_w_0()
         .flex()
         .flex_col()
-        .gap_2();
+        .gap_2()
+        .child(
+            recovery_settings_row()
+                .debug_selector(|| "recovery-settings-host".into())
+                .bg(rgb(0x1b1e23))
+                .child(heading(if remote { "Remote host" } else { "Host" }))
+                .child(sanitize_display_text(label, 100)),
+        );
+    let wrap = |body: Stateful<Div>| {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(body)
+    };
     let Some(s) = live_recovery(app, host) else {
-        return div().child("Recovery is not available on the current host.");
+        return wrap(body.child(help("Recovery is not available on the current host.")));
     };
     let Some(policy) = &s.policy else {
-        return div().child("Waiting for this host’s recovery policy.");
+        return wrap(body.child(help("Waiting for this host’s recovery policy…")));
     };
-    let label = app.machine(host).map_or(host, |m| m.profile.label.as_str());
     let enabled = s.mutation.is_none();
-    body = body.child(
-        div()
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(format!("Recovery on {label}")),
-    );
-    for (id, option, label) in [
+    let mut policy_section = div()
+        .flex()
+        .flex_none()
+        .flex_col()
+        .gap_1()
+        .child(heading("Recovery Policy"))
+        .child(help(
+            "Choose how saved conversations resume after the host restarts.",
+        ));
+    for (id, option, label, description) in [
         (
             "batch",
             ResumePolicy::DefaultNativeBatch,
             "Native batch review (default)",
+            "Review saved conversations together, then resume eligible tabs.",
         ),
         (
             "lazy",
             ResumePolicy::LazyOnSelect,
             "Resume on intentional tab click",
+            "Resume a saved conversation only when you select its stopped tab.",
         ),
-        ("off", ResumePolicy::Off, "Manual only"),
+        (
+            "off",
+            ResumePolicy::Off,
+            "Manual only",
+            "Leave stopped tabs for manual recovery.",
+        ),
     ] {
         let (host, conn) = (host.to_owned(), s.conn.clone());
-        body = body.child(crate::widgets::action_button_with_style(
+        let selected = policy.policy == option;
+        policy_section = policy_section.child(crate::widgets::action_button_with_style(
             cx,
             stable_elem_id("recovery-policy", &[id]),
-            label,
-            enabled && policy.policy != option,
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(heading(label))
+                .child(help(description)),
+            enabled && !selected,
             |b| {
-                b.when(policy.policy == option, |b| b.bg(rgb(0x30456b)))
-                    .hover(|s| s.bg(rgb(0x394354)))
+                b.debug_selector(|| format!("recovery-policy:{id}"))
+                    .flex_none()
+                    .px_2()
+                    .py_1p5()
+                    .text_sm()
+                    .bg(rgb(if selected { 0x30456b } else { 0x1b1e23 }))
+                    .when(selected, |b| b.text_color(rgb(0xdef0ff)))
+                    .when(enabled && !selected, |b| b.hover(|s| s.bg(rgb(0x394354))))
+                    .when(!enabled && !selected, |b| b.text_color(rgb(0xb6bbc1)))
             },
             move |this, _, _| {
                 if this.active_host_id() == host {
@@ -577,22 +625,35 @@ pub(crate) fn recovery_settings<H: RecoveryHost>(app: &H, cx: &mut Context<H>) -
             },
         ));
     }
-    if app
-        .machine(host)
-        .is_some_and(|m| !matches!(m.profile.transport, HostTransport::Local { .. }))
-    {
+    let mut body = body
+        .child(policy_section)
+        .when(!enabled || s.policy_req.is_some(), |b| {
+            b.child(
+                help(if !enabled {
+                    "Saving changes…"
+                } else {
+                    "Refreshing host policy…"
+                })
+                .debug_selector(|| "recovery-settings-waiting".into())
+                .flex_none(),
+            )
+        });
+    if remote {
         let (host, conn) = (host.to_owned(), s.conn.clone());
         let approved = policy.remote_auto_resume_approved;
-        body = body.child(crate::widgets::action_button_with_style(
+        let action = crate::widgets::action_button_with_style(
             cx,
             "recovery-remote-approval",
             if approved {
-                "Require explicit click on this remote host"
+                "Require Explicit Click"
             } else {
-                "Allow automatic recovery on this remote host"
+                "Allow Automatic Recovery"
             },
             enabled,
-            |b| b.hover(|s| s.bg(rgb(0x394354))),
+            |b| {
+                recovery_settings_action(b, enabled)
+                    .debug_selector(|| "recovery-remote-approval".into())
+            },
             move |this, _, _| {
                 if this.active_host_id() == host {
                     mutate_recovery(
@@ -607,19 +668,40 @@ pub(crate) fn recovery_settings<H: RecoveryHost>(app: &H, cx: &mut Context<H>) -
                     );
                 }
             },
-        ));
+        );
+        body = body.child(
+            recovery_settings_row()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(heading("Automatic Recovery"))
+                        .child(help(if approved {
+                            "Allowed on this remote host."
+                        } else {
+                            "Requires explicit action on this remote host."
+                        })),
+                )
+                .child(action),
+        );
     }
     let (host_key, conn) = (host.to_owned(), s.conn.clone());
-    body = body.child(crate::widgets::action_button_with_style(
+    let can_change_auto_link = enabled && s.policy_req.is_none();
+    let auto_link = crate::widgets::action_button_with_style(
         cx,
         "recovery-autolink",
         if policy.hook_consent.auto_link_future_detected {
-            "Disable auto-link on detection"
+            "Disable"
         } else {
-            "Enable auto-link on detection"
+            "Enable"
         },
-        enabled && s.policy_req.is_none(),
-        |b| b.hover(|s| s.bg(rgb(0x394354))),
+        can_change_auto_link,
+        |b| {
+            recovery_settings_action(b, can_change_auto_link)
+                .debug_selector(|| "recovery-autolink".into())
+        },
         move |this, _, _| {
             if this.active_host_id() != host_key {
                 return;
@@ -642,35 +724,70 @@ pub(crate) fn recovery_settings<H: RecoveryHost>(app: &H, cx: &mut Context<H>) -
                 );
             }
         },
-    ));
+    );
+    body = body.child(
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(heading("Resume Hooks"))
+            .child(help(
+                "Hooks let DDG reopen saved conversations for each provider.",
+            ))
+            .child(
+                recovery_settings_row()
+                    .bg(rgb(0x1b1e23))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(heading("Auto-link on Detection"))
+                            .child(help(if policy.hook_consent.auto_link_future_detected {
+                                "On"
+                            } else {
+                                "Off"
+                            })),
+                    )
+                    .child(auto_link),
+            ),
+    );
+    let mut hooks = div()
+        .flex()
+        .flex_none()
+        .flex_col()
+        .debug_selector(|| "recovery-settings-hooks".into());
     for preset in &BUILTIN_AGENT_PRESETS {
         let state = s.hook(preset.id).map(|p| p.state);
-        let mut row = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(format!(
-                "{} · {}",
-                preset.label,
-                state.map_or("Status unavailable", hook_state)
-            ));
+        let mut row = recovery_settings_row().child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .flex_wrap()
+                .gap_2()
+                .child(heading(preset.label))
+                .child(help(state.map_or("Status unavailable", hook_state))),
+        );
         if let Some(state) = state.filter(|state| *state != ResumeHookState::ManualPickerOnly) {
             let (host, conn, provider) = (host.to_owned(), s.conn.clone(), preset.id.to_owned());
             let installed = state == ResumeHookState::Installed;
+            let can_change = enabled
+                && matches!(
+                    state,
+                    ResumeHookState::Installed
+                        | ResumeHookState::NotInstalled
+                        | ResumeHookState::Conflict
+                );
             row = row.child(crate::widgets::action_button_with_style(
                 cx,
                 stable_elem_id("recovery-hook", &[preset.id]),
                 if installed { "Uninstall" } else { "Install" },
-                enabled
-                    && matches!(
-                        state,
-                        ResumeHookState::Installed
-                            | ResumeHookState::NotInstalled
-                            | ResumeHookState::Conflict
-                    ),
+                can_change,
                 |b| {
-                    b.hover(|s| s.bg(rgb(0x394354)))
+                    recovery_settings_action(b, can_change)
                         .debug_selector(|| format!("recovery-hook:{}", preset.id))
                 },
                 move |this, _, _| {
@@ -694,7 +811,29 @@ pub(crate) fn recovery_settings<H: RecoveryHost>(app: &H, cx: &mut Context<H>) -
                 },
             ));
         }
-        body = body.child(row);
+        hooks = hooks.child(row);
     }
-    div().flex().flex_col().min_h_0().child(body)
+    wrap(body.child(hooks))
+}
+
+fn recovery_settings_row() -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1p5()
+        .border_b_1()
+        .border_color(rgb(0x323740))
+}
+
+fn recovery_settings_action(button: Stateful<Div>, enabled: bool) -> Stateful<Div> {
+    button
+        .flex_none()
+        .px_2()
+        .py_1()
+        .bg(rgb(0x252a31))
+        .when(enabled, |b| b.hover(|s| s.bg(rgb(0x394354))))
+        .when(!enabled, |b| b.text_color(rgb(0x9298a0)))
 }

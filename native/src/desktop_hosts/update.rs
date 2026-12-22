@@ -1,5 +1,5 @@
 use crate::{
-    Desktop, HostProfile, MachineModal, MachineView, SettingsTab,
+    Desktop, MachineView, SettingsTab,
     ui_scale::UiScale,
     update::{UpdateHost, UpdateModal, UpdateResult, UpdateState},
 };
@@ -19,14 +19,11 @@ impl UpdateHost for Desktop {
     fn active_host_id(&self) -> &str {
         &self.active_host_id
     }
+    fn machines(&self) -> &[MachineView] {
+        &self.machines
+    }
     fn machine(&self, id: &str) -> Option<&MachineView> {
         self.machine(id)
-    }
-    fn machine_mut(&mut self, id: &str) -> Option<&mut MachineView> {
-        self.machine_mut(id)
-    }
-    fn active_machine(&self) -> Option<&MachineView> {
-        self.active_machine()
     }
     fn active_update_modal(&self) -> Option<&UpdateModal> {
         self.active_update_modal()
@@ -36,10 +33,6 @@ impl UpdateHost for Desktop {
     }
     fn any_update_modal_mut(&mut self) -> Option<&mut UpdateModal> {
         self.any_update_modal_mut()
-    }
-    fn machine_installing(&self) -> bool {
-        self.any_machine_modal()
-            .is_some_and(MachineModal::is_installing)
     }
     fn open_update_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.open_settings_modal(SettingsTab::Version, window, cx)
@@ -52,12 +45,8 @@ impl UpdateHost for Desktop {
     }
     fn run_update<F: Future<Output = UpdateResult>>(
         &self,
-        target: Option<String>,
         work: impl FnOnce() -> F + Send + 'static,
     ) -> u64 {
-        self.bridge.run_update(target, work)
-    }
-    fn reconnect_updated_machine(&mut self, profile: HostProfile) {
-        self.bridge.add_or_update_machine(profile);
+        self.bridge.run_update(work)
     }
 }

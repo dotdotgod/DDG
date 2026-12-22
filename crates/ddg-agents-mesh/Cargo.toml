@@ -1,0 +1,16 @@
+[package]
+name = "ddg-agents-mesh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+hex = "0.4"
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring-ml-kem"] }
+thiserror = "2"
+tokio.workspace = true
+url = "2"
+uuid = "1"

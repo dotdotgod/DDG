@@ -3,7 +3,7 @@ use ddg_agents_proto::frame::{
     DATA_CHUNK, Frame, FrameKind, INITIAL_CREDIT, MAX_PENDING, decode_credit, encode_frame,
 };
 use ddg_agents_proto::host::RelayFrame;
-use ddg_agents_proto::terminal::{CloseReason, SessionMessage};
+use ddg_agents_proto::terminal::CloseReason;
 use serde::de::DeserializeOwned;
 use std::{collections::VecDeque, fmt, marker::PhantomData, sync::Arc};
 use tokio::sync::mpsc;
@@ -117,7 +117,6 @@ pub(super) fn send_close(wire: &Wire, channel: u32) {
 }
 
 pub type RelayStreamHandle = NdjsonStream<RelayFrame>;
-pub type MessageStreamHandle = NdjsonStream<SessionMessage>;
 
 /// A credit-controlled stream tied to the connection that opened it. Drop it
 /// to detach. It never silently attaches to a replacement connection.

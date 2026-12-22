@@ -268,7 +268,7 @@ fn apply(
 }
 
 type BoundsSlot = Rc<Cell<Option<Bounds<Pixels>>>>;
-type CaptureMove = Box<dyn Fn(&MouseMoveEvent, &mut Window, &mut App)>;
+pub(super) type CaptureMove = Box<dyn Fn(&MouseMoveEvent, &mut Window, &mut App)>;
 
 pub(super) struct BodyOptions {
     pub(super) pane_id: u64,

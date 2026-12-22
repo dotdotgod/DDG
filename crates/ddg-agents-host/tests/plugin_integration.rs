@@ -751,31 +751,14 @@ for raw in sys.stdin:
 }
 
 #[test]
-fn admin_upload_is_bounded_and_helper_never_boots_or_forwards_to_a_mismatched_host() {
+fn local_admin_upload_is_bounded_and_checks_the_host_pin() {
     use ddg_agents_proto::rpc::{Request, Response};
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     let mut sb = HostSandbox::new("plugin-admin");
-    let missing = sb.root.join("missing");
-    let helper = |sb: &HostSandbox, op: &str, pin: &str, params: Value, absent: bool| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ddg-host"));
-        sb.configure(cmd.args(["plugin-admin", op, "--expected-host-id", pin]));
-        if absent {
-            cmd.env("DDG_STATE_DIR", &missing).env("DDG_RUN_DIR", &missing);
-        }
-        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
-            .spawn().unwrap();
-        // Stopped or disallowed helpers may exit without reading stdin.
-        let _ = writeln!(child.stdin.take().unwrap(), "{params}");
-        child.wait_with_output().unwrap()
-    };
     let params = json!({"name":"demo"});
-    let stopped = helper(&sb, "inspect-readonly", "expected", params.clone(), true);
-    assert!(!stopped.status.success());
-    assert!(String::from_utf8_lossy(&stopped.stderr).contains("host_not_running"));
-    assert!(!missing.exists());
     let dir = place_demo(&sb);
     sb.start_core();
     let snapshot = plugin_store::approve_integration_snapshot(&sb.state, &dir);
@@ -786,20 +769,12 @@ fn admin_upload_is_bounded_and_helper_never_boots_or_forwards_to_a_mismatched_ho
     let before = eventually(|| {
         common::plain_rpc(&socket, "admin.plugin_inspect_readonly", params.clone()).result
     });
-    let wrong = helper(&sb, "revoke", "wrong-host", params.clone(), false);
-    assert!(!wrong.status.success());
-    assert!(String::from_utf8_lossy(&wrong.stderr).contains("host_id_mismatch"));
-    for op in ["link-prepare", "link-commit", "unlink"] {
-        let got = helper(&sb, op, &host_id, params.clone(), false);
-        assert!(!got.status.success());
-        assert!(String::from_utf8_lossy(&got.stderr).contains("invalid_params"));
-    }
-    let ok = helper(&sb, "inspect-readonly", &host_id, params, false);
-    assert!(ok.status.success(), "{:?}", ok.stderr);
-    let info: Value = serde_json::from_slice(&ok.stdout).unwrap();
+    let bind = |pin: &str| common::plain_rpc(&socket, "plugin_admin_bind", json!({"expected_host_id":pin}));
+    assert_eq!(bind("wrong-host").error.unwrap().data.code.as_deref(), Some("host_id_mismatch"));
+    assert_eq!(bind(&host_id).result.unwrap()["host_id"], host_id);
+    let info = before;
     assert_eq!(info["host_id"], host_id);
     assert_eq!(info["old_state"]["kind"], "present");
-    assert_eq!(info["old_state"], before["old_state"]);
     assert_ne!(info["plugin"]["status"], "revoked");
 
     let asset = sb.root.join("fixture.tar.gz");

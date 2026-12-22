@@ -751,6 +751,12 @@ impl Vt {
     /// parser continuation so subsequent live PTY bytes continue seamlessly.
     pub fn paint(&self, history_lines: usize) -> Vec<u8> {
         let mut out = vec![0x18]; // CAN: cancel any half-finished sequence on the receiver.
+        // Paste can arrive before the rest of a split paint. DECSTR and alt switches preserve this mode.
+        out.extend_from_slice(if self.bracketed_paste() {
+            b"\x1b[?2004h"
+        } else {
+            b"\x1b[?2004l"
+        });
         out.extend(self.paint_body(history_lines));
         if let Some(cont) = self.continuation() {
             out.extend(cont);
@@ -767,7 +773,7 @@ impl Vt {
         // Reset parser modes that soft reset leaves untouched so stale viewer
         // modes never leak across reconnects or resyncs.
         let mut out = b"\x1b[!p\x1b[?2026l\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1004l\
-\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?2004l\x1b[?1l\x1b[?66l\x1b[?2031l\x1b[?2048l\x1b[=0;1u\
+\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?1l\x1b[?66l\x1b[?2031l\x1b[?2048l\x1b[=0;1u\
 \x1b[?1049l\x1b[?1047l\x1b[?47l\x1b[H\x1b[2J"
             .to_vec();
 
@@ -2467,6 +2473,34 @@ mod tests {
         vt.scroll(1);
         vt.resize(10, 3);
         assert_eq!(vt.lines().len(), 3);
+    }
+
+    #[test]
+    fn split_paint_preserves_bracketed_paste_through_soft_reset_and_alt_switches() {
+        let mut viewer = Vt::new(20, 3).unwrap();
+        for (alt, bracketed) in [(false, true), (true, false), (true, true), (false, false)] {
+            let mut server = Vt::new(20, 3).unwrap();
+            server.write(b"primary\r\n".repeat(20).as_slice());
+            if alt {
+                server.write(b"\x1b[?1049h alternate screen");
+            }
+            let mode = if bracketed { b"\x1b[?2004h" } else { b"\x1b[?2004l" };
+            server.write(mode);
+            let paint = server.paint(20);
+            let can = b"\x18";
+            let (first, rest) = paint.split_at(can.len() + mode.len());
+            assert_eq!(first.strip_prefix(can), Some(mode.as_slice()));
+            for _ in 0..2 {
+                viewer.write(first);
+                assert_eq!(viewer.bracketed_paste(), bracketed, "first chunk, alt={alt}");
+                // Check every split point after the initial mode is established.
+                for byte in rest {
+                    viewer.write(std::slice::from_ref(byte));
+                    assert_eq!(viewer.bracketed_paste(), bracketed, "paint tail, alt={alt}");
+                }
+                assert_eq!(viewer.alt_screen(), alt);
+            }
+        }
     }
 
     #[test]

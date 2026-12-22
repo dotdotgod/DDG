@@ -2041,93 +2041,11 @@
         ],
         "title": "RpcError",
         "type": "object"
-      },
-      "SessionMessage": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "oneOf": [
-          {
-            "properties": {
-              "data_b64": {
-                "description": "Canonical RFC 4648 base64; at most 65536 decoded bytes.",
-                "type": "string"
-              },
-              "kind": {
-                "const": "message",
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "data_b64"
-            ],
-            "type": "object"
-          },
-          {
-            "properties": {
-              "exit_code": {
-                "format": "int32",
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
-              "kind": {
-                "const": "session_exited",
-                "type": "string"
-              },
-              "room_id": {
-                "type": "string"
-              },
-              "run_generation": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "session_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "session_id",
-              "room_id",
-              "run_generation"
-            ],
-            "type": "object"
-          }
-        ],
-        "properties": {
-          "from_host_id": {
-            "type": "string"
-          },
-          "from_session_id": {
-            "type": "string"
-          },
-          "is_remote": {
-            "type": "boolean"
-          },
-          "message_id": {
-            "type": "string"
-          },
-          "to_session_id": {
-            "description": "Destination session.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "message_id",
-          "to_session_id",
-          "from_session_id",
-          "from_host_id",
-          "is_remote"
-        ],
-        "title": "SessionMessage",
-        "type": "object"
       }
     }
   },
   "info": {
-    "description": "DDG Agents entry point: room/tab catalog v2, terminal streams, authenticated session messaging and I/O, optional cross-host relay, and ext.<plugin>.* plugins.",
+    "description": "DDG Agents entry point: room/tab catalog v2, terminal streams, authenticated session I/O, optional cross-host relay, and ext.<plugin>.* plugins.",
     "title": "ddg-host",
     "version": "0.1.0"
   },
@@ -5447,6 +5365,814 @@
       "summary": "Fetch the canonical PNG of a visible room's current icon by SHA-256 as the framed operator."
     },
     {
+      "name": "host.browser_tabs_list",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "room_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "room_id"
+            ],
+            "title": "BrowserTabsListParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "BrowserTab": {
+              "additionalProperties": false,
+              "properties": {
+                "history": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 64,
+                  "type": "array"
+                },
+                "id": {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "index": {
+                  "description": "Zero-based position in history, or zero when history is empty.",
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "location": {
+                  "$ref": "#/$defs/BrowserTabLocation"
+                },
+                "profile": {
+                  "description": "Nonsecret profile reference, not a path or browser credentials.",
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "location",
+                "profile",
+                "history",
+                "index"
+              ],
+              "type": "object"
+            },
+            "BrowserTabLocation": {
+              "enum": [
+                "this_device",
+                "host"
+              ],
+              "type": "string"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "revision": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "tabs": {
+              "items": {
+                "$ref": "#/$defs/BrowserTab"
+              },
+              "maxItems": 64,
+              "type": "array"
+            }
+          },
+          "required": [
+            "revision",
+            "tabs"
+          ],
+          "title": "BrowserTabsState",
+          "type": "object"
+        }
+      },
+      "summary": "List the saved browser tabs of a visible room as the framed operator."
+    },
+    {
+      "name": "host.browser_tabs_save",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$defs": {
+              "BrowserTab": {
+                "additionalProperties": false,
+                "properties": {
+                  "history": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 64,
+                    "type": "array"
+                  },
+                  "id": {
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "index": {
+                    "description": "Zero-based position in history, or zero when history is empty.",
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "location": {
+                    "$ref": "#/$defs/BrowserTabLocation"
+                  },
+                  "profile": {
+                    "description": "Nonsecret profile reference, not a path or browser credentials.",
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "location",
+                  "profile",
+                  "history",
+                  "index"
+                ],
+                "type": "object"
+              },
+              "BrowserTabLocation": {
+                "enum": [
+                  "this_device",
+                  "host"
+                ],
+                "type": "string"
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "room_id": {
+                "type": "string"
+              },
+              "tabs": {
+                "items": {
+                  "$ref": "#/$defs/BrowserTab"
+                },
+                "maxItems": 64,
+                "type": "array"
+              }
+            },
+            "required": [
+              "room_id",
+              "revision",
+              "tabs"
+            ],
+            "title": "BrowserTabsSaveParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "BrowserTab": {
+              "additionalProperties": false,
+              "properties": {
+                "history": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 64,
+                  "type": "array"
+                },
+                "id": {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "index": {
+                  "description": "Zero-based position in history, or zero when history is empty.",
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "location": {
+                  "$ref": "#/$defs/BrowserTabLocation"
+                },
+                "profile": {
+                  "description": "Nonsecret profile reference, not a path or browser credentials.",
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "location",
+                "profile",
+                "history",
+                "index"
+              ],
+              "type": "object"
+            },
+            "BrowserTabLocation": {
+              "enum": [
+                "this_device",
+                "host"
+              ],
+              "type": "string"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "revision": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "tabs": {
+              "items": {
+                "$ref": "#/$defs/BrowserTab"
+              },
+              "maxItems": 64,
+              "type": "array"
+            }
+          },
+          "required": [
+            "revision",
+            "tabs"
+          ],
+          "title": "BrowserTabsState",
+          "type": "object"
+        }
+      },
+      "summary": "As the framed operator, replace a visible room's browser tabs only if the current revision matches; an empty list closes the tabs."
+    },
+    {
+      "name": "host.browser_live",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "oneOf": [
+              {
+                "properties": {
+                  "op": {
+                    "const": "attach",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "op": {
+                    "const": "detach",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "op": {
+                    "const": "close",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "op": {
+                    "const": "user",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "op": {
+                    "const": "private",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "op": {
+                    "const": "agent",
+                    "type": "string"
+                  },
+                  "run_generation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "session_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op",
+                  "session_id",
+                  "run_generation"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "op": {
+                    "const": "arm",
+                    "type": "string"
+                  },
+                  "resume_url": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "run_generation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "session_id": {
+                    "type": "string"
+                  },
+                  "this_device": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "op",
+                  "session_id",
+                  "run_generation",
+                  "this_device"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "op": {
+                    "const": "disarm",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "op": {
+                    "const": "view",
+                    "type": "string"
+                  },
+                  "view": true
+                },
+                "required": [
+                  "op",
+                  "view"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "action": true,
+                  "capture_id": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "foreground_pid": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "op": {
+                    "const": "annotation",
+                    "type": "string"
+                  },
+                  "run_generation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "session_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op",
+                  "session_id",
+                  "run_generation",
+                  "foreground_pid",
+                  "capture_id",
+                  "action"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "op": {
+                    "const": "offer",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "op": {
+                    "const": "answer",
+                    "type": "string"
+                  },
+                  "sdp": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op",
+                  "sdp"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "op": {
+                    "const": "stop",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op"
+                ],
+                "type": "object"
+              }
+            ],
+            "properties": {
+              "room_id": {
+                "type": "string"
+              },
+              "tab_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "room_id",
+              "tab_id"
+            ],
+            "title": "BrowserLiveParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$defs": {
+            "BrowserLiveMode": {
+              "enum": [
+                "user",
+                "private",
+                "agent",
+                "armed",
+                "detached"
+              ],
+              "type": "string"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "mode": {
+              "$ref": "#/$defs/BrowserLiveMode"
+            },
+            "rtc": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "sdp": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "view": true
+          },
+          "required": [
+            "mode"
+          ],
+          "title": "BrowserLiveReply",
+          "type": "object"
+        }
+      },
+      "summary": "Control a saved browser tab on a live framed operator connection. RTC is explicit and Mesh-only."
+    },
+    {
+      "name": "host.browser_live_agent",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$defs": {
+              "BrowserLiveAgentAction": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "op": {
+                        "const": "probe",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "op"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "op": {
+                        "const": "navigate",
+                        "type": "string"
+                      },
+                      "url": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "op",
+                      "url"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "op": {
+                        "const": "click",
+                        "type": "string"
+                      },
+                      "x": {
+                        "format": "float",
+                        "type": "number"
+                      },
+                      "y": {
+                        "format": "float",
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "op",
+                      "x",
+                      "y"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "op": {
+                        "const": "text",
+                        "type": "string"
+                      },
+                      "text": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "op",
+                      "text"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "key": {
+                        "type": "string"
+                      },
+                      "op": {
+                        "const": "key",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "op",
+                      "key"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "dx": {
+                        "format": "int32",
+                        "type": "integer"
+                      },
+                      "dy": {
+                        "format": "int32",
+                        "type": "integer"
+                      },
+                      "op": {
+                        "const": "scroll",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "op",
+                      "dx",
+                      "dy"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "op": {
+                        "const": "screenshot",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "op"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "op": {
+                        "const": "dom",
+                        "type": "string"
+                      },
+                      "selector": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "op"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "op": {
+                        "const": "css",
+                        "type": "string"
+                      },
+                      "selector": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "op",
+                      "selector"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              }
+            },
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/BrowserLiveAgentAction"
+              },
+              "room_id": {
+                "type": "string"
+              },
+              "session_token": {
+                "type": "string"
+              },
+              "tab_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "room_id",
+              "tab_id",
+              "session_token",
+              "action"
+            ],
+            "title": "BrowserLiveAgentParams",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "anyOf": [
+            {
+              "properties": {
+                "height": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "origin": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "width": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "width",
+                "height"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "applied": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "applied"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "result": true
+              },
+              "required": [
+                "result"
+              ],
+              "type": "object"
+            }
+          ],
+          "title": "BrowserLiveAgentReply"
+        }
+      },
+      "summary": "Use restricted browser actions as the explicitly granted local session and run generation."
+    },
+    {
       "name": "host.attachment_stage_begin",
       "paramStructure": "by-name",
       "params": [
@@ -7622,6 +8348,11 @@
               "anchor_tab_id": {
                 "type": "string"
               },
+              "as_child": {
+                "default": false,
+                "description": "Record the anchor as the new session’s parent.",
+                "type": "boolean"
+              },
               "axis": {
                 "$ref": "#/$defs/SplitAxis"
               },
@@ -8930,6 +9661,14 @@
               "data_b64": {
                 "type": "string"
               },
+              "expect_agent_pid": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "expect_run_generation": {
                 "format": "uint64",
                 "minimum": 0,
@@ -8978,51 +9717,6 @@
       "summary": "Write to a local tab as the operator without taking control; check the generation if supplied."
     },
     {
-      "name": "host.tab_msg_send",
-      "paramStructure": "by-name",
-      "params": [
-        {
-          "name": "params",
-          "required": true,
-          "schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "additionalProperties": false,
-            "properties": {
-              "data_b64": {
-                "type": "string"
-              },
-              "to_session_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "to_session_id",
-              "data_b64"
-            ],
-            "title": "TabMsgSendParams",
-            "type": "object"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "$schema": "https://json-schema.org/draft/2020-12/schema",
-          "properties": {
-            "message_id": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "message_id"
-          ],
-          "title": "SessionSendResult",
-          "type": "object"
-        }
-      },
-      "summary": "Send a message to a local session's inbox as the operator."
-    },
-    {
       "name": "host.tab_move",
       "paramStructure": "by-name",
       "params": [
@@ -9033,6 +9727,56 @@
             "$defs": {
               "SessionMoveTarget": {
                 "oneOf": [
+                  {
+                    "description": "Operator-only: park a live split child without restarting its process.",
+                    "properties": {
+                      "expected_run_generation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "kind": {
+                        "const": "background_child",
+                        "type": "string"
+                      },
+                      "parent_id": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "parent_id",
+                      "expected_run_generation"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "description": "Operator-only: promote a running background child into its local parent's split.",
+                    "properties": {
+                      "axis": {
+                        "$ref": "#/$defs/SplitAxis"
+                      },
+                      "expected_run_generation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "kind": {
+                        "const": "parent_split",
+                        "type": "string"
+                      },
+                      "parent_id": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "parent_id",
+                      "expected_run_generation",
+                      "axis"
+                    ],
+                    "type": "object"
+                  },
                   {
                     "properties": {
                       "kind": {
@@ -9066,6 +9810,20 @@
                       "kind"
                     ],
                     "type": "object"
+                  }
+                ]
+              },
+              "SplitAxis": {
+                "oneOf": [
+                  {
+                    "const": "horizontal",
+                    "description": "Side by side: first on the left, second on the right.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "vertical",
+                    "description": "Stacked: first on top, second on the bottom.",
+                    "type": "string"
                   }
                 ]
               }
@@ -9282,7 +10040,7 @@
           "type": "object"
         }
       },
-      "summary": "Promote a local background tab into an existing or newly created visible room as the operator."
+      "summary": "Move a live split child to the background or promote a background tab into a parent split, existing room or new room as the operator."
     },
     {
       "name": "host.tab_attach",
@@ -12899,6 +13657,56 @@
               "SessionMoveTarget": {
                 "oneOf": [
                   {
+                    "description": "Operator-only: park a live split child without restarting its process.",
+                    "properties": {
+                      "expected_run_generation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "kind": {
+                        "const": "background_child",
+                        "type": "string"
+                      },
+                      "parent_id": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "parent_id",
+                      "expected_run_generation"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "description": "Operator-only: promote a running background child into its local parent's split.",
+                    "properties": {
+                      "axis": {
+                        "$ref": "#/$defs/SplitAxis"
+                      },
+                      "expected_run_generation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "kind": {
+                        "const": "parent_split",
+                        "type": "string"
+                      },
+                      "parent_id": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "parent_id",
+                      "expected_run_generation",
+                      "axis"
+                    ],
+                    "type": "object"
+                  },
+                  {
                     "properties": {
                       "kind": {
                         "const": "existing_room",
@@ -12931,6 +13739,20 @@
                       "kind"
                     ],
                     "type": "object"
+                  }
+                ]
+              },
+              "SplitAxis": {
+                "oneOf": [
+                  {
+                    "const": "horizontal",
+                    "description": "Side by side: first on the left, second on the right.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "vertical",
+                    "description": "Stacked: first on top, second on the bottom.",
+                    "type": "string"
                   }
                 ]
               }
@@ -13577,241 +14399,7 @@
           "type": "object"
         }
       },
-      "summary": "Write input without taking the terminal's control lease; check the generation if supplied."
-    },
-    {
-      "name": "host.msg_send",
-      "paramStructure": "by-name",
-      "params": [
-        {
-          "name": "params",
-          "required": true,
-          "schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "properties": {
-              "data_b64": {
-                "type": "string"
-              },
-              "host_id": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "session_token": {
-                "type": "string"
-              },
-              "to_session_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "session_token",
-              "to_session_id",
-              "data_b64"
-            ],
-            "title": "MsgSendParams",
-            "type": "object"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "$schema": "https://json-schema.org/draft/2020-12/schema",
-          "properties": {
-            "message_id": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "message_id"
-          ],
-          "title": "SessionSendResult",
-          "type": "object"
-        }
-      },
-      "summary": "Send a message to a local or relayed session."
-    },
-    {
-      "name": "host.msg_recv",
-      "paramStructure": "by-name",
-      "params": [
-        {
-          "name": "params",
-          "required": true,
-          "schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "properties": {
-              "max_messages": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "session_token": {
-                "type": "string"
-              },
-              "wait_ms": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "session_token",
-              "max_messages",
-              "wait_ms"
-            ],
-            "title": "MsgRecvParams",
-            "type": "object"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "$defs": {
-            "SessionMessage": {
-              "oneOf": [
-                {
-                  "properties": {
-                    "data_b64": {
-                      "description": "Canonical RFC 4648 base64; at most 65536 decoded bytes.",
-                      "type": "string"
-                    },
-                    "kind": {
-                      "const": "message",
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "kind",
-                    "data_b64"
-                  ],
-                  "type": "object"
-                },
-                {
-                  "properties": {
-                    "exit_code": {
-                      "format": "int32",
-                      "type": [
-                        "integer",
-                        "null"
-                      ]
-                    },
-                    "kind": {
-                      "const": "session_exited",
-                      "type": "string"
-                    },
-                    "room_id": {
-                      "type": "string"
-                    },
-                    "run_generation": {
-                      "format": "uint64",
-                      "minimum": 0,
-                      "type": "integer"
-                    },
-                    "session_id": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "kind",
-                    "session_id",
-                    "room_id",
-                    "run_generation"
-                  ],
-                  "type": "object"
-                }
-              ],
-              "properties": {
-                "from_host_id": {
-                  "type": "string"
-                },
-                "from_session_id": {
-                  "type": "string"
-                },
-                "is_remote": {
-                  "type": "boolean"
-                },
-                "message_id": {
-                  "type": "string"
-                },
-                "to_session_id": {
-                  "description": "Destination session.",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "message_id",
-                "to_session_id",
-                "from_session_id",
-                "from_host_id",
-                "is_remote"
-              ],
-              "type": "object"
-            }
-          },
-          "$schema": "https://json-schema.org/draft/2020-12/schema",
-          "properties": {
-            "messages": {
-              "items": {
-                "$ref": "#/$defs/SessionMessage"
-              },
-              "type": "array"
-            }
-          },
-          "required": [
-            "messages"
-          ],
-          "title": "SessionRecvResult",
-          "type": "object"
-        }
-      },
-      "summary": "Receive messages from the authenticated caller's inbox."
-    },
-    {
-      "name": "host.msg_subscribe",
-      "paramStructure": "by-name",
-      "params": [
-        {
-          "name": "params",
-          "required": true,
-          "schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "properties": {
-              "session_token": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "session_token"
-            ],
-            "title": "MsgSubscribeParams",
-            "type": "object"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "$schema": "https://json-schema.org/draft/2020-12/schema",
-          "properties": {
-            "channel": {
-              "description": "Nonzero 9-byte framed channel carrying credit-controlled NDJSON SessionMessage records.",
-              "format": "uint32",
-              "minimum": 1,
-              "type": "integer"
-            }
-          },
-          "required": [
-            "channel"
-          ],
-          "title": "SessionInboxSubscribeResult",
-          "type": "object"
-        }
-      },
-      "summary": "Subscribe to the authenticated caller's inbox over a 9-byte framed Credit stream."
+      "summary": "Write authenticated agent input using session_write_guarded_v1 without taking the terminal's control lease; check the generation if supplied."
     },
     {
       "name": "host.list_hosts",

@@ -1,0 +1,7 @@
+## Guardrails and errors
+
+- Never pass `--token` or print/copy the injected token. Use `--json` for scripted `ddg` operations. Do not automate interactive approvals. Check exit status and any partial results. For race-sensitive terminal input, get the current generation first and pass `--expect-gen`; after a mismatch, recheck the target before retrying.
+- Don't close or restart user sessions without authorization. Don't remove `local` or `rm_bg_*`; clean up only scratch sessions you own unless asked to affect other sessions. For scratch testing, set `DDG_STATE_DIR`, `DDG_RUN_DIR`, and `DDG_CONFIG_DIR` to fresh private directories for the test host and CLI.
+- Outside `ddg update`, a failed `ddg --json` command reports `{"error":{"code":"...","message":"..."}}` on stderr. For `host_id_mismatch`, stop and verify identity. For `auth_required`, check `ddg cloud status`. For `generation_mismatch` or `session_not_running`, refresh session state. For `control_denied` or `permission_denied`, do not force or bypass control without authorization. Bridge errors appear on stderr with the `ddg-host:` prefix; RPC errors include JSON details after that prefix.
+
+If an option or topic is missing, check `ddg --version` and `ddg --help` on the executing machine. Compare `ddg skill status` with the embedded manual. Updating the skill does not upgrade the CLI, Host or Native. For an uncertain write, inspect the target before attempting another change.

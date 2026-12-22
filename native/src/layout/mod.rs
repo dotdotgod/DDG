@@ -12,7 +12,7 @@ pub(crate) use controller::{
     drop_tab_drag, end_resize_drag, finish_pane_drag, finish_sidebar_split_drag,
     focus_direction, invalidate_tab_drag, move_pane_divider, move_sidebar_divider,
     move_sidebar_split_divider, move_tab_drag, pane_at_window_point, pane_geometry, sidebar_layout,
-    split_focused, start_tab_drag, tab_drag_allowed, tab_drag_is_current, tab_drag_source,
+    child_split, start_tab_drag, tab_drag_allowed, tab_drag_is_current, tab_drag_source,
     toggle_zoom, unsplit_focused,
 };
 pub(crate) use drag::{PaneDrag, SidebarSplitDrag, TabDrag, TabDragState};

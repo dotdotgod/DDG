@@ -32,6 +32,15 @@ impl PtyHandle {
         (pgid > 0).then_some(pgid as u32)
     }
 
+    pub fn interactive_raw(&self) -> bool {
+        let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // Canonical input may buffer a command for a shell; do not write there.
+        unsafe {
+            libc::tcgetattr(self.master.as_raw_fd(), termios.as_mut_ptr()) == 0
+                && termios.assume_init().c_lflag & (libc::ICANON | libc::ECHO) == 0
+        }
+    }
+
     pub fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
         let ws = libc::winsize {
             ws_row: rows.clamp(1, 300),

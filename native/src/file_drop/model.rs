@@ -7,12 +7,21 @@ use std::{
 
 pub(crate) const FILE_DROP_DELIVERY_TIMEOUT: Duration = Duration::from_millis(2000);
 
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct PendingDropTarget {
     pub(crate) host_id: String,
     pub(crate) room_id: RoomId,
     pub(crate) tab_id: TabId,
     pub(crate) run_generation: u64,
-    pub(crate) conn_id: Option<u64>,
+    pub(crate) conn_id: u64,
+    pub(crate) authority: DropAuthority,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DropAuthority {
+    Attaching { request: u64, pty: u32 },
+    Claiming { request: u64, channel: u32, pty: u32 },
+    Controlled { channel: u32, pty: u32, epoch: u64 },
 }
 
 pub(crate) struct PendingFileDropDelivery {
@@ -20,7 +29,6 @@ pub(crate) struct PendingFileDropDelivery {
     pub(crate) target: PendingDropTarget,
     pub(crate) paths: Vec<PathBuf>,
     pub(crate) staged_dir: StagedDropDir,
-    pub(crate) activated: bool,
     pub(crate) deadline: Instant,
 }
 pub(crate) fn format_dropped_paths(paths: &[PathBuf]) -> String {
@@ -73,53 +81,14 @@ pub(crate) fn is_safe_file_drop_path(path: &Path) -> bool {
             .is_some_and(|s| !s.chars().any(char::is_control))
 }
 
-#[derive(Debug, Eq, PartialEq)]
-pub(super) enum DeliveryStep {
-    Expire,
-    WaitForActivation,
-    Cancel,
-    Focus,
-    Deliver,
-}
-
-impl PendingFileDropDelivery {
-    pub(super) fn next_step(&self, now: Instant, active: bool, eligible: bool) -> DeliveryStep {
-        if now >= self.deadline {
-            DeliveryStep::Expire
-        } else if !active && !self.activated {
-            DeliveryStep::WaitForActivation
-        } else if !active || !eligible {
-            DeliveryStep::Cancel
-        } else if !self.activated {
-            DeliveryStep::Focus
-        } else {
-            DeliveryStep::Deliver
-        }
-    }
-}
-
-pub(crate) struct DropTargetStatus {
-    pub running: bool,
-    pub closing: bool,
-    pub visible: bool,
-    pub run_generation: u64,
-    pub attached_or_attaching: bool,
-    pub attachment_conn_id: Option<u64>,
-    pub waiting_for_control: bool,
-}
-
-impl DropTargetStatus {
-    pub(super) fn eligible(&self, target: &PendingDropTarget, active: bool) -> bool {
-        let attachment_ok = if self.attached_or_attaching {
-            self.attachment_conn_id == target.conn_id
-                || cfg!(test) && self.attachment_conn_id.is_none()
-        } else {
-            !active
-        };
-        self.running
-            && !self.closing
-            && self.visible
-            && self.run_generation == target.run_generation
-            && attachment_ok
+impl PendingDropTarget {
+    pub(crate) fn input(&self) -> Option<crate::terminal_interaction::InputTarget> {
+        let DropAuthority::Controlled { channel, .. } = self.authority else { return None };
+        Some(crate::terminal_interaction::InputTarget {
+            host: self.host_id.clone(),
+            tab_id: self.tab_id.clone(),
+            run_generation: self.run_generation,
+            channel,
+        })
     }
 }

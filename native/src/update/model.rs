@@ -18,7 +18,6 @@ use std::sync::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Banner {
     Local,
-    Remote,
     Available,
 }
 
@@ -84,7 +83,7 @@ impl UpdateController {
             || matches!(self.phase, UpdatePhase::Applying(_))
     }
 
-    pub fn banner(&self, remote: bool, protocol_blocked: bool) -> Option<Banner> {
+    pub fn banner(&self) -> Option<Banner> {
         if matches!(
             self.phase,
             UpdatePhase::Applying(_)
@@ -92,8 +91,6 @@ impl UpdateController {
                 | UpdatePhase::AutoRolledBack(_)
         ) {
             Some(Banner::Local)
-        } else if remote && !protocol_blocked {
-            Some(Banner::Remote)
         } else if let UpdatePhase::UpdateAvailable(release) = &self.phase
             && self.dismissed_available_version.as_deref() != Some(&release.version)
         {
@@ -221,7 +218,7 @@ pub(super) fn error_card(code: Code, message: &str, reset_at: Option<u64>) -> Er
             ("Update failed · Rolled back automatically", false, false)
         }
         Code::DaemonSwapFailedRollbackFailed => ("Update and recovery failed", false, false),
-        Code::ContainerUpdateUnsupported => ("Update the container image", false, false),
+        Code::ContainerUpdateUnsupported => ("Updates are unavailable for this installation", false, false),
         Code::ProtocolIncompatible => ("Incompatible protocol version", false, false),
         Code::HostSecurityBlocked => ("Blocked by host security policy", false, false),
     };
@@ -244,47 +241,63 @@ pub fn open_url(url: &str) -> Result<(), UpdateError> {
     validate_open_url(url)
 }
 
-pub fn container_update_command(image: &str, version: &str) -> String {
-    let clean = |s: &str| {
-        s.chars().filter(|c| !c.is_control() && !matches!(c,
-        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-    )).collect::<String>()
-    };
-    let reference = format!("{}:{}", clean(image), clean(version));
-    format!("docker pull -- '{}'", reference.replace('\'', "'\\''"))
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct VersionInfo {
     pub app_version: Option<String>,
-    pub platform: Option<String>,
     pub terminal_server_version: Option<String>,
     #[cfg(target_os = "macos")]
     pub holder_protocol_version: Option<u32>,
     #[cfg(target_os = "macos")]
     pub active_pty_count: Option<u32>,
-    pub rollback_version: Option<String>,
-}
-
-#[derive(Default)]
-pub struct RemoteMachineUpdateState {
-    pub req_id: Option<u64>,
-    pub phase: UpdatePhase,
-    pub version: VersionInfo,
-    pub dismissed_skew: Option<String>,
-    pub last_change: Option<Change>,
 }
 
 #[derive(Clone, Debug)]
 pub enum Change {
     LocalApply { tag: String, repo: Option<String> },
-    ApplyRemote,
     Rollback,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ApplyPolicy {
+    pub restart: bool,
+    pub downgrade: bool,
+    pub relaunch: bool,
+}
+impl ApplyPolicy {
+    pub const INTERACTIVE: Self = Self {
+        restart: false,
+        downgrade: false,
+        relaunch: true,
+    };
+    pub const ON_QUIT: Self = Self {
+        relaunch: false,
+        ..Self::INTERACTIVE
+    };
+}
+
 pub enum UpdateResult {
+    Prepared(Result<super::apply::Prepared, UpdateError>),
     Check(Result<Option<CheckOutcome>, UpdateError>),
-    Apply(Result<ApplyOutcome, UpdateError>),
+    Apply(
+        Result<ApplyOutcome, UpdateError>,
+        Option<super::apply::Prepared>,
+    ),
+}
+
+impl UpdateResult {
+    pub(super) fn applied(
+        result: Result<ApplyOutcome, UpdateError>,
+        prepared: Option<super::apply::Prepared>,
+    ) -> Self {
+        let retry = match &result {
+            Err(error) => matches!(
+                error.code,
+                Code::LockBusy | Code::HolderRestartRequired | Code::NetworkError
+            ),
+            Ok(outcome) => matches!(outcome, ApplyOutcome::PendingHolderRestart { .. }),
+        };
+        Self::Apply(result, prepared.filter(|_| retry))
+    }
 }
 
 pub(crate) fn storage(error: impl std::fmt::Display) -> UpdateError {
@@ -293,7 +306,6 @@ pub(crate) fn storage(error: impl std::fmt::Display) -> UpdateError {
 
 #[derive(Clone, Debug)]
 pub(super) struct Confirmation {
-    pub(super) target: Option<String>,
     pub(super) change: Change,
     pub(super) restart: bool,
     pub(super) downgrade: bool,
@@ -303,7 +315,6 @@ pub(super) struct Confirmation {
 #[derive(Default)]
 pub struct UpdateModal {
     pub(super) inline_confirm: Option<Confirmation>,
-    pub(super) container_guide_expanded: bool,
     pub(super) copied_hint: bool,
 }
 
@@ -320,7 +331,6 @@ pub enum BlockedCard {
     ProtocolIncompatible {
         title: String,
         action: &'static str,
-        guide: bool,
         local_old: bool,
     },
 }
@@ -337,13 +347,8 @@ impl BlockedCard {
             return None;
         };
         let remote_old = *remote_protocol != 0 && remote_protocol < local_protocol;
-        let (action, guide, local_old) = match (&machine.profile.transport, remote_old) {
-            (HostTransport::Ssh { .. }, true) => ("Update Remote Host", false, false),
-            (HostTransport::DockerExec { .. } | HostTransport::ContainerSsh { .. }, true) => {
-                ("View Guide", true, false)
-            }
-            _ => ("Check for Local Updates", false, true),
-        };
+        let local_old = !remote_old || matches!(machine.profile.transport, HostTransport::Local { .. });
+        let action = if local_old { "Check for Local Updates" } else { "View Versions" };
         let version = remote_version
             .as_ref()
             .map(|v| format!(" · Remote v{}", display_error(v)))
@@ -354,7 +359,6 @@ impl BlockedCard {
                 display_error(message)
             ),
             action,
-            guide,
             local_old,
         })
     }
@@ -388,13 +392,52 @@ pub(super) struct CheckCommand {
     pub(super) background: bool,
 }
 
+impl super::schedule::Schedule {
+    pub(super) fn clear_download(&mut self) {
+        self.on_quit = false;
+        self.prepared = None;
+        self.failure = None;
+    }
+}
+
 impl super::UpdateState {
+    /// Returns true when a refresh error should be shown alongside a retained download.
+    pub(super) fn finish_check(
+        &mut self,
+        result: Result<Option<CheckOutcome>, UpdateError>,
+    ) -> bool {
+        // A skipped background check provides no new information about the release.
+        if matches!(result, Ok(None)) && self.schedule.prepared.is_some() {
+            return false;
+        }
+        let previous = std::mem::take(&mut self.controller.phase);
+        self.controller.finish_check(result);
+        match (&previous, &self.controller.phase) {
+            (_, UpdatePhase::Error(e))
+                if self.schedule.prepared.is_some()
+                    && matches!(
+                        e.code,
+                        Code::NetworkError | Code::LockBusy | Code::RateLimited
+                    ) =>
+            {
+                self.controller.phase = previous;
+                return true;
+            }
+            (UpdatePhase::UpdateAvailable(a), UpdatePhase::UpdateAvailable(b))
+                if a.tag == b.tag && a.repo == b.repo =>
+            {
+                ()
+            }
+            _ => self.schedule.clear_download(),
+        }
+        false
+    }
+
     pub(super) fn begin_check(
         &mut self,
         background: bool,
-        machine_installing: bool,
     ) -> Option<CheckCommand> {
-        if machine_installing || !self.controller.can_check(background) {
+        if self.schedule.on_quit || !self.controller.can_check(background) {
             return None;
         }
         let paths = match self.controller.paths.clone() {
@@ -404,7 +447,9 @@ impl super::UpdateState {
                 return None;
             }
         };
-        self.controller.phase = UpdatePhase::Checking;
+        if self.schedule.prepared.is_none() {
+            self.controller.phase = UpdatePhase::Checking;
+        }
         self.last_local_change = None;
         Some(CheckCommand { paths, background })
     }

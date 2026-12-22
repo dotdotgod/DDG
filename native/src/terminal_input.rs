@@ -10,39 +10,62 @@ pub(super) struct TerminalInput {
 }
 
 impl Desktop {
-    pub(super) fn input_target(&self, window: &Window) -> Option<InputTarget> {
-        self.focus
-            .is_focused(window)
-            .then(|| self.control_target())
-            .flatten()
-            .map(|(host, tab, run, channel)| (host.to_owned(), tab.to_owned(), run, channel))
+    pub(super) fn input_target(&self, window: &Window) -> Option<(InputTarget, &TabView)> {
+        self.focus.is_focused(window).then(|| self.control_target()).flatten()
     }
 
-    pub(super) fn control_target(&self) -> Option<(&str, &str, u64, u32)> {
-        if !self.terminal_has_keyboard() {
-            return None;
-        }
-        self.active_controllable_terminal()
+    pub(super) fn control_target(&self) -> Option<(InputTarget, &TabView)> {
+        let (host, tab) = self.active_controllable_terminal()?;
+        let target = InputTarget {
+            host: host.to_owned(),
+            tab_id: tab.id.clone(),
+            run_generation: tab.run_generation,
+            channel: tab.channel?,
+        };
+        Some((target, tab))
     }
 
     pub(super) fn file_drop_blocked(&self) -> bool {
-        self.peek.is_some() || self.active_overlay.is_some()
+        self.peek.is_some()
+            || self.active_overlay.is_some()
+            || self.find.is_some()
+            || self.recovery_review_has_input()
+            || self.plugins.overlay.is_some()
+            || self.browser_owns_input() && self.browser_split_axis().is_none()
     }
 
+    #[cfg(test)]
     pub(super) fn drop_target(&self, tab_id: &str) -> Option<InputTarget> {
-        if self.file_drop_blocked() || !self.terminal_has_keyboard() {
+        file_drop::FileDropHost::capture_drop_target(self, tab_id)?.input()
+    }
+
+    pub(super) fn send_file_drop_text(
+        &self,
+        target: &file_drop::PendingDropTarget,
+        input: &InputTarget,
+        text: &str,
+    ) -> bool {
+        if !file_drop::FileDropHost::drop_target_is_current(self, target) {
+            return false;
+        }
+        #[cfg(test)]
+        if let Some(sink) = &self.test_input_sink {
+            sink(&input.host, input.channel, text.as_bytes());
+            return true;
+        }
+        // Only explicit drops bypass the keyboard guard in send_terminal_bytes.
+        self.bridge.send_input(&input.host, Some(target.conn_id), input.channel, text.as_bytes())
+    }
+
+    pub(super) fn active_controllable_terminal(&self) -> Option<(&str, &TabView)> {
+        if !self.terminal_has_keyboard() {
             return None;
         }
-        let (host, tab, run, channel) = self.active_controllable_terminal()?;
-        (tab == tab_id).then(|| (host.to_owned(), tab.to_owned(), run, channel))
-    }
-
-    fn active_controllable_terminal(&self) -> Option<(&str, &str, u64, u32)> {
         let (host, tab) = self.active_terminal_target()?;
         if !self.terminal_channel_allowed(host, tab) {
             return None;
         }
-        Some((host, &tab.id, tab.run_generation, tab.channel?))
+        Some((host, tab))
     }
 
     pub(super) fn prepare_terminal_input(
@@ -50,7 +73,7 @@ impl Desktop {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<TerminalInput>> {
-        let Some(target) = self
+        let Some((target, _)) = self
             .input_target(window)
             .filter(|_| self.pending_paste.is_none() && self.pending_attachment.is_none())
         else {
@@ -139,7 +162,7 @@ impl EntityInputHandler for TerminalInput {
         self.selection = 0..0;
         let input_id = cx.entity_id();
         let _ = self.desktop.update(cx, |desktop, cx| {
-            if desktop.input_target(window).as_ref() == Some(&self.target)
+            if desktop.input_target(window).is_some_and(|(target, _)| target == self.target)
                 && desktop
                     .terminal_input
                     .as_ref()
@@ -164,7 +187,7 @@ impl EntityInputHandler for TerminalInput {
     ) {
         let input_id = cx.entity_id();
         let current = self.desktop.update(cx, |desktop, _| {
-            desktop.input_target(window).as_ref() == Some(&self.target)
+            desktop.input_target(window).is_some_and(|(target, _)| target == self.target)
                 && desktop.terminal_input.as_ref().is_some_and(|input| input.entity_id() == input_id)
         }).unwrap_or(false);
         if !current {

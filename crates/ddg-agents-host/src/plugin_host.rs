@@ -1929,7 +1929,7 @@ for i, raw in enumerate(sys.stdin, 1):
             ),
             ("host.catalog_get", json!({"host_id": "remote"})),
             ("host.session_list", json!({})),
-            ("host.msg_send", json!({})),
+            ("host.session_write", json!({})),
             ("host.relay_attach", json!({})),
             ("host.list_hosts", json!({})),
         ] {
@@ -1965,7 +1965,7 @@ for i, raw in enumerate(sys.stdin, 1):
     }
 
     #[tokio::test]
-    async fn reverse_rpc_cannot_message_or_replay_an_operator_close() {
+    async fn reverse_rpc_cannot_write_raw_input_or_replay_an_operator_close() {
         let mut catalog = fixture_catalog();
         let tab = &mut catalog.rooms[1].tabs[0];
         tab.pty_id = None;
@@ -1980,8 +1980,8 @@ for i, raw in enumerate(sys.stdin, 1):
             Some(f.host.clone()),
             Request::new(
                 1,
-                "host.tab_msg_send",
-                json!({"to_session_id": tab_id, "data_b64": "eA=="}),
+                "host.tab_write",
+                json!({"tab_id": tab_id, "data_b64": "eA=="}),
             ),
         )
         .await;
@@ -2163,7 +2163,7 @@ for i, raw in enumerate(sys.stdin, 1):
         let legacy = call("host.tab_restart", restart_params).await.unwrap().error.unwrap();
         assert_eq!(legacy.data.code.as_deref(), Some("terminal_server_upgrade_required"));
         let legacy = f.host.session_local("host.session_restart", json!({"session_id": id, "session_token":"unused"}),
-            &crate::hub::Caller { session_id: "fixture".into(), host_id: f.host.host_id.clone(), is_remote: false },
+            &crate::hub::Caller { session_id: "fixture".into(), sender_name: None, host_id: f.host.host_id.clone(), is_remote: false },
         ).await.unwrap_err();
         assert_eq!(legacy.data.code.as_deref(), Some("terminal_server_upgrade_required"));
         assert_eq!(f.host.lookup_tab_any(id).unwrap().pty_id, Some(23));

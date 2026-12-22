@@ -11,7 +11,7 @@ use ddg_agents_proto::host::{
     TabAttachResult, TabCreateResult, TabRestartResult, TabSplitResult,
 };
 use ddg_agents_proto::id::encode_base64;
-use ddg_agents_proto::terminal::{ControlMode, SessionMessagePayload, SessionRecvResult};
+use ddg_agents_proto::terminal::ControlMode;
 use ddg_agents_vt::Vt;
 use serde_json::{Value, json};
 
@@ -88,11 +88,11 @@ fn readonly_fit_resizes_default_child_once_and_restart_preserves_fitted_size() {
             host.read_where(|f| f.channel == passive.channel && f.kind == FrameKind::Resize);
         assert_eq!(decode_resize(&frame.payload).unwrap(), size);
     }
-    let _: Value = host
+    let _: Value = sb.connect()
         .call(
-            "host.session_write",
+            "host.tab_write",
             json!({
-                "session_token": token, "session_id": id, "data_b64": encode_base64(b"size\n"),
+                "tab_id": id, "data_b64": encode_base64(b"size\n"),
                 "expect_run_generation": 1,
             }),
         )
@@ -244,11 +244,11 @@ fn readonly_fit_session_restart_preserves_unviewed_or_rearms_exited() {
         .unwrap();
     let id = &exiting.session.session_id;
     let channel = host.catalog().channel.unwrap();
-    let _: Value = host
+    let _: Value = sb.connect()
         .call(
-            "host.session_write",
+            "host.tab_write",
             json!({
-                "session_token": token, "session_id": id, "data_b64": encode_base64(b"exit\n"),
+                "tab_id": id, "data_b64": encode_base64(b"exit\n"),
                 "expect_run_generation": 1,
             }),
         )
@@ -275,7 +275,7 @@ fn readonly_fit_session_restart_preserves_unviewed_or_rearms_exited() {
 }
 
 #[test]
-fn restart_rotates_token_and_inbox_promotion_keeps_identity_and_hidden_exit_notifies_parent() {
+fn restart_rotates_token_and_promotion_keeps_identity_and_hidden_exit_notifies_clients() {
     let mut sb = HostSandbox::new("lifecycle");
     sb.start_host();
     let mut host = sb.connect();
@@ -302,13 +302,6 @@ fn restart_rotates_token_and_inbox_promotion_keeps_identity_and_hidden_exit_noti
     assert_eq!(child.session.title, "Bound");
     let (old_token, original_room) = sb.get_token(id);
     assert_eq!(original_room, child.session.room_id);
-    let _: Value = host
-        .call(
-            "host.msg_send",
-            json!({"session_token": parent_token, "to_session_id": id, "data_b64": "b2xk"}),
-        )
-        .unwrap();
-
     let restarted: SessionRestartResult = host
         .call(
             "host.session_restart",
@@ -326,13 +319,6 @@ fn restart_rotates_token_and_inbox_promotion_keeps_identity_and_hidden_exit_noti
         ),
         "token_revoked"
     );
-    let after_restart: SessionRecvResult = host
-        .call(
-            "host.msg_recv",
-            json!({"session_token": new_token, "max_messages": 8, "wait_ms": 0}),
-        )
-        .unwrap();
-    assert!(after_restart.messages.is_empty());
 
     let promoted: SessionMoveResult = host.call("host.session_move", json!({
         "session_token": new_token, "session_id": id, "target": {"kind":"new_room", "name":"Shown\n\u{200f}"},
@@ -368,8 +354,8 @@ fn restart_rotates_token_and_inbox_promotion_keeps_identity_and_hidden_exit_noti
     let exiting_id = &exiting.session.session_id;
     let (exit_token, _) = sb.get_token(exiting_id);
     let channel = host.catalog().channel.unwrap();
-    let _: Value = host.call("host.session_write", json!({
-        "session_token": parent_token, "session_id": exiting_id, "data_b64": encode_base64(b"finish\n"), "expect_run_generation": 1,
+    let _: Value = sb.connect().call("host.tab_write", json!({
+        "tab_id": exiting_id, "data_b64": encode_base64(b"finish\n"), "expect_run_generation": 1,
     })).unwrap();
     let first = host.read_where(|frame| {
         if let Some(note) = control_note(frame) {
@@ -391,23 +377,6 @@ fn restart_rotates_token_and_inbox_promotion_keeps_identity_and_hidden_exit_noti
                 .unwrap_err()
         ),
         "token_revoked"
-    );
-    let inbox: SessionRecvResult = host
-        .call(
-            "host.msg_recv",
-            json!({"session_token": parent_token, "max_messages":8, "wait_ms":1000}),
-        )
-        .unwrap();
-    assert_eq!(inbox.messages.len(), 1);
-    assert_eq!(inbox.messages[0].from_session_id, *exiting_id);
-    assert_eq!(
-        inbox.messages[0].payload,
-        SessionMessagePayload::SessionExited {
-            session_id: exiting_id.clone(),
-            room_id: exiting.session.room_id,
-            run_generation: 1,
-            exit_code: Some(7),
-        }
     );
 }
 

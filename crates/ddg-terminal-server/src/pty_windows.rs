@@ -52,6 +52,10 @@ impl PtyHandle {
     pub fn writer(&self) -> io::Result<File> {
         self.input.try_clone()
     }
+    pub fn interactive_raw(&self) -> bool {
+        false
+    }
+
     pub fn foreground_pgrp(&self) -> Option<u32> {
         None
     }

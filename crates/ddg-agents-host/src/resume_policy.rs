@@ -163,12 +163,12 @@ pub(crate) fn proxy_peer(peer: Option<ddg_agents_os::ipc::PeerCred>) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn peer_executable(pid: u32) -> Option<std::path::PathBuf> {
+pub(crate) fn peer_executable(pid: u32) -> Option<std::path::PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/exe")).ok()
 }
 
 #[cfg(target_os = "macos")]
-fn peer_executable(pid: u32) -> Option<std::path::PathBuf> {
+pub(crate) fn peer_executable(pid: u32) -> Option<std::path::PathBuf> {
     use std::{ffi::CStr, os::unix::ffi::OsStrExt};
     let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     let n = unsafe { libc::proc_pidpath(pid.try_into().ok()?, buf.as_mut_ptr().cast(), buf.len() as u32) };
@@ -178,7 +178,7 @@ fn peer_executable(pid: u32) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn peer_executable(_: u32) -> Option<std::path::PathBuf> { None }
+pub(crate) fn peer_executable(_: u32) -> Option<std::path::PathBuf> { None }
 
 fn conversation_key(binding: &Binding) -> String {
     // Neither raw provider IDs nor argv belong in policy, audit, or responses.

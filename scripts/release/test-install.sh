@@ -103,9 +103,9 @@ def sign_files(root, files, key, key_id='fixture'):
     return json.dumps(dict(algorithm='ed25519', key_id=key_id, value=base64.b64encode(sig).decode())).encode()
 
 
-def bad_archive(kind):
+def bad_archive(kind, name='ddg', size=0):
     # These are inert header bytes, not filesystem links or writes via a member name.
-    info = tarfile.TarInfo('ddg')
+    info = tarfile.TarInfo(name)
     if kind == 'symlink':
         info.type, info.linkname = tarfile.SYMTYPE, 'inert-target'
     elif kind == 'hardlink':
@@ -116,8 +116,8 @@ def bad_archive(kind):
         info.name, info.size = '../inert-name', 1
     elif kind == 'absolute':
         info.name, info.size = '/inert-name', 1
-    elif kind == 'oversize':
-        info.size = 128 * 1024 * 1024 + 1
+    elif kind == 'size':
+        info.size = size
     elif kind == 'duplicate':
         info.size = 1
         entry = info.tobuf(tarfile.USTAR_FORMAT) + b'x' + bytes(511)
@@ -353,11 +353,17 @@ with tempfile.TemporaryDirectory(prefix='t5-', dir='/tmp') as temp, ExitStack() 
     unchanged(bad, '--prefix', prefix, error='signature verification failed')
     override_files(**{old_asset: original[old_asset] + b'not authenticated'})
     unchanged(bad, '--prefix', prefix, error='archive SHA-256 mismatch')
-    for kind, error in (('symlink', 'unsupported tar entry type'), ('hardlink', 'unsupported tar entry type'),
-                        ('type', 'unsupported tar entry type'), ('path', 'unexpected tar member path'),
-                        ('absolute', 'unexpected tar member path'), ('duplicate', 'duplicate tar member'),
-                        ('oversize', 'tar member exceeds size limit')):
-        bad_bytes = bad_archive(kind)
+    rejected_archives = [
+        (bad_archive(kind), error)
+        for kind, error in (('symlink', 'unsupported tar entry type'), ('hardlink', 'unsupported tar entry type'),
+                            ('type', 'unsupported tar entry type'), ('path', 'unexpected tar member path'),
+                            ('absolute', 'unexpected tar member path'), ('duplicate', 'duplicate tar member'))
+    ]
+    for name, limit in (('ddg', 128), ('ddg-terminal-server', 128), ('ddg-host', 224)):
+        rejected_archives.append((bad_archive('size', name, limit * 1024 * 1024 + 1), 'tar member exceeds size limit'))
+    # At the host limit, the header passes size validation; the fixture is still rejected as incomplete.
+    rejected_archives.append((bad_archive('size', 'ddg-host', 224 * 1024 * 1024), 'truncated tar member'))
+    for bad_bytes, error in rejected_archives:
         sums = original['SHA256SUMS'].replace(digest(original[old_asset]).encode(), digest(bad_bytes).encode())
         override_files(**{old_asset: bad_bytes, 'SHA256SUMS': sums, 'SHA256SUMS.sig': sign_files(work, {'SHA256SUMS': sums}, key)})
         unchanged(bad, '--prefix', prefix, error=error)

@@ -3,11 +3,12 @@
 //! passthrough and native single-controller isolation.
 
 use crate::admin::{self, Binding};
-use crate::host_service::HostService;
+use crate::host_service::{HostService, browser_live::{BrowserDelivery, BrowserStream}};
 use crate::hub::{self, Relay};
 use crate::paths::{self, Paths};
 use crate::term_conn::TermConn;
-use crate::resume_policy::proxy_peer;
+use crate::resume_policy::{peer_executable, proxy_peer};
+use ddg_agents_proto::host::view_control::*;
 use ddg_agents_os::ipc::{self, AsyncStream};
 use ddg_agents_proto::frame::{
     CONTROL_CHANNEL, Frame, FrameKind, HEADER_LEN, MAX_PAYLOAD, decode_credit, decode_header, encode_frame,
@@ -15,14 +16,14 @@ use ddg_agents_proto::frame::{
 use ddg_agents_proto::host::{
     FEATURE_AGENT_RESUME_V1, FEATURE_AGENT_PRESETS_V1, FEATURE_DEFAULT_SIZE_FIT_V1,
     FEATURE_PLUGINS_V1, FEATURE_ROOM_DELETE_V1, RoomDeleteParams,
-    FEATURE_ROOM_ICONS_V1, FEATURE_TAB_CREATE_NAME_V1,
+    FEATURE_ROOM_ICONS_V1, FEATURE_TAB_CREATE_NAME_V1, FEATURE_TAB_SPLIT_AS_CHILD_V1,
     HostAgentPresetsDetectParams, HostHelloResult,
-    MsgRecvParams, PluginActionRunParams, PluginBadgesGetParams, PluginInspectParams,
+    PluginActionRunParams, PluginBadgesGetParams, PluginInspectParams,
     PluginInspectResult, PluginListParams, PluginListResult, PluginOverlayCloseParams,
     PluginOverlayPromoteParams, PluginSubscribeParams, RelayAttachResult, RoomCreateParams,
     RoomRenameParams, RoomSetLayoutParams, TabAttachParams, TabAttachResult, TabClaimControlParams,
     TabCloseCascadeParams, TabCloseParams, TabCreateParams,
-    TabMarkSeenParams, TabMoveParams, TabMsgSendParams,
+    TabMarkSeenParams, TabMoveParams,
     TabReleaseControlParams, TabRenameParams, TabRestartParams, TabScreenParams, TabSplitParams,
     TabWriteParams, SessionBindAgentParams, SessionUnbindAgentParams, TabResumeParams,
     ResumeHooksStatusParams, ResumeHooksInstallParams, ResumeHooksUninstallParams,
@@ -30,11 +31,10 @@ use ddg_agents_proto::host::{
     RecoverySnapshotParams, RecoveryStartParams, RecoveryCancelParams,
 };
 use ddg_agents_proto::openrpc::agents_host_openrpc;
-use ddg_agents_proto::rpc::{ErrorKind, Request, Response, RpcError};
+use ddg_agents_proto::rpc::{ErrorKind, Notification, Request, Response, RpcError};
 use ddg_agents_proto::terminal::{
     CloseReason, HelloParams, PROTOCOL_VERSION, PingResult, PtyAttachParams, PtyAttachResult,
     PtyClaimControlParams, PtyClaimControlResult, PtyReleaseControlParams, PtyReleaseControlResult,
-    SessionInboxSubscribeParams, SessionInboxSubscribeResult, SessionRecvParams,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -44,11 +44,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, mpsc};
 
 mod attachment_rpc;
+mod browser_tabs_rpc;
 mod room_icon_rpc;
+pub(crate) mod service_datagram;
+#[cfg(all(test, unix))]
+mod quic_tests;
 use room_icon_rpc::{
     ICON_OUTPUT_SLOTS, IconOutput, is_icon_method, response_id, start_icon_rpc, write_icon_reply,
 };
@@ -137,7 +141,7 @@ pub fn serve(restoring: bool) -> io::Result<()> {
         });
         Relay::start(&host);
         let cloud = Arc::new(crate::cloud_worker::CloudManager::start(host.host_id.clone(), paths.state_dir.clone()));
-        let mesh = crate::mesh_supervisor::MeshSupervisor::start(paths.run_dir.clone(), paths.state_dir.clone(), host.host_id.clone());
+        let mesh = crate::mesh_supervisor::MeshSupervisor::start(paths.state_dir.clone(), host.host_id.clone(), Arc::downgrade(&host));
         let prepared = admin::ReloadState::default();
         let mut admin_clients = tokio::task::JoinSet::new();
         loop {
@@ -179,6 +183,8 @@ pub fn serve(restoring: bool) -> io::Result<()> {
                 _ = host.stop.notified() => break,
             }
         }
+        host.stop.notify_waiters();
+        mesh.stop_quic().await;
         Ok(())
     })
 }
@@ -190,11 +196,15 @@ struct ClientSession {
     closed: AtomicBool,
     token_seen: AtomicBool,
     operator_revoked: Notify,
+    browser_operator_used: AtomicBool,
+    browser_handoff_barrier: AtomicU32,
+    browser_handoff_veto: AtomicBool,
     relay_seen: AtomicBool,
     icon_relay_revoked: Notify,
     attachment_rpc: Arc<tokio::sync::Semaphore>,
     plugin_channel: Mutex<Option<(u32, mpsc::Sender<u32>)>>,
     peer: Option<ipc::PeerCred>,
+    quic: Option<crate::quic_listener::OperatorGrant>,
     /// Per-client connection to `ddg-terminal-server` so single-controller leases
     /// natively isolate every client connection!
     term: tokio::sync::Mutex<Option<Arc<TermConn>>>,
@@ -211,11 +221,15 @@ impl ClientSession {
             closed: AtomicBool::new(false),
             token_seen: AtomicBool::new(false),
             operator_revoked: Notify::new(),
+            browser_operator_used: AtomicBool::new(false),
+            browser_handoff_barrier: AtomicU32::new(0),
+            browser_handoff_veto: AtomicBool::new(false),
             relay_seen: AtomicBool::new(false),
             icon_relay_revoked: Notify::new(),
             attachment_rpc: Arc::new(tokio::sync::Semaphore::new(1)),
             plugin_channel: Mutex::new(None),
             peer: None,
+            quic: None,
             term: tokio::sync::Mutex::new(None),
             passthrough: Mutex::new(HashMap::new()),
         }
@@ -225,13 +239,43 @@ impl ClientSession {
         self.next_channel.fetch_add(1, Ordering::Relaxed)
     }
 
+    fn live(&self) -> bool {
+        !self.closed.load(Ordering::Acquire) && self.quic.as_ref().is_none_or(|grant| grant.is_live())
+    }
+
+    fn quic_operator_only(&self, req: &Request) -> Result<(), RpcError> {
+        if let Some(grant) = &self.quic
+            && (!grant.is_live() || req.params.get("session_token").is_some() || req.method == "host.relay_attach")
+        {
+            return Err(RpcError::permission_denied("Cloud terminal requires a live operator grant"));
+        }
+        Ok(())
+    }
+
+    fn spawn_rpc(&self, work: &mut tokio::task::JoinSet<()>, rpc: impl Future<Output = ()> + Send + 'static) {
+        if let Some(grant) = self.quic.clone() {
+            while work.try_join_next().is_some() {}
+            work.spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = grant.lost() => {},
+                    _ = rpc => {},
+                }
+            });
+        } else {
+            tokio::spawn(rpc);
+        }
+    }
+
     fn parse_request(&self, host: &HostService, raw: &[u8]) -> serde_json::Result<Request> {
         let request: Request = serde_json::from_slice(raw)?;
-        if request.params.get("session_token").is_some()
+        if self.quic.is_none() && request.params.get("session_token").is_some()
             && !self.token_seen.swap(true, Ordering::AcqRel)
         {
             self.operator_revoked.notify_waiters();
             host.attachments.invalidate_operator(self.conn_id);
+            host.revoke_browser_pointer_connection(self.conn_id);
+            host.revoke_view_control(self.conn_id);
             self.plugin_channel.lock().unwrap_or_else(|p| p.into_inner()).take();
             host.relay.detach(self.conn_id, None);
         }
@@ -277,30 +321,71 @@ impl ClientSession {
     }
 }
 
-async fn handle_client(
+pub(crate) async fn handle_client(
     host: Arc<HostService>,
     stream: AsyncStream,
     #[cfg(windows)] mut closing: tokio::sync::watch::Receiver<bool>,
 ) -> io::Result<()> {
     let peer = ipc::peer_credentials(&stream).ok();
-    let (read_half, mut write_half) = ipc::split(stream);
-    let mut reader = BufReader::new(read_half);
+    let (read_half, write_half) = ipc::split(stream);
+    #[cfg(unix)]
+    let closing = host.stop.notified();
+    #[cfg(windows)]
+    let closing = async move { let _ = closing.wait_for(|close| *close).await; };
+    serve_client(host.clone(), BufReader::new(read_half), write_half, peer, None, closing).await
+}
+
+pub(crate) async fn handle_quic(host: Arc<HostService>, stream: ddg_agents_mesh::Stream, grant: crate::quic_listener::OperatorGrant) -> io::Result<()> {
+    let closing = grant.clone().lost();
+    let (r, w) = tokio::io::split(stream);
+    serve_client(host, BufReader::new(r), w, None, Some(grant), closing).await
+}
+
+async fn serve_client(
+    host: Arc<HostService>,
+    mut reader: BufReader<impl AsyncRead + Unpin>,
+    mut write_half: impl AsyncWrite + Unpin,
+    peer: Option<ipc::PeerCred>,
+    quic: Option<crate::quic_listener::OperatorGrant>,
+    closing: impl Future<Output = ()>,
+) -> io::Result<()> {
+    #[cfg(unix)]
+    let adapter_peer = if quic.is_none() {
+        peer.as_ref().and_then(service_datagram::authenticate_peer)
+    } else { None };
+    tokio::pin!(closing);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let mut session = ClientSession::new(host.next_conn_id(), out_tx);
     session.peer = peer;
+    session.quic = quic;
     let session = Arc::new(session);
     let mut line = Vec::new();
 
-    // Phase 1: Plain NDJSON JSON-RPC 2.0 until `hello { framed: true }`.
+    // Phase 1: Plain NDJSON JSON-RPC 2.0 until framed hello or first-line adapter handoff.
+    enum Negotiated {
+        Eof,
+        Framed,
+        #[cfg(unix)]
+        Adapter(Request),
+    }
     let negotiate = async {
+        #[cfg(unix)]
+        let mut adapter_eligible = session.quic.is_none();
         loop {
             if !read_plain_line(&mut reader, &mut line).await? {
-                return Ok(false);
+                return Ok(Negotiated::Eof);
             }
-            if line.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
+            #[cfg(unix)]
+            let first_local_line = std::mem::take(&mut adapter_eligible);
+            if line.iter().all(u8::is_ascii_whitespace) { continue; }
             let request = session.parse_request(&host, &line);
+            #[cfg(unix)]
+            if first_local_line
+                && let Ok(request) = &request
+                && request.method == service_datagram::REGISTER_METHOD
+            {
+                return Ok(Negotiated::Adapter(request.clone()));
+            }
             let (resp, upgrade, after_reply) = dispatch_rpc(&host, &session, request, false).await;
             let out = format!("{}\n", serde_json::to_string(&resp).expect("serializable"));
             write_half.write_all(out.as_bytes()).await?;
@@ -308,24 +393,29 @@ async fn handle_client(
                 let _ = go.send(());
             }
             if upgrade {
-                return Ok::<_, io::Error>(true);
+                return Ok::<_, io::Error>(Negotiated::Framed);
             }
         }
     };
-    #[cfg(unix)]
-    let upgraded = negotiate.await;
-    #[cfg(windows)]
     let upgraded = tokio::select! {
+        biased;
+        _ = &mut closing => Ok(Negotiated::Eof),
         result = negotiate => result,
-        _ = closing.wait_for(|close| *close) => Ok(false),
     };
-    if !matches!(upgraded, Ok(true)) {
-        if let Some(term) = session.term.lock().await.take() {
-            term.close();
-        }
-        return upgraded.map(|_| ());
-    }
     drop(line);
+    match upgraded {
+        Ok(Negotiated::Framed) => {},
+        #[cfg(unix)]
+        Ok(Negotiated::Adapter(request)) => return tokio::select! {
+            biased;
+            _ = &mut closing => Ok(()),
+            result = service_datagram::register(&host, adapter_peer, request, reader, write_half) => result,
+        },
+        other => {
+            if let Some(term) = session.term.lock().await.take() { term.close(); }
+            return other.map(|_| ());
+        }
+    }
 
     // Phase 2: 9-byte binary framed mode.
     host.register_client(session.conn_id, session.out_tx.clone());
@@ -335,32 +425,99 @@ async fn handle_client(
     let (icon_tx, mut icon_rx) = mpsc::channel(ICON_OUTPUT_SLOTS);
     let icon_output_failed = Arc::new(Notify::new());
     let (attachment_tx, mut attachment_rx) = mpsc::channel(2);
+    let (browser_tx, mut browser_rx) = mpsc::channel::<BrowserReply>(1);
+    let (browser_requests, mut browser_pending) = mpsc::channel::<(Request, u64, bool)>(2);
+    let browser_work = {
+        let host = host.clone();
+        let session = session.clone();
+        tokio::spawn(async move {
+            while let Some((req, admission, barrier)) = browser_pending.recv().await {
+                if !session.live() { break; }
+                let operator = req.method != ddg_agents_proto::host::browser_live::BROWSER_LIVE_AGENT;
+                let mut guard = None;
+                let mut stream = None;
+                let delivery = browser_tabs_rpc::Delivery { admission, reply: &mut guard, stream: &mut stream };
+                let (resp, _, _) = dispatch_rpc_impl(&host, &session, Ok(req), true, Some(delivery)).await;
+                if barrier {
+                    if resp.error.is_some() { session.browser_handoff_veto.store(true, Ordering::Release); }
+                    session.browser_handoff_barrier.fetch_sub(1, Ordering::AcqRel);
+                }
+                if browser_tx.send((resp, operator, guard, stream)).await.is_err() { break; }
+            }
+        })
+    };
     let writer = async {
+        let mut stream = None;
         loop {
             tokio::select! {
                 Some(frame) = out_rx.recv() => write_half.write_all(&frame).await?,
                 Some(reply) = icon_rx.recv() => write_icon_reply(&session, &mut write_half, reply).await?,
                 Some(reply) = attachment_rx.recv() => attachment_rpc::write_reply(&host, &session, &mut write_half, reply).await?,
+                Some((mut reply, operator, guard, subscription)) = browser_rx.recv() => {
+                    if reply.result.is_some() {
+                        if let Some(guard) = guard {
+                            let frame = browser_control_frame(&reply)?;
+                            if write_browser_guarded(&host, &session, &mut write_half, &frame, operator, guard).await? {
+                                if subscription.is_some() { stream = subscription; }
+                                continue;
+                            }
+                            reply = Response::err(reply.id, RpcError::permission_denied("browser live control changed"));
+                        } else if !browser_delivery_allowed(&session, operator) {
+                            reply = Response::err(reply.id, RpcError::permission_denied("browser live control changed"));
+                        }
+                    }
+                    write_half.write_all(&browser_control_frame(&reply)?).await?;
+                },
+                view = next_browser_stream(&mut stream) => {
+                    if let Some(view) = view {
+                        let active = stream.as_ref().unwrap();
+                        if !active.delivery.current(&host) || !browser_delivery_allowed(&session, true) {
+                            stream = None;
+                            continue;
+                        }
+                        let notification = Notification::new("host.browser_stream", json!({
+                            "room_id": active.room_id, "tab_id": active.tab_id, "view": view.as_ref(),
+                        }));
+                        let frame = browser_control_frame(&notification)?;
+                        if !write_browser_guarded(&host, &session, &mut write_half, &frame, true, active.delivery.clone()).await? {
+                            stream = None;
+                        }
+                    } else { stream = None; }
+                },
                 else => return Ok(()),
             }
         }
     };
-    #[cfg(unix)]
-    let closing = std::future::pending::<()>();
-    #[cfg(windows)]
-    let closing = async { let _ = closing.wait_for(|close| *close).await; };
-    let read_res = tokio::select! {
-        res = read_framed(&host, &session, &mut reader, &icon_tx, &attachment_tx, &icon_output_failed) => res,
-        res = writer => res,
-        _ = icon_output_failed.notified() => Ok(()),
-        _ = closing => Ok(()),
+    let mut work = tokio::task::JoinSet::new();
+    let (read_res, browser_eof) = tokio::select! {
+        biased;
+        _ = &mut closing => (Ok(()), false),
+        res = read_framed(&host, &session, &mut reader, &icon_tx, &attachment_tx, &browser_requests, &icon_output_failed, &mut work) => {
+            let eof = res.is_ok() && session.browser_handoff_barrier.load(Ordering::Acquire) == 0
+                && !session.browser_handoff_veto.load(Ordering::Acquire);
+            (res, eof)
+        },
+        res = writer => (res, false),
+        _ = icon_output_failed.notified() => (Ok(()), false),
     };
-    drop(icon_rx);
-
     session.closed.store(true, Ordering::Release);
+    drop(icon_rx);
+    drop(browser_rx);
+    drop(browser_requests);
     session.plugin_channel.lock().unwrap_or_else(|p| p.into_inner()).take();
     session.operator_revoked.notify_waiters();
+    work.shutdown().await;
+    // Let an exchange consume its one reply even if the client dropped the view.
+    let _ = browser_work.await;
+    if session.browser_operator_used.load(Ordering::Acquire) {
+        host.browser_live_disconnect(session.conn_id, || browser_eof
+            && !session.token_seen.load(Ordering::Acquire)
+            && !session.relay_seen.load(Ordering::Acquire)
+            && session.quic.as_ref().is_none_or(|grant| grant.is_live())
+        ).await;
+    }
     host.attachments.invalidate_operator(session.conn_id);
+    host.revoke_browser_pointer_connection(session.conn_id);
     host.relay.detach(session.conn_id, None);
     host.disconnect_conn(session.conn_id);
     // Close the client link even if an in-flight receive is holding a reference to it.
@@ -389,41 +546,125 @@ async fn read_plain_line<R: tokio::io::AsyncBufRead + Unpin>(
     Ok(read != 0)
 }
 
+type BrowserReply = (Response, bool, Option<BrowserDelivery>, Option<BrowserStream>);
+
+fn browser_control_frame(value: &impl serde::Serialize) -> io::Result<Vec<u8>> {
+    encode_frame(CONTROL_CHANNEL, FrameKind::Data, &serde_json::to_vec(value)?).map_err(io::Error::other)
+}
+
+fn browser_delivery_allowed(session: &ClientSession, operator: bool) -> bool {
+    session.live() && !session.relay_seen.load(Ordering::Acquire) && (!operator || plugin_operator(session))
+}
+
+async fn write_browser_guarded(
+    host: &HostService,
+    session: &ClientSession,
+    writer: &mut (impl AsyncWrite + Unpin),
+    frame: &[u8],
+    operator: bool,
+    mut guard: BrowserDelivery,
+) -> io::Result<bool> {
+    let revoked = session.operator_revoked.notified();
+    let relayed = session.icon_relay_revoked.notified();
+    if !browser_delivery_allowed(session, operator) || !guard.current(host) {
+        return Ok(false);
+    }
+    // A partial framed write cannot be resumed as a different message.
+    tokio::select! {
+        biased;
+        _ = guard.invalidated() => Err(io::ErrorKind::ConnectionAborted.into()),
+        _ = revoked, if operator => Err(io::ErrorKind::ConnectionAborted.into()),
+        _ = relayed => Err(io::ErrorKind::ConnectionAborted.into()),
+        result = tokio::time::timeout(std::time::Duration::from_secs(6), writer.write_all(frame)) => {
+            result.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+            Ok(true)
+        }
+    }
+}
+
+async fn next_browser_stream(stream: &mut Option<BrowserStream>) -> Option<Arc<Value>> {
+    let Some(stream) = stream else { return std::future::pending().await };
+    // Clone the guard so cancelling this select cannot mark the live guard current again.
+    let mut guard = stream.delivery.clone();
+    tokio::select! {
+        biased;
+        _ = guard.invalidated() => None,
+        result = stream.frames.changed() => {
+            result.ok()?;
+            stream.frames.borrow_and_update().clone()
+        }
+    }
+}
+
+fn browser_handoff_barrier(request: &Request) -> bool {
+    use ddg_agents_proto::host::{browser_live::BROWSER_LIVE, browser_tabs::BROWSER_TABS_SAVE};
+    request.method == BROWSER_TABS_SAVE || request.method == BROWSER_LIVE
+        && request.params.get("op").and_then(Value::as_str).is_some_and(|op| {
+            matches!(op, "arm" | "disarm" | "detach" | "private" | "close" | "user" | "agent" | "attach")
+        })
+}
+
 async fn read_framed(
     host: &Arc<HostService>,
     session: &Arc<ClientSession>,
-    reader: &mut BufReader<ipc::ReadHalf>,
+    reader: &mut BufReader<impl AsyncRead + Unpin>,
     icon_tx: &mpsc::Sender<IconOutput>,
     attachment_tx: &mpsc::Sender<attachment_rpc::Reply>,
+    browser_requests: &mpsc::Sender<(Request, u64, bool)>,
     icon_output_failed: &Arc<Notify>,
+    work: &mut tokio::task::JoinSet<()>,
 ) -> io::Result<()> {
     let mut header = [0u8; HEADER_LEN];
     loop {
-        match reader.read_exact(&mut header).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(e) => return Err(e),
-        }
+        if reader.read(&mut header[..1]).await? == 0 { return Ok(()); }
+        reader.read_exact(&mut header[1..]).await?;
         let (channel, kind, len) = decode_header(&header).map_err(io::Error::other)?;
         let mut payload = vec![0u8; len];
         reader.read_exact(&mut payload).await?;
 
+        if !session.live() { return Ok(()); }
         if channel == CONTROL_CHANNEL && kind == FrameKind::Data {
+            let was_operator = plugin_operator(session);
             let request = session.parse_request(host, &payload);
+            if was_operator && !plugin_operator(session) && session.browser_operator_used.load(Ordering::Acquire) {
+                host.browser_live_disconnect(session.conn_id, || false).await;
+            }
             let request = match request {
+                Ok(req) if session.quic_operator_only(&req).is_err() => Ok(req),
                 Ok(req) if is_icon_method(&req.method) => {
-                    start_icon_rpc(host, session, req, len, icon_tx, icon_output_failed);
+                    start_icon_rpc(host, session, req, len, icon_tx, icon_output_failed, work);
                     continue;
                 }
                 Ok(req) if attachment_rpc::is_method(&req.method) => {
-                    attachment_rpc::start(host, session, req, len, attachment_tx, icon_output_failed);
+                    attachment_rpc::start(host, session, req, len, attachment_tx, icon_output_failed, work);
+                    continue;
+                }
+                Ok(req) if browser_tabs_rpc::is_method(&req.method) => {
+                    if req.method == ddg_agents_proto::host::browser_live::BROWSER_LIVE && plugin_operator(session) {
+                        session.browser_operator_used.store(true, Ordering::Release);
+                    }
+                    let barrier = browser_handoff_barrier(&req);
+                    if barrier {
+                        // An unresolved control change (including a full queue) must veto EOF handoff.
+                        session.browser_handoff_barrier.fetch_add(1, Ordering::AcqRel);
+                    }
+                    if let Err(error) = browser_requests.try_send((req, host.browser_live_admission(), barrier)) {
+                        let (req, _, _) = error.into_inner();
+                        if barrier {
+                            session.browser_handoff_veto.store(true, Ordering::Release);
+                            session.browser_handoff_barrier.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        let reply = Response::err(response_id(&req.id), RpcError::new(ErrorKind::Unavailable, "browser request queue is full", None));
+                        let frame = encode_frame(CONTROL_CHANNEL, FrameKind::Data, &serde_json::to_vec(&reply)?).map_err(io::Error::other)?;
+                        if session.out_tx.send(frame).is_err() { return Err(io::ErrorKind::BrokenPipe.into()); }
+                    }
                     continue;
                 }
                 request => request,
             };
             let h = host.clone();
             let s = session.clone();
-            tokio::spawn(async move {
+            let dispatch = async move {
                 let (resp, _, after_reply) = dispatch_rpc(&h, &s, request, true).await;
                 if let Ok(bytes) = serde_json::to_vec(&resp)
                     && let Ok(frame) = encode_frame(CONTROL_CHANNEL, FrameKind::Data, &bytes)
@@ -432,7 +673,8 @@ async fn read_framed(
                 {
                     let _ = go.send(());
                 }
-            });
+            };
+            session.spawn_rpc(work, dispatch);
             continue;
         }
 
@@ -497,6 +739,16 @@ async fn dispatch_rpc(
     request: serde_json::Result<Request>,
     is_framed: bool,
 ) -> (Response, bool, Option<tokio::sync::oneshot::Sender<()>>) {
+    dispatch_rpc_impl(host, session, request, is_framed, None).await
+}
+
+async fn dispatch_rpc_impl(
+    host: &Arc<HostService>,
+    session: &Arc<ClientSession>,
+    request: serde_json::Result<Request>,
+    is_framed: bool,
+    browser_delivery: Option<browser_tabs_rpc::Delivery<'_>>,
+) -> (Response, bool, Option<tokio::sync::oneshot::Sender<()>>) {
     let req = match request {
         Ok(r) => r,
         Err(_) => {
@@ -507,11 +759,20 @@ async fn dispatch_rpc(
             );
         }
     };
-    let id = if is_icon_method(&req.method) {
+    let browser_rpc = matches!(req.method.as_str(),
+        "host.browser_pointer_poll" | "host.browser_pointer_send" | "host.browser_agent_request"
+    );
+    let id = if browser_rpc && !req.id.is_number()
+    {
+        Value::Null
+    } else if is_icon_method(&req.method) || browser_tabs_rpc::is_method(&req.method) {
         response_id(&req.id)
     } else {
         req.id.clone()
     };
+    if let Err(error) = session.quic_operator_only(&req) {
+        return (Response::err(id, error), false, None);
+    }
     let Ok(_op) = host.reload_gate.try_read() else {
         return (Response::err(id, admin::draining()), false, None);
     };
@@ -544,14 +805,31 @@ async fn dispatch_rpc(
                     FEATURE_AGENT_RESUME_V1.into(),
                     FEATURE_ROOM_DELETE_V1.into(),
                     FEATURE_TAB_CREATE_NAME_V1.into(),
+                    FEATURE_TAB_SPLIT_AS_CHILD_V1.into(),
+                    ddg_agents_proto::host::FEATURE_CHILD_PLACEMENT_V1.into(),
                     FEATURE_PLUGINS_V1.into(),
                     FEATURE_ROOM_ICONS_V1.into(),
+                    ddg_agents_proto::host::browser_tabs::FEATURE_BROWSER_TABS_V1.into(),
+                    ddg_agents_proto::host::browser_live::FEATURE_BROWSER_LIVE_V1.into(),
+                    ddg_agents_proto::host::browser_live::FEATURE_BROWSER_LIVE_OBSERVATION_V1.into(),
                 ];
+                features.push(ddg_agents_proto::host::browser_live::FEATURE_BROWSER_LIVE_ANNOTATION_V1.into());
+                let guarded_write = term.as_ref().is_some_and(|term| {
+                    term.supports_feature(crate::host_service::GUARDED_AGENT_WRITE)
+                });
+                if guarded_write {
+                    features.push(crate::host_service::GUARDED_AGENT_WRITE.into());
+                    features.push("tab_write_guarded_v1".into());
+                }
                 if term
                     .as_ref()
                     .is_some_and(|term| term.supports_feature(FEATURE_DEFAULT_SIZE_FIT_V1))
                 {
                     features.push(FEATURE_DEFAULT_SIZE_FIT_V1.into());
+                }
+                if (p.framed || is_framed) && view_control_peer(host, session) {
+                    features.push(FEATURE_VIEW_CONTROL_V1.into());
+                    features.push(FEATURE_VIEW_PLACEMENT_V2.into());
                 }
                 if (p.framed || is_framed) && attachment_rpc::available(host, session).await {
                     features.push(ddg_agents_proto::host::FEATURE_SESSION_ATTACHMENTS_V1.into());
@@ -699,12 +977,12 @@ async fn dispatch_rpc(
             Ok(p) => host.tab_screen(p).await.map(|r| json!(r)),
             Err(e) => Err(e),
         },
+        "host.tab_write" if !plugin_operator(session) || req.params.get("session_token").is_some()
+            || session.relay_seen.load(Ordering::Acquire) || is_plugin_peer(host, session) => {
+            Err(RpcError::permission_denied("tab write requires an operator connection"))
+        }
         "host.tab_write" => match parse_params::<TabWriteParams>(req.params) {
             Ok(p) => host.tab_write(p).await.map(|r| json!(r)),
-            Err(e) => Err(e),
-        },
-        "host.tab_msg_send" => match parse_params::<TabMsgSendParams>(req.params) {
-            Ok(p) => host.tab_msg_send(p).await.map(|r| json!(r)),
             Err(e) => Err(e),
         },
         "host.tab_move" => parse_params::<TabMoveParams>(req.params)
@@ -781,15 +1059,45 @@ async fn dispatch_rpc(
         }
         "host.tab_claim_control" => handle_tab_claim_control(host, session, req.params).await,
         "host.tab_release_control" => handle_tab_release_control(host, session, req.params).await,
-        "host.msg_recv" => handle_msg_recv(host, session, req.params).await,
-        "host.msg_subscribe" => {
-            match handle_msg_subscribe(host, session, req.params, is_framed).await {
-                Ok((val, go)) => {
-                    after_reply = Some(go);
-                    Ok(val)
+        method if browser_tabs_rpc::is_method(method) => {
+            browser_tabs_rpc::dispatch(host, session, req, is_framed, browser_delivery).await
+        }
+        "host.browser_pointer_poll" => {
+            if !is_framed || req.params.get("session_token").is_some() {
+                Err(RpcError::permission_denied("browser pointer poll requires a framed operator connection"))
+            } else if req.jsonrpc != ddg_agents_proto::rpc::JSONRPC_VERSION || !id.is_number() {
+                Err(RpcError::invalid_params("browser pointer poll requires JSON-RPC 2.0 with a numeric id"))
+            } else {
+                match authorize_browser_operator(host, session).await {
+                    Ok(()) => host.browser_pointer_poll(req.params, session.conn_id, || check_browser_operator(session)),
+                    Err(error) => Err(error),
                 }
-                Err(e) => Err(e),
             }
+        }
+        "host.browser_pointer_send" | "host.browser_agent_request" => {
+            if !is_framed
+                || !session.live()
+                || session.quic.is_some()
+                || session.relay_seen.load(Ordering::Acquire)
+                || !session.peer.as_ref().is_some_and(ipc::peer_is_current_user)
+                || proxy_peer(session.peer)
+                || is_plugin_peer(host, session)
+            {
+                Err(RpcError::permission_denied("browser requests require a direct local session connection"))
+            } else if req.jsonrpc != ddg_agents_proto::rpc::JSONRPC_VERSION || !id.is_number() {
+                Err(RpcError::invalid_params("browser request requires JSON-RPC 2.0 with a numeric id"))
+            } else if req.method == "host.browser_agent_request" {
+                host.browser_agent_request(req.params, || {
+                    session.live() && !session.relay_seen.load(Ordering::Acquire)
+                }).await
+            } else {
+                host.browser_pointer_send(req.params)
+            }
+        }
+        VIEW_CONTROL_RUN | VIEW_CONTROL_RUN_V2 | VIEW_CHILD_CREATE | VIEW_CONTROL_READY
+        | VIEW_CONTROL_CLAIM | VIEW_CONTROL_ACK => {
+            dispatch_view_control(host, session, &req.method, req.params,
+                is_framed && req.jsonrpc == ddg_agents_proto::rpc::JSONRPC_VERSION && id.is_number()).await
         }
         "host.relay_attach" => {
             let channel = session.alloc_channel();
@@ -808,6 +1116,11 @@ async fn dispatch_rpc(
                     session.icon_relay_revoked.notify_waiters();
                     session.operator_revoked.notify_waiters();
                     host.attachments.invalidate_operator(session.conn_id);
+                    host.revoke_browser_pointer_connection(session.conn_id);
+                    if session.browser_operator_used.load(Ordering::Acquire) {
+                        host.browser_live_disconnect(session.conn_id, || false).await;
+                    }
+                    host.revoke_view_control(session.conn_id);
                     let (go, ready) = tokio::sync::oneshot::channel();
                     after_reply = Some(go);
                     tokio::spawn(wire.run(host.clone(), session.conn_id, ready));
@@ -976,6 +1289,76 @@ fn is_plugin_peer(host: &HostService, session: &ClientSession) -> bool {
     session.peer.and_then(|peer| peer.pid).is_some_and(|pid| host.is_plugin_pid(pid))
 }
 
+fn view_control_peer(host: &HostService, session: &ClientSession) -> bool {
+    session.quic.is_none() && session.peer.as_ref().is_some_and(ipc::peer_is_current_user)
+        && !proxy_peer(session.peer) && !is_plugin_peer(host, session)
+}
+
+async fn dispatch_view_control(
+    host: &HostService, session: &ClientSession, method: &str, params: Value, framed: bool,
+) -> Result<Value, RpcError> {
+    let denied = || RpcError::permission_denied("view controls require an authorized direct local connection");
+    let live = || session.live() && !session.relay_seen.load(Ordering::Acquire);
+    if !framed || !live() || !view_control_peer(host, session) {
+        return Err(denied());
+    }
+    let pid = session.peer.and_then(|peer| peer.pid).ok_or_else(denied)?;
+    let operator = || live() && plugin_operator(session);
+    if method == VIEW_CHILD_CREATE {
+        return host.view_child_create(session.conn_id, parse_params(params)?, live).await.map(|r| json!(r));
+    }
+    if matches!(method, VIEW_CONTROL_RUN | VIEW_CONTROL_RUN_V2) {
+        let params: ViewControlParams = parse_params(params)?;
+        let scoped = params.session_token.is_some();
+        if !scoped && (!operator() || !host.view_operator_pid(pid).await) { return Err(denied()); }
+        return host.view_control_run(session.conn_id, params, method == VIEW_CONTROL_RUN_V2,
+            || live() && (scoped || operator())).await.map(|r| json!(r));
+    }
+    let native = peer_executable(pid).is_some_and(|path| {
+        path.file_name().is_some_and(|name| name == "ddg-native" || name == "ddg-native.exe")
+    });
+    if !native || !operator() { return Err(denied()); }
+    match method {
+        VIEW_CONTROL_CLAIM => host.view_control_claim(session.conn_id, parse_params(params)?, operator).map(|r| json!(r)),
+        VIEW_CONTROL_ACK => host.view_control_ack(session.conn_id, parse_params(params)?, operator).map(|_| json!({})),
+        VIEW_CONTROL_READY => {
+            if !host.view_operator_pid(pid).await || !operator() { return Err(denied()); }
+            let placement_v2 = params == json!({"placement_v2": true});
+            if !placement_v2 && params != json!({}) {
+                return Err(RpcError::invalid_params("expected empty params or placement_v2: true"));
+            }
+            host.view_control_ready(session.conn_id, placement_v2, operator).map(|_| json!({}))
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn browser_operator_denied() -> RpcError {
+    RpcError::permission_denied("browser pointer poll requires a framed operator connection")
+}
+
+fn check_browser_operator(session: &ClientSession) -> Result<(), RpcError> {
+    if !session.live() || !plugin_operator(session) || session.relay_seen.load(Ordering::Acquire) {
+        return Err(browser_operator_denied());
+    }
+    Ok(())
+}
+
+async fn authorize_browser_operator(host: &HostService, session: &ClientSession) -> Result<(), RpcError> {
+    check_browser_operator(session)?;
+    if session.quic.is_some() {
+        return if session.peer.is_none() { Ok(()) } else { Err(browser_operator_denied()) };
+    }
+    if is_plugin_peer(host, session) || proxy_peer(session.peer) {
+        return Err(browser_operator_denied());
+    }
+    authorize_plugin_operator(host, session).await.map_err(|_| browser_operator_denied())?;
+    if is_plugin_peer(host, session) {
+        return Err(browser_operator_denied());
+    }
+    check_browser_operator(session)
+}
+
 async fn authorize_worktree_operator(host: &HostService, session: &ClientSession) -> Result<(), RpcError> {
     // Check Core's live PTYs as well, including spawns not yet published in the catalog.
     authorize_plugin_operator(host, session).await.map_err(|_| {
@@ -1120,68 +1503,6 @@ async fn handle_tab_attach(
         }),
         go_tx,
     ))
-}
-
-fn authenticate_inbox(host: &HostService, params: &Value) -> Result<(), RpcError> {
-    host.authenticate_local(params)?;
-    if params
-        .get("host_id")
-        .is_some_and(|id| !id.is_null() && id != &host.host_id && id != "local")
-    {
-        return Err(RpcError::invalid_params(
-            "inbox methods only address the local host",
-        ));
-    }
-    Ok(())
-}
-
-async fn handle_msg_recv(
-    host: &HostService,
-    session: &ClientSession,
-    params: Value,
-) -> Result<Value, RpcError> {
-    authenticate_inbox(host, &params)?;
-    let term = session.ensure_term(host).await?;
-    let caller = host.authenticate_local(&params)?;
-    let p: MsgRecvParams = parse_params(params)?;
-    term.call_value(
-        "session.recv",
-        json!(SessionRecvParams {
-            session_id: caller.session_id,
-            max_messages: p.max_messages,
-            wait_ms: p.wait_ms,
-        }),
-    )
-    .await
-}
-
-async fn handle_msg_subscribe(
-    host: &HostService,
-    session: &Arc<ClientSession>,
-    params: Value,
-    is_framed: bool,
-) -> Result<(Value, tokio::sync::oneshot::Sender<()>), RpcError> {
-    authenticate_inbox(host, &params)?;
-    if !is_framed {
-        return Err(RpcError::invalid_params(
-            "host.msg_subscribe requires framed mode",
-        ));
-    }
-    let term = session.ensure_term(host).await?;
-    let caller = host.authenticate_local(&params)?;
-    let (tx, rx) = mpsc::unbounded_channel();
-    let upstream: SessionInboxSubscribeResult = term
-        .call_into_stream(
-            "session.inbox_subscribe",
-            json!(SessionInboxSubscribeParams {
-                session_id: caller.session_id
-            }),
-            tx,
-        )
-        .await?;
-    let channel = session.alloc_channel();
-    let go = forward_stream(session, (term, upstream.channel), channel, rx);
-    Ok((json!(SessionInboxSubscribeResult { channel }), go))
 }
 
 fn forward_stream(
@@ -1485,6 +1806,122 @@ async fn ut_host_02_token_seen_cancels_an_inflight_detection() {
 
 #[cfg(all(test, unix))]
 #[tokio::test]
+async fn browser_live_screencast_uses_the_originating_framed_control_channel() {
+    use crate::host_service::{
+        browser_live::tests::{ID, fake_screencast},
+        tests::{Fixture, fixture_catalog},
+    };
+    use ddg_agents_proto::host::browser_live::BROWSER_LIVE;
+    use tokio::io::AsyncBufReadExt;
+    use tokio::sync::watch;
+
+    async fn control(reader: &mut (impl AsyncRead + Unpin)) -> Value {
+        let mut header = [0; HEADER_LEN];
+        reader.read_exact(&mut header).await.unwrap();
+        let (channel, kind, len) = decode_header(&header).unwrap();
+        assert_eq!((channel, kind), (CONTROL_CHANNEL, FrameKind::Data));
+        let mut data = vec![0; len];
+        reader.read_exact(&mut data).await.unwrap();
+        serde_json::from_slice(&data).unwrap()
+    }
+    let catalog = fixture_catalog();
+    let room = catalog.rooms[0].id.clone();
+    let mut f = Fixture::new(catalog).await;
+    let host = f.host.clone();
+    host.browser_tabs_save_live(serde_json::from_value(json!({
+        "room_id":room,"revision":0,
+        "tabs":[{"id":ID,"location":"host","profile":"default","history":[],"index":0}],
+    })).unwrap(), 0, || Ok(())).await.unwrap();
+    fake_screencast(&host).await;
+
+    let (_renew, renewal) = watch::channel(());
+    let (_stop, stop) = watch::channel(false);
+    let grant = crate::quic_listener::OperatorGrant {
+        lease: ddg_agents_mesh::Lease {
+            operator_session_id: "operator".into(), organization_id: "org".into(), machine_id: "machine".into(),
+        },
+        renewal,
+        stop,
+    };
+    let (server, client) = tokio::io::duplex(8192);
+    let (read, write) = tokio::io::split(server);
+    let server = tokio::spawn(serve_client(host, BufReader::new(read), write, None, Some(grant), std::future::pending()));
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        let mut client = BufReader::new(client);
+        let hello = Request::new(1, "hello", json!({"protocol_version":PROTOCOL_VERSION,"framed":true}));
+        client.write_all(format!("{}\n", json!(hello)).as_bytes()).await.unwrap();
+        let req = f.expect("pty.list").await;
+        f.reply(req, json!({"ptys":[]})).await;
+        let mut line = String::new();
+        client.read_line(&mut line).await.unwrap();
+        assert!(line.contains("browser_live_v1"));
+        for (id, params) in [
+            (2, json!({"room_id":room,"tab_id":ID,"op":"attach"})),
+            (3, json!({"room_id":room,"tab_id":ID,"op":"view","view":{"op":"stream","width":640,"height":480,"captureId":60}})),
+        ] {
+            client.write_all(&browser_control_frame(&Request::new(id, BROWSER_LIVE, params)).unwrap()).await.unwrap();
+            let response = control(&mut client).await;
+            assert_eq!(response["id"], id);
+            assert_eq!(response["result"], json!({"mode":"user"}));
+        }
+        let frame = control(&mut client).await;
+        assert_eq!(frame["jsonrpc"], "2.0");
+        assert_eq!(frame["method"], "host.browser_stream");
+        assert!(frame.get("id").is_none());
+        assert_eq!(frame["params"]["room_id"], room);
+        assert_eq!(frame["params"]["tab_id"], ID);
+        assert_eq!(frame["params"]["view"]["captureId"], 60);
+        client.shutdown().await.unwrap();
+        server.await.unwrap().unwrap();
+    }).await.unwrap();
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn browser_live_partial_stream_write_survives_hide_but_aborts_on_revocation() {
+    use crate::host_service::{
+        browser_live::tests::{ID, setup_screencast, stream_op, tab_op},
+        tests::{Fixture, fixture_catalog},
+    };
+    use ddg_agents_proto::host::browser_live::BrowserLiveOp;
+
+    let f = Fixture::new(fixture_catalog()).await;
+    let host = &f.host;
+    let session = ClientSession::new(1, mpsc::unbounded_channel().0);
+    setup_screencast(host, 1).await;
+    for (id, revoke) in [(61, false), (62, true)] {
+        let (_, _, stream) = tab_op(host, 1, ID, stream_op(id)).await.unwrap();
+        let delivery = stream.unwrap().delivery;
+        let (mut writer, mut reader) = tokio::io::duplex(1);
+        let frame = b"partial frame";
+        let write = write_browser_guarded(host, &session, &mut writer, frame, true, delivery.clone());
+        let change = async {
+            let mut bytes = [0; 13];
+            reader.read_exact(&mut bytes[..1]).await.unwrap();
+            let op = if revoke { BrowserLiveOp::Private } else {
+                BrowserLiveOp::View { view: json!({"op":"unstream"}) }
+            };
+            tab_op(host, 1, ID, op).await.unwrap();
+            assert!(!delivery.current(host));
+            if !revoke {
+                reader.read_exact(&mut bytes[1..]).await.unwrap();
+                assert_eq!(&bytes, frame);
+            }
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(write, change)
+        }).await.unwrap();
+        if revoke {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        } else {
+            assert!(result.unwrap());
+        }
+        assert!(!write_browser_guarded(host, &session, &mut writer, frame, true, delivery).await.unwrap());
+    }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
 async fn tab_rename_dispatch_is_operator_only() {
     use crate::host_service::tests::{Fixture, fixture_catalog};
 
@@ -1587,6 +2024,49 @@ async fn check_close_dispatch_requires_operator(method: &'static str, field: &st
 
 #[cfg(all(test, unix))]
 #[tokio::test]
+async fn browser_pointer_requires_live_quic_operator_and_rejects_untrusted_peers() {
+    use crate::host_service::tests::{Fixture, PARENT, fixture_catalog};
+    use tokio::sync::watch;
+
+    let mut catalog = fixture_catalog();
+    catalog.rooms[0].tabs[0].agent_profile = Some("test-agent".into());
+    let fixture = Fixture::new(catalog).await;
+    let host = fixture.host.clone();
+    let (_renew, renewal) = watch::channel(());
+    let (stop, stopped) = watch::channel(false);
+    let mut local_peer = ClientSession::new(1, mpsc::unbounded_channel().0);
+    local_peer.peer = Some(ipc::PeerCred { uid: 0, pid: Some(111) });
+    let local_peer = Arc::new(local_peer);
+    let mut cloud = ClientSession::new(2, mpsc::unbounded_channel().0);
+    cloud.quic = Some(crate::quic_listener::OperatorGrant {
+        lease: ddg_agents_mesh::Lease {
+            operator_session_id: "operator".into(),
+            organization_id: "org".into(),
+            machine_id: "machine".into(),
+        },
+        renewal,
+        stop: stopped,
+    });
+    let cloud = Arc::new(cloud);
+    let pointer = |session, request, framed| {
+        dispatch_rpc(&host, session, Ok(Request::new(2, "host.browser_pointer_poll", request)), framed)
+    };
+    let poll = json!({"hostId": host.host_id, "parentId": PARENT, "generation": 1, "grant": "cloud-pointer"});
+    assert_eq!(pointer(&cloud, poll.clone(), true).await.0.result.unwrap(), json!({"action": null}));
+    let mut token_poll = poll.clone();
+    token_poll["session_token"] = Value::Null;
+    for (session, params, framed) in [(&local_peer, poll.clone(), true), (&cloud, poll.clone(), false), (&cloud, token_poll, true)] {
+        assert_eq!(pointer(session, params, framed).await.0.error.unwrap().data.kind, ErrorKind::PermissionDenied);
+    }
+    cloud.relay_seen.store(true, Ordering::Release);
+    assert_eq!(pointer(&cloud, poll.clone(), true).await.0.error.unwrap().data.kind, ErrorKind::PermissionDenied);
+    cloud.relay_seen.store(false, Ordering::Release);
+    stop.send_replace(true);
+    assert_eq!(pointer(&cloud, poll, true).await.0.error.unwrap().data.kind, ErrorKind::PermissionDenied);
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
 async fn named_tab_create_requires_an_operator_even_on_cache_hit() {
     use crate::host_service::tests::{Fixture, fixture_catalog};
     use std::time::Duration;
@@ -1608,6 +2088,7 @@ async fn named_tab_create_requires_an_operator_even_on_cache_hit() {
     );
     let hello: HostHelloResult = serde_json::from_value(hello.0.result.unwrap()).unwrap();
     assert!(hello.features.iter().any(|feature| feature == FEATURE_TAB_CREATE_NAME_V1));
+    assert!(hello.features.iter().any(|feature| feature == FEATURE_TAB_SPLIT_AS_CHILD_V1));
     assert!(!hello.features.iter().any(|feature| feature == FEATURE_DEFAULT_SIZE_FIT_V1));
 
     let alias = "한".repeat(80);

@@ -229,7 +229,7 @@ fn sidebar_pane_divider_drags_vertically_with_bounds_and_isolation(cx: &mut Test
     cx.run_until_parked();
     assert_sidebar_split(cx);
 
-    let footer = sidebar_footer_bottom_offsets(cx);
+    let footer = sidebar_footer_bottom_offset(cx);
     let unchanged = |cx: &mut VisualTestContext| {
         (
             cx.debug_bounds("sidebar").unwrap(),
@@ -374,7 +374,7 @@ fn sidebar_pane_divider_handles_short_window_zoom_notice_compact_and_cancel(
     });
     cx.run_until_parked();
     assert_sidebar_split(cx);
-    let footer = sidebar_footer_bottom_offsets(cx);
+    let footer = sidebar_footer_bottom_offset(cx);
     let start = sidebar_divider_press(cx);
     let bottom = cx.debug_bounds("sidebar-split").unwrap().bottom();
     let end = point(start.x, bottom - px(1.));
@@ -428,7 +428,7 @@ fn sidebar_pane_divider_handles_short_window_zoom_notice_compact_and_cancel(
     assert!(drag_active(cx));
     zoom(cx, 150);
     assert!(!drag_active(cx), "zoom must end the drag");
-    let zoomed_footer = sidebar_footer_bottom_offsets(cx);
+    let zoomed_footer = sidebar_footer_bottom_offset(cx);
     cx.update(|_, app| {
         view.update(app, |d, cx| {
             d.notice = Some(
@@ -510,7 +510,7 @@ fn sidebar_split_keeps_ratio_and_scrolls_each_list_independently(cx: &mut TestAp
     const AGENT: &str = "agent-row:local:ses_00000000000000000000000041";
     let (view, cx) = desktop(cx);
     cx.simulate_resize(size(px(900.), px(500.)));
-    let baseline = sidebar_footer_bottom_offsets(cx);
+    let baseline = sidebar_footer_bottom_offset(cx);
     let short_room_height = cx.debug_bounds(ROOM).unwrap().size.height;
     assert_sidebar_split(cx);
 
@@ -583,7 +583,6 @@ fn sidebar_split_keeps_ratio_and_scrolls_each_list_independently(cx: &mut TestAp
             "agents-section",
             "sidebar-pane-divider",
             "settings-btn",
-            "add-machine-btn",
         ];
         let before = fixed.map(|id| cx.debug_bounds(id).unwrap());
         let wheel = |cx: &mut VisualTestContext, list, dy| {
@@ -913,9 +912,9 @@ fn zero_row_wheel_and_clamped_sidebar_drag_do_not_invalidate(cx: &mut TestAppCon
 fn sidebar_footer_stays_pinned_with_notice_and_resize(cx: &mut TestAppContext) {
     let compact = size(px(260.), px(600.));
     let (_, open) = desktop(cx);
-    let startup_baseline = sidebar_footer_bottom_offsets(open);
+    let startup_baseline = sidebar_footer_bottom_offset(open);
     open.simulate_resize(compact);
-    let baseline = sidebar_footer_bottom_offsets(open);
+    let baseline = sidebar_footer_bottom_offset(open);
 
     let (view, cx) = desktop_with_prefs(
         cx,
@@ -945,9 +944,7 @@ fn sidebar_footer_stays_pinned_with_notice_and_resize(cx: &mut TestAppContext) {
         assert!((sidebar.bottom() - notice.bottom() - notice_offset).abs() <= px(1.));
         assert_sidebar_split(cx);
         assert!(notice.top() >= cx.debug_bounds("sidebar-split").unwrap().bottom());
-        for id in ["settings-btn", "add-machine-btn"] {
-            assert!(notice.bottom() <= cx.debug_bounds(id).unwrap().top());
-        }
+        assert!(notice.bottom() <= cx.debug_bounds("settings-btn").unwrap().top());
     };
     assert_notice_above_footer(cx);
     cx.simulate_resize(size(compact.width, px(420.)));
@@ -1072,31 +1069,17 @@ fn sidebar_headers_are_passive_and_legacy_prefs_are_inert(cx: &mut TestAppContex
     });
 }
 
-fn sidebar_footer_bottom_offsets(cx: &mut VisualTestContext) -> [gpui::Pixels; 2] {
+fn sidebar_footer_bottom_offset(cx: &mut VisualTestContext) -> gpui::Pixels {
     let sidebar = cx.debug_bounds("sidebar").unwrap();
-    ["settings-btn", "add-machine-btn"].map(|id| {
-        let button = cx.debug_bounds(id).unwrap();
-        assert!(
-            button.top() >= sidebar.top() && button.bottom() <= sidebar.bottom(),
-            "{id} is outside the sidebar vertically",
-        );
-        assert!(
-            button.left() >= sidebar.left() && button.right() <= sidebar.right(),
-            "{id} is outside the sidebar horizontally",
-        );
-        sidebar.bottom() - button.bottom()
-    })
+    let button = cx.debug_bounds("settings-btn").unwrap();
+    assert!(button.top() >= sidebar.top() && button.bottom() <= sidebar.bottom());
+    assert!(button.left() >= sidebar.left() && button.right() <= sidebar.right());
+    sidebar.bottom() - button.bottom()
 }
 
-fn assert_sidebar_footer_pinned(cx: &mut VisualTestContext, baseline: [gpui::Pixels; 2]) {
-    let actual = sidebar_footer_bottom_offsets(cx);
-    assert!(
-        actual
-            .into_iter()
-            .zip(baseline)
-            .all(|(a, b)| (a - b).abs() <= px(1.)),
-        "footer bottom offsets: expected {baseline:?}, got {actual:?}",
-    );
+fn assert_sidebar_footer_pinned(cx: &mut VisualTestContext, baseline: gpui::Pixels) {
+    let actual = sidebar_footer_bottom_offset(cx);
+    assert!((actual - baseline).abs() <= px(1.), "footer offset: expected {baseline:?}, got {actual:?}");
 }
 
 fn assert_sidebar_split(cx: &mut VisualTestContext) {
@@ -1272,12 +1255,6 @@ impl super::LayoutHost for MockLayoutHost {
         unreachable!()
     }
     fn observe_layout_change(&mut self) {
-        unreachable!()
-    }
-    fn start_scoped_tab_in_split(&mut self, _: ddg_agents_proto::host::TabSplitParams) {
-        unreachable!()
-    }
-    fn split_tab(&self, _: &str, _: String, _: SplitAxis, _: u16, _: u16) {
         unreachable!()
     }
     fn set_room_layout(&self, _: &str, _: crate::RoomId, _: Option<u64>, _: crate::RoomLayout) {

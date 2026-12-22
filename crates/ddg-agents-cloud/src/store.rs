@@ -1,5 +1,7 @@
 use crate::{Error, Result, origin::Audience};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{fs::File, path::PathBuf, sync::Arc, time::Duration};
 use zeroize::Zeroizing;
 
@@ -23,6 +25,8 @@ type SResult<T> = std::result::Result<T, StoreError>;
 #[derive(Clone)]
 pub struct Store {
     backend: Backend,
+    #[cfg(test)]
+    read_count: Arc<AtomicUsize>,
     #[cfg(any(test, feature = "test-store"))]
     before_write: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -60,6 +64,8 @@ impl Store {
     pub fn fixture(dir: PathBuf) -> Self {
         Self {
             backend: Backend::File(dir),
+            #[cfg(test)]
+            read_count: Arc::default(),
             before_write: None,
         }
     }
@@ -71,10 +77,15 @@ impl Store {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn read_count(&self) -> usize {
+        self.read_count.load(Ordering::Relaxed)
+    }
+
     pub(crate) async fn lock(&self, audience: &Audience) -> Result<Locked> {
-        let root = self.backend.clone();
+        let store = self.clone();
         let name = item_name(audience);
-        let domain = blocking(move || Ok(Domain::open(root, &format!("{name}.lock"))?)).await?;
+        let domain = blocking(move || Ok(Domain::open(store, &format!("{name}.lock"))?)).await?;
         loop {
             match domain.lock.try_lock() {
                 Ok(()) => break,
@@ -109,6 +120,8 @@ fn platform_backend() -> Result<Store> {
     {
         Ok(Store {
             backend: Backend::Keyring(keyring_lock_root()?),
+            #[cfg(test)]
+            read_count: Arc::default(),
             #[cfg(any(test, feature = "test-store"))]
             before_write: None,
         })
@@ -124,7 +137,14 @@ fn select_linux(probe: SResult<()>, headless: bool, state_dir: PathBuf) -> Resul
     match probe {
         Ok(()) => platform_backend(),
         Err(StoreError::KeyringUnavailable) if headless => Ok(Store {
-            backend: Backend::File(state_dir.join("cloud-secrets")),
+            backend: Backend::File(private::linux_root(
+                &state_dir,
+                std::env::var_os("HOME")
+                    .as_deref()
+                    .map(std::path::Path::new),
+            )?),
+            #[cfg(test)]
+            read_count: Arc::default(),
             #[cfg(any(test, feature = "test-store"))]
             before_write: None,
         }),
@@ -215,13 +235,16 @@ fn keyring_lock_root() -> SResult<PathBuf> {
 
 struct Domain {
     backend: Backend,
+    #[cfg(test)]
+    read_count: Arc<AtomicUsize>,
     #[cfg(any(target_os = "linux", all(unix, any(test, feature = "test-store"))))]
     dir: File,
     lock: File,
 }
 
 impl Domain {
-    fn open(backend: Backend, lock_name: &str) -> SResult<Self> {
+    fn open(store: Store, lock_name: &str) -> SResult<Self> {
+        let backend = store.backend;
         #[allow(clippy::infallible_destructuring_match)]
         // some targets have only the platform backend
         let root = match &backend {
@@ -237,6 +260,8 @@ impl Domain {
                 private::open(&dir, lock_name, private::Open::Lock)?.ok_or(StoreError::Io)?;
             Ok(Self {
                 backend,
+                #[cfg(test)]
+                read_count: store.read_count,
                 #[cfg(any(target_os = "linux", test, feature = "test-store"))]
                 dir,
                 lock,
@@ -252,7 +277,12 @@ impl Domain {
                 .truncate(false)
                 .open(root.join(lock_name))
                 .map_err(|_| StoreError::Io)?;
-            Ok(Self { backend, lock })
+            Ok(Self {
+                backend,
+                #[cfg(test)]
+                read_count: store.read_count,
+                lock,
+            })
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -262,6 +292,8 @@ impl Domain {
     }
 
     fn read(&self, a: &Audience) -> SResult<Option<Zeroizing<Vec<u8>>>> {
+        #[cfg(test)]
+        self.read_count.fetch_add(1, Ordering::Relaxed);
         match self.backend {
             #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             Backend::Keyring(_) => match entry(a)?.get_secret() {
@@ -477,6 +509,50 @@ mod private {
         .union(OFlags::CLOEXEC);
     const OWNER_DIR: Mode = Mode::from_raw_mode(0o700);
     const OWNER_FILE: Mode = Mode::from_raw_mode(0o600);
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn linux_root(state: &Path, home: Option<&Path>) -> SResult<std::path::PathBuf> {
+        let original = state.join("cloud-secrets");
+        let Some(home) = home.filter(|h| h.is_absolute() && state == h.join(".local/state/ddg"))
+        else {
+            return Ok(original);
+        };
+        let alternate = home.join(".ddg-cloud-secrets");
+        let pinned = match alternate.symlink_metadata() {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return Err(StoreError::UnsafePath),
+        };
+        // Probe for conflicts without following links or creating anything under .local.
+        let mut parent = None;
+        for name in [".local", "state", "ddg", "cloud-secrets"] {
+            let next = match &parent {
+                None => fs::openat(CWD, home.join(name), DIR, Mode::empty()),
+                Some(dir) => fs::openat(dir, name, DIR, Mode::empty()),
+            };
+            let dir = match next {
+                Ok(fd) => File::from(fd),
+                Err(Errno::NOENT) if parent.is_none() && !pinned => return Ok(original),
+                Err(Errno::NOENT) => break,
+                Err(_) => return Err(StoreError::UnsafePath),
+            };
+            if name == ".local" {
+                let st = fs::fstat(&dir).map_err(|_| StoreError::Io)?;
+                if !pinned && (st.st_mode & 0o022 == 0 || st.st_mode & 0o1000 != 0) {
+                    return Ok(original);
+                }
+                if st.st_uid != geteuid().as_raw() {
+                    return Err(StoreError::UnsafePath);
+                }
+            } else if name == "cloud-secrets" {
+                return Err(StoreError::UnsafePath);
+            }
+            parent = Some(dir);
+        }
+        // The private directory itself pins the selection across permission changes.
+        directory(&alternate)?;
+        Ok(alternate)
+    }
 
     pub(super) fn directory(path: &Path) -> SResult<File> {
         if !path.is_absolute() {
@@ -694,6 +770,70 @@ mod tests {
             Store::fixture(base.join("alias")).lock(&a).await.err(),
             Some(Error::Store(StoreError::UnsafePath))
         );
+    }
+
+    #[tokio::test]
+    async fn shared_local_uses_a_stable_private_root_only_for_default_state() {
+        let (scratch, _) = fixture_store();
+        let home = scratch.path().canonicalize().unwrap();
+        let local = home.join(".local");
+        let state = local.join("state/ddg");
+        std::fs::create_dir_all(&state).unwrap();
+        let chmod =
+            |mode| std::fs::set_permissions(&local, std::fs::Permissions::from_mode(mode)).unwrap();
+        chmod(0o775);
+        let select = || private::linux_root(&state, Some(&home));
+        let root = select().unwrap();
+        assert_eq!(root, home.join(".ddg-cloud-secrets"));
+        let a = audience();
+        Store::fixture(root.clone())
+            .lock(&a)
+            .await
+            .unwrap()
+            .write(7u32)
+            .await
+            .unwrap();
+        assert!(!state.join("cloud-secrets").exists());
+        assert_eq!(
+            local.metadata().unwrap().permissions().mode() & 0o777,
+            0o775
+        );
+        let custom = local.join("other");
+        let other = private::linux_root(&custom, Some(&home)).unwrap();
+        assert_eq!(other, custom.join("cloud-secrets"));
+        assert_eq!(
+            private::directory(&other).unwrap_err(),
+            StoreError::UnsafePath
+        );
+        chmod(0o755);
+        let store = Store::fixture(select().unwrap());
+        assert_eq!(
+            store.lock(&a).await.unwrap().read::<u32>().await.unwrap(),
+            Some(7)
+        );
+        std::fs::create_dir(state.join("cloud-secrets")).unwrap();
+        assert_eq!(select(), Err(StoreError::UnsafePath));
+    }
+
+    #[test]
+    fn shared_local_never_bypasses_an_existing_store_or_symlink() {
+        let (scratch, _) = fixture_store();
+        let home = scratch.path().canonicalize().unwrap();
+        let local = home.join(".local");
+        let state = local.join("state/ddg");
+        let select = || private::linux_root(&state, Some(&home));
+        let original = state.join("cloud-secrets");
+        private::directory(&original).unwrap();
+        assert_eq!(select().unwrap(), original);
+        std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(select(), Err(StoreError::UnsafePath));
+        assert!(!home.join(".ddg-cloud-secrets").exists());
+        std::fs::remove_dir(&original).unwrap();
+        symlink("missing", &original).unwrap();
+        assert_eq!(select(), Err(StoreError::UnsafePath));
+        std::fs::remove_file(&original).unwrap();
+        symlink("missing", home.join(".ddg-cloud-secrets")).unwrap();
+        assert_eq!(select(), Err(StoreError::UnsafePath));
     }
 
     #[test]

@@ -212,8 +212,6 @@ pub struct Machine {
     pub created_at: String,
     pub last_seen_at: Option<String>,
     pub contact_status: ContactStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mesh: Option<crate::mesh::Inventory>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -229,7 +227,8 @@ pub struct HostStatus {
 /// Binds API calls to the generation of the exact bearer used on the wire.
 pub struct MeshCredential {
     host: Host,
-    pub generation: u64,
+    #[cfg(test)]
+    generation: u64,
     credential: Secret,
 }
 
@@ -238,25 +237,45 @@ impl MeshCredential {
         self.host.client.send(method, path, body, Some((&self.host.audience, &self.credential))).await
     }
 
-    pub async fn join(&self) -> Result<crate::mesh::Join> {
-        self.send::<()>(Method::POST, "/v1/host/mesh/join", None).await?.json(200).await
+    pub async fn publish_endpoint(&self, endpoint_id: &str, relay_url: &str) -> Result<crate::quic::PublishedEndpoint> {
+        self.send(Method::POST, "/v1/host/endpoint", Some(&serde_json::json!({
+            "endpointId": endpoint_id, "relayUrl": relay_url,
+        }))).await?.json(200).await
     }
 
-    pub async fn confirm(&self, mesh_node_id: Uuid, node_public_key: &str) -> Result<crate::mesh::ConfirmedNode> {
-        self.send(Method::POST, "/v1/host/mesh/confirm", Some(&crate::mesh::Confirm { mesh_node_id, node_public_key })).await?.json(200).await
+    pub async fn quic_lease(&self, grant_id: Uuid, operator_endpoint_id: &str, host_endpoint_id: &str) -> Result<crate::quic::Lease> {
+        self.send_quic_lease("/v1/host/lease", grant_id, operator_endpoint_id, host_endpoint_id)
+            .await?.json(200).await
     }
 
-    pub async fn lease(&self) -> Result<crate::mesh::Lease> {
-        self.send::<()>(Method::GET, "/v1/host/mesh/lease", None).await?.json(200).await
+    pub async fn release_quic_lease(
+        &self,
+        grant_id: Uuid,
+        operator_endpoint_id: &str,
+        host_endpoint_id: &str,
+    ) -> Result<()> {
+        let reply: crate::quic::ReleasedLease = self
+            .send_quic_lease("/v1/host/lease/release", grant_id, operator_endpoint_id, host_endpoint_id)
+            .await?
+            .json(200)
+            .await?;
+        if !reply.released {
+            return Err(Error::Protocol);
+        }
+        Ok(())
     }
 
-    pub async fn leave(&self, mesh_node_id: Uuid) -> Result<()> {
-        self.send(Method::POST, "/v1/host/mesh/leave", Some(&crate::mesh::Leave { mesh_node_id })).await?.no_content().await
+    async fn send_quic_lease(
+        &self,
+        path: &str,
+        grant_id: Uuid,
+        operator_endpoint_id: &str,
+        host_endpoint_id: &str,
+    ) -> Result<crate::client::Wire> {
+        let body = crate::quic::LeaseBody { grant_id, operator_endpoint_id, host_endpoint_id };
+        self.send(Method::POST, path, Some(&body)).await
     }
 
-    pub async fn routes(&self, snapshot: &crate::mesh::RouteSnapshot) -> Result<crate::mesh::PublishedSnapshot> {
-        self.send(Method::PUT, "/v1/host/mesh/routes", Some(snapshot)).await?.json(200).await
-    }
 }
 
 impl Host {
@@ -415,24 +434,6 @@ impl Host {
         }
     }
 
-    async fn mesh_state_lock(&self) -> Result<crate::store::Locked> {
-        let audience = Audience::mesh_state_host(self.client.origin().clone(), self.host_id())?;
-        let mut lock = self.network(self.store.lock(&audience)).await?;
-        lock.control(self.operation.clone());
-        Ok(lock)
-    }
-
-    pub async fn mesh_state_key(
-        &self,
-        organization_id: Uuid,
-        machine_id: Uuid,
-        mesh_node_id: Uuid,
-    ) -> Result<crate::MeshStateKey> {
-        let origin = self.client.origin().as_str();
-        let info = format!("ddg-mesh-state-v1|host|{origin}|{organization_id}|{machine_id}|{mesh_node_id}");
-        crate::mesh_key::derive(&self.mesh_state_lock().await?, &info).await
-    }
-
     /// Snapshot only the active bearer; mesh never promotes, retires, or clears it.
     pub async fn mesh_credential(&self, machine_id: Uuid) -> Result<MeshCredential> {
         let lock = self.lock().await?;
@@ -440,6 +441,7 @@ impl Host {
             Some(HostRecord::Enrolled { registration, credential, .. })
                 if registration.machine_id == machine_id => Ok(MeshCredential {
                     host: self.clone(),
+                    #[cfg(test)]
                     generation: registration.generation,
                     credential,
                 }),
@@ -594,7 +596,6 @@ impl Host {
             return Err(Error::EnrollmentMismatch);
         }
         // Erase first so a failed KEK deletion leaves a retryable registration.
-        self.mesh_state_lock().await?.clear().await?;
         lock.clear().await
     }
 }
@@ -615,6 +616,23 @@ mod tests {
     use serde_json::json;
 
     const HOST: &str = "host-one";
+
+    #[test]
+    fn machine_rows_omit_legacy_projection_and_ignore_server_extras() {
+        let row = json!({
+            "machineId": ID, "organizationId": ORG, "hostId": HOST,
+            "displayName": "fixture", "createdAt": "2026-01-01T00:00:00Z",
+            "os": null, "arch": null, "hostVersion": null, "lastSeenAt": null,
+            "contactStatus": "never_contacted",
+        });
+        let mut old_server = row.clone();
+        old_server["mesh"] = json!({"state": "active"});
+        old_server["futureField"] = json!(true);
+        for input in [row.clone(), old_server] {
+            let machine: Machine = serde_json::from_value(input).unwrap();
+            assert_eq!(serde_json::to_value(machine).unwrap(), row);
+        }
+    }
 
     fn registration(already: bool) -> serde_json::Value {
         let mut result = json!({"machineId":ID,"organizationId":ORG,"displayName":"fixture", "generation":1,"heartbeatIntervalSeconds":60});
@@ -690,10 +708,6 @@ mod tests {
             matches!(recovered.unwrap(), ExchangeOutcome::Enrolled(r) if r.already_enrolled && r.machine_id == ID)
         );
         redacted(&serde_json::to_string(&host.local_enrollment().await.unwrap()).unwrap());
-        let old_key = host.mesh_state_key(ORG, ID, ID).await.unwrap().to_hex();
-        let sibling = Host::new(server.client(), store.clone(), "host-two").unwrap();
-        assert!(*old_key != *sibling.mesh_state_key(ORG, ID, ID).await.unwrap().to_hex());
-        assert!(*old_key != *host.mesh_state_key(ORG, ID, ORG).await.unwrap().to_hex());
         assert_eq!(
             host.clear_registration(ORG).await.unwrap_err(),
             Error::EnrollmentMismatch
@@ -702,11 +716,8 @@ mod tests {
             host.prepare_enrollment().await.unwrap_err(),
             Error::EnrollmentExists
         );
-        assert!(*old_key == *host.mesh_state_key(ORG, ID, ID).await.unwrap().to_hex());
         host.clear_registration(ID).await.unwrap();
         assert!(host.local_enrollment().await.unwrap().is_none());
-        assert!(host.mesh_state_lock().await.unwrap().read::<serde_json::Value>().await.unwrap().is_none());
-        assert!(*old_key != *host.mesh_state_key(ORG, ID, ID).await.unwrap().to_hex());
     }
 
     #[tokio::test]
@@ -766,6 +777,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quic_lease_release_uses_host_bearer_and_lease_body() {
+        let server = Server::new().await;
+        let (_directory, store) = fixture_store();
+        let host = Host::new(server.client(), store, HOST).unwrap();
+        let credential = Secret::random("ddg_hs_").unwrap();
+        let bearer = MeshCredential { host, generation: 1, credential: credential.clone() };
+        let body = json!({"grantId": ID, "operatorEndpointId": "operator", "hostEndpointId": "host"});
+        let (lease, ()) = tokio::join!(bearer.quic_lease(ID, "operator", "host"), async {
+            let req = server.next().await;
+            assert_eq!(req.path, "/v1/host/lease");
+            req.bearer(credential.raw());
+            assert_eq!(req.body, body);
+            req.reply(200, json!({"operatorSessionId": ID, "organizationId": ORG, "machineId": ID})).await;
+        });
+        assert!(lease.is_ok());
+        for released in [true, false] {
+            let (result, ()) = tokio::join!(bearer.release_quic_lease(ID, "operator", "host"), async {
+                let req = server.next().await;
+                assert_eq!(req.path, "/v1/host/lease/release");
+                req.bearer(credential.raw());
+                assert_eq!(req.body, body);
+                req.reply(200, json!({"released": released})).await;
+            });
+            assert_eq!(result, if released { Ok(()) } else { Err(Error::Protocol) });
+        }
+    }
+
+    #[tokio::test]
     async fn host_rotation_is_confirmed_by_heartbeat_not_status() {
         let server = Server::new().await;
         let (_directory, store) = fixture_store();
@@ -793,13 +832,13 @@ mod tests {
         assert_eq!(result.unwrap(), 3);
         let prior = h.mesh_credential(ID).await.unwrap();
         assert_eq!(prior.generation, 1);
-        let (lease, ()) = tokio::join!(prior.lease(), async {
+        let (lease, ()) = tokio::join!(prior.quic_lease(ID, "operator", "host"), async {
             let req = server.next().await;
-            assert_eq!(req.path, "/v1/host/mesh/lease");
+            assert_eq!(req.path, "/v1/host/lease");
             req.bearer(&initial);
-            req.reply(200, json!({"active":true,"meshNodeId":ID,"leaseTtlSeconds":30,"allowedOperatorKeys":[]})).await;
+            req.reply(200, json!({"machineId":ID,"organizationId":ORG,"operatorSessionId":ID})).await;
         });
-        assert!(lease.unwrap().active);
+        assert_eq!(lease.unwrap().machine_id, ID);
         let (result, ()) = tokio::join!(h.status(), async {
             let req = server.next().await;
             req.bearer(&initial);
@@ -822,7 +861,7 @@ mod tests {
         );
         let current = h.mesh_credential(ID).await.unwrap();
         assert_eq!(current.generation, 3);
-        let (late, ()) = tokio::join!(async { tokio::join!(prior.lease(), current.lease()) }, async {
+        let (late, ()) = tokio::join!(async { tokio::join!(prior.quic_lease(ID, "operator", "host"), current.quic_lease(ID, "operator", "host")) }, async {
             let a = server.next().await;
             let b = server.next().await;
             let (old, new) = if a.auth.as_deref() == Some(b"Bearer ddg_hs_fixture_next") { (b, a) } else { (a, b) };

@@ -20,6 +20,7 @@ async fn admission_is_global_and_rejects_before_dispatch() {
     let f = Fixture::new(fixture_catalog()).await;
     let (tx, mut rx) = mpsc::channel(ICON_OUTPUT_SLOTS);
     let output_full = Arc::new(Notify::new());
+    let mut jobs = tokio::task::JoinSet::new();
     let response = |output: IconOutput| {
         serde_json::from_slice::<Response>(&output.frame[HEADER_LEN..]).unwrap()
     };
@@ -36,6 +37,7 @@ async fn admission_is_global_and_rejects_before_dispatch() {
             100,
             &tx,
             &output_full,
+            &mut jobs,
         );
         let error = response(rx.try_recv().unwrap()).error.unwrap();
         assert_eq!(error.data.code.as_deref(), Some("room_icon_busy"));
@@ -54,6 +56,7 @@ async fn admission_is_global_and_rejects_before_dispatch() {
         REQUEST_LIMIT + 1,
         &tx,
         &output_full,
+        &mut jobs,
     );
     let reply = response(rx.try_recv().unwrap());
     assert_eq!(reply.id, json!(2));

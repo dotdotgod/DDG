@@ -1,14 +1,29 @@
 use crate::output::{Error, Result};
-use ddg_agents_proto::host::{MAX_SPLIT_RATIO_BP, MIN_SPLIT_RATIO_BP};
+use ddg_agents_proto::host::{MAX_SPLIT_RATIO_BP, MIN_SPLIT_RATIO_BP, SplitAxis};
 use std::{collections::HashMap, path::PathBuf, str::FromStr};
+
+pub fn placement_split(value: Option<&str>) -> Option<SplitAxis> {
+    match value {
+        Some("right") => Some(SplitAxis::Horizontal),
+        Some("bottom") => Some(SplitAxis::Vertical),
+        _ => None,
+    }
+}
 
 pub const HELP: &str = "Usage: ddg [--json] [-H|--host <id>] [--config <path>] <command>
 
 Commands:
   ls | status                                      Overview (defaults to all hosts)
-  skill [install [--dir <path>]]                    Print or install the agent manual
-  run [agent] [--room <room_id> | --new-room [--room-name <room>] | --bg | --background]
+  skill [<topic>|all]                              Print the index or a reference (--skill, --skills)
+  skill install [--dir <path>]                     Install the offline skill pack
+  skill status [--dir <path>]                      Check missing/current/outdated/modified
+  skill update [--dir <path>]                      Refresh without overwriting edits
+    Topics: terminal, agent, orchestration, browser, annotation, device, cloud,
+            worktree, plugin, troubleshooting
+  run [agent] [--room <room_id> | --new-room [--room-name <room>] | --bg | --background
+               | --tab | --modal | --split right|bottom]
               [--cwd <dir>] [--name <name>] [--cols <n>] [--rows <n>] [-- <args...>]
+    --tab, --modal and --split launch a child from a local DDG session without attaching.
   agent (a) ls | show <id> [--reveal-env]
   agent presets [--no-detect]                      List built-in presets for one host
   agent resume-hooks status [--json] [-H <id>]
@@ -27,22 +42,16 @@ Commands:
   cloud machine enroll [--org <slug>] [--name <label>] [--no-open]
   cloud machine status [--sync] | ls [--org <slug>] | unenroll [--no-open]
     Cloud commands accept --origin <url> and --json, not -H.
-    Cloud origin: --origin, then DDG_CLOUD_URL, then https://agent.dotdotgod.com.
+    Cloud API origin: --origin, then DDG_CLOUD_URL, then https://agent-api.dotdotgod.com.
     Empty or invalid overrides are errors.
-  cloud org use <org-id|personal>
-  cloud mesh status | enable | disable
-  preview expose <slug> <local-port> [--protocol http|tcp] [--label <text>]
-  preview unexpose <slug> | preview ls [-H cloud:<machine-id>]
-  forward cloud:<machine-id> <route-slug> [--local-port <port>]
-    TCP forwarding opens a loopback port without HTTP Origin or CSRF protection.
-  machine (m) ls [--probe]
-  machine add <target-or-quoted-ssh-command> [options]
-  machine add --docker <container> [--ssh-host <host>] [options]
-  machine add --container-ssh <user@host:port> [options]
-    Add options: --id <id> --label <name> --port <n> --identity <path>
-                 --known-hosts <path> --install --no-test
-  machine rm | default | test | install <id>
-  machine discover
+  cloud access status | enable | disable
+  device ls [--org <slug>] | status [--sync] | remove [--no-open]
+  device enroll [--org <slug>] [--name <label>] [--no-open]
+  service ls cloud:<machine-id> <parent-session> <generation>
+  service browser cloud:<machine-id> <parent-session> <generation> <serviceId> [extraServiceId...]
+                  --node <absolute-path> --entry <absolute-service-browser.mjs>
+    Browser service approvals require interactive consent.
+  machine test local
   room (r) ls [--include-hidden]
   room create [--name <name>] [--icon <file>] [--agent <id>] [--cwd <dir>] [--cols <n>] [--rows <n>] [-- <cmd-or-args...>]
   room edit <room_id> [--name <name>] [--icon <file> | --clear-icon]
@@ -57,17 +66,27 @@ Commands:
                  [--agent <id>] [--cwd <dir>] [--cols <n>] [--rows <n>] [-- <cmd-or-args...>]
   session split <session_id> [--horizontal | --vertical] [--ratio <15..85>]
                  [--agent <id>] [--cwd <dir>] [--cols <n>] [--rows <n>] [-- <cmd-or-args...>]
+  session focus <session_id|browser_id>
+  session layout <session_id|browser_id> (--single | --tab | --modal | --split horizontal|vertical [--ratio 15..85])
+  session background <session_id|browser_id>
   session read <session_id> [--lines <n>] [--max-bytes <n>]
   session send <session_id> [text | --stdin] [--enter] [--expect-gen <n>]
   session move <session_id> (--room <room_id> | --new-room [name])
   session restart <session_id> [--cols <n>] [--rows <n>]
   session resume <session_id> [--expect-gen <n>] [--expect-rev <n>] [--cols <n>] [--rows <n>]
-  session close <session_id>
+  session close <session_id|browser_id>
   session attach <session_id> [--readonly] [--force] [--history <n>]
-  session wait <session_id> [--output <pattern>] [--timeout <seconds>] [--or-message]
-  msg (inbox) send (<session_id> | --to <session_id>) (text | --stdin)
-  msg recv [--max <n>] [--wait-ms <ms>]              Current session inbox only
-  msg subscribe                                    Stream the current session inbox
+  session wait <session_id> [--output <pattern>] [--timeout <seconds>]
+  browser create [--url URL] [--parent <session_id>] [--background | --split horizontal|vertical [--ratio 15..85]]
+  browser open URL [--parent <session_id>] [--tab | --modal | --split right|bottom | --background]
+    Browser open defaults to background; browser create keeps its legacy default.
+  browser ls
+  browser screenshot | dom [selector] | css <selector> | console | network
+  browser move|click <x> <y> | text <text> | key <key> | scroll <dx> <dy>
+  browser live <room_id> <tab_id> probe|navigate|click|text|key|scroll [args]
+  browser live <room_id> <tab_id> screenshot|dom [selector]|css <selector>
+    Automatically targets the selected eligible child Browser of the current parent agent run.
+    Input acts with the signed-in page's privileges.
   plugin ls [-H <id>|all]
   plugin inspect <name> [-H <id>]
   plugin call <ext.name.method> [--params <json> | --stdin] [-H <id>]
@@ -87,7 +106,8 @@ Commands:
 
 Global options may appear before or after subcommands. --host all works with
 ls, status, room ls, session ls, plugin ls, update status and update check. Non-update host
-queries otherwise use the configured default.
+queries otherwise use the configured default. Use -H local or -H cloud:<machine-id>
+(or an unambiguous Cloud UUID).
 Attach sends TTY input; Ctrl-] detaches. With --json, attach emits newline-delimited
 JSON records with base64 terminal data. Use -h/--help or -V/--version.
 
@@ -106,6 +126,8 @@ pub enum Action {
     Version,
     Skill,
     SkillInstall,
+    SkillStatus,
+    SkillUpdate,
     Overview,
     Run,
     AgentLs,
@@ -122,25 +144,16 @@ pub enum Action {
     CloudStatus,
     CloudLogout,
     CloudOrgLs,
-    CloudOrgUse,
     MeshStatus,
     MeshEnable,
     MeshDisable,
-    PreviewExpose,
-    PreviewUnexpose,
-    PreviewLs,
-    Forward,
+    ServiceLs,
+    ServiceBrowser,
     CloudEnroll,
     CloudMachineStatus,
     CloudMachineLs,
     CloudUnenroll,
-    MachineLs,
-    MachineAdd,
-    MachineRm,
-    MachineDefault,
     MachineTest,
-    MachineInstall,
-    MachineDiscover,
     RoomLs,
     RoomCreate,
     RoomEdit,
@@ -158,11 +171,18 @@ pub enum Action {
     SessionRestart,
     SessionResume,
     SessionClose,
+    SessionFocus,
+    SessionLayout,
+    SessionBackground,
     SessionAttach,
     SessionWait,
-    MsgSend,
-    MsgRecv,
-    MsgSubscribe,
+    BrowserCreate,
+    BrowserOpen,
+    BrowserLs,
+    BrowserMove,
+    BrowserClick,
+    BrowserRequest,
+    BrowserLive,
     PluginLs,
     PluginInspect,
     PluginCall,
@@ -272,12 +292,14 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
     } else if version {
         (Version, &[][..])
     } else if skill {
-        (Skill, &[][..])
+        (Skill, words.as_slice())
     } else {
         match words.as_slice() {
             [] if tail.is_none() => (Help, &[][..]),
-            ["skill"] => (Skill, &[][..]),
+            ["skill", "status", rest @ ..] => (SkillStatus, rest),
+            ["skill", "update", rest @ ..] => (SkillUpdate, rest),
             ["skill", "install", rest @ ..] => (SkillInstall, rest),
+            ["skill", rest @ ..] => (Skill, rest),
             ["ls" | "status", rest @ ..] => (Overview, rest),
             ["run", rest @ ..] => (Run, rest),
             ["plugin", sub, rest @ ..] => (
@@ -331,14 +353,15 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
                 rest,
             ),
             ["cloud", "org", "ls", rest @ ..] => (CloudOrgLs, rest),
-            ["cloud", "org", "use", rest @ ..] => (CloudOrgUse, rest),
-            ["cloud", "mesh", "status", rest @ ..] => (MeshStatus, rest),
-            ["cloud", "mesh", "enable", rest @ ..] => (MeshEnable, rest),
-            ["cloud", "mesh", "disable", rest @ ..] => (MeshDisable, rest),
-            ["preview", "expose", rest @ ..] => (PreviewExpose, rest),
-            ["preview", "unexpose", rest @ ..] => (PreviewUnexpose, rest),
-            ["preview", "ls", rest @ ..] => (PreviewLs, rest),
-            ["forward", rest @ ..] => (Forward, rest),
+            ["cloud", "access", "status", rest @ ..] => (MeshStatus, rest),
+            ["cloud", "access", "enable", rest @ ..] => (MeshEnable, rest),
+            ["cloud", "access", "disable", rest @ ..] => (MeshDisable, rest),
+            ["device", "ls", rest @ ..] => (CloudMachineLs, rest),
+            ["device", "enroll", rest @ ..] => (CloudEnroll, rest),
+            ["device", "status", rest @ ..] => (CloudMachineStatus, rest),
+            ["device", "remove", rest @ ..] => (CloudUnenroll, rest),
+            ["service", "ls", rest @ ..] => (ServiceLs, rest),
+            ["service", "browser", rest @ ..] => (ServiceBrowser, rest),
             ["cloud", "machine", sub, rest @ ..] => (match *sub {
                 "enroll" => CloudEnroll, "status" => CloudMachineStatus,
                 "ls" => CloudMachineLs, "unenroll" => CloudUnenroll,
@@ -348,19 +371,7 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
                 "login" => CloudLogin, "status" => CloudStatus, "logout" => CloudLogout,
                 _ => return Err(Error::usage("unknown cloud command")),
             }, rest),
-            ["machine" | "m", sub, rest @ ..] => (
-                match *sub {
-                    "ls" => MachineLs,
-                    "add" => MachineAdd,
-                    "rm" => MachineRm,
-                    "default" => MachineDefault,
-                    "test" => MachineTest,
-                    "install" => MachineInstall,
-                    "discover" => MachineDiscover,
-                    _ => return Err(Error::usage("unknown machine command; see ddg --help")),
-                },
-                rest,
-            ),
+            ["machine", "test", rest @ ..] => (MachineTest, rest),
             ["room" | "r", sub, rest @ ..] => (
                 match *sub {
                     "ls" => RoomLs,
@@ -392,21 +403,22 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
                     "restart" => SessionRestart,
                     "resume" => SessionResume,
                     "close" => SessionClose,
+                    "focus" => SessionFocus,
+                    "layout" => SessionLayout,
+                    "background" => SessionBackground,
                     "attach" => SessionAttach,
                     "wait" => SessionWait,
                     _ => return Err(Error::usage("unknown session command; see ddg --help")),
                 },
                 rest,
             ),
-            ["msg" | "inbox", sub, rest @ ..] => (
-                match *sub {
-                    "send" => MsgSend,
-                    "recv" => MsgRecv,
-                    "subscribe" => MsgSubscribe,
-                    _ => return Err(Error::usage("unknown msg command; see ddg --help")),
-                },
-                rest,
-            ),
+            ["browser", "create", rest @ ..] => (BrowserCreate, rest),
+            ["browser", "open", rest @ ..] => (BrowserOpen, rest),
+            ["browser", "ls", rest @ ..] => (BrowserLs, rest),
+            ["browser", "move", rest @ ..] => (BrowserMove, rest),
+            ["browser", "click", rest @ ..] => (BrowserClick, rest),
+            ["browser", "live", rest @ ..] => (BrowserLive, rest),
+            ["browser", "screenshot" | "dom" | "css" | "console" | "network" | "text" | "key" | "scroll", ..] => (BrowserRequest, &words[1..]),
             _ => return Err(Error::usage("expected a command; see ddg --help")),
         }
     };
@@ -441,7 +453,8 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
     }
 
     let (values, switches, min, max): (&[&str], &[&str], usize, usize) = match action {
-        SkillInstall => (&["dir"], &[], 0, 0),
+        Skill => (&[], &[], 0, 1),
+        SkillInstall | SkillStatus | SkillUpdate => (&["dir"], &[], 0, 0),
         PluginCall => (&["params"], &["stdin"], 1, 1),
         PluginInspect | PluginReload | PluginLink | PluginUnlink | PluginTrust | PluginRevoke
         | PluginInstall | PluginUninstall => (&[], &[], 1, 1),
@@ -460,8 +473,8 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
             0,
         ),
         Run => (
-            &["room", "name", "room-name", "cwd", "cols", "rows"],
-            &["new-room", "bg"],
+            &["room", "name", "room-name", "cwd", "cols", "rows", "split"],
+            &["new-room", "bg", "background", "tab", "modal"],
             0,
             1,
         ),
@@ -492,28 +505,11 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
         CloudUnenroll => (&["origin"], &["no-open"], 0, 0),
         CloudMachineLs => (&["origin", "org"], &[], 0, 0),
         CloudMachineStatus => (&["origin"], &["sync"], 0, 0),
-        CloudOrgUse => (&["origin"], &[], 1, 1),
-        MeshEnable | MeshStatus | MeshDisable | PreviewLs => (&["origin"], &[], 0, 0),
-        PreviewExpose => (&["protocol", "label"], &[], 2, 2),
-        PreviewUnexpose => (&[], &[], 1, 1),
-        Forward => (&["local-port", "origin"], &[], 2, 2),
-        MachineLs => (&[], &["probe"], 0, 0),
-        MachineAdd => (
-            &[
-                "docker",
-                "ssh-host",
-                "container-ssh",
-                "id",
-                "label",
-                "port",
-                "identity",
-                "known-hosts",
-            ],
-            &["install", "no-test"],
-            0,
-            1,
-        ),
-        MachineRm | MachineDefault | MachineTest | MachineInstall | SessionClose => {
+        MeshEnable | MeshDisable => (&["origin"], &[], 0, 0),
+        MeshStatus => (&["origin"], &[], 0, 0),
+        ServiceLs => (&[], &[], 3, 3),
+        ServiceBrowser => (&["node", "entry"], &[], 4, usize::MAX),
+        MachineTest | SessionClose => {
             (&[], &[], 1, 1)
         }
         RoomLs => (&[], &["include-hidden"], 0, 0),
@@ -543,9 +539,15 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
         SessionRestart => (&["cols", "rows"], &[], 1, 1),
         SessionResume => (&["expect-gen", "expect-rev", "cols", "rows"], &[], 1, 1),
         SessionAttach => (&["history"], &["readonly", "force"], 1, 1),
-        SessionWait => (&["output", "timeout"], &["or-message"], 1, 1),
-        MsgSend => (&["to"], &["stdin"], 0, 2),
-        MsgRecv => (&["max", "wait-ms"], &[], 0, 0),
+        SessionWait => (&["output", "timeout"], &[], 1, 1),
+        BrowserCreate => (&["url", "parent", "split", "ratio"], &["background"], 0, 0),
+        BrowserOpen => (&["parent", "split"], &["background", "tab", "modal"], 1, 1),
+        BrowserLs => (&[], &[], 0, 0),
+        SessionFocus | SessionBackground => (&[], &[], 1, 1),
+        SessionLayout => (&["split", "ratio"], &["single", "tab", "modal"], 1, 1),
+        BrowserMove | BrowserClick => (&[], &[], 2, 2),
+        BrowserRequest => (&[], &[], 1, 3),
+        BrowserLive => (&[], &[], 3, 5),
         _ => (&[], &[], 0, 0),
     };
 
@@ -559,7 +561,7 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
         flags: HashMap::new(),
         multi_flags: HashMap::new(),
     };
-    if matches!(action, Help | Version) || skill {
+    if matches!(action, Help | Version) {
         return Ok(args);
     }
     let mut rest = rest.iter().copied().peekable();
@@ -568,16 +570,6 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
             let (key, inline) = option
                 .split_once('=')
                 .map_or((option, None), |(k, v)| (k, Some(v)));
-            let key = if action == Run && key == "background" {
-                "bg"
-            } else {
-                key
-            };
-            if action == MsgSend && key == "to" && !args.pos.is_empty() {
-                return Err(Error::usage(
-                    "put --to before the message text; omit a positional destination",
-                ));
-            }
             let value = if values.contains(&key) {
                 let v = inline.or_else(|| rest.next_if(|arg| !arg.starts_with('-')));
                 if v.is_none() && key != "new-room" {
@@ -605,7 +597,10 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
             if args.flags.insert(key, value).is_some() {
                 return Err(Error::usage(format!("duplicate --{key}")));
             }
-        } else if arg.starts_with('-') {
+        } else if arg.starts_with('-')
+            && !((action == BrowserRequest && args.pos.first() == Some(&"scroll")
+                || action == BrowserLive && args.pos.get(2) == Some(&"scroll")) && arg.parse::<i32>().is_ok())
+        {
             return Err(Error::usage("unknown option; see ddg --help"));
         } else if action == Run && args.has("new-room") {
             return Err(Error::usage(
@@ -681,14 +676,14 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
         {
             Some("invalid --parent-pid")
         }
-        SkillInstall if args.value("dir") == Some("") => Some("--dir requires a nonempty path"),
-        Run if ["room", "new-room", "bg"]
-            .into_iter()
-            .filter(|flag| has(flag))
-            .count()
-            > 1 =>
+        SkillInstall | SkillStatus | SkillUpdate if args.value("dir") == Some("") => Some("--dir requires a nonempty path"),
+        Run if ["room", "new-room", "bg", "background", "tab", "modal", "split"]
+            .into_iter().filter(|flag| has(flag)).count() > 1 =>
         {
-            Some("specify at most one of --room, --new-room, or --bg")
+            Some("specify at most one of --room, --new-room, --bg, --tab, --modal, or --split")
+        }
+        Run | BrowserOpen if has("split") && placement_split(args.value("split")).is_none() => {
+            Some("--split must be right or bottom")
         }
         Run if has("room-name") && !has("new-room") => Some("--room-name requires --new-room"),
         AgentSet if has("preset") || has("detected") => {
@@ -711,15 +706,9 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
         AgentDefault if has("clear") != args.pos.is_empty() => {
             Some("specify an agent ID or --clear, not both")
         }
-        MachineAdd
-            if usize::from(!args.pos.is_empty())
-                + usize::from(has("docker"))
-                + usize::from(has("container-ssh"))
-                != 1 =>
-        {
-            Some("specify one SSH target, --docker, or --container-ssh")
-        }
-        MachineAdd if has("ssh-host") && !has("docker") => Some("--ssh-host requires --docker"),
+        MachineTest if args.pos != ["local"] || args.host.is_some() => Some("use machine test local"),
+        MeshStatus | MeshEnable | MeshDisable | CloudMachineStatus | CloudMachineLs | CloudEnroll | CloudUnenroll
+            if args.host.is_some() => Some("device and Cloud access commands do not accept --host"),
         RoomEdit if has("icon") && has("clear-icon") => {
             Some("--icon and --clear-icon cannot be combined")
         }
@@ -761,20 +750,28 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
         {
             Some("--ratio must be in 15..=85")
         }
+        BrowserCreate if has("background") && has("split") => Some("--background and --split cannot be combined"),
+        BrowserOpen if ["background", "tab", "modal", "split"].into_iter().filter(|flag| has(flag)).count() > 1 => {
+            Some("specify at most one of --background, --tab, --modal, or --split")
+        }
+        SessionLayout if ["single", "tab", "modal", "split"].into_iter().filter(|flag| has(flag)).count() != 1 => {
+            Some("specify exactly one of --single, --tab, --modal, or --split")
+        }
+        BrowserCreate | SessionLayout if has("ratio") && !has("split") => Some("--ratio requires --split"),
+        BrowserCreate | SessionLayout if args.value("split").is_some_and(|axis| !matches!(axis, "horizontal" | "vertical")) => {
+            Some("--split must be horizontal or vertical")
+        }
+        BrowserCreate | SessionLayout if args.number::<u16>("ratio")?.is_some_and(|ratio| {
+            !(MIN_SPLIT_RATIO_BP / 100..=MAX_SPLIT_RATIO_BP / 100).contains(&ratio)
+        }) => Some("--ratio must be in 15..=85"),
         PluginCall if has("stdin") && has("params") => Some("use --params or --stdin, not both"),
         SessionSend if has("stdin") && args.pos.len() == 2 => Some("use text or --stdin, not both"),
         SessionWait if args.value("output") == Some("") => Some("--output must not be empty"),
         SessionWait if args.number::<u64>("timeout")? == Some(0) => {
             Some("--timeout must be positive")
         }
-        MsgSend if args.value("to") == Some("") || (!has("to") && args.pos.is_empty()) => {
-            Some("expected a destination session ID")
-        }
-        MsgSend if args.pos.len() != usize::from(!has("to")) + usize::from(!has("stdin")) => {
-            Some("specify one destination, and either text or --stdin")
-        }
-        MsgRecv | MsgSubscribe if args.host.is_some() || args.config.is_some() => {
-            Some("inbox reads use the current session; omit --host and --config")
+        BrowserMove | BrowserClick | BrowserRequest | BrowserLive if args.host.is_some() || args.config.is_some() => {
+            Some("browser commands use the current session; omit --host and --config")
         }
         SessionMove if has("room") == has("new-room") => {
             Some("specify exactly one of --room or --new-room")
@@ -790,6 +787,31 @@ pub fn parse(raw: &[String]) -> Result<Args<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removed_connections_and_exposures_are_not_commands() {
+        for command in ["machine ls", "machine add old", "machine test old", "preview ls", "forward cloud:x app", "cloud mesh enable", "device remove -H old", "cloud access enable -H old"] {
+            let args = command.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+            assert!(parse(&args).is_err(), "{command}");
+        }
+    }
+
+    #[test]
+    fn service_commands_require_scope_and_have_no_consent_bypass() {
+        let words = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        let list = words("service ls cloud:machine ses_parent 6 --json");
+        let list = parse(&list).unwrap();
+        assert_eq!(list.action, Action::ServiceLs);
+        assert!(list.json);
+        let browser = words("service browser cloud:machine ses_parent 6 svc_a svc_b --node /bin/node --entry /sdk.mjs");
+        let browser = parse(&browser).unwrap();
+        assert_eq!(browser.action, Action::ServiceBrowser);
+        assert_eq!(&browser.pos[3..], ["svc_a", "svc_b"]);
+        assert_eq!(browser.value("entry"), Some("/sdk.mjs"));
+        for invalid in ["service ls cloud:machine ses_parent", "service browser cloud:machine ses_parent 6 svc_a --yes", "service browser cloud:machine ses_parent 6 svc_a --token secret"] {
+            assert!(parse(&words(invalid)).is_err());
+        }
+    }
 
     #[test]
     fn worktree_and_session_scope_argument_rules() {
@@ -934,7 +956,7 @@ mod tests {
             let args = parse(&raw).unwrap();
             assert_eq!(args.pos, ["pi"]);
             assert_eq!(args.argv, ["-m", "foo"]);
-            assert!(args.has("bg"));
+            assert!(args.has(&flag[2..]));
         }
         let raw = ["run", "pi", "--new-room", "--name", "dev"].map(str::to_owned);
         let args = parse(&raw).unwrap();
@@ -1087,14 +1109,14 @@ mod tests {
         for (argv, action, count) in [
             ("ls", Action::Overview, 0),
             ("status --host=all", Action::Overview, 0),
-            ("m ls --probe", Action::MachineLs, 0),
-            ("machine add --container-ssh u@h:22", Action::MachineAdd, 0),
-            ("m add --docker ct --ssh-host host", Action::MachineAdd, 0),
-            ("m rm host", Action::MachineRm, 1),
-            ("m default host", Action::MachineDefault, 1),
-            ("m test host", Action::MachineTest, 1),
-            ("m install host", Action::MachineInstall, 1),
-            ("m discover", Action::MachineDiscover, 0),
+            ("device ls", Action::CloudMachineLs, 0),
+            ("device enroll", Action::CloudEnroll, 0),
+            ("device status", Action::CloudMachineStatus, 0),
+            ("device remove", Action::CloudUnenroll, 0),
+            ("cloud access enable", Action::MeshEnable, 0),
+            ("cloud access disable", Action::MeshDisable, 0),
+            ("cloud access status", Action::MeshStatus, 0),
+            ("machine test local", Action::MachineTest, 1),
             ("r ls -H all --include-hidden", Action::RoomLs, 0),
             (
                 "room create --cols 80 -- /bin/sh -c hello",
@@ -1121,16 +1143,10 @@ mod tests {
             ("s restart xyz --rows 40", Action::SessionRestart, 1),
             ("s close xyz", Action::SessionClose, 1),
             (
-                "s wait xyz -H work --output READY --timeout 1 --or-message",
+                "s wait xyz -H work --output READY --timeout 1",
                 Action::SessionWait,
                 1,
             ),
-            ("msg send xyz hello", Action::MsgSend, 2),
-            ("inbox send --to xyz hello", Action::MsgSend, 1),
-            ("msg send xyz --stdin -H work", Action::MsgSend, 1),
-            ("msg send --to=xyz --stdin", Action::MsgSend, 0),
-            ("msg recv --max 1 --wait-ms 100", Action::MsgRecv, 0),
-            ("inbox subscribe", Action::MsgSubscribe, 0),
             (
                 "s attach xyz --force --history 20",
                 Action::SessionAttach,
@@ -1213,7 +1229,7 @@ mod tests {
     fn skill_flags_and_subcommands() {
         for (argv, json) in [
             ("--skill", false),
-            ("-H all room --skills bad-option", false),
+            ("-H all --skills terminal", false),
             ("skill", false),
             ("--json --skill", true),
         ] {
@@ -1241,8 +1257,6 @@ mod tests {
             "status --token=secret --json",
             "r close id -H all",
             "m add",
-            "m add host --docker other",
-            "m add host --ssh-host foo",
             "r edit id",
             "r edit id --icon file --clear-icon",
             "r create --icon",
@@ -1267,16 +1281,13 @@ mod tests {
             "s wait id --timeout -1",
             "s wait id --output=",
             "s wait id -H all",
-            "msg send",
-            "msg send id",
-            "msg send id hello --stdin",
-            "msg send id --to other",
-            "msg send id --to other --stdin",
-            "msg send id --to other hello",
-            "msg send --to= --stdin",
-            "msg send id hello -H all",
-            "msg recv -H local",
-            "msg subscribe --config=hosts.json",
+            "msg send id hello",
+            "msg recv",
+            "msg subscribe",
+            "inbox send --to id hello",
+            "inbox recv",
+            "inbox subscribe",
+            "session wait id --or-message",
         ] {
             let raw: Vec<_> = argv.split_whitespace().map(str::to_owned).collect();
             let error = parse(&raw).expect_err(argv);

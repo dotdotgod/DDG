@@ -48,7 +48,15 @@ impl Server {
                         .map(|h| h.value)
                 };
                 let auth = h("authorization").map(|v| v.to_vec());
-                let size = h("content-length")
+                let content_length = h("content-length");
+                if req.method == Some("POST") {
+                    assert!(
+                        content_length.is_some(),
+                        "POST {} is missing Content-Length",
+                        req.path.unwrap()
+                    );
+                }
+                let size = content_length
                     .map(|v| std::str::from_utf8(v).unwrap().parse::<usize>().unwrap())
                     .unwrap_or(0);
                 break (head, req.path.unwrap().to_owned(), auth, size);

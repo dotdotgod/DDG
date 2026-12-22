@@ -8,14 +8,15 @@ pub(crate) mod tests;
 #[cfg(test)]
 pub(crate) use controller::on_platform_file_drop;
 pub(crate) use controller::{
-    cancel_pending_file_drop, cancel_stale_file_drop, handle_file_drop, pending_file_drop_matches,
+    advance_file_drop_authority, cancel_pending_file_drop, cancel_stale_file_drop, handle_file_drop,
+    pending_file_drop_matches,
     start_platform_file_drops, supersede_file_drops, try_deliver_pending_file_drop,
 };
 pub(crate) use host::FileDropHost;
-use model::PendingFileDropDelivery;
+pub(crate) use model::PendingFileDropDelivery;
 #[cfg(test)]
 use model::format_dropped_paths;
-pub(crate) use model::{DropTargetStatus, PendingDropTarget};
+pub(crate) use model::{DropAuthority, PendingDropTarget};
 #[cfg(test)]
 use platform::StagedDropDir;
 #[cfg(all(test, target_os = "macos"))]

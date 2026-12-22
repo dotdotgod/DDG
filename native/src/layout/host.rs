@@ -1,6 +1,6 @@
 use super::{LayoutDragState, TabDrag};
 use crate::{RoomId, RoomView, ui_scale::UiScale};
-use ddg_agents_proto::host::{RoomLayout, SplitAxis, TabSplitParams};
+use ddg_agents_proto::host::RoomLayout;
 use gpui::{Context, MouseUpEvent, Window};
 
 pub(crate) trait LayoutHost: Sized + 'static {
@@ -32,8 +32,6 @@ pub(crate) trait LayoutHost: Sized + 'static {
         cx: &mut Context<Self>,
     );
     fn observe_layout_change(&mut self);
-    fn start_scoped_tab_in_split(&mut self, params: TabSplitParams);
-    fn split_tab(&self, host: &str, id: String, axis: SplitAxis, cols: u16, rows: u16);
     fn set_room_layout(&self, host: &str, room: RoomId, seq: Option<u64>, layout: RoomLayout);
     fn insert_tab_group(&mut self, drag: &TabDrag, before: usize) -> bool;
 }

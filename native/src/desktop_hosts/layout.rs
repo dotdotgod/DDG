@@ -3,7 +3,7 @@ use crate::{
     layout::{LayoutDragState, LayoutHost, TabDrag},
     ui_scale::UiScale,
 };
-use ddg_agents_proto::host::{RoomLayout, SplitAxis, TabSplitParams};
+use ddg_agents_proto::host::RoomLayout;
 use gpui::{Context, MouseUpEvent, Window};
 
 impl LayoutHost for Desktop {
@@ -74,12 +74,6 @@ impl LayoutHost for Desktop {
     }
     fn observe_layout_change(&mut self) {
         self.observe_plugin_view();
-    }
-    fn start_scoped_tab_in_split(&mut self, params: TabSplitParams) {
-        self.start_scoped_tab(crate::worktrees::WorktreeCommand::Split(params));
-    }
-    fn split_tab(&self, host: &str, id: String, axis: SplitAxis, cols: u16, rows: u16) {
-        self.bridge.split_tab(host, id, axis, cols, rows);
     }
     fn set_room_layout(&self, host: &str, room: RoomId, seq: Option<u64>, layout: RoomLayout) {
         self.bridge.set_room_layout(host, room, seq, layout);

@@ -3,20 +3,17 @@
 mod common;
 
 use common::{HostSandbox, code, control_note, eventually, executor};
-use ddg_agents_proto::frame::{Frame, FrameKind};
 use ddg_agents_proto::host::{
     ListHostsResult, RoomCreateResult, SessionListResult, TabAttachResult,
 };
 use ddg_agents_proto::id::encode_base64;
-use ddg_agents_proto::terminal::{
-    ControlMode, SessionMessage, SessionMessagePayload, SessionRecvResult,
-};
+use ddg_agents_proto::terminal::ControlMode;
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 #[test]
-fn messaging_uses_authenticated_ids_and_credit_and_input_does_not_steal_control() {
+fn authenticated_writes_reject_shells_and_keep_operator_input_raw() {
     let mut sb = HostSandbox::new("messaging");
     sb.start_host();
     let mut ui = sb.connect();
@@ -79,56 +76,11 @@ fn messaging_uses_authenticated_ids_and_credit_and_input_does_not_steal_control(
     assert_eq!(&listed.sessions[0].session_id, b);
     assert!(listed.errors.is_empty());
 
-    let _: Value = process.call("host.msg_send", json!({
-        "session_token": token_a, "to_session_id": b, "data_b64": "c2VjcmV0LXBheWxvYWQ=", "from_session_id": b, "from_host_id":"fake", "is_remote":true,
-    })).unwrap();
-    let recv: SessionRecvResult = ui
-        .call(
-            "host.msg_recv",
-            json!({"session_token":token_b,"max_messages":8,"wait_ms":100,"session_id":a}),
-        )
-        .unwrap();
-    assert_eq!(recv.messages.len(), 1);
-    let m = &recv.messages[0];
-    assert_eq!(&m.from_session_id, a);
-    assert_eq!(&m.to_session_id, b);
-    assert_eq!(m.from_host_id, hosts.hosts[0].host_id);
-    assert!(!m.is_remote);
+    for method in ["host.msg_send", "host.msg_recv", "host.msg_subscribe", "host.tab_msg_send"] {
+        let err = process.call::<Value>(method, json!({"session_token":token_a})).unwrap_err();
+        assert_eq!(err.data.kind, ddg_agents_proto::rpc::ErrorKind::NotFound, "{method}");
+    }
 
-    let sub: Value = ui
-        .call(
-            "host.msg_subscribe",
-            json!({"session_token": token_b,"session_id":a}),
-        )
-        .unwrap();
-    let channel = sub["channel"].as_u64().unwrap() as u32;
-    let bulk = encode_base64(&vec![b'x'; 65536]);
-    // Four 64-KiB messages exceed the upstream's initial 256-KiB credit once encoded.
-    for _ in 0..4 {
-        let _: Value = process
-            .call(
-                "host.msg_send",
-                json!({"session_token": token_a, "to_session_id": b, "data_b64": bulk}),
-            )
-            .unwrap();
-    }
-    let mut bytes = Vec::new();
-    let mut count = 0;
-    while count < 4 {
-        let data = ui.read_where(|f| f.channel == channel && f.kind == FrameKind::Data);
-        ui.send(Frame::credit(channel, data.payload.len() as u32));
-        bytes.extend_from_slice(&data.payload);
-        while let Some(i) = bytes.iter().position(|b| *b == b'\n') {
-            let message: SessionMessage =
-                serde_json::from_slice(&bytes.drain(..=i).collect::<Vec<_>>()).unwrap();
-            assert_eq!(&message.from_session_id, a);
-            assert_eq!(&message.to_session_id, b);
-            assert!(
-                matches!(message.payload, SessionMessagePayload::Message { data_b64 } if data_b64 == bulk)
-            );
-            count += 1;
-        }
-    }
 
     let attached: TabAttachResult = ui
         .call("host.tab_attach", json!({"tab_id":a,"cols":80,"rows":24}))
@@ -172,20 +124,17 @@ fn messaging_uses_authenticated_ids_and_credit_and_input_does_not_steal_control(
         assert_eq!(code(err), "invalid_params");
     }
     let input = encode_base64(b"external-write\n");
-    let wrong_generation = process.call::<Value>("host.session_write", json!({"session_token":token_b,"session_id":a,"data_b64":input,"expect_run_generation":2})).unwrap_err();
+    let single_line = encode_base64(b"external-write\r");
+    let wrong_generation = process.call::<Value>("host.session_write", json!({"session_token":token_b,"session_id":a,"data_b64":single_line,"expect_run_generation":2})).unwrap_err();
     assert_eq!(code(wrong_generation), "generation_mismatch");
-    let written: Value = process.call("host.session_write", json!({"session_token":token_b,"session_id":a,"data_b64":input,"expect_run_generation":1,"from_session_id":a})).unwrap();
+    let shell = process.call::<Value>("host.session_write", json!({"session_token":token_b,"session_id":a,"data_b64":single_line,"expect_run_generation":1})).unwrap_err();
+    assert_eq!(code(shell), "permission_denied");
+    let denied = process.call::<Value>("host.tab_write", json!({"tab_id":a,"data_b64":input})).unwrap_err();
+    assert_eq!(code(denied), "permission_denied");
+    let written: Value = sb.connect().call("host.tab_write", json!({"tab_id":a,"data_b64":input})).unwrap();
     assert_eq!(written["byte_len"], 15);
-    let external =
-        ui.read_where(|f| control_note(f).is_some_and(|n| n["method"] == "host.external_input"));
-    let metadata = control_note(&external).unwrap();
-    assert_eq!(metadata["params"]["from_session_id"], *b);
-    assert_eq!(metadata["params"]["session_id"], *a);
-    assert_eq!(metadata["params"]["byte_len"], 15);
-    assert_eq!(metadata["params"]["is_remote"], false);
-    assert!(
-        !metadata.to_string().contains("external-write") && !metadata.to_string().contains(&input)
-    );
+    let external = ui.read_where(|f| control_note(f).is_some_and(|n| n["method"] == "host.external_input"));
+    assert_eq!(control_note(&external).unwrap()["params"]["from_session_id"], "operator");
     let readonly: TabAttachResult = process
         .call("host.tab_attach", json!({"tab_id":a,"cols":80,"rows":24}))
         .unwrap();
@@ -213,8 +162,8 @@ fn messaging_uses_authenticated_ids_and_credit_and_input_does_not_steal_control(
         code(
             process
                 .call::<Value>(
-                    "host.msg_recv",
-                    json!({"session_token":token_b,"max_messages":1,"wait_ms":0})
+                    "host.session_list",
+                    json!({"session_token":token_b})
                 )
                 .unwrap_err()
         ),

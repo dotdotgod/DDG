@@ -488,73 +488,6 @@ pub enum PtyEvent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SessionSendParams {
-    /// Destination mailbox, distinct from the exited session in a system notification.
-    pub to_session_id: String,
-    pub from_session_id: String,
-    pub from_host_id: String,
-    pub is_remote: bool,
-    #[serde(flatten)]
-    pub payload: SessionMessagePayload,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SessionSendResult {
-    pub message_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SessionRecvParams {
-    pub session_id: String,
-    pub max_messages: u32,
-    pub wait_ms: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SessionRecvResult {
-    pub messages: Vec<SessionMessage>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SessionMessage {
-    pub message_id: String,
-    /// Destination session.
-    pub to_session_id: String,
-    pub from_session_id: String,
-    pub from_host_id: String,
-    pub is_remote: bool,
-    #[serde(flatten)]
-    pub payload: SessionMessagePayload,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum SessionMessagePayload {
-    Message {
-        /// Canonical RFC 4648 base64; at most 65536 decoded bytes.
-        data_b64: String,
-    },
-    SessionExited {
-        session_id: String,
-        room_id: String,
-        run_generation: u64,
-        exit_code: Option<i32>,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SessionInboxSubscribeParams {
-    pub session_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SessionInboxSubscribeResult {
-    /// Nonzero 9-byte framed channel carrying credit-controlled NDJSON SessionMessage records.
-    #[schemars(range(min = 1))]
-    pub channel: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionReadScreenParams {
     pub session_id: String,
     #[schemars(range(min = 1, max = 2000))]
@@ -711,27 +644,6 @@ mod tests {
     }
 
     #[test]
-    fn session_send_round_trips_message_and_exit_payloads() {
-        let message = json!({
-            "to_session_id": "ses_00000000000000000000000002",
-            "from_session_id": "ses_00000000000000000000000001",
-            "from_host_id": "test", "is_remote": false,
-            "kind": "message", "data_b64": "Zg==",
-        });
-        let exit = json!({
-            "to_session_id": "ses_00000000000000000000000002",
-            "from_session_id": "ses_00000000000000000000000001",
-            "from_host_id": "test", "is_remote": false,
-            "kind": "session_exited", "session_id": "ses_00000000000000000000000001",
-            "room_id": "rm_bg_test", "run_generation": 2, "exit_code": 0,
-        });
-        for wire in [message, exit] {
-            let send: SessionSendParams = serde_json::from_value(wire.clone()).unwrap();
-            assert_eq!(json!(send), wire);
-        }
-    }
-
-    #[test]
     fn session_write_input_accepts_missing_or_explicit_generation() {
         let mut wire = json!({
             "session_id": "ses_00000000000000000000000002", "data_b64": "Zg==",
@@ -743,39 +655,5 @@ mod tests {
         wire["expect_run_generation"] = json!(2);
         let write: SessionWriteInputParams = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(json!(write), wire);
-    }
-
-    #[test]
-    fn session_mailbox_can_distinguish_messages_from_system_exits() {
-        let normal = json!({
-            "message_id": "msg_00000000000000000000000001",
-            "to_session_id": "ses_00000000000000000000000002",
-            "from_session_id": "ses_00000000000000000000000001",
-            "from_host_id": "test", "is_remote": false,
-            "kind": "message", "data_b64": "Zg==",
-        });
-        let mut exit = normal.clone();
-        let fields = exit.as_object_mut().unwrap();
-        fields.remove("data_b64");
-        fields.extend(
-            json!({
-                "kind": "session_exited", "session_id": "ses_00000000000000000000000001",
-                "room_id": "rm_bg_test", "run_generation": 2, "exit_code": 0,
-            })
-            .as_object()
-            .unwrap()
-            .clone(),
-        );
-        let inbox = json!({"messages": [normal, exit]});
-        let received: SessionRecvResult = serde_json::from_value(inbox.clone()).unwrap();
-        assert!(matches!(
-            &received.messages[0].payload,
-            SessionMessagePayload::Message { .. }
-        ));
-        assert!(matches!(
-            &received.messages[1].payload,
-            SessionMessagePayload::SessionExited { .. }
-        ));
-        assert_eq!(json!(received), inbox);
     }
 }

@@ -9,7 +9,6 @@ const CROCKFORD: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 const ROOM_PREFIX: &str = "rm_";
 const BACKGROUND_ROOM_PREFIX: &str = "rm_bg_";
 const SESSION_PREFIX: &str = "ses_";
-const MESSAGE_PREFIX: &str = "msg_";
 
 #[derive(Debug)]
 pub enum IdError {
@@ -181,8 +180,14 @@ pub fn generate_session_id() -> Result<String, IdError> {
     generate_id(SESSION_PREFIX)
 }
 
-pub fn generate_message_id() -> Result<String, IdError> {
-    generate_id(MESSAGE_PREFIX)
+pub const BROWSER_PREFIX: &str = "brw_";
+
+pub fn generate_browser_id() -> Result<String, IdError> {
+    generate_id(BROWSER_PREFIX)
+}
+
+pub fn parse_browser_id(id: &str) -> Result<u128, IdError> {
+    parse_id(id, BROWSER_PREFIX)
 }
 
 pub fn parse_standard_room_id(id: &str) -> Result<u128, IdError> {
@@ -191,10 +196,6 @@ pub fn parse_standard_room_id(id: &str) -> Result<u128, IdError> {
 
 pub fn parse_session_id(id: &str) -> Result<u128, IdError> {
     parse_id(id, SESSION_PREFIX)
-}
-
-pub fn parse_message_id(id: &str) -> Result<u128, IdError> {
-    parse_id(id, MESSAGE_PREFIX)
 }
 
 fn validate_host_prefix(prefix: &str) -> Result<(), IdError> {
@@ -275,7 +276,6 @@ mod tests {
                 parse_standard_room_id as fn(&str) -> Result<u128, IdError>,
             ),
             ("ses_", parse_session_id),
-            ("msg_", parse_message_id),
         ] {
             let early = generate_id_at(prefix, 1, |b| {
                 b.fill(255);
@@ -313,11 +313,9 @@ mod tests {
         for _ in 0..256 {
             let room = generate_room_id().unwrap();
             let session = generate_session_id().unwrap();
-            let message = generate_message_id().unwrap();
             assert!(parse_standard_room_id(&room).is_ok());
             assert!(parse_session_id(&session).is_ok());
-            assert!(parse_message_id(&message).is_ok());
-            assert!(all.insert(room) && all.insert(session) && all.insert(message));
+            assert!(all.insert(room) && all.insert(session));
         }
     }
 

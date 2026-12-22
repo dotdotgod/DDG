@@ -1,8 +1,8 @@
 use crate::{
     ApiCode, Error, Result, Secret,
-    origin::{Audience, Origin},
+    origin::{Audience, DEFAULT_BROWSER_ORIGIN, DEFAULT_CLOUD_ORIGIN, Origin},
 };
-use reqwest::{Method, StatusCode};
+use reqwest::{Method, StatusCode, header::CONTENT_LENGTH};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::time::Duration;
 use url::Url;
@@ -24,7 +24,6 @@ impl Client {
             )
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(10))
             .build()
             .map_err(|_| Error::Transport)?;
         Ok(Self { origin, http })
@@ -34,17 +33,20 @@ impl Client {
         &self.origin
     }
 
-    pub async fn system_meta(&self) -> Result<crate::mesh::SystemMeta> {
-        self.send::<()>(Method::GET, "/v1/system/meta", None, None)
-            .await?
-            .json(200)
-            .await
+    pub fn machines_url(&self) -> Result<Url> {
+        self.browser_url("/machines", "/machines")
     }
 
     pub(crate) fn browser_url(&self, raw: &str, path: &str) -> Result<Url> {
-        let base = Url::parse(self.origin.as_str()).map_err(|_| Error::Protocol)?;
+        let default_origin = Origin::parse(DEFAULT_CLOUD_ORIGIN)?;
+        let browser_origin = if self.origin == default_origin {
+            Origin::parse(DEFAULT_BROWSER_ORIGIN)?
+        } else {
+            self.origin.clone()
+        };
+        let base = Url::parse(browser_origin.as_str()).map_err(|_| Error::Protocol)?;
         let url = base.join(raw).map_err(|_| Error::Protocol)?;
-        if Origin::from_url(&url).ok().as_ref() != Some(&self.origin)
+        if Origin::from_url(&url).as_ref() != Ok(&browser_origin)
             || url.path() != path
             || url.fragment().is_some()
         {
@@ -60,6 +62,23 @@ impl Client {
         body: Option<&B>,
         auth: Option<(&Audience, &Secret)>,
     ) -> Result<Wire> {
+        let is_post = method == Method::POST;
+        let mut request = self.request(method, path, auth)?.timeout(Duration::from_secs(10));
+        if let Some(body) = body {
+            request = request.json(body);
+        } else if is_post {
+            request = request.header(CONTENT_LENGTH, "0");
+        }
+        let response = request.send().await.map_err(|_| Error::Transport)?;
+        Ok(Wire(response))
+    }
+
+    pub(crate) fn request(
+        &self,
+        method: Method,
+        path: &str,
+        auth: Option<(&Audience, &Secret)>,
+    ) -> Result<reqwest::RequestBuilder> {
         let url = Url::parse(&format!("{}{path}", self.origin)).map_err(|_| Error::Protocol)?;
         if Origin::from_url(&url)? != self.origin {
             return Err(Error::Audience);
@@ -76,11 +95,69 @@ impl Client {
             })?;
             request = request.bearer_auth(token.raw());
         }
-        if let Some(body) = body {
-            request = request.json(body);
+        Ok(request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn production_browser_links_use_only_the_browser_origin() {
+        let client =
+            Client::new(Origin::parse("https://agent-api.dotdotgod.com:443").unwrap()).unwrap();
+        for path in ["/auth/device", "/auth/authorize", "/machines/enroll"] {
+            let relative = format!("{path}?code=fixture");
+            let absolute = format!("https://agent.dotdotgod.com{relative}");
+            for raw in [&relative, &absolute] {
+                assert_eq!(client.browser_url(raw, path).unwrap().as_str(), absolute);
+            }
         }
-        let response = request.send().await.map_err(|_| Error::Transport)?;
-        Ok(Wire(response))
+        assert_eq!(
+            client.machines_url().unwrap().as_str(),
+            "https://agent.dotdotgod.com/machines"
+        );
+        for raw in [
+            "https://agent-api.dotdotgod.com/auth/device",
+            "//agent.dotdotgod.com.example/auth/device",
+            "https://agent.dotdotgod.com:8443/auth/device",
+            "http://agent.dotdotgod.com/auth/device",
+            "https://user@agent.dotdotgod.com/auth/device",
+            "/auth/device#fragment",
+            "/auth/authorize",
+        ] {
+            assert_eq!(
+                client.browser_url(raw, "/auth/device"),
+                Err(Error::Protocol)
+            );
+        }
+    }
+
+    #[test]
+    fn custom_browser_links_keep_the_configured_origin() {
+        for origin in [
+            "http://localhost:8084",
+            "https://agent-api.dotdotgod.com:8443",
+            "https://agent.dotdotgod.com",
+        ] {
+            let client = Client::new(Origin::parse(origin).unwrap()).unwrap();
+            let absolute = format!("{origin}/auth/device");
+            for raw in ["/auth/device", absolute.as_str()] {
+                assert_eq!(
+                    client.browser_url(raw, "/auth/device").unwrap().as_str(),
+                    absolute
+                );
+            }
+            assert_eq!(
+                client.machines_url().unwrap().as_str(),
+                format!("{origin}/machines")
+            );
+            assert_eq!(
+                client.browser_url("https://wrong.example/auth/device", "/auth/device"),
+                Err(Error::Protocol)
+            );
+        }
     }
 }
 
@@ -129,13 +206,8 @@ impl Wire {
         if self.status() != expected {
             return Err(self.error().await);
         }
-        self.0.json().await.map_err(|e| {
-            if e.is_timeout() {
-                Error::Transport
-            } else {
-                Error::Protocol
-            }
-        })
+        let bytes = self.0.bytes().await.map_err(|_| Error::Transport)?;
+        serde_json::from_slice(&bytes).map_err(|_| Error::Protocol)
     }
 
     pub async fn no_content(self) -> Result<()> {

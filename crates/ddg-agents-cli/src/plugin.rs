@@ -12,10 +12,7 @@ use ddg_agents_proto::{
     },
     rpc::{JSONRPC_VERSION, Request, Response, RpcError},
 };
-use ddg_agents_transport::{
-    HostProfile, HostTransport, RemotePlatform,
-    remote_plugin::{AdminError, Operation, PinnedPluginSsh},
-};
+use ddg_agents_transport::{HostProfile, HostTransport};
 use ddg_agents_update::{
     archive::{ExtractPolicy, extract_tar_gz_with_policy, extract_zip_with_policy},
     config::RepoSlug,
@@ -145,7 +142,7 @@ pub async fn run(args: &Args<'_>, out: Output) -> Result {
         None
     };
 
-    let config = crate::load_selected_config(args, &config_path(args)?).await?;
+    let config = crate::load_config(&config_path(args)?)?;
     if args.action == PluginLs {
         let mut results = Vec::new();
         let mut errors = Vec::new();
@@ -191,7 +188,7 @@ pub async fn run(args: &Args<'_>, out: Output) -> Result {
     }
 
     let host = profile(&config, args.host.unwrap_or("local"))?;
-    let target = AdminTarget::new(host, args.action)?;
+    let target = AdminTarget::new(host)?;
     let params = || NameParams { name: name.into() };
     let value: Value = match args.action {
         PluginLink => link(&target, host, name).await?,
@@ -203,9 +200,9 @@ pub async fn run(args: &Args<'_>, out: Output) -> Result {
         }
         PluginTrust => trust(&target, host, name).await?,
         PluginInstall => install(&target, host, name).await?,
-        PluginReload => target.call(Operation::Reload, params()).await?,
-        PluginRevoke => target.call(Operation::Revoke, params()).await?,
-        PluginUninstall => target.call(Operation::Uninstall, params()).await?,
+        PluginReload => target.call("admin.plugin_reload", params()).await?,
+        PluginRevoke => target.call("admin.plugin_revoke", params()).await?,
+        PluginUninstall => target.call("admin.plugin_uninstall", params()).await?,
         _ => unreachable!(),
     };
     show(out, &value, || format!("{}\n", line(&value)))
@@ -284,65 +281,34 @@ fn show_list(out: Output, results: Vec<HostPlugins>, errors: Vec<HostError>) -> 
     })
 }
 
-enum AdminTarget<'a> {
-    Local { path: PathBuf, pin: Option<&'a str> },
-    Ssh(PinnedPluginSsh<'a>),
+struct AdminTarget<'a> {
+    path: PathBuf,
+    pin: Option<&'a str>,
 }
 
 impl<'a> AdminTarget<'a> {
-    fn new(host: &'a HostProfile, action: crate::Action) -> Result<Self> {
-        match &host.transport {
-            HostTransport::CloudMesh { .. } => Err(Error::new("host_security_blocked", "plugin administration requires local or SSH access")),
-            HostTransport::Local { sock_path } => {
-                let path = match sock_path {
-                    Some(path) => Path::new(path).with_file_name("host-admin.sock"),
-                    None => ddg_agents_os::paths::run_dir()?.join("host-admin.sock"),
-                };
-                Ok(Self::Local {
-                    path,
-                    pin: host.expected_host_id.as_deref(),
-                })
-            }
-            HostTransport::Ssh { .. }
-                if matches!(
-                    action,
-                    crate::Action::PluginLink | crate::Action::PluginUnlink
-                ) =>
-            {
-                Err(Error::new(
-                    "host_security_blocked",
-                    "plugin link and unlink are local only",
-                ))
-            }
-            HostTransport::Ssh { .. } => Ok(Self::Ssh(PinnedPluginSsh::new(host)?)),
-            HostTransport::ContainerSsh { .. } | HostTransport::DockerExec { .. } => {
-                Err(Error::new(
-                    "container_plugin_install_unsupported",
-                    "manage container plugins in the image, not in place",
-                ))
-            }
-        }
+    fn new(host: &'a HostProfile) -> Result<Self> {
+        let HostTransport::Local { sock_path } = &host.transport else {
+            return Err(Error::new("host_security_blocked", "plugin administration requires local access"));
+        };
+        let path = match sock_path {
+            Some(path) => Path::new(path).with_file_name("host-admin.sock"),
+            None => ddg_agents_os::paths::run_dir()?.join("host-admin.sock"),
+        };
+        Ok(Self { path, pin: host.expected_host_id.as_deref() })
     }
 
     fn local(&self) -> &Path {
-        let Self::Local { path, .. } = self else {
-            unreachable!()
-        };
-        path
+        &self.path
     }
 
-    async fn call<T: DeserializeOwned>(&self, op: Operation, params: impl Serialize) -> Result<T> {
-        match self {
-            Self::Local { path, pin } => local_admin(path, *pin, op.rpc(), params, None).await,
-            Self::Ssh(ssh) => Ok(serde_json::from_value(
-                ssh.call(op, params).await.map_err(remote_error)?,
-            )?),
-        }
+    async fn call<T: DeserializeOwned>(&self, method: &str, params: impl Serialize) -> Result<T> {
+        local_admin(&self.path, self.pin, method, params, None).await
     }
 
     async fn inspect(&self, host: &HostProfile, name: &str) -> Result<InspectReadonlyResult> {
         let old: InspectReadonlyResult = self
-            .call(Operation::InspectReadonly, NameParams { name: name.into() })
+            .call("admin.plugin_inspect_readonly", NameParams { name: name.into() })
             .await?;
         if host
             .expected_host_id
@@ -358,19 +324,7 @@ impl<'a> AdminTarget<'a> {
     }
 
     async fn install(&self, params: &ReleaseInstallParams, asset: &[u8]) -> Result<AckResult> {
-        let ack = match self {
-            Self::Local { path, .. } => {
-                local_admin(
-                    path,
-                    None,
-                    "admin.plugin_release_install",
-                    params,
-                    Some(asset),
-                )
-                .await?
-            }
-            Self::Ssh(ssh) => ssh.install(params, asset).await.map_err(remote_error)?,
-        };
+        let ack: AckResult = local_admin(&self.path, None, "admin.plugin_release_install", params, Some(asset)).await?;
         if !ack.ok {
             return Err(commit_uncertain());
         }
@@ -380,18 +334,6 @@ impl<'a> AdminTarget<'a> {
 
 fn commit_uncertain() -> Error {
     Error::new("commit_uncertain", "plugin install outcome is unknown")
-}
-
-fn remote_error(error: AdminError) -> Error {
-    match error {
-        AdminError::Rpc(error) => rpc_error(error),
-        AdminError::Dial(error) => error.into(),
-        AdminError::InvalidResponse => Error::new(
-            "unavailable",
-            "plugin-admin SSH command failed or returned an invalid response",
-        ),
-        AdminError::CommitUncertain => commit_uncertain(),
-    }
 }
 
 fn admin_request(id: u64, method: &str, params: impl Serialize) -> Result<Vec<u8>> {
@@ -541,7 +483,7 @@ async fn link(target: &AdminTarget<'_>, host: &HostProfile, dir: &str) -> Result
 
 async fn trust(target: &AdminTarget<'_>, host: &HostProfile, name: &str) -> Result<Value> {
     let response: Value = target
-        .call(Operation::TrustPrepare, NameParams { name: name.into() })
+        .call("admin.plugin_trust_prepare", NameParams { name: name.into() })
         .await?;
     let stage_id = response["stage_id"].as_str().map(str::to_owned);
     let result = async {
@@ -561,7 +503,7 @@ async fn trust(target: &AdminTarget<'_>, host: &HostProfile, name: &str) -> Resu
         )?;
         target
             .call(
-                Operation::TrustCommit,
+                "admin.plugin_trust_commit",
                 TrustCommitParams {
                     stage_id: prepared.stage_id.clone(),
                     expected_tree_sha256: prepared.package_tree_sha256,
@@ -573,7 +515,7 @@ async fn trust(target: &AdminTarget<'_>, host: &HostProfile, name: &str) -> Resu
     .await;
     if let Err(mut error) = result {
         if let Some(stage_id) = stage_id
-            && let Err(abort) = target.call::<Value>(Operation::StageAbort, StageAbortParams { stage_id }).await
+            && let Err(abort) = target.call::<Value>("admin.plugin_stage_abort", StageAbortParams { stage_id }).await
         {
             error
                 .message
@@ -671,11 +613,7 @@ impl Approval<'_> {
             stderr,
             "Target Host: {} ({}, host_id: {}, prior state: {})",
             line(&host.id),
-            if matches!(host.transport, HostTransport::Local { .. }) {
-                "local"
-            } else {
-                "pinned SSH"
-            },
+            "local",
             line(&old.host_id),
             line(expected)
         )?;
@@ -941,7 +879,6 @@ async fn prepare_release(
         ));
     }
 
-    // A platform-neutral release needs no SSH probe at all.
     let platform = if declaration
         .assets
         .iter()
@@ -1110,15 +1047,9 @@ async fn install_from(
 ) -> Result<Value> {
     let prepared = prepare_release(
         spec,
-        async || match target {
-            AdminTarget::Ssh(ssh) => ssh.platform().await.map_err(remote_error),
-            AdminTarget::Local { .. } => match (std::env::consts::OS, std::env::consts::ARCH) {
-                ("windows", "x86_64") => Ok("windows-x86_64"),
-                ("windows", "aarch64") => Ok("windows-aarch64"),
-                _ => RemotePlatform::current()
-                    .map(|p| p.slug())
-                    .ok_or_else(|| invalid_release("unsupported local plugin platform")),
-            },
+        async || match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("windows", "aarch64") => Ok("windows-aarch64"),
+            _ => crate::update::local_platform().ok_or_else(|| invalid_release("unsupported local plugin platform")),
         },
         fetch,
     )

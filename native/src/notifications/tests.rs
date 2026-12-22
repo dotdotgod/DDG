@@ -16,6 +16,8 @@ mod tracker {
     const TAB: &str = "ses_00000000000000000000000001";
     const META: NotificationTab<'_> = NotificationTab {
         has_agent_profile: false,
+        runtime_agent: None,
+        legacy_activity: true,
         profile_label: None,
         alias: Some("Build"),
         host_label: "Local",
@@ -165,6 +167,29 @@ mod tracker {
                     .is_some(),
                 "{kind:?}"
             );
+        }
+    }
+
+    #[test]
+    fn notifications_recognize_unprofiled_runtime_but_ignore_stale_osc_after_it_vanishes() {
+        use ddg_agents_proto::terminal::ForegroundHint;
+        let mut tracker = seeded();
+        let runtime = NotificationTab { runtime_agent: Some("pi"), legacy_activity: false, ..META };
+        let mut done = activity(1, Some(Done), false);
+        let foreground = |comm: &str, script: Option<&str>| Some(ForegroundHint {
+            pid: 42, comm: comm.into(), script_hint: script.map(str::to_owned),
+        });
+        done.foreground = foreground("node", Some("pi"));
+        let candidate = tracker.on_activity_changed(HOST, IDENTITY, runtime, &done).unwrap();
+        let NotificationEffect::Os(payload) = route_notification(candidate, false, false, NotificationPrefs::default()) else {
+            panic!("OS notification expected");
+        };
+        assert_eq!(payload.title, "Done: Pi");
+        let not_legacy = NotificationTab { legacy_activity: false, ..META };
+        for (seq, foreground) in [(2, None), (3, foreground("node", None)), (4, foreground("zsh", None))] {
+            let mut stale = activity(seq, Some(Blocked), true);
+            stale.foreground = foreground;
+            assert!(tracker.on_activity_changed(HOST, IDENTITY, not_legacy, &stale).is_none());
         }
     }
 
@@ -532,9 +557,6 @@ mod tracker {
         fn window_active(&self) -> bool {
             true
         }
-        fn machine_installing(&self) -> bool {
-            false
-        }
         fn is_tab_visible_and_active(&self, _: &str, _: &str) -> bool {
             false
         }
@@ -542,6 +564,7 @@ mod tracker {
             &self,
             _: &str,
             _: &str,
+            _: Option<&TabActivity>,
         ) -> Option<super::super::NotificationTabInfo> {
             None
         }
@@ -655,9 +678,9 @@ mod integration {
     use crate::tests::{room_rec, split_room_rec, tab_rec};
     use crate::{
         ActiveOverlay, AgentTooltip, BridgeEvent, BridgeMessage, Catalog, ConnectionState,
-        ControlMode, Desktop, HostBridge, HostProfile, MachineModal, MachineView, RenameTarget,
+        ControlMode, Desktop, HostBridge, HostProfile, MachineView, RenameTarget,
         RoomKey, RoomKind, RoomRecord, RoomVisibility, SettingsModal, SettingsTab, TabActivity,
-        TabRuntimeState, TestState, UiPrefs, Vt,
+        TabRuntimeState, UiPrefs, Vt,
     };
     use ddg_agents_proto::terminal::{AgentState, AgentStatus};
     use gpui::{AppContext, Context, TestAppContext, Window};
@@ -1048,25 +1071,12 @@ mod integration {
             assert_eq!((peek.room.as_str(), peek.tab.mode, peek.claim.is_none()), (HIDDEN_ROOM, ControlMode::Readonly, true));
             assert!(d.machine(HOST).unwrap().background.iter().any(|(_, t)| t.id == tab_id(5)));
             let selection = (d.active_host_id.clone(), d.active_room_id.clone());
-            let mut install = MachineModal::new_add();
-            install.label = "unsaved machine data".into();
-            install.test_state = TestState::Installing {
-                req_id: 2,
-                progress: crate::InstallProgress::preparing(),
-            };
-            let mut settings = SettingsModal::new(SettingsTab::Machines);
-            settings.machine_form = Some(install);
+            let settings = SettingsModal::new(SettingsTab::Machines);
             d.active_overlay = Some(ActiveOverlay::SettingsModal(Box::new(settings)));
-            click(d, target(HOST, 6), window, cx);
-            assert!(d.notice.is_some());
-            assert_eq!(d.any_machine_modal().unwrap().label, "unsaved machine data");
-            assert!(d.peek.is_some());
-            assert_eq!((d.active_host_id.clone(), d.active_room_id.clone()), selection);
-            d.any_machine_modal_mut().unwrap().test_state = TestState::Idle;
             d.notice = None;
             click(d, target(HOST, 404), window, cx);
             assert!(d.notice.is_some());
-            assert_eq!(d.any_machine_modal().unwrap().label, "unsaved machine data");
+            assert!(d.settings_modal().is_some());
             d.active_overlay = None;
             let room = d.active_room_id.clone().unwrap();
             d.open_rename(RenameTarget::Room(RoomKey { host_id: HOST.into(), room_id: room }), "unsaved rename".into(), window, cx);
@@ -1109,6 +1119,15 @@ mod integration {
     fn h04_notification_settings_commit_before_request_and_show_unavailable(
         cx: &mut TestAppContext,
     ) {
+        struct UnavailableSound;
+        impl super::super::platform::AlertSoundSink for UnavailableSound {
+            fn play(&self) {
+                panic!("sound must not play from Settings");
+            }
+            fn supported(&self) -> bool {
+                false
+            }
+        }
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("ui.json");
         let (view, cx) = desktop(cx);
@@ -1127,6 +1146,25 @@ mod integration {
         cx.run_until_parked();
         click_settings_control(cx, "settings-tab-notifications");
         assert!(os.refreshes.get() >= 1);
+        cx.simulate_resize(gpui::size(gpui::px(720.), gpui::px(600.)));
+        cx.update(|window, app| {
+            view.update(app, |d, cx| {
+                d.apply_ui_scale(crate::UiScale::from_percent(150), window, cx);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        let aligned = cx.debug_bounds("settings-notif-os-toggle-choices").unwrap();
+        for id in [
+            "settings-notif-inapp-toggle-choices",
+            "settings-notif-sound-toggle-choices",
+        ] {
+            let choices = cx.debug_bounds(id).unwrap();
+            assert_eq!(
+                (choices.left(), choices.right()),
+                (aligned.left(), aligned.right())
+            );
+        }
         cx.update(|window, app| {
             view.update(app, |d, cx| {
                 d.on_platform_notification(
@@ -1138,6 +1176,7 @@ mod integration {
         });
         click_settings_control(cx, "settings-notif-os-toggle");
         assert_eq!(os.requests.get(), 0);
+        assert!(cx.debug_bounds("settings-notif-save-notice").is_some());
         cx.update(|_, app| {
             view.update(app, |d, _| {
                 assert!(!d.scale.ui_prefs.notifications.background_os && d.notice.is_some());
@@ -1161,10 +1200,16 @@ mod integration {
                     cx,
                 );
                 assert!(d.scale.ui_prefs.notifications.background_os);
+                d.notifications.alert_sound_sink = Box::new(UnavailableSound);
+                cx.notify();
             })
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("settings-notif-os-status").is_some());
+        assert!(
+            cx.debug_bounds("settings-notif-sound-unavailable")
+                .is_some()
+        );
         assert!(
             cx.debug_bounds("settings-notif-permission-action")
                 .is_none()

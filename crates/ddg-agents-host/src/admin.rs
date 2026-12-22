@@ -149,7 +149,7 @@ const HEADER_LIMIT: u64 = 16 * 1024;
 const ASSET_LIMIT: u64 = 64 * 1024 * 1024;
 const ASSET_IDLE: Duration = Duration::from_secs(10);
 const ASSET_TOTAL: Duration = Duration::from_secs(120);
-const BIND_HELPER: &str = "plugin_admin_bind";
+const PLUGIN_BIND: &str = "plugin_admin_bind";
 
 pub struct UpdateRequest {
     stream: AsyncStream,
@@ -193,14 +193,14 @@ pub async fn handle(host: Arc<HostService>, stream: AsyncStream, prepared: Reloa
         reply(reader.get_mut(), request.id, Err(err)).await;
         return None;
     }
-    if request.method == BIND_HELPER {
+    if request.method == PLUGIN_BIND {
         if request.params["expected_host_id"].as_str() != Some(&host.host_id) {
             reply(reader.get_mut(), request.id, Err(host_mismatch())).await;
             return None;
         }
         reply(reader.get_mut(), request.id, Ok(json!({"host_id": host.host_id}))).await;
         request = header(&mut reader).await?;
-        if !helper_method_allowed(&request.method) {
+        if !bound_plugin_method_allowed(&request.method) {
             reply(reader.get_mut(), request.id, Err(denied())).await;
             return None;
         }
@@ -209,7 +209,17 @@ pub async fn handle(host: Arc<HostService>, stream: AsyncStream, prepared: Reloa
         "prepare_reload" => prepare_reload(&host, &prepared, &cloud, &mesh).await,
         method if method.starts_with("mesh.") => mesh.request(method, &request.params).await,
         "cloud.status" | "cloud.enroll_begin" | "cloud.enroll_complete" | "cloud.heartbeat_now" | "cloud.local_clear" => {
-            cloud.request(&request.method, &request.params).await
+            let mut result = cloud.request(&request.method, &request.params).await;
+            if request.method == "cloud.enroll_complete" && let Ok(record) = &mut result
+                && record["status"] == "enrolled"
+            {
+                // Enrollment is already committed; report listener failure separately.
+                record["remoteAccess"] = match mesh.request("mesh.enrollment_default", &request.params).await {
+                    Ok(access) => access["enabled"].clone(),
+                    Err(_) => serde_json::Value::Null,
+                };
+            }
+            result
         }
         "abort_reload" => {
             prepared.lock().await.take();
@@ -459,101 +469,19 @@ pub async fn handle_update(
     Ok(done)
 }
 
-const HELPER_METHODS: &[(&str, &str)] = &[
-    ("inspect-readonly", "admin.plugin_inspect_readonly"),
-    ("release-install", "admin.plugin_release_install"),
-    ("trust-prepare", "admin.plugin_trust_prepare"),
-    ("trust-commit", "admin.plugin_trust_commit"),
-    ("stage-abort", "admin.plugin_stage_abort"),
-    ("reload", "admin.plugin_reload"),
-    ("revoke", "admin.plugin_revoke"),
-    ("uninstall", "admin.plugin_uninstall"),
+const BOUND_PLUGIN_METHODS: &[&str] = &[
+    "admin.plugin_inspect_readonly",
+    "admin.plugin_release_install",
+    "admin.plugin_trust_prepare",
+    "admin.plugin_trust_commit",
+    "admin.plugin_stage_abort",
+    "admin.plugin_reload",
+    "admin.plugin_revoke",
+    "admin.plugin_uninstall",
 ];
 
-fn helper_method_allowed(method: &str) -> bool {
-    HELPER_METHODS.iter().any(|(_, rpc)| *rpc == method)
-}
-
-// Fixed command line; stdin is one NDJSON params object plus the optional exact-length body.
-pub fn run_helper(args: &[String]) -> io::Result<()> {
-    use std::io::{BufRead, BufReader as SyncReader};
-    let error = crate::cli::error;
-    let [operation, flag, expected_host_id] = args else {
-        return Err(error(RpcError::invalid_params("usage: plugin-admin <operation> --expected-host-id <id>")));
-    };
-    let method = HELPER_METHODS.iter().find(|(op, _)| op == operation)
-        .filter(|_| flag == "--expected-host-id" && !expected_host_id.is_empty())
-        .map(|(_, method)| *method)
-        .ok_or_else(|| error(RpcError::invalid_params("invalid plugin-admin operation or expected host ID")))?;
-    let socket_path = ddg_agents_os::paths::run_dir()?.join(SOCKET_NAME);
-    let mut socket = ddg_agents_os::ipc::connect(&socket_path).map_err(|e| {
-        if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) {
-            error(RpcError::with_code(ErrorKind::Unavailable, "host_not_running", "no running admin daemon", None))
-        } else {
-            e
-        }
-    })?;
-    socket.set_read_timeout(Some(ASSET_TOTAL + ASSET_IDLE))?;
-    socket.set_write_timeout(Some(ASSET_IDLE))?;
-    fn send_request(socket: &mut impl Write, req: &Request) -> io::Result<()> {
-        let mut bytes = serde_json::to_vec(req)?;
-        bytes.push(b'\n');
-        if bytes.len() as u64 > HEADER_LIMIT {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "plugin-admin header too large"));
-        }
-        socket.write_all(&bytes)
-    }
-    fn read_response(socket: &mut impl Read, id: u64, limit: u64) -> io::Result<Response> {
-        let mut line = String::new();
-        SyncReader::new(socket).take(limit).read_line(&mut line)?;
-        let response: Response = serde_json::from_str(&line)?;
-        if !line.ends_with('\n') || response.id != id
-            || response.jsonrpc != ddg_agents_proto::rpc::JSONRPC_VERSION {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid plugin-admin response"));
-        }
-        Ok(response)
-    }
-
-    let mut input = io::stdin().lock();
-    let mut line = String::new();
-    (&mut input).take(HEADER_LIMIT).read_line(&mut line)?;
-    if !line.ends_with('\n') {
-        return Err(error(RpcError::invalid_params("missing or oversized plugin-admin params")));
-    }
-    let params: serde_json::Value = serde_json::from_str(&line)?;
-    let body_size = if method == "admin.plugin_release_install" {
-        let p: ddg_agents_proto::plugin::admin::ReleaseInstallParams = serde_json::from_value(params.clone())?;
-        if &p.expected_host_id != expected_host_id {
-            return Err(error(host_mismatch()));
-        }
-        if !(1..=ASSET_LIMIT).contains(&p.asset_size)
-            || !(p.asset_name.ends_with(".zip") || p.asset_name.ends_with(".tar.gz")) {
-            return Err(error(RpcError::invalid_params("invalid plugin asset length or format")));
-        }
-        p.asset_size
-    } else {
-        0
-    };
-    send_request(&mut socket, &Request::new(1, BIND_HELPER, json!({"expected_host_id": expected_host_id})))?;
-    let bound = read_response(&mut socket, 1, HEADER_LIMIT)?;
-    if let Some(err) = bound.error {
-        return Err(error(err));
-    }
-    if bound.result.as_ref().and_then(|v| v["host_id"].as_str()) != Some(expected_host_id) {
-        return Err(error(host_mismatch()));
-    }
-
-    send_request(&mut socket, &Request::new(2, method, params))?;
-    if body_size != 0 && io::copy(&mut input.take(body_size), &mut socket)? != body_size {
-        return Err(error(RpcError::invalid_params("truncated plugin upload")));
-    }
-    let response = read_response(&mut socket, 2, 4 * 1024 * 1024)?;
-    if let Some(err) = response.error {
-        return Err(error(err));
-    }
-    let mut out = io::stdout().lock();
-    serde_json::to_writer(&mut out, &response.result)?;
-    writeln!(out)
+fn bound_plugin_method_allowed(method: &str) -> bool {
+    BOUND_PLUGIN_METHODS.contains(&method)
 }
 
 fn executable(path: Option<&str>) -> io::Result<&Path> {
@@ -753,9 +681,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cloud_admin_is_never_forwarded_by_plugin_helper() {
+    fn bound_plugin_connection_rejects_cloud_admin() {
         for method in ["cloud.status", "cloud.enroll_begin", "cloud.enroll_complete", "cloud.heartbeat_now", "cloud.local_clear"] {
-            assert!(!helper_method_allowed(method));
+            assert!(!bound_plugin_method_allowed(method));
         }
     }
 

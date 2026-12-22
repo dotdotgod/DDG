@@ -40,6 +40,7 @@ pub enum PresetDetectionState {
 pub struct AgentSettingsModal {
     pub path: PathBuf,
     pub config: AgentsConfig,
+    saved_config: AgentsConfig,
     stamp: ConfigStamp,
     presets_at_risk: BTreeSet<String>,
     pub detect_host: String,
@@ -51,6 +52,11 @@ pub struct AgentSettingsModal {
     pub field: Field,
     pub env_key: String,
     pub reveal_env: bool,
+    pub advanced_open: bool,
+    pub env_open: bool,
+    pub policy_open: bool,
+    pub hosts_open: bool,
+    pub host_picker_open: bool,
     pub host: Option<String>,
     pub confirm: Option<Confirm>,
     pub recovery: Option<PathBuf>,
@@ -97,6 +103,7 @@ impl AgentSettingsModal {
         let mut modal = Self {
             path,
             presets_at_risk: registered_preset_ids(&config),
+            saved_config: config.clone(),
             config,
             stamp,
             detect_host: "local".into(),
@@ -108,6 +115,11 @@ impl AgentSettingsModal {
             field: Field::Id,
             env_key: String::new(),
             reveal_env: false,
+            advanced_open: false,
+            env_open: false,
+            policy_open: false,
+            hosts_open: false,
+            host_picker_open: false,
             host: None,
             confirm: None,
             recovery,
@@ -191,16 +203,50 @@ impl AgentSettingsModal {
         self.reload_host_command();
         self.confirm = None;
         self.reveal_env = false;
-        self.field = Field::Id;
+        self.env_key.clear();
+        self.field = if self.profile().is_some() { Field::Name } else { Field::Id };
     }
 
-    pub fn reload_host_command(&mut self) {
-        self.host_command = self
-            .host
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.config != self.saved_config
+            || !self.env_key.is_empty()
+            || self.profile().is_some_and(|profile| self.command != argv_text(&profile.argv))
+            || self.host_command != self.stored_host_command()
+    }
+
+    pub(crate) fn select_profile(&mut self, index: usize) {
+        if index != self.selected && self.commit_fields() {
+            self.select(index);
+            self.error = None;
+        }
+    }
+
+    pub(crate) fn select_host(&mut self, host: Option<String>) {
+        if self.host != host && !self.commit_fields() {
+            return;
+        }
+        if self.host != host {
+            self.host = host;
+            self.reveal_env = false;
+            self.reload_host_command();
+            if matches!(self.field, Field::HostCommand | Field::HostValue(_)) {
+                self.field = Field::Name;
+            }
+            self.error = None;
+        }
+        self.host_picker_open = false;
+    }
+
+    fn stored_host_command(&self) -> String {
+        self.host
             .as_ref()
             .and_then(|host| self.profile()?.host_overrides.get(host)?.argv.as_ref())
             .map(|argv| argv_text(argv))
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    pub fn reload_host_command(&mut self) {
+        self.host_command = self.stored_host_command();
     }
 
     pub fn profile(&self) -> Option<&AgentProfile> {
@@ -263,34 +309,59 @@ impl AgentSettingsModal {
         if self.profile().is_none() {
             return true;
         }
-        let result = split_safe_tokens(&self.command).and_then(|argv| {
-            let override_argv = if self.host_command.trim().is_empty() {
-                None
-            } else {
-                Some(split_safe_tokens(&self.host_command)?)
-            };
-            let profile = self.profile_mut().unwrap();
-            profile.argv = argv;
-            if profile.icon.as_deref() == Some("") {
-                profile.icon = None;
-            }
-            if override_argv.is_some() {
-                if let Some(overridden) = self.host_override() {
-                    overridden.argv = override_argv;
-                }
-            } else if let Some(overridden) = self.host.as_ref().and_then(|host| {
-                self.config.agents[self.selected]
-                    .host_overrides
-                    .get_mut(host)
-            }) {
-                overridden.argv = None;
-            }
-            Ok(())
-        });
-        if result.is_err() {
-            self.error = Some("Invalid launch command format".into());
+        if !self.env_key.is_empty() {
+            self.env_open = true;
+            self.field = Field::EnvKey;
+            self.error = Some("Add the environment variable or clear its name before continuing.".into());
+            return false;
         }
-        result.is_ok()
+        let command = |raw: &str| {
+            let argv = split_safe_tokens(raw)?;
+            if argv.first().is_none_or(String::is_empty) {
+                return Err("Enter an executable".into());
+            }
+            Ok::<_, String>(argv)
+        };
+        let argv = match command(&self.command) {
+            Ok(argv) => argv,
+            Err(reason) => {
+                self.field = Field::Command;
+                self.error = Some(format!("Launch command: {reason}"));
+                return false;
+            }
+        };
+        let override_argv = if self.host_command.trim().is_empty() {
+            None
+        } else {
+            match command(&self.host_command) {
+                Ok(argv) => Some(argv),
+                Err(reason) => {
+                    self.hosts_open = true;
+                    self.host_picker_open = false;
+                    self.field = Field::HostCommand;
+                    let host = self.host.as_deref().unwrap_or_default();
+                    self.error = Some(format!("Launch command for {host}: {reason}"));
+                    return false;
+                }
+            }
+        };
+        let profile = &mut self.config.agents[self.selected];
+        profile.argv = argv;
+        if profile.icon.as_deref() == Some("") {
+            profile.icon = None;
+        }
+        if override_argv.is_some() {
+            if let Some(overridden) = self.host_override() {
+                overridden.argv = override_argv;
+            }
+        } else if let Some(overridden) = self.host.as_ref().and_then(|host| {
+            self.config.agents[self.selected]
+                .host_overrides
+                .get_mut(host)
+        }) {
+            overridden.argv = None;
+        }
+        true
     }
 
     pub fn add(&mut self) {
@@ -340,6 +411,9 @@ impl AgentSettingsModal {
             Ok(stamp) => {
                 self.stamp = stamp;
                 self.presets_at_risk = registered_preset_ids(&self.config);
+                self.saved_config.clone_from(&self.config);
+                self.command = self.profile().map(|p| argv_text(&p.argv)).unwrap_or_default();
+                self.reload_host_command();
                 self.conflict = false;
                 self.error = None;
                 self.saved_hint = true;
@@ -429,6 +503,54 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    #[test]
+    fn dirty_tracks_command_buffers_and_profile_edits_across_selection_and_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agents.json");
+        let mut initial = AgentsConfig::default();
+        initial.agents = ["pi", "codex"].map(|id| find_agent_preset(id).unwrap().to_profile()).into();
+        initial.save(&path, &ConfigStamp::default()).unwrap();
+        let mut modal = AgentSettingsModal::load(path);
+        assert!(!modal.is_dirty());
+        assert!(modal.field == Field::Name);
+        modal.saved_hint = true;
+        modal.reveal_env = true;
+        modal.select_host(Some("remote".into()));
+        assert!(!modal.reveal_env);
+        assert!(!modal.is_dirty());
+        modal.env_key = "NOT_YET_ADDED".into();
+        modal.select_profile(1);
+        assert_eq!(modal.selected, 0);
+        assert_eq!(modal.env_key, "NOT_YET_ADDED");
+        assert!(modal.env_open && modal.field == Field::EnvKey && modal.is_dirty());
+        assert!(modal.save(false).is_none());
+        modal.env_key.clear();
+        modal.host_command = "'not finished".into();
+        modal.select_host(Some("other".into()));
+        modal.select_profile(1);
+        assert_eq!(modal.selected, 0);
+        assert_eq!(modal.host.as_deref(), Some("remote"));
+        assert_eq!(modal.host_command, "'not finished");
+        assert!(modal.hosts_open && modal.field == Field::HostCommand);
+        assert!(modal.error.as_ref().unwrap().contains("remote"));
+        assert!(modal.is_dirty(), "saved_hint must not mask a pending command");
+        modal.host_command = "pi --remote".into();
+        modal.command = "pi --edited".into();
+        modal.select_profile(1);
+        assert_eq!(modal.selected, 1);
+        assert!(modal.is_dirty());
+        modal.select_profile(0);
+        assert_eq!(modal.command, "'pi' '--edited'");
+        assert_eq!(modal.host_command, "'pi' '--remote'");
+        assert!(modal.save(false).is_some());
+        assert!(!modal.is_dirty());
+        modal.field = Field::Name;
+        modal.update_value(false, Some("x"));
+        assert!(modal.is_dirty());
+        modal.update_value(true, None);
+        assert!(!modal.is_dirty(), "editing and restoring content is clean without a save hint");
     }
 
     // UT-NATIVE-02 + R2.

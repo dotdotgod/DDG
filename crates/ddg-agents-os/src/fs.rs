@@ -54,7 +54,7 @@ fn protected_user_only_sddl() {
 
 #[cfg(all(windows, test))]
 mod windows_tests {
-    use super::{create_private_file, ensure_private_dir};
+    use super::{create_private_file, ensure_private_dir, test_temp_path};
     use crate::windows::{LocalAlloc, check, owner_sid, sid_string, user_sid};
     use std::{
         fs::{self, File},
@@ -129,8 +129,7 @@ mod windows_tests {
 
     #[test]
     fn windows_private_file_and_directory_use_a_protected_user_dacl() -> io::Result<()> {
-        let dir = std::env::temp_dir()
-            .join(ddg_agents_proto::id::generate_message_id().map_err(io::Error::other)?);
+        let dir = test_temp_path()?;
         ensure_private_dir(&dir)?;
         let result = (|| {
             let sid = user_sid()?;
@@ -144,8 +143,7 @@ mod windows_tests {
 
     #[test]
     fn windows_ensure_private_dir_tightens_existing_directory() -> io::Result<()> {
-        let dir = std::env::temp_dir()
-            .join(ddg_agents_proto::id::generate_message_id().map_err(io::Error::other)?);
+        let dir = test_temp_path()?;
         fs::create_dir(&dir)?;
         let result = (|| {
             let owner = owner_sid(open_dir(&dir)?.as_raw_handle(), SE_FILE_OBJECT)?;
@@ -329,6 +327,13 @@ pub fn file_identity(file: &File) -> io::Result<(u64, u64)> {
         u64::from(info.dwVolumeSerialNumber),
         (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
     ))
+}
+
+#[cfg(test)]
+pub(crate) fn test_temp_path() -> io::Result<std::path::PathBuf> {
+    let mut nonce = [0; 16];
+    fill_csprng(&mut nonce).map_err(io::Error::other)?;
+    Ok(std::env::temp_dir().join(format!("ddg-test-{:032x}", u128::from_be_bytes(nonce))))
 }
 
 /// Writes and syncs a private temporary file before replacing the destination.

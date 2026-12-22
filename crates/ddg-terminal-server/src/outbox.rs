@@ -48,25 +48,6 @@ impl Conn {
         res
     }
 
-    /// Stage a complete inbox record only when its credit is already available.
-    pub fn try_inbox_data(&self, channel: u32, bytes: &[u8]) -> bool {
-        let mut out = self.outbox.lock().unwrap_or_else(|p| p.into_inner());
-        if self.gone.load(Ordering::SeqCst) {
-            return false;
-        }
-        let Some(s) = out.streams.get_mut(&channel) else {
-            return false;
-        };
-        let room = s.credit.min(MAX_PENDING).saturating_sub(s.pending.len());
-        if bytes.len() > room {
-            return false;
-        }
-        s.pending.extend(bytes);
-        drop(out);
-        self.wake.notify_one();
-        true
-    }
-
     pub fn next_frame(&self) -> Option<Vec<u8>> {
         self.outbox
             .lock()

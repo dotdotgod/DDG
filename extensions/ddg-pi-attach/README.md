@@ -9,7 +9,7 @@ Pi TUI integration candidate, API baseline **Pi 1.8.0**. It holds PNG, JPEG and 
 - **Reload:** the user explicitly invokes Pi `/reload` for an already open conversation (keep any unsent text somewhere safe before entering a command), or opens a new Pi session. Verify the recipient is active before asking for per-batch paste consent. Reload/install is never automatic and never resends or submits a batch.
 - **Uninstall:** revoke the host's approved recipient first, remove only this extension's installed directory via the provisioner, then manually `/reload` or exit the affected Pi session. No release installer/uninstaller or live installation is included here. No `ddg runner-ext` command is assumed.
 
-## Required runtime integration (local, SSH, Docker)
+## Required runtime integration (local and Cloud devices)
 
 There is no production recipient transport, and the default export intentionally does nothing. `register(pi, endpoint)` is the receiving half only. The host-side loader must inject a private, generation-bound, authenticated request/response capability into the approved extension. The loader must measure the loaded artifact and runner, not trust version or digest claims from a message. No path supplied by an incoming message is opened here, and no local filesystem, PTY or inbox fallback exists.
 

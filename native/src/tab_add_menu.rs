@@ -9,6 +9,7 @@ pub enum TabAddMenuItemId {
     Agent(String),
     MoreLaunchOptions,
     PluginCommands,
+    Browser,
     AgentSettings,
 }
 
@@ -30,6 +31,7 @@ pub enum TabAddMenuCommand {
 pub struct TabAddMenu {
     pub host_id: String,
     pub room_id: String,
+    pub connection: (String, u64),
     pub selected: Option<TabAddMenuItemId>,
     pub presented_rows: Vec<TabAddMenuRow>,
 }
@@ -72,10 +74,16 @@ pub fn menu_rows(
 }
 
 impl TabAddMenu {
-    pub fn open(host_id: String, room_id: String, rows: &[TabAddMenuRow]) -> Self {
+    pub fn open(
+        host_id: String,
+        room_id: String,
+        connection: (String, u64),
+        rows: &[TabAddMenuRow],
+    ) -> Self {
         let mut menu = Self {
             host_id,
             room_id,
+            connection,
             selected: None,
             presented_rows: Vec::new(),
         };
@@ -239,7 +247,12 @@ mod tests {
     }
 
     fn open(rows: &[TabAddMenuRow]) -> TabAddMenu {
-        let mut menu = TabAddMenu::open("local".into(), "room".into(), rows);
+        let mut menu = TabAddMenu::open(
+            "local".into(),
+            "room".into(),
+            ("host".into(), 1),
+            rows,
+        );
         menu.present(rows.to_vec());
         menu
     }

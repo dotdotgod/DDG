@@ -256,188 +256,324 @@ pub(crate) fn plugin_settings_view<H: PluginOverlayHost>(app: &H, cx: &mut Conte
         .as_deref()
         .filter(|host| app.machine(host).is_some())
         .unwrap_or(app.active_host_id());
-    let header = div()
+    let local = app
+        .machine(host)
+        .is_some_and(|m| matches!(m.profile.transport, HostTransport::Local { .. }));
+    let mut header = div()
         .flex()
+        .flex_none()
         .flex_wrap()
         .items_center()
         .gap_1()
-        .child("Host:")
+        .child(div().font_weight(FontWeight::SEMIBOLD).child("Host"))
         .children(app.machines().iter().map(|m| {
             let id = m.profile.id.clone();
             let selected = id == host;
-            crate::widgets::action_button(
+            let selector = format!("plugin-settings-host:{id}");
+            crate::widgets::action_button_with_style(
                 cx,
                 stable_elem_id("plugin-settings-host", &[&id]),
-                m.profile.label.clone(),
+                div().min_w_0().truncate().child(m.profile.label.clone()),
+                !selected,
+                |b| {
+                    b.debug_selector(|| selector)
+                        .max_w_full()
+                        .px_2()
+                        .py_1()
+                        .when(selected, |b| b.bg(rgb(0x30456b)).text_color(rgb(0xdef0ff)))
+                        .when(!selected, |b| b.hover(|s| s.bg(rgb(0x394354))))
+                },
                 move |this, _, _| {
                     this.plugin_state_mut().settings_host = Some(id.clone());
                     this.plugin_state_mut().revoke = None;
                 },
             )
-            .when(selected, |el| el.bg(rgb(0x30456b)))
-        }))
-        .children(app.bridge().plugin_connection(host).map(|connection| {
-            let host = host.to_owned();
-            crate::widgets::action_button(
-                cx,
-                "plugin-settings-refresh",
-                "Refresh",
-                move |this, _, _| this.bridge().plugin_refresh(&host, connection.clone()),
-            )
         }));
+    let connection = app.bridge().plugin_connection(host);
+    let refresh_host = host.to_owned();
+    header = header.child(crate::widgets::action_button_with_style(
+        cx,
+        "plugin-settings-refresh",
+        "Refresh",
+        connection.is_some(),
+        |b| {
+            b.debug_selector(|| "plugin-settings-refresh".into())
+                .px_2()
+                .py_1()
+                .when(connection.is_some(), |b| {
+                    b.bg(rgb(0x252a31)).hover(|s| s.bg(rgb(0x394354)))
+                })
+                .when(connection.is_none(), |b| b.text_color(rgb(0x9298a0)))
+        },
+        {
+            let connection = connection.clone();
+            move |this, _, _| {
+                if let Some(connection) = &connection {
+                    this.bridge()
+                        .plugin_refresh(&refresh_host, connection.clone());
+                }
+            }
+        },
+    ));
     let view = div()
+        .id("plugin-settings-rows")
+        .debug_selector(|| "plugin-settings-rows".into())
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .overflow_y_scroll()
         .flex()
         .flex_col()
-        .min_h_0()
         .gap_2()
         .child(header)
+        .child(
+            div()
+                .debug_selector(|| "plugin-settings-host-scope".into())
+                .flex_none()
+                .text_xs()
+                .text_color(rgb(0xb6bbc1))
+                .child(if local {
+                    "Local host · Install and approve plugins with ddg plugin install, link, or trust."
+                } else {
+                    "Remote host · Read-only in Settings. Use the CLI to manage plugins."
+                }),
+        )
         .children(
             app.plugin_state()
                 .admin_notice
                 .as_ref()
                 .filter(|(profile, _)| profile == host)
-                .map(|(_, notice)| div().text_xs().child(notice.clone())),
+                .map(|(_, notice)| {
+                    div().flex_none().text_xs().text_color(rgb(0xf2ca80)).child(notice.clone())
+                }),
         );
-    let Some((connection, PluginStreamEvent::Snapshot { plugins, .. })) =
+    let view = if let Some((connection, PluginStreamEvent::Snapshot { plugins, .. })) =
         plugin_snapshot(app, host)
-    else {
-        return view.child(plugin_status(app, host));
-    };
-    let local = app
-        .machine(host)
-        .is_some_and(|m| matches!(m.profile.transport, HostTransport::Local { .. }));
-    let host = host.to_owned();
-    let rows = plugins.iter().map(|info| {
-        let status = format!("{:?}", info.status);
-        let source = match &info.source {
-            ddg_agents_proto::plugin::PluginSource::LocalLink { canonical_dir } => {
-                format!("link:{canonical_dir}")
-            }
-            ddg_agents_proto::plugin::PluginSource::Manual { dir } => format!("manual:{dir}"),
-            ddg_agents_proto::plugin::PluginSource::ManualSnapshot {
-                package_tree_sha256,
-            } => format!("snapshot:{package_tree_sha256}"),
-            ddg_agents_proto::plugin::PluginSource::Release { repo, tag, .. } => {
-                format!("gh:{repo}@{tag}")
-            }
-        };
-        let caps = info
-            .capabilities
-            .iter()
-            .map(|c| format!("{c:?}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let valid_name = ddg_agents_proto::plugin::is_valid_plugin_name(&info.name);
-        let manageable = valid_name
-            && local
-            && !matches!(
-                info.status,
-                PluginStatus::Unapproved | PluginStatus::Revoked
-            );
-        let mut actions = div().flex().gap_1();
-        if manageable {
-            let confirming = app
-                .plugin_state()
-                .revoke
-                .as_ref()
-                .is_some_and(|(h, c, p)| h == &host && c == connection && p == info);
-            if confirming {
-                actions = actions
-                    .child("Revoke trust?")
-                    .child(crate::widgets::action_button(
-                        cx,
-                        stable_elem_id("plugin-revoke-cancel", &[&info.name]),
-                        "Cancel",
-                        |this, _, _| this.plugin_state_mut().revoke = None,
-                    ))
-                    .child(crate::widgets::action_button(
-                        cx,
-                        stable_elem_id("plugin-revoke-confirm", &[&info.name]),
-                        "Revoke",
-                        |this, _, _| {
-                            let Some((host, conn, shown)) = this.plugin_state_mut().revoke.take()
-                            else {
-                                return;
-                            };
-                            send_plugin_admin(this, &host, conn, &shown, true);
-                        },
-                    ));
-            } else {
-                let (reload_host, reload_conn, reload_info) =
-                    (host.clone(), connection.clone(), info.clone());
-                let revoke_target = (host.clone(), connection.clone(), info.clone());
-                actions = actions
-                    .child(crate::widgets::action_button(
-                        cx,
-                        stable_elem_id("plugin-settings-reload", &[&info.name]),
-                        "Reload",
-                        move |this, _, _| {
-                            send_plugin_admin(
-                                this,
-                                &reload_host,
-                                reload_conn.clone(),
-                                &reload_info,
-                                false,
-                            )
-                        },
-                    ))
-                    .child(crate::widgets::action_button(
-                        cx,
-                        stable_elem_id("plugin-settings-revoke", &[&info.name]),
-                        "Revoke",
-                        move |this, _, _| {
-                            this.plugin_state_mut().revoke = Some(revoke_target.clone())
-                        },
-                    ));
-            }
-        } else if valid_name {
-            let command = if local && info.status == PluginStatus::Unapproved {
-                format!("ddg plugin trust {} -H={}", info.name, host)
-            } else {
-                format!("ddg plugin inspect {} -H={}", info.name, host)
+    {
+        let host = host.to_owned();
+        let rows = plugins.iter().map(|info| {
+            let (status, status_color) = match info.status {
+                PluginStatus::Running => ("Running", 0x8ad3a6),
+                PluginStatus::Unapproved => ("Approval required", 0xf2ca80),
+                PluginStatus::Failed => ("Failed", 0xffad9a),
+                PluginStatus::Stopped => ("Stopped", 0xb6bbc1),
+                PluginStatus::Revoked => ("Trust revoked", 0xb6bbc1),
+                PluginStatus::IntegrityError => ("Integrity error", 0xffad9a),
             };
-            actions = actions.child(crate::widgets::action_button(
-                cx,
-                stable_elem_id("plugin-settings-copy", &[&info.name]),
-                "Copy CLI command",
-                move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(command.clone())),
-            ));
-        }
+            let source = match &info.source {
+                ddg_agents_proto::plugin::PluginSource::LocalLink { canonical_dir } => {
+                    format!("link:{canonical_dir}")
+                }
+                ddg_agents_proto::plugin::PluginSource::Manual { dir } => format!("manual:{dir}"),
+                ddg_agents_proto::plugin::PluginSource::ManualSnapshot {
+                    package_tree_sha256,
+                } => format!("snapshot:{package_tree_sha256}"),
+                ddg_agents_proto::plugin::PluginSource::Release { repo, tag, .. } => {
+                    format!("gh:{repo}@{tag}")
+                }
+            };
+            let caps = info
+                .capabilities
+                .iter()
+                .map(|c| format!("{c:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let valid_name = ddg_agents_proto::plugin::is_valid_plugin_name(&info.name);
+            let manageable = valid_name
+                && local
+                && !matches!(
+                    info.status,
+                    PluginStatus::Unapproved | PluginStatus::Revoked
+                );
+            let mut actions = div().flex().flex_wrap().items_center().gap_1();
+            let mut revoke_warning = None;
+            if manageable {
+                let confirming = app
+                    .plugin_state()
+                    .revoke
+                    .as_ref()
+                    .is_some_and(|(h, c, p)| h == &host && c == connection && p == info);
+                if confirming {
+                    revoke_warning = Some(
+                        div()
+                            .debug_selector(|| "plugin-settings-revoke-warning".into())
+                            .text_xs()
+                            .text_color(rgb(0xf2ca80))
+                            .child("Revoking trust stops this plugin from running on this host."),
+                    );
+                    actions = actions
+                        .child(plugin_settings_action(
+                            cx,
+                            "plugin-revoke-cancel",
+                            &info.name,
+                            "Cancel",
+                            |this, _, _| this.plugin_state_mut().revoke = None,
+                        ))
+                        .child(plugin_settings_action(
+                            cx,
+                            "plugin-revoke-confirm",
+                            &info.name,
+                            "Confirm Revoke Trust",
+                            |this, _, _| {
+                                let Some((host, conn, shown)) =
+                                    this.plugin_state_mut().revoke.take()
+                                else {
+                                    return;
+                                };
+                                send_plugin_admin(this, &host, conn, &shown, true);
+                            },
+                        ));
+                } else {
+                    let (reload_host, reload_conn, reload_info) =
+                        (host.clone(), connection.clone(), info.clone());
+                    let revoke_target = (host.clone(), connection.clone(), info.clone());
+                    actions = actions
+                        .child(plugin_settings_action(
+                            cx,
+                            "plugin-settings-reload",
+                            &info.name,
+                            "Reload",
+                            move |this, _, _| {
+                                send_plugin_admin(
+                                    this,
+                                    &reload_host,
+                                    reload_conn.clone(),
+                                    &reload_info,
+                                    false,
+                                )
+                            },
+                        ))
+                        .child(plugin_settings_action(
+                            cx,
+                            "plugin-settings-revoke",
+                            &info.name,
+                            "Revoke Trust…",
+                            move |this, _, _| {
+                                this.plugin_state_mut().revoke = Some(revoke_target.clone())
+                            },
+                        ));
+                }
+            } else if valid_name {
+                let command = if local && info.status == PluginStatus::Unapproved {
+                    format!("ddg plugin trust {} -H={}", info.name, host)
+                } else {
+                    format!("ddg plugin inspect {} -H={}", info.name, host)
+                };
+                actions = actions.child(plugin_settings_action(
+                    cx,
+                    "plugin-settings-copy",
+                    &info.name,
+                    if local && info.status == PluginStatus::Unapproved {
+                        "Copy Trust Command"
+                    } else {
+                        "Copy Inspect Command"
+                    },
+                    move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(command.clone()))
+                    },
+                ));
+            }
+            div()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .gap_1()
+                .px_2()
+                .py_1p5()
+                .border_b_1()
+                .border_color(rgb(0x323740))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(sanitize_display_text(&info.name, 80)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xb6bbc1))
+                                .child(format!("v{}", sanitize_display_text(&info.version, 80))),
+                        )
+                        .child(div().text_xs().text_color(rgb(status_color)).child(status)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xb6bbc1))
+                        .child(sanitize_display_text(&source, 220)),
+                )
+                .child(div().text_xs().text_color(rgb(0xb6bbc1)).child(format!(
+                    "Capabilities: {} · Methods: {} · Actions: {}",
+                    if caps.is_empty() { "None" } else { &caps },
+                    info.methods.len(),
+                    info.actions.len()
+                )))
+                .children(info.error.as_deref().map(|error| {
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xffad9a))
+                        .child(sanitize_display_text(error, 240))
+                }))
+                .children(revoke_warning)
+                .when(valid_name, |row| row.child(actions))
+        });
+        view.child(
+            div()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .bg(rgb(0x1b1e23))
+                .when(plugins.is_empty(), |view| {
+                    view.child(div().px_2().py_1p5().child("No plugins installed"))
+                })
+                .children(rows),
+        )
+    } else {
+        view.child(
+            div()
+                .debug_selector(|| "plugin-settings-status".into())
+                .flex_none()
+                .px_2()
+                .py_1p5()
+                .bg(rgb(0x1b1e23))
+                .child(plugin_status(app, host)),
+        )
+    };
+    div().flex().flex_col().flex_1().min_h_0().min_w_0().child(view.child(
         div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .p_1()
-            .rounded_sm()
-            .bg(rgb(0x252a31))
-            .child(div().child(format!(
-                "{} v{} · {status}",
-                sanitize_display_text(&info.name, 80),
-                sanitize_display_text(&info.version, 80)
-            )))
-            .child(div().text_xs().child(sanitize_display_text(&source, 220)))
-            .child(div().text_xs().child(format!(
-                "Capabilities: {caps} · Methods: {} · Actions: {}",
-                info.methods.len(),
-                info.actions.len()
-            )))
-            .children(info.error.as_deref().map(|error| {
-                div()
-                    .text_xs()
-                    .text_color(rgb(0xe5a074))
-                    .child(sanitize_display_text(error, 240))
-            }))
-            .child(actions)
-    });
-    view.child(div().id("plugin-settings-rows").flex().flex_col().min_h_0().gap_1().overflow_y_scroll()
-        .when(plugins.is_empty(), |view| view.child("No plugins installed"))
-        .children(rows))
-        .child(div().text_xs().child(if local {
-            "Install and approve plugins with ddg plugin install, link, or trust."
-        } else {
-            "Remote plugins are read-only here. Use the CLI to manage them."
-        }))
-        .child(div().text_xs().child("Local key overrides: plugin-keybindings.json maps plugin.action to a chord (or null), applied at app startup."))
+            .flex_none()
+            .text_xs()
+            .text_color(rgb(0xb6bbc1))
+            .child("Local key overrides: set plugin.action to a chord or null in plugin-keybindings.json, then restart DDG."),
+    ))
+}
+
+fn plugin_settings_action<H: PluginOverlayHost>(
+    cx: &mut Context<H>,
+    kind: &'static str,
+    name: &str,
+    label: &'static str,
+    action: impl Fn(&mut H, &mut Window, &mut Context<H>) + 'static,
+) -> Stateful<Div> {
+    crate::widgets::action_button_with_style(
+        cx,
+        stable_elem_id(kind, &[name]),
+        label,
+        true,
+        |b| {
+            b.debug_selector(|| format!("{kind}:{name}"))
+                .px_2()
+                .py_1()
+                .bg(rgb(0x252a31))
+                .hover(|s| s.bg(rgb(0x394354)))
+        },
+        action,
+    )
 }
 
 pub(crate) fn plugin_badge_slot<H: PluginOverlayHost>(

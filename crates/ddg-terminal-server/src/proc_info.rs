@@ -3,6 +3,7 @@
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 use ddg_agents_proto::{id::sanitize_display_text, process_name::strip_update_backup_suffix};
 use ddg_agents_proto::terminal::ForegroundHint;
+use std::path::PathBuf;
 
 #[cfg(any(test, target_os = "macos"))]
 const MAX_ARGC: usize = 64;
@@ -233,16 +234,8 @@ pub fn inspect_foreground(pgid: u32, _pty_pid: u32) -> Option<ForegroundHint> {
         return None;
     }
 
-    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
-    if len <= 0 {
-        return None;
-    }
-    let path = std::ffi::CStr::from_bytes_until_nul(&path)
-        .ok()?
-        .to_str()
-        .ok()?;
-    let comm = normalize_comm(path)?;
+    let path = macos_executable(pid)?;
+    let comm = normalize_comm(path.to_str()?)?;
     let script_hint = if interpreter(&comm) {
         macos_script_hint(pid, &comm)
     } else {
@@ -257,6 +250,12 @@ pub fn inspect_foreground(pgid: u32, _pty_pid: u32) -> Option<ForegroundHint> {
 
 #[cfg(target_os = "macos")]
 fn macos_script_hint(pid: i32, name: &str) -> Option<String> {
+    let bytes = macos_procargs(pid)?;
+    classify_argv(name, parse_procargs2(&bytes)?)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_procargs(pid: i32) -> Option<Vec<u8>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut bytes = [0u8; 16 * 1024];
     let mut len = bytes.len();
@@ -273,7 +272,54 @@ fn macos_script_hint(pid: i32, name: &str) -> Option<String> {
     if rc != 0 {
         return None;
     }
-    classify_argv(name, parse_procargs2(bytes.get(..len)?)?)
+    Some(bytes.get(..len)?.to_vec())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_executable(pid: i32) -> Option<PathBuf> {
+    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+    if len <= 0 { return None; }
+    Some(std::ffi::CStr::from_bytes_until_nul(&path).ok()?.to_str().ok()?.into())
+}
+
+pub fn process_executable(pid: u32) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    return std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+    #[cfg(target_os = "macos")]
+    return macos_executable(i32::try_from(pid).ok()?)?.canonicalize().ok();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    { let _ = pid; None }
+}
+
+pub fn pi_process_args(pid: u32) -> Option<(Option<PathBuf>, bool)> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(format!("/proc/{pid}/cmdline")).ok()?.take(MAX_CMDLINE_BYTES as u64).read_to_end(&mut bytes).ok()?;
+        return pi_args(parse_cmdline(&bytes));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let bytes = macos_procargs(i32::try_from(pid).ok()?)?;
+        return pi_args(parse_procargs2(&bytes)?.into_iter());
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    { let _ = pid; None }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn pi_args<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> Option<(Option<PathBuf>, bool)> {
+    let title = args.next()?;
+    let entry = args.next().unwrap_or_default();
+    if entry.is_empty() {
+        // Accept an exact renamed argv, never a Pi title ahead of other arguments.
+        return Some((None, title == b"pi" && args.all(|arg| arg.is_empty())));
+    }
+    let path = std::path::Path::new(std::str::from_utf8(entry).ok()?);
+    if !path.is_absolute() { return None; }
+    Some((Some(path.canonicalize().ok()?), false))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

@@ -7,19 +7,22 @@ use crate::{
 };
 use ddg_agents_proto::{
     host::{
-        RecoverySnapshotParams, ResumeAvailability, ResumeTrigger, SessionMoveTarget, SplitAxis,
+        RecoverySnapshotParams, ResumeAvailability, ResumeTrigger, SessionMoveTarget,
+        SessionWriteParams, SplitAxis,
         TabCreateParams, TabCreateResult, TabResumeParams, TabResumeResult, TabRuntimeState,
-        TabSplitParams, WorktreeScope,
+        TabSplitParams, WorktreeScope, runtime_agent,
     },
     id::encode_base64,
     process_name::{strip_bare_backup_title, strip_update_backup_suffix},
+    rpc::ErrorKind,
     terminal::{AgentState, BlockedKind, ForegroundHint},
 };
-use ddg_agents_transport::{HostClient, HostsConfig};
+use ddg_agents_transport::{HostClient, HostProfile, HostTransport, HostsConfig};
 use serde::Serialize;
 use serde_json::json;
 use std::{
     collections::HashMap,
+    ffi::OsString,
     io::{self, Read},
 };
 
@@ -40,6 +43,7 @@ pub struct SessionRow<'a> {
     blocked_kind: Option<BlockedKind>,
     unseen: bool,
     foreground: Option<ForegroundHint>,
+    runtime_agent: Option<&'static str>,
 }
 
 pub fn rows<'a>(
@@ -92,6 +96,13 @@ pub fn rows<'a>(
                         comm: strip_update_backup_suffix(&fg.comm).to_owned(),
                         script_hint: fg.script_hint.as_deref().map(strip_update_backup_suffix).map(str::to_owned),
                     }),
+                    runtime_agent: if matches!(tab.runtime, TabRuntimeState::Running { .. })
+                        && tab.plugin_origin.is_none()
+                    {
+                        runtime_agent(&tab.id, tab.run_generation, activity.copied())
+                    } else {
+                        None
+                    },
                 }
             })
         })
@@ -115,6 +126,7 @@ pub fn render(rows: &[SessionRow<'_>]) -> String {
             "BLOCKED_KIND",
             "UNSEEN",
             "FOREGROUND",
+            "RUNTIME_AGENT",
         ],
         rows.iter().map(|s| {
             [
@@ -134,6 +146,7 @@ pub fn render(rows: &[SessionRow<'_>]) -> String {
                 s.foreground.as_ref()
                     .map_or("-", |fg| fg.script_hint.as_deref().unwrap_or(&fg.comm))
                     .into(),
+                s.runtime_agent.unwrap_or("-").into(),
             ]
         }),
     )
@@ -141,19 +154,154 @@ pub fn render(rows: &[SessionRow<'_>]) -> String {
 
 const MAX_INPUT: usize = 65_536;
 
-fn input_data(mut input: impl Read, enter: bool) -> Result<String> {
+pub(crate) fn in_session_context() -> Option<(String, String)> {
+    session_credentials(|name| std::env::var_os(name))
+}
+
+fn session_credentials(env: impl Fn(&str) -> Option<OsString>) -> Option<(String, String)> {
+    let value = |name| env(name)?.into_string().ok().filter(|value| !value.is_empty());
+    Some((value("DDG_HOST_SOCK")?, value("DDG_SESSION_TOKEN")?))
+}
+
+pub(crate) fn session_host_profile(sock: String) -> HostProfile {
+    HostProfile {
+        transport: HostTransport::Local {
+            sock_path: Some(sock),
+        },
+        ..HostProfile::local_default()
+    }
+}
+
+fn send_context(
+    args: &Args<'_>,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Result<Option<(String, String)>> {
+    let Some(credentials) = session_credentials(&env) else {
+        if [
+            "DDG_SESSION_ID",
+            "DDG_HOST_SOCK",
+            "DDG_SESSION_TOKEN",
+            "DDG_HOST_ID",
+            "DDG_ROOM_ID",
+            "DDG_TERMINAL_SOCK",
+        ]
+        .into_iter()
+        .any(|name| env(name).is_some())
+        {
+            return Err(Error::new(
+                "missing_env",
+                "session send requires both DDG_HOST_SOCK and DDG_SESSION_TOKEN inside a DDG session",
+            ));
+        }
+        return Ok(None);
+    };
+    if args.config.is_some() || args.host.is_some_and(|host| host != "local") {
+        return Err(ambiguous_send_host());
+    }
+    Ok(Some(credentials))
+}
+
+fn ambiguous_send_host() -> Error {
+    Error::usage("session send inside DDG must use the current host; omit --host and --config")
+}
+
+pub(crate) async fn send_in_session(args: &Args<'_>, out: Output) -> Result<Option<()>> {
+    let Some((sock, token)) = send_context(args, |name| std::env::var_os(name))? else {
+        return Ok(None);
+    };
+    let mut host = session_host_profile(sock.clone());
+    if args.host == Some("local") {
+        // Honor the explicit selection only if it names the same socket, without
+        // starting or dialing a different daemon with the caller's credentials.
+        let config = crate::load_config(&crate::config_path(args)?)?;
+        let profile = selected(args, &config)?;
+        let HostTransport::Local { sock_path } = &profile.transport else {
+            return Err(ambiguous_send_host());
+        };
+        let selected_sock = match sock_path {
+            Some(path) => std::path::PathBuf::from(path),
+            None => ddg_agents_transport::dial::default_local_host_sock()?,
+        };
+        if selected_sock != std::path::Path::new(&sock) {
+            return Err(ambiguous_send_host());
+        }
+        host.expected_host_id = profile.expected_host_id.clone();
+    }
+    send_input(args, &host, Some(token), out).await?;
+    Ok(Some(()))
+}
+
+async fn send_input(
+    args: &Args<'_>,
+    host: &HostProfile,
+    token: Option<String>,
+    out: Output,
+) -> Result {
+    let id = args.pos[0];
+    let generation = args.number("expect-gen")?;
+    let enter = args.has("enter");
+    let bridge = token.is_some();
+    let data = if args.has("stdin") {
+        input_data(io::stdin().lock(), enter, bridge)?
+    } else {
+        input_data(args.pos.get(1).unwrap_or(&"").as_bytes(), enter, bridge)?
+    };
+    let (client, _events) = connect(host).await?;
+    let result = if let Some(session_token) = token {
+        client
+            .session_write(SessionWriteParams {
+                session_token,
+                session_id: id.into(),
+                host_id: None,
+                data_b64: data,
+                expect_run_generation: generation,
+            })
+            .await
+            .map_err(|error| {
+                let unavailable = error.data.kind == ErrorKind::Unavailable;
+                let mut error = tab_error(error, &host.id);
+                if unavailable {
+                    error.message.push_str("; input delivery may be uncertain, check the target before retrying");
+                }
+                error
+            })?
+    } else {
+        client
+            .tab_write(id.into(), data, generation)
+            .await
+            .map_err(|error| tab_error(error, &host.id))?
+    };
+    out.show(&result, || {
+        format!("sent {} bytes to {}\n", result.byte_len, cell(id))
+    })
+}
+
+fn input_data(mut input: impl Read, enter: bool, bridge: bool) -> Result<String> {
     let mut bytes = Vec::new();
     input
         .by_ref()
         .take(MAX_INPUT as u64 + 1)
         .read_to_end(&mut bytes)?;
-    if enter {
-        bytes.push(b'\r');
-    }
-    if bytes.len() > MAX_INPUT {
+    if bytes.len() + usize::from(enter) > MAX_INPUT {
         return Err(Error::usage(
             "input must not exceed 65536 bytes including --enter",
         ));
+    }
+    if bridge {
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| Error::usage("session input must be UTF-8 text"))?;
+        if text.chars().any(|ch| ch.is_control() && ch != '\n') {
+            return Err(Error::usage("session input must not contain control characters"));
+        }
+        // LF can submit input in a PTY just like CR; only --enter may submit.
+        for byte in &mut bytes {
+            if *byte == b'\n' {
+                *byte = b' ';
+            }
+        }
+    }
+    if enter {
+        bytes.push(b'\r');
     }
     if bytes.is_empty() {
         return Err(Error::usage(
@@ -323,6 +471,7 @@ pub async fn run(mut args: Args<'_>, config: &HostsConfig, out: Output) -> Resul
                     agent_profile: launch.agent_profile,
                     request_id: None,
                     anchor_tab_id: id.into(),
+                    as_child: false,
                     axis,
                     ratio_bp: args.number::<u16>("ratio")?.map(|ratio| ratio * 100),
                     space_cwd: launch.cwd,
@@ -348,23 +497,7 @@ pub async fn run(mut args: Args<'_>, config: &HostsConfig, out: Output) -> Resul
                 .map_err(|e| tab_error(e, &host.id))?;
             out.show(&result, || result.text.clone())
         }
-        SessionSend => {
-            let generation = args.number("expect-gen")?;
-            let enter = args.has("enter");
-            let data = if args.has("stdin") {
-                input_data(io::stdin().lock(), enter)?
-            } else {
-                input_data(args.pos.get(1).unwrap_or(&"").as_bytes(), enter)?
-            };
-            let (client, _events) = connect(host).await?;
-            let result = client
-                .tab_write(id.into(), data, generation)
-                .await
-                .map_err(|e| tab_error(e, &host.id))?;
-            out.show(&result, || {
-                format!("sent {} bytes to {}\n", result.byte_len, cell(id))
-            })
-        }
+        SessionSend => send_input(&args, host, None, out).await,
         SessionMove => {
             let target = match args.string("room") {
                 Some(room_id) => SessionMoveTarget::ExistingRoom { room_id },
@@ -613,6 +746,7 @@ mod tests {
         let sessions = rows(&snapshot, false, None);
         let json = serde_json::to_value(&sessions[0]).unwrap();
         assert_eq!(json["agent_profile"], "pi");
+        assert_eq!(json["runtime_agent"], "pi");
         assert_eq!(json["agent_state"], "blocked");
         assert_eq!(json["blocked_kind"], "permission");
         assert_eq!(json["unseen"], true);
@@ -623,14 +757,17 @@ mod tests {
         assert_eq!(json["foreground"]["script_hint"], "pi");
         let table = render(&sessions);
         assert!(table.contains("\tMy tab\trunning"));
-        assert!(table.contains("\tpi\tblocked\tpermission\ttrue\tpi\n"));
+        assert!(table.contains("\tpi\tblocked\tpermission\ttrue\tpi\tpi\n"));
 
         let mut snapshot = snapshot;
+        snapshot.catalog.rooms[0].tabs[0].agent_profile = None;
+        assert_eq!(rows(&snapshot, false, None)[0].runtime_agent, Some("pi"));
+        snapshot.catalog.rooms[0].tabs[0].agent_profile = Some("pi".into());
         snapshot.catalog.rooms[0].tabs[0].name = None;
         snapshot.activities[0].foreground.as_mut().unwrap().script_hint = None;
         let cleared = rows(&snapshot, false, None);
         assert!(render(&cleared).contains("\tagy\trunning"));
-        assert!(render(&cleared).ends_with("\ttrue\tnode\n"));
+        assert!(render(&cleared).ends_with("\ttrue\tnode\t-\n"));
         let row = serde_json::to_value(&cleared[0]).unwrap();
         assert!(row.get("name").unwrap().is_null());
         assert!(row["foreground"].get("script_hint").is_none());
@@ -641,15 +778,71 @@ mod tests {
         assert_eq!(stale[0].agent_state, None);
         assert!(!stale[0].unseen);
         assert!(stale[0].foreground.is_none());
+        assert!(stale[0].runtime_agent.is_none());
         assert!(serde_json::to_value(&stale[0]).unwrap()["foreground"].is_null());
     }
 
     #[test]
     fn input_bounds_include_enter_and_reject_empty() {
-        assert_eq!(input_data(&b"abc"[..], true).unwrap(), "YWJjDQ==");
-        assert!(input_data(&[][..], false).is_err());
-        assert!(input_data(&vec![b'x'; MAX_INPUT][..], false).is_ok());
-        assert!(input_data(&vec![b'x'; MAX_INPUT][..], true).is_err());
-        assert!(input_data(&vec![b'x'; MAX_INPUT + 1][..], false).is_err());
+        assert_eq!(input_data(&b"abc"[..], true, false).unwrap(), "YWJjDQ==");
+        assert!(input_data(&[][..], false, false).is_err());
+        assert!(input_data(&vec![b'x'; MAX_INPUT][..], false, false).is_ok());
+        assert!(input_data(&vec![b'x'; MAX_INPUT][..], true, false).is_err());
+        assert!(input_data(&vec![b'x'; MAX_INPUT + 1][..], false, false).is_err());
+    }
+
+    #[test]
+    fn session_send_requires_complete_credentials_even_with_selectors() {
+        for (selector, allow_bridge) in [
+            (&[][..], true),
+            (&["-H", "local"][..], true),
+            (&["-H", "remote"][..], false),
+            (&["--config", "test.json"][..], false),
+        ] {
+            let argv = ["session", "send", "ses_test", "hello"]
+                .into_iter()
+                .chain(selector.iter().copied())
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let args = crate::args::parse(&argv).unwrap();
+            assert_eq!(send_context(&args, |_| None).unwrap(), None);
+            let terminal_only = |key: &str| {
+                (key == "DDG_TERMINAL_SOCK").then(|| "terminal.sock".into())
+            };
+            assert_eq!(send_context(&args, terminal_only).unwrap_err().code, "missing_env");
+            for missing in ["DDG_HOST_SOCK", "DDG_SESSION_TOKEN"] {
+                let partial = |key: &str| match key {
+                    "DDG_HOST_SOCK" | "DDG_SESSION_TOKEN" if key != missing => Some("fixture".into()),
+                    _ => None,
+                };
+                assert_eq!(send_context(&args, partial).unwrap_err().code, "missing_env");
+            }
+            let managed = |key: &str| match key {
+                "DDG_HOST_SOCK" => Some("test.sock".into()),
+                "DDG_SESSION_TOKEN" => Some("test-token".into()),
+                _ => None,
+            };
+            if allow_bridge {
+                assert!(send_context(&args, managed).unwrap().is_some());
+            } else {
+                assert_eq!(send_context(&args, managed).unwrap_err().code, "invalid_params");
+            }
+        }
+    }
+
+    #[test]
+    fn session_input_submits_only_with_explicit_enter() {
+        for (enter, expected) in [(false, &b"one two "[..]), (true, &b"one two \r"[..])] {
+            assert_eq!(
+                input_data(&b"one\ntwo\n"[..], enter, true).unwrap(),
+                encode_base64(expected),
+            );
+        }
+        for bytes in [&b"x\r"[..], b"\x1b[201~", b"\x03", b"\x7f", b"\xff", "\u{85}".as_bytes()] {
+            assert!(input_data(bytes, false, true).is_err());
+            assert_eq!(input_data(bytes, false, false).unwrap(), encode_base64(bytes));
+        }
+        assert_eq!(input_data(&b"\n"[..], false, false).unwrap(), "Cg==");
+        assert_eq!(input_data(&[][..], true, true).unwrap(), "DQ==");
     }
 }

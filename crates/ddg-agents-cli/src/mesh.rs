@@ -1,3 +1,5 @@
+pub(crate) mod service;
+
 use crate::{Action, Args, Error, Output, Result};
 use ddg_agents_cloud::{
     auth::Operator,
@@ -9,124 +11,88 @@ use ddg_agents_cloud::{
 use ddg_agents_os::ipc::connect_async;
 use ddg_agents_proto::rpc::{JSONRPC_VERSION, Request, Response};
 use ddg_agents_transport::{
-    HostClient, HostEvent, HostProfile, mesh,
-    mesh_operator::{MeshOperator, Selection, Status},
+    HostClient, HostEvent, HostProfile,
+    mesh::OperatorDial,
+    mesh_operator::{MeshOperator, Selection},
 };
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     io,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
     time::Duration,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
+tokio::task_local! {
+    pub(crate) static SELECTED_CLOUD_DIAL: RefCell<Option<(HostProfile, OperatorDial)>>;
+}
+
 fn err(e: impl std::fmt::Display) -> Error {
-    Error::new("mesh_unavailable", e.to_string())
+    Error::new("cloud_access_unavailable", e.to_string())
 }
-fn mesh_error(e: ddg_agents_transport::mesh_operator::Error) -> Error {
-    match e {
-        ddg_agents_transport::mesh_operator::Error::JoinPendingRetryAfterExpiry { .. } => {
-            Error::new("join_pending_retry_after_expiry", e.to_string())
-        }
-        _ => err(e),
-    }
-}
-async fn operator(origin: Origin) -> Result<(Operator, MeshOperator)> {
-    let state = ddg_agents_os::paths::state_dir()?;
-    let run = ddg_agents_os::paths::run_dir()?;
-    let store = Store::platform(state.clone()).await.map_err(err)?;
-    operators(origin, store, run, state)
+/// Cloud rows are optional only when listing machines without a Cloud selector.
+async fn terminal_inventory() -> Result<Option<(MeshOperator, Selection, Vec<Machine>)>> {
+    terminal_inventory_at(None).await
 }
 
-fn operators(
-    origin: Origin,
-    store: Store,
-    run: PathBuf,
-    state: PathBuf,
-) -> Result<(Operator, MeshOperator)> {
-    let cloud = Operator::new(Client::new(origin).map_err(err)?, store, OperatorKind::Cli);
-    Ok((cloud.clone(), MeshOperator::new(cloud, run, state)))
-}
-
-pub(crate) async fn inventory(
-    raw: Option<&str>,
-) -> Result<Option<(MeshOperator, Selection, Vec<Machine>)>> {
+async fn terminal_inventory_at(raw: Option<&str>) -> Result<Option<(MeshOperator, Selection, Vec<Machine>)>> {
     let origin = resolve_cloud_origin(raw).map_err(err)?;
-    // Mesh discovery has no results without a selected organization. Don't
-    // touch the OS keyring on ordinary local-only machine listings.
-    let active_org = ddg_agents_os::paths::state_dir()?.join("mesh-active-org.json");
-    match tokio::fs::symlink_metadata(active_org).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    }
-    let (_, mesh) = operator(origin).await?;
-    inventory_with(mesh).await
+    let state = ddg_agents_os::paths::state_dir()?;
+    let store = Store::platform(state).await.map_err(err)?;
+    terminal_inventory_with(origin, store).await
 }
 
-async fn inventory_with(mesh: MeshOperator) -> Result<Option<(MeshOperator, Selection, Vec<Machine>)>> {
-    let Some(selection) = selection(&mesh).await? else {
+async fn terminal_inventory_with(origin: Origin, store: Store) -> Result<Option<(MeshOperator, Selection, Vec<Machine>)>> {
+    let cloud = Operator::new(Client::new(origin).map_err(err)?, store, OperatorKind::Cli);
+    let mesh = MeshOperator::new(cloud.clone());
+    let orgs = match cloud.organizations().await {
+        Ok(orgs) => orgs,
+        Err(ddg_agents_cloud::Error::SignedOut) => return Ok(None),
+        Err(error) => return Err(err(error)),
+    };
+    let Some(org) = orgs.into_iter().find(|org| org.kind == "personal" && org.role == "owner") else {
         return Ok(None);
     };
-    let Some(machines) = selected_inventory(&mesh, &selection).await? else {
-        return Ok(None);
-    };
+    let selection = mesh.terminal_selection(&org).await.map_err(err)?;
+    let machines = cloud.machines(org.id).await.map_err(err)?;
     Ok(Some((mesh, selection, machines)))
 }
 
-async fn selected_inventory(
-    mesh: &MeshOperator,
-    selection: &Selection,
-) -> Result<Option<Vec<Machine>>> {
-    signed_out_is_none(mesh.inventory(selection).await.map(Some))
-}
-
-async fn selection(mesh: &MeshOperator) -> Result<Option<Selection>> {
-    signed_out_is_none(mesh.selection().await)
-}
-
-fn signed_out_is_none<T>(
-    result: std::result::Result<Option<T>, ddg_agents_transport::mesh_operator::Error>,
-) -> Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(value),
-        Err(ddg_agents_transport::mesh_operator::Error::Cloud(
-            ddg_agents_cloud::Error::SignedOut,
-        )) => Ok(None),
-        Err(e) => Err(err(e)),
-    }
-}
-
-pub(crate) async fn discover_profile(id: &str) -> Result<HostProfile> {
-    let (mesh, selection, machines) = inventory(None)
-        .await?
-        .ok_or_else(|| err("select an active organization with ddg cloud org use"))?;
+pub(crate) async fn discover_profile(id: &str) -> Result<(HostProfile, OperatorDial)> {
+    let (mesh, selection, machines) = terminal_inventory().await?
+        .ok_or_else(|| err("sign in to your personal Cloud organization"))?;
     let machine = machines
         .iter()
-        .find(|m| m.machine_id.to_string() == id)
+        .find(|m| m.machine_id.to_string().eq_ignore_ascii_case(id))
         .ok_or_else(|| err("Cloud machine not found"))?;
-    let (mut profile, _) = mesh.dial(&selection, machine).map_err(err)?;
-    profile.id = format!("cloud:{id}");
-    Ok(profile)
+    mesh.terminal_dial(&selection, machine).map_err(err)
 }
 
 async fn target(
     id: &str,
     raw: Option<&str>,
 ) -> Result<(MeshOperator, Selection, Vec<Machine>, usize)> {
-    let (mesh, selection, machines) = inventory(raw)
+    let (mesh, selection, machines) = terminal_inventory_at(raw)
         .await?
-        .ok_or_else(|| err("no active mesh organization"))?;
+        .ok_or_else(|| err("sign in to your personal Cloud organization"))?;
     let idx = machines
         .iter()
-        .position(|m| m.machine_id.to_string() == id)
+        .position(|m| m.machine_id.to_string().eq_ignore_ascii_case(id))
         .ok_or_else(|| err("Cloud machine not found"))?;
-    let selection = mesh
-        .activate(selection, "DDG CLI")
-        .await
-        .map_err(mesh_error)?;
     Ok((mesh, selection, machines, idx))
+}
+
+fn selected_dial(profile: &HostProfile) -> Option<OperatorDial> {
+    SELECTED_CLOUD_DIAL
+        .try_with(|selected| {
+            selected.borrow().as_ref().and_then(|(discovered, dial)| {
+                (discovered == profile).then(|| dial.clone())
+            })
+        })
+        .ok()
+        .flatten()
 }
 
 pub(crate) async fn connect(
@@ -139,20 +105,20 @@ pub(crate) async fn connect(
         .id
         .strip_prefix("cloud:")
         .ok_or_else(|| err("invalid Cloud selector"))?;
-    let (mesh, selection, machines, idx) = target(id, None).await?;
-    let (mut current, dial) = mesh.dial(&selection, &machines[idx]).map_err(err)?;
-    current.id = profile.id.clone();
-    if current.transport != profile.transport
-        || current.expected_host_id != profile.expected_host_id
-    {
-        return Err(err("Cloud machine identity changed"));
-    }
-    mesh.sync_routes(&selection, &machines).await.map_err(err)?;
-    let result = HostClient::connect_mesh(current, "ddg-cli", &dial, false).await?;
-    tokio::spawn(async move {
-        let _ = mesh.report_events(&selection).await;
-    });
-    Ok(result)
+    let (current, dial) = if let Some(dial) = selected_dial(profile) {
+        (profile.clone(), dial)
+    } else {
+        let (mut current, dial) = discover_profile(id).await?;
+        current.id = profile.id.clone();
+        if current.transport != profile.transport
+            || current.expected_host_id != profile.expected_host_id
+        {
+            return Err(err("Cloud machine identity changed"));
+        }
+        (current, dial)
+    };
+    // Reuse discovery, not authorization: connect_mesh still obtains a session-scoped grant.
+    Ok(HostClient::connect_mesh(current, "ddg-cli", &dial, false).await?)
 }
 
 async fn host_status(run: &Path) -> Result<Option<Value>> {
@@ -177,12 +143,14 @@ async fn host_status(run: &Path) -> Result<Option<Value>> {
             return Err(invalid());
         }
         match (response.result, response.error) {
-            (Some(host), None) if host["enabled"].is_boolean() => Ok(Some(host)),
+            (Some(host), None) if host["quicEnabled"].is_boolean() => Ok(Some(json!({
+                "quicEnabled": host["quicEnabled"],
+            }))),
             (None, Some(error)) => {
                 // Use the RPC kind, not untrusted diagnostic text or custom codes.
                 let error = ddg_agents_proto::rpc::RpcError::new(
                     error.data.kind,
-                    "Local host rejected mesh status",
+                    "Local host rejected Cloud access status",
                     None,
                 );
                 Err(error.into())
@@ -191,161 +159,22 @@ async fn host_status(run: &Path) -> Result<Option<Value>> {
         }
     })
     .await
-    .map_err(|_| Error::new("cloud_admin_timeout", "Local mesh admin request timed out"))?
-}
-
-async fn operator_status(run: &Path) -> Result<Option<Status>> {
-    let socket = run.join("mesh-operator.sock");
-    // Sidecar IPC's Unavailable also covers timeouts, early EOF, and other failures.
-    #[cfg(unix)]
-    let endpoint = std::fs::symlink_metadata(&socket).map(|_| ());
-    #[cfg(windows)]
-    let endpoint = connect_async(&socket).await.map(drop);
-    match endpoint {
-        Ok(()) => mesh::call(&socket, "status", json!({}))
-            .await
-            .map(Some)
-            .map_err(err),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(err(e)),
-    }
-}
-
-async fn status(run: &Path, origin: Origin) -> Result<Value> {
-    let (host, daemon) = tokio::join!(host_status(run), operator_status(run));
-    let (host, daemon) = (host?, daemon?);
-    if host.is_none() && daemon.is_none() {
-        return Err(err(
-            "neither the local host nor the mesh operator is running",
-        ));
-    }
-
-    let mut selected = None;
-    let mut peers = vec![];
-    let mut proxy =
-        json!({"state":if daemon.is_some() { "unknown" } else { "inactive" },"port":null});
-    // A host-only or idle-operator query does not need Cloud credentials.
-    if daemon.as_ref().is_some_and(|d| d.has_active_org) {
-        let (_, mesh) = operator(origin).await?;
-        selected = selection(&mesh).await?;
-        if let Some(s) = &selected
-            && let Some(machines) = selected_inventory(&mesh, s).await?
-        {
-            peers = machines
-                .iter()
-                .map(|m| json!({"machineId":m.machine_id,"label":m.display_name,"mesh":m.mesh}))
-                .collect();
-            if s.node.as_ref().is_some_and(|n| n.confirmed.is_some())
-                && let Ok(urls) = mesh.sync_routes(s, &machines).await
-                && let Some(port) = urls
-                    .values()
-                    .next()
-                    .and_then(|url| url::Url::parse(url).ok())
-                    .and_then(|url| url.port())
-            {
-                proxy = json!({"state":"available","port":port});
-            }
-        } else {
-            selected = None;
-        }
-    }
-
-    let daemon = match daemon {
-        Some(status) => serde_json::to_value(status)?,
-        None => json!({"state":"not_running"}),
-    };
-    Ok(
-        json!({"daemon":daemon,"proxy":proxy,"operator":daemon,"previewProxy":proxy,
-        "selection":selected,"host":host,"peers":peers}),
-    )
+    .map_err(|_| Error::new("cloud_admin_timeout", "Local Cloud access admin request timed out"))?
 }
 
 pub(crate) async fn run(args: &Args<'_>, out: Output) -> Result {
     let raw = args.value("origin");
     let value = match args.action {
-        Action::CloudOrgUse => {
-            let (cloud, mesh) = operator(resolve_cloud_origin(raw).map_err(err)?).await?;
-            let orgs = cloud.organizations().await.map_err(err)?;
-            let org = orgs
-                .iter()
-                .find(|o| {
-                    if args.pos[0] == "personal" {
-                        o.kind == "personal"
-                    } else {
-                        o.id.to_string() == args.pos[0]
-                    }
-                })
-                .ok_or_else(|| err("organization not found"))?;
-            let selected = mesh.switch(org).await.map_err(mesh_error)?;
-            json!({"organization":org,"epoch":selected.scope.epoch,"state":if org.kind == "team" {"inactive_team_org"} else {"active"}})
-        }
         Action::MeshStatus => {
-            let origin = resolve_cloud_origin(raw).map_err(err)?;
-            status(&ddg_agents_os::paths::run_dir()?, origin).await?
+            resolve_cloud_origin(raw).map_err(err)?;
+            let host = host_status(&ddg_agents_os::paths::run_dir()?).await?
+                .ok_or_else(|| err("the local host is not running"))?;
+            json!({"host": host})
         }
         Action::MeshEnable | Action::MeshDisable => {
             let origin = resolve_cloud_origin(raw).map_err(err)?;
-            let method = if args.action == Action::MeshEnable {
-                "mesh.enable"
-            } else {
-                "mesh.disable"
-            };
+            let method = if args.action == Action::MeshEnable { "mesh.quic_enable" } else { "mesh.quic_disable" };
             crate::cloud::admin(method, json!({"cloudOrigin":origin.as_str()})).await?
-        }
-        Action::PreviewExpose => {
-            let port: u16 = args.pos[1]
-                .parse()
-                .map_err(|_| Error::usage("invalid local port"))?;
-            crate::cloud::admin("mesh.expose", json!({"slug":args.pos[0],"port":port,"protocol":args.value("protocol").unwrap_or("http"),"label":args.value("label")})).await?
-        }
-        Action::PreviewUnexpose => {
-            crate::cloud::admin("mesh.unexpose", json!({"slug":args.pos[0]})).await?
-        }
-        Action::PreviewLs => match args.host {
-            None | Some("local") => {
-                resolve_cloud_origin(raw).map_err(err)?;
-                crate::cloud::admin("mesh.routes_list", json!({})).await?
-            }
-            Some(host) => {
-                let id = host
-                    .strip_prefix("cloud:")
-                    .ok_or_else(|| Error::usage("expected -H cloud:<machine-id>"))?;
-                let (mesh, selection, machines, idx) = target(id, raw).await?;
-                let urls = mesh.sync_routes(&selection, &machines).await.map_err(err)?;
-                let routes: Vec<_> = machines[idx]
-                    .mesh
-                    .iter()
-                    .flat_map(|m| &m.routes)
-                    .map(|r| json!({"route":r,"url":urls.get(&r.route.exposure_id.to_string())}))
-                    .collect();
-                json!({"routes":routes})
-            }
-        },
-        Action::Forward => {
-            let id = args.pos[0]
-                .strip_prefix("cloud:")
-                .ok_or_else(|| Error::usage("expected cloud:<machine-id>"))?;
-            let port = args
-                .value("local-port")
-                .unwrap_or("0")
-                .parse()
-                .map_err(|_| Error::usage("invalid local port"))?;
-            let (mesh, selection, machines, idx) = target(id, raw).await?;
-            eprintln!(
-                "TCP forwarding opens a loopback port without HTTP Origin or CSRF protection."
-            );
-            let (value, mut stream) = mesh
-                .forward(&selection, &machines[idx], args.pos[1], port)
-                .await
-                .map_err(err)?;
-            show(out, &value)?;
-            let mut end = [0];
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {},
-                r = stream.read(&mut end) => { r?; },
-                result = mesh.report_events(&selection) => { result.map_err(err)?; },
-            }
-            return Ok(());
         }
         _ => unreachable!(),
     };
@@ -389,82 +218,82 @@ mod tests {
         )
     }
 
-    fn operator_reply(run: &Path, wire: String) -> JoinHandle<()> {
-        reply(
-            run,
-            "mesh-operator.sock",
-            json!({"method":"status","params":{}}),
-            wire,
-        )
-    }
+    #[tokio::test]
+    async fn selected_dial_requires_the_exact_profile_and_command_scope() {
+        use ddg_agents_transport::{HostTransport, mesh::Scope};
 
-    fn fixture_origin() -> Origin {
-        resolve_cloud_origin(Some("https://fixture.invalid")).unwrap()
+        let dir = tempfile::tempdir().unwrap();
+        let origin = resolve_cloud_origin(Some("https://cloud.example")).unwrap();
+        let selection = Selection {
+            scope: Scope {
+                cloud_origin: origin.as_str().into(),
+                account_id: "00000000-0000-4000-8000-000000000001".into(),
+                organization_id: "00000000-0000-4000-8000-000000000002".into(),
+                operator_session_id: "00000000-0000-4000-8000-000000000003".into(),
+            },
+            org_kind: "personal".into(),
+        };
+        let mesh = MeshOperator::new(Operator::new(
+            Client::new(origin).unwrap(),
+            Store::fixture(dir.path().join("secrets")),
+            OperatorKind::Cli,
+        ));
+        let machine = Machine {
+            machine_id: "00000000-0000-4000-8000-000000000004".parse().unwrap(),
+            organization_id: selection.scope.organization_id.parse().unwrap(),
+            host_id: "pinned-host".into(),
+            display_name: "test machine".into(),
+            os: None,
+            arch: None,
+            host_version: None,
+            created_at: String::new(),
+            last_seen_at: None,
+            contact_status: ddg_agents_cloud::enrollment::ContactStatus::Recent,
+        };
+        let (profile, dial) = mesh.terminal_dial(&selection, &machine).unwrap();
+        SELECTED_CLOUD_DIAL
+            .scope(RefCell::new(Some((profile.clone(), dial))), async {
+                assert!(selected_dial(&profile).is_some());
+                let mut changed = profile.clone();
+                changed.expected_host_id = Some("different-host".into());
+                assert!(selected_dial(&changed).is_none());
+
+                let mut changed = profile.clone();
+                changed.id.push('x');
+                assert!(selected_dial(&changed).is_none());
+
+                let mut changed = profile.clone();
+                let HostTransport::CloudMesh { organization_id, .. } = &mut changed.transport else {
+                    unreachable!();
+                };
+                organization_id.push('x');
+                assert!(selected_dial(&changed).is_none());
+            })
+            .await;
+        assert!(selected_dial(&profile).is_none());
     }
 
     #[tokio::test]
-    async fn signed_out_inventory_and_selection_make_no_cloud_requests() {
+    async fn signed_out_inventory_makes_no_cloud_requests() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let raw = format!("http://{}", listener.local_addr().unwrap());
         let origin = resolve_cloud_origin(Some(&raw)).unwrap();
-        // Even if a sidecar has an active org, this operator has no credentials.
-        std::fs::write(root.join("mesh-active-org.json"), "not readable as selection").unwrap();
-        let (_, mesh) = operators(origin, Store::fixture(root.join("secrets")), root.clone(), root).unwrap();
-        assert!(selection(&mesh).await.unwrap().is_none());
-        assert!(inventory_with(mesh).await.unwrap().is_none());
+        assert!(terminal_inventory_with(origin, Store::fixture(root.join("secrets"))).await.unwrap().is_none());
         assert!(tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err());
     }
 
     #[tokio::test]
-    async fn mesh_status_queries_host_and_operator_independently() {
-        let host = json!({"enabled":true,"node":{"meshNodeId":"fixture-node","headscaleNodeId":"12","meshIp":"100.64.0.12"},
-            "sidecar":{"activeStreams":1},"lease":{"verdict":"Active","leaseSeq":3},"routeRevision":3,"publishedRevision":3});
-        let operator = json!({"state":"inactive","daemonBootId":"fixture-boot","epoch":7,"hasActiveOrg":false});
-        for (has_host, has_operator) in [(true, false), (false, true), (true, true), (false, false)]
-        {
-            let dir = tempfile::tempdir().unwrap();
-            let run = dir.path();
-            let h = has_host.then(|| {
-                host_reply(
-                    run,
-                    format!("{}\n", json!(Response::ok(json!(1), host.clone()))),
-                )
-            });
-            let o = has_operator
-                .then(|| operator_reply(run, format!("{}\n", json!({"result":operator}))));
-            // No store is needed for host-only or idle operator status.
-            let result = status(run, fixture_origin()).await;
-            for task in [h, o].into_iter().flatten() {
-                task.await.unwrap();
-            }
-            if !has_host && !has_operator {
-                assert_eq!(result.unwrap_err().code, "mesh_unavailable");
-                continue;
-            }
-            let value = result.unwrap();
-            assert_eq!(
-                value["host"],
-                if has_host { host.clone() } else { Value::Null }
-            );
-            assert_eq!(
-                value["daemon"],
-                if has_operator {
-                    operator.clone()
-                } else {
-                    json!({"state":"not_running"})
-                }
-            );
-            assert_eq!(
-                value["proxy"],
-                json!({"state":if has_operator { "unknown" } else { "inactive" },"port":null})
-            );
-            assert_eq!(value["operator"], value["daemon"]);
-            assert_eq!(value["previewProxy"], value["proxy"]);
-            assert_eq!(value["selection"], Value::Null);
-            assert_eq!(value["peers"], json!([]));
-        }
+    async fn access_status_only_projects_consent() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(host_status(dir.path()).await.unwrap().is_none());
+        let expected = json!({"quicEnabled":true});
+        let mut wire = expected.clone();
+        wire["sidecar"] = json!("legacy-field");
+        let host = host_reply(dir.path(), format!("{}\n", json!(Response::ok(json!(1), wire))));
+        assert_eq!(host_status(dir.path()).await.unwrap(), Some(expected));
+        host.await.unwrap();
     }
 
     #[tokio::test]
@@ -480,28 +309,10 @@ mod tests {
             (format!("{denied}\n"), "permission_denied"),
         ] {
             let h = host_reply(run, host_wire);
-            let o = operator_reply(run, "{\"result\":{\"state\":\"inactive\",\"daemonBootId\":\"fixture\",\"epoch\":1,\"hasActiveOrg\":false}}\n".into());
-            let error = status(run, fixture_origin()).await.unwrap_err();
+            let error = host_status(run).await.unwrap_err();
             assert_eq!(error.code, code);
             assert!(!error.message.contains("must-not-echo-fixture-secret"));
             h.await.unwrap();
-            o.await.unwrap();
-        }
-        for operator_wire in ["{\"result\":{}}\n", "{\"error\":\"access_denied\"}\n", ""] {
-            let h = host_reply(
-                run,
-                format!(
-                    "{}\n",
-                    json!(Response::ok(json!(1), json!({"enabled":false})))
-                ),
-            );
-            let o = operator_reply(run, operator_wire.into());
-            assert_eq!(
-                status(run, fixture_origin()).await.unwrap_err().code,
-                "mesh_unavailable"
-            );
-            h.await.unwrap();
-            o.await.unwrap();
         }
     }
 }

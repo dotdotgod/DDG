@@ -74,7 +74,9 @@ pub enum Icon {
     Refresh,
     X,
     Server,
+    Cloud,
     Terminal,
+    Browser,
     Pin,
     Settings,
     Bell,
@@ -90,7 +92,9 @@ impl Icon {
         Self::Refresh,
         Self::X,
         Self::Server,
+        Self::Cloud,
         Self::Terminal,
+        Self::Browser,
         Self::Pin,
         Self::Settings,
         Self::Bell,
@@ -124,6 +128,7 @@ impl Icon {
                 include_bytes!("../../assets/icons/refresh.svg"),
             ),
             Self::X => ("icons/x.svg", include_bytes!("../../assets/icons/x.svg")),
+            Self::Browser => ("icons/browser.svg", include_bytes!("../assets/icons/browser.svg")),
             Self::Terminal => (
                 "icons/terminal.svg",
                 include_bytes!("../assets/icons/terminal.svg"),
@@ -140,6 +145,10 @@ impl Icon {
             Self::Spinner => (
                 "icons/spinner.svg",
                 include_bytes!("../assets/icons/spinner.svg"),
+            ),
+            Self::Cloud => (
+                "icons/cloud.svg",
+                include_bytes!("../assets/icons/cloud.svg"),
             ),
             Self::Server => (
                 "icons/server.svg",

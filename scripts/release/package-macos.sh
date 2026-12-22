@@ -4,6 +4,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 usage() {
     echo "Usage: $0 --bin-dir DIR --version VERSION --out-dir DIR [--bundle-id ID] [--platform darwin-arm64|darwin-x86_64] (--sign | --unsigned-dry-run)" >&2
+    echo 'Set DDG_REQUIRE_BROWSER=1 to require ddg-plugin-browser in the trusted bin directory.' >&2
     exit 2
 }
 
@@ -62,6 +63,46 @@ for bin in "${binaries[@]}"; do
         echo "$bin: runner-local dylib dependency" >&2; exit 1
     fi
 done
+browser_src="$bin_dir/ddg-plugin-browser"
+browser_dest="$app/Contents/Resources/ddg-plugin-browser"
+stage_browser() (
+    # Match the shipped entries and imports in ddg-plugin-browser/test/bundle-browser.mjs.
+    local files=(node service-browser.mjs local-browser.mjs host-browser.mjs policy.mjs proxy.mjs runtime.mjs service-sdk.mjs embedded.mjs)
+    local name entry
+    [[ -d $browser_src && ! -L $browser_src ]] || {
+        echo "$browser_src: expected a real directory, not a symlink" >&2; exit 1
+    }
+    shopt -s dotglob nullglob
+    for entry in "$browser_src"/*; do
+        for name in "${files[@]}"; do
+            [[ ${entry##*/} == "$name" ]] && continue 2
+        done
+        echo "$entry: unexpected Browser bundle entry" >&2; exit 1
+    done
+    for name in "${files[@]}"; do
+        entry="$browser_src/$name"
+        [[ -f $entry && ! -L $entry ]] || {
+            echo "$entry: expected a regular file, not a symlink" >&2; exit 1
+        }
+    done
+    local node="$browser_src/node"
+    [[ -x $node && $(lipo -archs "$node") == "$expected_arch" && $(file -b "$node") == "Mach-O 64-bit executable $expected_arch"* ]] || {
+        echo "$node: expected an executable thin $expected_arch Mach-O" >&2; exit 1
+    }
+    mkdir "$browser_dest"
+    install -m 755 "$node" "$browser_dest/node"
+    for name in "${files[@]:1}"; do
+        install -m 644 "$browser_src/$name" "$browser_dest/$name"
+    done
+)
+if [[ -e $browser_src || -L $browser_src ]]; then
+    stage_browser
+elif [[ ${DDG_REQUIRE_BROWSER:-0} == 1 ]]; then
+    echo "$browser_src: Browser bundle required by DDG_REQUIRE_BROWSER=1" >&2; exit 1
+else
+    echo "Warning: $browser_src is absent; packaging Core only (without Browser)" >&2
+fi
+
 install -m 644 "$root/THIRD_PARTY_NOTICES.txt" "$app/Contents/Resources/THIRD_PARTY_NOTICES.txt"
 # Apple bundle versions are numeric, even for prerelease archives.
 bundle_version=${version%%[-+]*}
@@ -88,6 +129,11 @@ if [[ $mode == --sign ]]; then
     for bin in "${binaries[@]}"; do
         codesign "${signing[@]}" "$app/Contents/MacOS/$bin"
     done
+    if [[ -d $browser_dest ]]; then
+        # Keep the trusted Node distribution's entitlements (e.g. V8 JIT) when re-signing.
+        codesign --force --options runtime --timestamp --preserve-metadata=entitlements \
+            --sign "$APPLE_SIGNING_IDENTITY" "$browser_dest/node"
+    fi
 fi
 
 # Seal final nested executable bytes, not just their signing identities, for offline bootstrap.

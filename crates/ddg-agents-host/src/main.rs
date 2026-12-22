@@ -1,6 +1,7 @@
 mod admin;
 mod cloud_worker;
-mod mesh_lease;
+mod quic_listener;
+mod quic_service;
 mod mesh_supervisor;
 mod catalog_store;
 mod cli;
@@ -49,7 +50,6 @@ fn main() {
         }
         Some("connect") if args.len() == 1 => connect::run_connect(),
         Some("health") if args.len() == 1 => connect::run_health(),
-        Some("plugin-admin") => admin::run_helper(&args[1..]),
         _ => cli::run(&args),
     };
     if let Err(e) = res {

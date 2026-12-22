@@ -65,8 +65,6 @@ pub async fn run(args: &Args<'_>, out: Output) -> Result {
             Err(e) => return Err(error(e)),
         },
         CloudLogout => {
-            let mesh = ddg_agents_transport::mesh_operator::MeshOperator::new(operator.clone(), ddg_agents_os::paths::run_dir()?, ddg_agents_os::paths::state_dir()?);
-            let _ = mesh.leave_current().await;
             match operator.logout().await {
                 Ok(()) | Err(CloudError::SignedOut) => {}
                 Err(e) => return Err(error(e)),
@@ -86,8 +84,7 @@ pub async fn run(args: &Args<'_>, out: Output) -> Result {
                 .parse()
                 .map_err(|_| bad_reply())?;
             let org = operator.organization(org_id).await.map_err(error)?;
-            let mut url =
-                url::Url::parse(&format!("{origin}/machines")).map_err(|_| bad_reply())?;
+            let mut url = operator.client().machines_url().map_err(error)?;
             url.query_pairs_mut()
                 .append_pair("org", &org.slug)
                 .append_pair("revoke", machine);
@@ -124,7 +121,7 @@ async fn enroll(args: &Args<'_>, out: Output, operator: &Operator, origin: &Orig
     instruction(
         out,
         &format!(
-            "Confirm registration in browser: {} (code: {}, host_id: {}).\n",
+            "Registration enables remote access by default. Confirm in browser: {} (code: {}, host_id: {}).\n",
             grant.approve_url, grant.user_code, proof.host_id
         ),
     )?;
@@ -153,7 +150,7 @@ async fn enroll(args: &Args<'_>, out: Output, operator: &Operator, origin: &Orig
     if r["status"] == "uncertain" {
         return Err(Error::new(
             "enrollment_uncertain",
-            "Could not confirm enrollment. Run ddg cloud machine status --sync or check /machines in your browser.",
+            "Could not confirm enrollment. Run ddg device status --sync or check /machines in your browser.",
         ));
     }
     if r["status"] != "enrolled" {
@@ -164,7 +161,7 @@ async fn enroll(args: &Args<'_>, out: Output, operator: &Operator, origin: &Orig
     }
     show(
         out,
-        &json!({"status":r["status"], "origin":origin.as_str(),"machine_id":r["machineId"],"organization_id":r["organizationId"],"host_id":r["hostId"],"display_name":r["displayName"],"heartbeat_interval_seconds":r["heartbeatIntervalSeconds"]}),
+        &json!({"status":r["status"], "origin":origin.as_str(),"machine_id":r["machineId"],"organization_id":r["organizationId"],"host_id":r["hostId"],"display_name":r["displayName"],"heartbeat_interval_seconds":r["heartbeatIntervalSeconds"],"remote_access":r["remoteAccess"]}),
     )
 }
 
@@ -293,7 +290,7 @@ async fn machine_status(origin: &Origin, sync: bool) -> Result<Value> {
 }
 pub(crate) async fn admin(method: &str, params: Value) -> Result<Value> {
     let path = ddg_agents_os::paths::run_dir()?.join("host-admin.sock");
-    timeout(Duration::from_secs(if method == "mesh.enable" { 150 } else { 35 }), async {
+    timeout(Duration::from_secs(35), async {
         let stream = ddg_agents_os::ipc::connect_async(&path)
             .await
             .map_err(|_| {

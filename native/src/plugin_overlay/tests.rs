@@ -79,6 +79,55 @@ fn setup(cx: &mut TestAppContext) -> (Entity<Desktop>, &mut VisualTestContext) {
     (view, cx)
 }
 
+#[gpui::test]
+fn settings_plugin_revoke_is_explicit_and_remote_is_read_only(cx: &mut TestAppContext) {
+    use crate::{HostTransport, SettingsTab, tests::headless::click_settings_control};
+
+    let (view, cx) = setup(cx);
+    cx.update(|window, app| {
+        view.update(app, |d, cx| {
+            assert!(d.open_settings_modal(SettingsTab::Plugins, window, cx))
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("plugin-settings-host-scope").is_some());
+    assert!(cx.debug_bounds("plugin-settings-refresh").is_some());
+    assert!(cx.debug_bounds("plugin-settings-reload:demo").is_some());
+    assert!(cx.debug_bounds("plugin-revoke-confirm:demo").is_none());
+
+    click_settings_control(cx, "plugin-settings-revoke:demo");
+    assert!(cx.debug_bounds("plugin-settings-revoke-warning").is_some());
+    assert!(cx.debug_bounds("plugin-revoke-confirm:demo").is_some());
+    cx.update(|_, app| assert!(view.read(app).plugins.revoke.is_some()));
+    click_settings_control(cx, "plugin-revoke-cancel:demo");
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            assert!(d.plugins.revoke.is_none());
+            d.machines[0].profile.transport = HostTransport::CloudMesh { cloud_origin: "https://cloud.example.com".into(), organization_id: "org".into(), machine_id: "fixture".into() };
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    click_settings_control(cx, "plugin-settings-copy:demo");
+    cx.update(|_, app| {
+        let command = app.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(command.as_deref(), Some("ddg plugin inspect demo -H=local"));
+        assert!(view.read(app).plugins.revoke.is_none());
+    });
+
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            d.bridge.test_plugins.as_mut().unwrap().connection = None;
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("plugin-settings-status").is_some());
+    cx.update(|_, app| {
+        assert!(super::controller::plugin_snapshot(view.read(app), "local").is_none())
+    });
+}
+
 #[test]
 fn ut08_conflicts_cover_global_modal_tab_peek_and_terminal_owners() {
     for (mac, primary) in [(true, "cmd"), (false, "ctrl")] {
@@ -660,9 +709,10 @@ mod close_projection {
                 },
             );
             cx.update(|window, app| {
-                view.update(app, |d, _| {
+                view.update(app, |d, cx| {
                     d.close_peek(false);
                     assert!(d.open_background_peek("local", HIDDEN, &parent.tab_id, window));
+                    cx.notify();
                 })
             });
             click(cx, "peek-end");

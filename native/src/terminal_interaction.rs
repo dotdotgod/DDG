@@ -585,7 +585,13 @@ pub(super) fn return_to_bottom(vt: &mut Vt, local: &mut u16) -> bool {
     had_selection || scrolled || history
 }
 
-pub(super) type InputTarget = (String, TabId, u64, u32);
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct InputTarget {
+    pub(super) host: String,
+    pub(super) tab_id: TabId,
+    pub(super) run_generation: u64,
+    pub(super) channel: u32,
+}
 
 // Retain only sanitized PTY bytes, never expose them in banner data or Debug.
 pub(super) struct PendingPaste {
@@ -614,19 +620,12 @@ pub(super) enum Paste {
     Confirm(PendingPaste),
 }
 
-/// No valid focused control target (including any Peek) means zero clipboard reads.
 pub(super) fn prepare_paste(
-    target: Option<InputTarget>,
+    target: &InputTarget,
     vt: &Vt,
-    read: impl FnOnce() -> Option<String>,
+    text: &str,
 ) -> Result<Option<Paste>, PasteError> {
-    let Some(target) = target else {
-        return Ok(None);
-    };
-    let Some(text) = read() else {
-        return Ok(None);
-    };
-    let bytes = vt.encode_paste(&text)?;
+    let bytes = vt.encode_paste(text)?;
     if bytes.is_empty() {
         return Ok(None);
     }
@@ -635,7 +634,7 @@ pub(super) fn prepare_paste(
         let breaks = bytes.iter().filter(|&&b| b == b'\r').count();
         if breaks > 0 {
             return Ok(Some(Paste::Confirm(PendingPaste {
-                target,
+                target: target.clone(),
                 bytes,
                 line_count: breaks + 1,
                 byte_len: text.len(),
@@ -979,26 +978,21 @@ mod tests {
     }
 
     #[test]
-    fn denied_paste_never_evaluates_clipboard_reader() {
-        let vt = Vt::new(20, 4).unwrap();
-        // The caller passes no InputTarget for both permission denial and Peek.
-        assert!(
-            prepare_paste(None, &vt, || panic!("unauthorized clipboard read"))
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
     fn multiline_paste_requires_same_target_and_mode_at_confirmation() {
         let mut vt = Vt::new(20, 4).unwrap();
-        let target = (String::from("host"), TabId::from("tab"), 1, 2);
+        let target = InputTarget {
+            host: "host".into(),
+            tab_id: "tab".into(),
+            run_generation: 1,
+            channel: 2,
+        };
+        assert!(prepare_paste(&target, &vt, "").unwrap().is_none());
         assert!(
-            matches!(prepare_paste(Some(target.clone()), &vt, || Some("safe".into())), Ok(Some(Paste::Ready(bytes))) if bytes == b"safe")
+            matches!(prepare_paste(&target, &vt, "safe"), Ok(Some(Paste::Ready(bytes))) if bytes == b"safe")
         );
         let pending = |vt: &Vt| {
             let Some(Paste::Confirm(pending)) =
-                prepare_paste(Some(target.clone()), vt, || Some("한\r\nb\rc\n".into())).unwrap()
+                prepare_paste(&target, vt, "한\r\nb\rc\n").unwrap()
             else {
                 panic!("unbracketed multiline paste must be pending");
             };
@@ -1013,7 +1007,9 @@ mod tests {
                 .is_some_and(|bytes| bytes == "한\rb\rc\r".as_bytes())
         );
         assert!(pending(&vt).into_bytes(None, false).is_none());
-        let changed = (target.0.clone(), target.1.clone(), target.2 + 1, target.3);
+        let changed = InputTarget { tab_id: "other".into(), ..target.clone() };
+        assert!(pending(&vt).into_bytes(Some(&changed), false).is_none());
+        let changed = InputTarget { run_generation: 2, ..target.clone() };
         assert!(pending(&vt).into_bytes(Some(&changed), false).is_none());
         let paste = pending(&vt);
         vt.write(b"\x1b[?2004h");
@@ -1023,14 +1019,14 @@ mod tests {
                 .is_none()
         );
         assert!(
-            matches!(prepare_paste(Some(target.clone()), &vt, || Some("a\nb".into())), Ok(Some(Paste::Ready(bytes))) if bytes == b"\x1b[200~a\nb\x1b[201~")
+            matches!(prepare_paste(&target, &vt, "a\nb"), Ok(Some(Paste::Ready(bytes))) if bytes == b"\x1b[200~a\nb\x1b[201~")
         );
         assert!(matches!(
-            prepare_paste(Some(target.clone()), &vt, || Some("\x1b[201~".into())),
+            prepare_paste(&target, &vt, "\x1b[201~"),
             Err(PasteError::Unsafe)
         ));
         assert!(matches!(
-            prepare_paste(Some(target), &vt, || Some("a".repeat(64 * 1024 + 1))),
+            prepare_paste(&target, &vt, &"a".repeat(64 * 1024 + 1)),
             Err(PasteError::TooLarge)
         ));
     }

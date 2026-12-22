@@ -1,5 +1,10 @@
 use std::{env, fs, path::PathBuf};
 
+#[cfg(unix)]
+mod browser_bundle;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod cef_bundle;
+
 fn main() {
     // The build script runs on the host, but this framework links into the target.
     #[cfg(target_os = "macos")]
@@ -50,4 +55,40 @@ fn main() {
     source.push_str("        _ => return None,\n    })\n}\n");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     fs::write(out.join("program_assets.rs"), source).unwrap();
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if cef_bundle::enabled(
+        env::var("HOST").as_deref().unwrap_or_default(),
+        env::var("TARGET").as_deref().unwrap_or_default(),
+        env::var("PROFILE").as_deref().unwrap_or_default(),
+    ) {
+        cef_bundle::stage_for_cargo(&out)
+            .unwrap_or_else(|error| panic!("CEF development bundle not staged: {error}"));
+    }
+
+    println!("cargo:rerun-if-env-changed=DDG_REQUIRE_BROWSER");
+    let required = env::var("DDG_REQUIRE_BROWSER").as_deref() == Ok("1");
+    let skipped = if !cfg!(unix) || env::var_os("HOST") != env::var_os("TARGET") {
+        Some("staging is only supported for same-target Unix builds")
+    } else if !required && env::var("PROFILE").as_deref() != Ok("debug") {
+        Some("set DDG_REQUIRE_BROWSER=1 to stage for this profile")
+    } else {
+        None
+    };
+    let result = if let Some(reason) = skipped {
+        Err(std::io::Error::other(reason))
+    } else {
+        #[cfg(unix)]
+        {
+            browser_bundle::stage_for_cargo(&out)
+        }
+        #[cfg(not(unix))]
+        unreachable!()
+    };
+    if let Err(error) = result {
+        if required {
+            panic!("Browser bundle required (DDG_REQUIRE_BROWSER=1): {error}");
+        }
+        println!("cargo:warning=Browser bundle not staged: {error}");
+    }
 }

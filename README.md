@@ -1,6 +1,29 @@
 # DDG
 
-DDG is a multi-host desktop terminal and agent workspace built with GPUI and native `libghostty-vt 1.0.1`. Each host—a local Mac, a remote server, or a Docker container—runs a pair of processes (`ddg-terminal-server` and `ddg-host`) that keep PTYs and the room and tab catalog available across client connections. The official GPUI client (`native/`) and custom OpenRPC clients can connect over four transports: a local socket, OpenSSH, `docker exec -i`, or a container's SSH daemon.
+DDG is a desktop terminal and agent workspace built with GPUI and native `libghostty-vt 1.0.1`. Each device runs `ddg-terminal-server` and `ddg-host` to keep sessions and rooms available across connections. Local work uses a socket and works offline without a Cloud account. Remote connections use DDG Cloud only.
+
+## Connect a Cloud device
+
+1. Install or update DDG **on each device**, including devices you already use. DDG cannot install, update or administer plugins remotely. If versions are incompatible, update on the affected device before reconnecting.
+2. On the device you want to reach, run `ddg device enroll` and approve it in the browser. Verify the identity with `ddg device status`. Enrollment does not enable access.
+3. Check `ddg cloud access status`. New registrations enable remote access by default unless previously disabled. To turn it back on, run `ddg cloud access enable` there or use **Settings → Devices → Cloud remote access**. Turn it off on that device with `ddg cloud access disable`. To revoke enrollment, run `ddg device remove` and complete browser approval.
+4. Sign in on the client, then select the device under **Rooms** or list devices with `ddg device ls` and select `-H cloud:<machine-id>`. Use `-H local` for this computer.
+
+**Migrating:** Back up `~/.config/ddg/hosts.json` before making any manual changes. DDG reads supported local entries without overwriting the legacy file. Retired SSH, container SSH and Docker exec profiles are not converted or dialed. An explicit retired target does not fall back to local. Existing `routes.json` files are ignored and left untouched. Browser Services requires separate approval; there is no general port forwarding.
+
+## Browser
+
+In any connected room, choose **+ → Browser** to open a standalone browser tab on this device, even when the room is remote. Opening a browser does not discover or forward remote services.
+
+Choose **Browser** (`B`) in the terminal's **New split** menu to open a Local child of the terminal you selected when opening the picker, in either split direction. If that selection or its connection changes, reopen the picker. Local rooms use CEF when available or the bundled browser otherwise. With an eligible foreground local agent pinned to the tab, choose **Annotate**, click an element, type a comment, and **Send** it with a fresh screenshot of the visible page. When unavailable, **Annotate** explains what's missing. When a new local split or **+ → Browser** is pinned at creation to an eligible DDG-launched foreground agent, the toolbar names that agent and shows control as pending. The agent can read and control only the first settled HTTP(S) page. **Stop agent control** works even before that page opens. Navigation, switching, annotation, or a change in the pinned agent revokes access; **Agent control…** explicitly enables it again for the current page. Restored, Remote, CLI, service, and unlinked browsers never gain this permission by default. With an eligible Cloud parent, choose **Services** in the local browser toolbar and explicitly approve the ports to forward.
+
+In a supported, pinned Cloud room, opt in to **Remote** in the browser toolbar to use Chromium on that host. The first switch starts with a blank page. A split stays under the same parent in either mode. You can explicitly give Remote control to the original eligible foreground parent, but splits do not offer disconnect handoff. Switching back returns to the local page; cookies, URLs, and input are not transferred between browsers. Remote input and frames use the existing DDG connection, with no public browser port. On a supported host, **Annotate Remote** in User control lets you select an element, write a comment, and **Send** notes and element metadata to the pinned foreground agent without images.
+
+At 100% zoom the page viewport matches the panel's logical size. Large streamed frames can use fewer image pixels without changing page layout.
+
+The Linux Docker build includes Node.js and Debian Chromium Headless Shell in `ddg-host` by default for x86_64 and arm64, including the Linux release binaries. Nothing downloads when you first open the browser. Run the host as a non-root user on glibc 2.36 or newer with unprivileged user namespaces available for Chromium's sandbox; a restrictive container or OS policy can prevent startup. Keep the sandbox enabled.
+
+Allow about 200 MiB for the host binary, plus roughly 450 MiB of executable space in the DDG state directory for the extracted runtime and its third-party notices. Browser profiles, caches, and staged replacements require additional space. Ordinary Cargo builds without the build-time archive retain the development runtime setup; the bundled Host runtime is Linux-only.
 
 ## Shells and executable lookup
 
@@ -20,8 +43,6 @@ These are build and API floors. Physical-hardware testing on macOS 11–12 (Appl
 ## macOS installation
 
 Choose `ddg-agents-<version>-darwin-arm64.app.zip` for Apple Silicon or `ddg-agents-<version>-darwin-x86_64.app.zip` for Intel Macs. Extract the archive, move `DDG.app` to a writable Applications folder (such as `~/Applications`), and launch it. The current build pipeline targets macOS 11.0 for both architectures, including the source-built Ghostty VT library, and checks the packaged binaries and app metadata. This does not change the requirements of previously published downloads.
-
-When installing over SSH from Apple Silicon onto an Intel Mac without DDG, both the CLI and GUI download and verify the same release as the client. When offline, they reverify the cached copy of that same version and never fall back to unsigned binaries.
 
 ## Windows MSI installation
 
@@ -132,7 +153,7 @@ docker run --rm --network none --pull never \
 - `crates/ddg-agents-host`: Standard entry point for a single host (room and tab catalog in `catalog.json`, spaces and launcher, zero-parse stream passthrough, and a backend plugin host for `ext.<name>.*`)
 - `crates/ddg-agents-transport`: Client-side crate for connecting to multiple hosts over four transports
 - `native/`: Official GPUI client (`ddg-native`)
-- `docker/`: Minimal, non-root Docker runtime built in three stages (`Dockerfile`, `entrypoint.sh`, `sshd_config`, `docker-compose.yml`, `examples/Dockerfile.pi`)
+- `docker/`: Non-root Docker runtime with a bundled Linux Host Browser (`Dockerfile`, `entrypoint.sh`, `docker-compose.yml`, `examples/Dockerfile.pi`)
 
 ## Documentation
 

@@ -18,7 +18,7 @@ Linux checksum files carry independent Ed25519 and GPG signatures. macOS release
 
 ## Privacy & Telemetry Policy
 
-DDG collects no telemetry, analytics, crash reports, or personal user data. Terminal sessions, rooms, and configuration stay local or on user-configured SSH or Docker hosts. Optional GitHub Releases update checks contact GitHub only. Disable automatic checks with `ddg update config --auto-check off`.
+Local work requires no Cloud sign-in. Sessions, rooms and configuration live on the device running the host. Cloud connections require authentication, device enrollment and an active remote listener. Browser-approved registration enables that listener by default unless explicitly disabled. Browser Services requires approval for specific services of an eligible running parent. Disable remote access on the enrolled device with `ddg cloud access disable`. Install updates locally on each device; do not bypass identity or compatibility checks. Optional GitHub Releases update checks can be disabled with `ddg update config --auto-check off`.
 
 No user files, keystrokes, or personal data are sent to SignPath or the project maintainer.
 

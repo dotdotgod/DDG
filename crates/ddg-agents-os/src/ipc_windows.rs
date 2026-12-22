@@ -352,7 +352,7 @@ impl Write for LocalStream {
 
 #[tokio::test]
 async fn ipc_pipe_accepts_multiple_clients_and_reports_pid() -> io::Result<()> {
-    let path = std::env::temp_dir().join(ddg_agents_proto::id::generate_message_id().unwrap());
+    let path = crate::fs::test_temp_path()?;
     let at = |step| move |e: io::Error| io::Error::new(e.kind(), format!("{step}: {e}"));
     let listener = LocalListener::bind(&path)
         .and_then(LocalListener::into_tokio)

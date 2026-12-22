@@ -2,7 +2,6 @@
 
 use ddg_agents_proto::{
     holder,
-    id::encode_base64,
     rpc::Request,
     terminal::{PtyInfo, PtyListResult},
 };
@@ -398,6 +397,77 @@ fn attach_and_detach(sb: &Sandbox, id: &str) {
 }
 
 #[test]
+fn skill_updates_only_unmodified_managed_content() -> io::Result<()> {
+    use sha2::{Digest, Sha256};
+    let sb = Sandbox::new();
+    let dir = sb.root.join("pack");
+    let args = |action: &'static str| ["skill", action, "--dir", dir.to_str().unwrap()];
+    let status = || sb.json(&args("status"))["status"].clone();
+    let path = dir.join("SKILL.md");
+    let manifest = dir.join(".ddg-skill.json");
+    fs::create_dir(&dir)?;
+    fs::write(&path, "legacy")?;
+    assert_eq!(status(), "modified");
+    for action in ["install", "update"] {
+        let message = sb.error(&args(action), "skill_modified");
+        assert!(message.contains("back up") && message.contains("empty directory"));
+        assert_eq!(fs::read_to_string(&path)?, "legacy");
+        assert!(!manifest.exists());
+    }
+    fs::remove_file(&path)?;
+    assert_eq!(sb.json(&args("install"))["status"], "current");
+    assert_eq!(status(), "current");
+    let mut record: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+    fs::write(&path, "old skill")?;
+    assert_eq!(status(), "modified");
+    record["files"]["SKILL.md"] = json!(format!("{:x}", Sha256::digest(b"old skill")));
+    fs::write(&manifest, record.to_string())?;
+    assert_eq!(status(), "outdated");
+    let reference = dir.join("references/worktree.md");
+    fs::write(&reference, "notes")?;
+    assert_eq!(status(), "modified");
+    sb.error(&args("update"), "skill_modified");
+    assert_eq!(fs::read_to_string(&reference)?, "notes");
+    assert_eq!(fs::read_to_string(&path)?, "old skill");
+    fs::write(&reference, include_str!("../src/references/worktree.md"))?;
+    let mut old = File::open(&path)?;
+    assert_eq!(sb.json(&args("update"))["status"], "current");
+    let mut replaced = String::new();
+    old.read_to_string(&mut replaced)?;
+    assert_eq!(replaced, "old skill", "replace, do not truncate");
+    assert_eq!(fs::read_to_string(&path)?, include_str!("../src/SKILL.md"));
+    fs::remove_file(&reference)?;
+    assert_eq!(status(), "missing");
+    sb.checked(&args("update"));
+    assert_eq!(status(), "current");
+    fs::write(&manifest, "invalid")?;
+    assert_eq!(status(), "modified");
+    sb.error(&args("install"), "skill_modified");
+    Ok(())
+}
+
+#[test]
+fn skill_rejects_symlink_targets() -> io::Result<()> {
+    use std::os::unix::fs::symlink;
+    let sb = Sandbox::new();
+    let outside = sb.root.join("outside");
+    fs::create_dir(&outside)?;
+    for name in ["", "references", "references/terminal.md", "SKILL.md", ".ddg-skill.json"] {
+        let dir = sb.root.join("pack");
+        let link = if name.is_empty() { dir.clone() } else { dir.join(name) };
+        fs::create_dir_all(link.parent().unwrap())?;
+        symlink(&outside, &link)?;
+        let path = dir.to_str().unwrap();
+        assert_eq!(sb.json(&["skill", "status", "--dir", path])["status"], "modified");
+        sb.error(&["skill", "update", "--dir", path], "skill_modified");
+        assert!(link.is_symlink());
+        fs::remove_file(link)?;
+        assert_eq!(fs::read_dir(&outside)?.count(), 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn skill_prints_and_installs_without_host_or_config() -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -422,21 +492,27 @@ fn skill_prints_and_installs_without_host_or_config() -> io::Result<()> {
     assert_eq!(sb.checked(&args), format!("installed {}\n", path.display()));
     assert_eq!(fs::read_to_string(&path)?, skill);
 
-    fs::write(&path, "old skill")?;
-    let mut old = File::open(&path)?;
-    assert_eq!(
-        sb.json(&args),
-        json!({"path": path, "bytes": skill.len(), "version": version})
-    );
-    assert_eq!(fs::read_to_string(&path)?, skill);
     assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o644);
-    assert_eq!(fs::read_dir(&dir)?.count(), 1);
-    let mut replaced = String::new();
-    old.read_to_string(&mut replaced)?;
-    assert_eq!(
-        replaced, "old skill",
-        "install should replace, not truncate"
-    );
+    let all = sb.checked(&["skill", "all"]);
+    assert_eq!(sb.checked(&["--skill", "all"]), all);
+    let help = sb.checked(&["--help"]);
+    let mut expected = skill.to_owned();
+    for topic in ["terminal", "agent", "orchestration", "browser", "annotation", "device",
+                  "cloud", "worktree", "plugin", "troubleshooting"] {
+        let name = format!("references/{topic}.md");
+        assert!(skill.contains(&name) && help.contains(topic));
+        let body = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(&name))?;
+        assert_eq!(fs::read_to_string(dir.join(&name))?, body);
+        assert_eq!(sb.checked(&["--skill", topic]), body);
+        assert_eq!(sb.json(&["skill", topic])["skill"], body);
+        expected.push('\n');
+        expected.push_str(&body);
+    }
+    assert_eq!(all, expected);
+    sb.error(&["--skill", "unknown"], "invalid_params");
+    sb.error(&["skill", "update", "--force"], "invalid_params");
+    assert_eq!(sb.json(&["skill", "status"])["status"], "missing");
+    assert!(!sb.root.join(".agents/skills/ddg").exists());
     sb.checked(&["skill", "install"]);
     assert_eq!(
         fs::read_to_string(sb.root.join(".agents/skills/ddg/SKILL.md"))?,
@@ -844,15 +920,78 @@ fn room_icons_create_edit_and_clear() {
 }
 
 #[test]
+fn browser_create_and_open_negotiate_placement_before_sending_a_typed_request() {
+    use ddg_agents_proto::{
+        frame::{CONTROL_CHANNEL, FrameKind, HEADER_LEN, decode_header, encode_frame},
+        host::view_control::*,
+        rpc::Response,
+    };
+    use std::os::unix::net::UnixListener;
+
+    let sb = Sandbox::new();
+    let run = sb.root.join("run");
+    fs::create_dir(&run).unwrap();
+    let listener = UnixListener::bind(run.join("host.sock")).unwrap();
+    let browser_id = ddg_agents_proto::id::generate_browser_id().unwrap();
+    let parent = "ses_00000000000000000000000001";
+    let want = browser_id.clone();
+    let worker = std::thread::spawn(move || {
+        for (features, request) in [
+            (vec![FEATURE_VIEW_CONTROL_V1], Some((VIEW_CONTROL_RUN, json!({"kind":"split","axis":"vertical","ratio_bp":7500})))),
+            (vec![FEATURE_VIEW_CONTROL_V1], None),
+            (vec![FEATURE_VIEW_CONTROL_V1, FEATURE_VIEW_PLACEMENT_V2], Some((VIEW_CONTROL_RUN_V2, json!({"kind":"tab"})))),
+        ] {
+            let (peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut peer = BufReader::new(peer);
+            let mut line = String::new();
+            peer.read_line(&mut line).unwrap();
+            let hello: Request = serde_json::from_str(&line).unwrap();
+            assert_eq!(hello.method, "hello");
+            let hello = Response::ok(hello.id, json!({"protocol_version": 1,
+                "host_id": "unit", "conn_id": 1, "boot_generation": 1, "features": features}));
+            writeln!(peer.get_mut(), "{}", serde_json::to_string(&hello).unwrap()).unwrap();
+            let Some((method, layout)) = request else {
+                assert_eq!(peer.read(&mut [0]).unwrap(), 0, "unsupported host received a request");
+                continue;
+            };
+            let mut header = [0; HEADER_LEN];
+            peer.read_exact(&mut header).unwrap();
+            let (channel, kind, len) = decode_header(&header).unwrap();
+            assert_eq!((channel, kind), (CONTROL_CHANNEL, FrameKind::Data));
+            let mut bytes = vec![0; len];
+            peer.read_exact(&mut bytes).unwrap();
+            let req: Request = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(req.method, method);
+            assert_eq!(req.params, json!({"command":{"action":"create","parent":parent,
+                "url":"http://localhost:3000/","layout":layout}}));
+            let ok = Response::ok(req.id, json!({"browser": {"id":want,
+                "parent":{"session_id":parent,"run_generation":2},"layout":layout}}));
+            peer.get_mut().write_all(&encode_frame(channel, kind, &serde_json::to_vec(&ok).unwrap()).unwrap()).unwrap();
+        }
+    });
+    let create = sb.json(&["browser", "create", "--parent", parent, "--url", "http://localhost:3000/",
+        "--split", "vertical", "--ratio", "75"]);
+    assert_eq!(create["browser"]["id"], browser_id);
+    assert_eq!(create["browser"]["parent"]["run_generation"], 2);
+    let open = ["browser", "open", "http://localhost:3000/", "--parent", parent, "--tab"];
+    let failed = sb.cli(&[&["--json"][..], &open].concat());
+    assert!(!failed.status.success());
+    let error: Value = serde_json::from_slice(&failed.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "host_update_required");
+    let answer = sb.json(&open);
+    assert_eq!(answer["browser"]["id"], browser_id);
+    assert_eq!(answer["browser"]["layout"]["kind"], "tab");
+    worker.join().unwrap();
+}
+
+#[test]
 fn operator_workflow_uses_the_local_host_end_to_end() -> io::Result<()> {
     let sb = Sandbox::start();
-    let list = sb.json(&["machine", "ls"]);
-    assert_eq!(list[0]["id"], "local");
-    assert_eq!(list[0]["default"], true);
     let host = sb.json(&["machine", "test", "local"]);
     let host_id = host["host_id"].as_str().unwrap();
     assert!(!host_id.is_empty());
-    assert_eq!(sb.json(&["m", "ls", "--probe"])[0]["host_id"], host_id);
+    assert_eq!(sb.json(&["ls", "-H", "local"])["hosts"][0]["host_id"], host_id);
 
     let room = sb.json(&["room", "create", "--name", "dev"]);
     assert_eq!(room["room"]["name"], "dev");
@@ -987,7 +1126,23 @@ fn operator_workflow_uses_the_local_host_end_to_end() -> io::Result<()> {
     assert_eq!(status["hosts"][0]["room_count"], 2);
     assert_eq!(status["errors"], json!([]));
 
-    // One failing local Unix socket must not hide the reachable host or trigger SSH.
+    let legacy_path = sb.root.join("legacy-hosts.json");
+    let legacy = serde_json::to_vec(&json!({
+        "schema_version": 1, "default_host_id": "old", "hosts": [
+            {"id":"old", "label":"Retired", "transport":{"kind":"ssh", "target":"fixture.invalid"}},
+            {"id":"local", "label":"Saved", "transport":{"kind":"local"}}
+        ]
+    }))?;
+    fs::write(&legacy_path, &legacy)?;
+    let path = legacy_path.to_str().unwrap();
+    sb.error(&["room", "ls", "--config", path], "host_not_found");
+    sb.error(&["room", "ls", "--config", path, "-H", "old"], "host_not_found");
+    let local = sb.json(&["ls", "--config", path, "-H", "local"]);
+    assert_eq!(local["hosts"][0]["label"], "Saved");
+    assert_eq!(local["hosts"][0]["host_id"], host_id);
+    assert_eq!(fs::read(legacy_path)?, legacy);
+
+    // One failing local Unix socket must not hide the reachable host.
     let config = sb.root.join("test-hosts.json");
     fs::write(
         &config,
@@ -1015,23 +1170,15 @@ fn operator_workflow_uses_the_local_host_end_to_end() -> io::Result<()> {
 }
 
 #[test]
-fn background_wait_and_operator_inbox_delivery() {
+fn background_wait_observes_output_timeout_and_exit() {
     let sb = Sandbox::start();
-    assert!(
-        sb.error(&["msg", "recv"], "missing_env")
-            .contains("DDG_SESSION_TOKEN or DDG_HOST_SOCK")
-    );
-    sb.error(&["msg", "subscribe"], "missing_env");
-    let inbox = sb.root.join("inbox.json");
     let tab = sb.background(
         r#"stty -echo; printf 'BOOT\n'; read go; sleep 0.2
            printf '\033[32mRE\033[0m'; sleep 0.15; printf '\033[32mADY\033[0m\n'
-           "$1" msg recv --wait-ms 5000 --json > "$2" && printf 'INBOX_DONE\n'
            read stop; sleep 0.4; printf '\033[35mFINAL\033[0m\n'; exit 7"#,
-        &[DDG, inbox.to_str().unwrap()],
+        &[],
     );
     let id = tab["tab"]["id"].as_str().unwrap();
-    sb.error(&["session", "wait", id, "--or-message"], "missing_env");
     assert_eq!(
         sb.json(&["session", "wait", id, "--output", "BOOT", "--timeout", "5"])["reason"],
         "output"
@@ -1057,28 +1204,6 @@ fn background_wait_and_operator_inbox_delivery() {
     assert_eq!(result["reason"], "output");
     assert_eq!(result["matched"], true);
     assert_eq!(result["run_generation"], 1);
-
-    let sent = sb.json(&["msg", "send", id, "ping-from-op"]);
-    let done = sb.json(&[
-        "session",
-        "wait",
-        id,
-        "--output",
-        "INBOX_DONE",
-        "--timeout",
-        "5",
-    ]);
-    assert_eq!(done["reason"], "output");
-    let received: Value = serde_json::from_slice(&fs::read(inbox).unwrap()).unwrap();
-    let message = &received.as_array().unwrap()[0];
-    assert_eq!(message["from_session_id"], "operator");
-    assert_eq!(
-        message["from_host_id"],
-        sb.json(&["machine", "test", "local"])["host_id"]
-    );
-    assert_eq!(message["is_remote"], false);
-    assert_eq!(message["message_id"], sent["message_id"]);
-    assert_eq!(message["data_b64"], encode_base64(b"ping-from-op"));
 
     let timeout = sb.json(&["session", "wait", id, "--timeout", "1"]);
     assert_eq!(timeout["reason"], "timeout");
@@ -1117,6 +1242,55 @@ fn background_wait_and_operator_inbox_delivery() {
     let id = close["tab"]["id"].as_str().unwrap();
     assert_eq!(sb.json(&["session", "close", id])["removed_room"], false);
     sb.error(&["session", "wait", id], "session_not_found");
+}
+
+#[test]
+fn session_send_selectors_do_not_bypass_bridge_authentication() {
+    let sb = Sandbox::start();
+    let tab = sb.background("stty -echo; printf 'BOOT\\n'; while read -r line; do printf '<%s>\\n' \"$line\"; done", &[]);
+    let id = tab["tab"]["id"].as_str().unwrap();
+    sb.json(&["session", "wait", id, "--output", "BOOT", "--timeout", "5"]);
+    let sock = sb.root.join("run/host.sock");
+    let send = |token: Option<&str>, extra: &[&str], text: &str| {
+        let mut command = sb.command(DDG);
+        command.env("DDG_HOST_SOCK", &sock);
+        if let Some(token) = token {
+            command.env("DDG_SESSION_TOKEN", token);
+        }
+        command.args(["--json", "session", "send", id, text, "--enter", "--expect-gen", "1"])
+            .args(extra).output().unwrap()
+    };
+    let invalid = "invalid-fixture-token";
+    let config = sb.root.join("override.json");
+    fs::write(&config, json!({"schema_version":1,"default_host_id":"local","hosts":[{
+        "id":"local","label":"Local","transport":{"kind":"local","sock_path":sock}
+    }]}).to_string()).unwrap();
+    let config_path = config.to_str().unwrap();
+    for (selector, auth_error) in [
+        (&[][..], "token_invalid"),
+        (&["-H", "local"][..], "token_invalid"),
+        (&["-H", "remote"][..], "invalid_params"),
+        (&["--config", config_path][..], "invalid_params"),
+    ] {
+        for (token, code) in [(None, "missing_env"), (Some(invalid), auth_error)] {
+            let out = send(token, selector, "must-not-arrive");
+            assert!(!out.status.success());
+            assert!(out.stdout.is_empty());
+            assert!(!String::from_utf8_lossy(&out.stderr).contains(invalid));
+            let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(error["error"]["code"], code, "{selector:?}");
+        }
+    }
+    let config_dir = sb.root.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    let mismatched = fs::read_to_string(config_path).unwrap().replace("/host.sock", "/other.sock");
+    fs::write(config_dir.join("hosts.json"), mismatched).unwrap();
+    let out = send(Some(invalid), &["-H", "local"], "must-not-arrive");
+    assert!(!out.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&out.stderr).unwrap()["error"]["code"], "invalid_params");
+    sb.json(&["--config", config_path, "session", "send", id, "operator-input", "--enter"]);
+    assert_eq!(sb.json(&["--config", config_path, "session", "wait", id, "--output", "<operator-input>", "--timeout", "5"])["reason"], "output");
+    assert!(!sb.json(&["--config", config_path, "session", "read", id])["text"].as_str().unwrap().contains("must-not-arrive"));
 }
 
 #[test]
@@ -1413,6 +1587,25 @@ fn named_invalid_and_all_revoked_creates_fail_without_pty_or_token_echo() {
     };
     let before = get_ids();
     let catalog = sb.catalog();
+    for (mode, token, code) in [
+        ("--background", "invalid-fixture-token", "token_invalid"),
+        ("--background", "", "token_invalid"),
+        ("--tab", "invalid-fixture-token", "token_invalid"),
+        ("--modal", revoked.as_str(), "token_revoked"),
+    ] {
+        let out = sb.command(DDG).env("DDG_HOST_ID", host["host_id"].as_str().unwrap())
+            .env("DDG_SESSION_ID", &parent).env("DDG_HOST_SOCK", sb.root.join("run/host.sock"))
+            .env("DDG_SESSION_TOKEN", token).args(["--json", "run", mode]).output().unwrap();
+        assert!(!out.status.success(), "{mode}");
+        assert!(out.stdout.is_empty());
+        if !token.is_empty() {
+            assert!(!String::from_utf8_lossy(&out.stderr).contains(token));
+        }
+        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(error["error"]["code"], code, "{mode}: {error}");
+        assert_eq!(get_ids(), before);
+        assert_eq!(sb.catalog(), catalog);
+    }
     for (token, code, options, message) in [
         (
             "invalid-fixture-token",
@@ -1469,13 +1662,16 @@ fn named_invalid_and_all_revoked_creates_fail_without_pty_or_token_echo() {
             );
         }
     }
+    let background = sb.json(&["run", "--background"]);
+    assert_eq!(background["background"], true);
+    sb.json(&["session", "close", background["session_id"].as_str().unwrap()]);
 }
 
 #[test]
 fn naming_help_matches_embedded_migration_manual() {
     let sb = Sandbox::new();
     let help = sb.checked(&["--help"]);
-    let skill = sb.checked(&["--skill"]);
+    let skill = sb.checked(&["--skill", "all"]);
     for contract in [
         "tab_create_name_v1",
         "ddg run pi --new-room --name lab",
@@ -1676,81 +1872,6 @@ fn wait_output_leaves_child_viewport_unchanged() {
             .map(str::to_owned)
     });
     assert!(screen.contains("actual 40 132"), "unexpected child PTY size: {screen}");
-}
-
-#[test]
-fn session_sender_wait_message_and_inbox_subscription() {
-    let sb = Sandbox::start();
-    let target = sb.background("read line", &[]);
-    let target = target["tab"]["id"].as_str().unwrap();
-    let config = sb.root.join("hosts.json");
-    fs::write(
-        &config,
-        serde_json::to_vec(&json!({"schema_version": 1, "default_host_id": "local", "hosts": [
-            {"id": "local", "label": "Local", "transport": {"kind": "local", "sock_path": sb.root.join("run/host.sock")}}
-        ]})).unwrap(),
-    ).unwrap();
-    let caller = sb.background(
-        r#"set -e; stty -echo; export DDG_CONFIG_DIR="$3"
-           "$1" inbox send --to "$DDG_SESSION_ID" from-session
-           printf profile-host | "$1" msg send -H local --to "$DDG_SESSION_ID" --stdin
-           "$1" msg send --config "$3/hosts.json" "$DDG_SESSION_ID" profile-config
-           "$1" session wait "$2" --output NEVER --or-message --timeout 5 --json > "$3/wait.json"
-           "$1" msg recv --json > "$3/rest.json"
-           "$1" msg subscribe --json > "$3/stream.json" &
-           subscriber=$!; printf 'SUBSCRIBING\n'
-           read stop
-           kill -TERM "$subscriber"; wait "$subscriber"; printf 'SIGNAL_HANDLED\n'
-           read exit"#,
-        &[DDG, target, sb.root.to_str().unwrap()],
-    );
-    let caller = caller["tab"]["id"].as_str().unwrap();
-    // Wait until the regular recv has finished, so it cannot claim the stream message.
-    let subscribing = sb.json(&[
-        "session",
-        "wait",
-        caller,
-        "--output",
-        "SUBSCRIBING",
-        "--timeout",
-        "5",
-    ]);
-    assert_eq!(subscribing["reason"], "output");
-    let sent = sb.json(&["msg", "send", caller, "for-subscriber"]);
-    let stream = eventually(|| {
-        let bytes = fs::read(sb.root.join("stream.json")).ok()?;
-        serde_json::from_slice::<Value>(&bytes).ok()
-    });
-    assert_eq!(stream["message_id"], sent["message_id"]);
-    assert_eq!(stream["data_b64"], encode_base64(b"for-subscriber"));
-
-    let first: Value =
-        serde_json::from_slice(&fs::read(sb.root.join("wait.json")).unwrap()).unwrap();
-    assert_eq!(first["reason"], "message");
-    assert_eq!(first["matched"], false);
-    assert_eq!(first["message"]["from_session_id"], caller);
-    assert_eq!(first["message"]["data_b64"], encode_base64(b"from-session"));
-    let rest: Value =
-        serde_json::from_slice(&fs::read(sb.root.join("rest.json")).unwrap()).unwrap();
-    let rest = rest.as_array().unwrap();
-    assert_eq!(rest.len(), 2);
-    for (message, body) in rest.iter().zip(["profile-host", "profile-config"]) {
-        assert_eq!(message["from_session_id"], "operator");
-        assert_eq!(message["data_b64"], encode_base64(body.as_bytes()));
-    }
-    sb.json(&["session", "send", caller, "stop", "--enter"]);
-    let handled = sb.json(&[
-        "session",
-        "wait",
-        caller,
-        "--output",
-        "SIGNAL_HANDLED",
-        "--timeout",
-        "5",
-    ]);
-    assert_eq!(handled["reason"], "output");
-    sb.json(&["session", "close", caller]);
-    sb.json(&["session", "close", target]);
 }
 
 #[test]
@@ -2171,76 +2292,6 @@ fn plugin_v2_example_keeps_interleaved_calls_and_refreshes_out_of_order() {
 }
 
 #[test]
-fn plugin_ssh_management_only_uses_pinned_and_fixed_helpers() {
-    let sb = Sandbox::new();
-    fs::create_dir_all(sb.root.join("config")).unwrap();
-    let config = sb.root.join("config/hosts.json");
-    fs::write(&config, json!({"schema_version":1, "default_host_id":"local", "hosts":[
-        {"id":"local", "label":"Local", "transport":{"kind":"local"}},
-        {"id":"fixture", "label":"Fixture", "transport":{"kind":"ssh", "target":"fixture.invalid"}, "expected_host_id":"host-123"},
-        {"id":"unpinned", "label":"Unpinned", "transport":{"kind":"ssh", "target":"fixture.invalid"}},
-        {"id":"container", "label":"Container", "transport":{"kind":"docker_exec", "container":"fixture"}},
-        {"id":"container-ssh", "label":"Container SSH", "transport":{"kind":"container_ssh", "host":"fixture.invalid", "port":22, "user":"fixture"}}
-    ]}).to_string()).unwrap();
-    let ssh = sb.root.join("ssh");
-    let capture = sb.root.join("captured");
-    fs::write(&ssh, r#"#!/bin/sh
-printf '%s\n' "$@" > "$HOME/captured"
-IFS= read -r params || exit 1
-printf '%s\n' "$params" >> "$HOME/captured"
-printf '%s\n' 'ddg-host: {"code":-32004,"message":"down\n\u001b[31m\u202e","data":{"kind":"unavailable","code":"host_not_running"}}' >&2
-exit 1
-"#).unwrap();
-    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
-    for (op, name, host, code) in [
-        ("reload", "demo", "unpinned", "host_security_blocked"),
-        ("install", "acme/demo", "container", "container_plugin_install_unsupported"),
-        ("install", "acme/demo", "container-ssh", "container_plugin_install_unsupported"),
-        ("install", "acme/demo", "all", "multi_host_write_unsupported"),
-        ("uninstall", "demo", "all", "multi_host_write_unsupported"),
-        ("link", ".", "fixture", "host_security_blocked"),
-        ("unlink", "demo", "fixture", "host_security_blocked"),
-    ] {
-        let (text, failed) = plugin_tty_command(
-            sb.command(DDG)
-                .env("PATH", &sb.root)
-                .args(["plugin", op, name, "-H", host]),
-            "",
-            "",
-            || {},
-        );
-        assert!(!failed.status.success());
-        assert!(text.contains(code), "{text}");
-        assert!(!capture.exists());
-    }
-    for (command, operation) in [
-        ("reload", "reload"), ("revoke", "revoke"),
-        ("uninstall", "uninstall"), ("trust", "trust-prepare"),
-    ] {
-        let (error, failed) = plugin_tty_command(
-            sb.command(DDG).env("PATH", &sb.root)
-                .args(["plugin", command, "demo", "-H", "fixture"]),
-            "", "", || {},
-        );
-        assert!(!failed.status.success());
-        assert_eq!(error.lines().count(), 1);
-        assert!(error.contains(r"host_not_running: down\u000a\u001b[31m\u202e"), "{error}");
-        assert!(!error.contains(['\u{202e}', '\x1b']));
-        let wire = fs::read_to_string(&capture).unwrap();
-        assert!(wire.contains("StrictHostKeyChecking=yes\n"));
-        assert!(wire.contains("ControlPath=none\n"));
-        assert!(wire.contains("ClearAllForwardings=yes\n"));
-        let remote = format!(
-            r#"sh -c 'PATH="$HOME/.local/bin:$PATH"; p=$(command -v ddg-host 2>/dev/null) || p="$HOME/.local/bin/ddg-host"; [ -x "$p" ] || {{ echo "DDG_HOST_NOT_INSTALLED" >&2; exit 127; }}; exec "$p" plugin-admin {operation} --expected-host-id host-123'"#
-        );
-        assert!(wire.ends_with(&format!(
-            "--\nfixture.invalid\n{remote}\n{{\"name\":\"demo\"}}\n"
-        )));
-    }
-    assert!(!sb.root.join("run").exists());
-}
-
-#[test]
 fn old_host_prepare_is_aborted_without_showing_the_approval_prompt() {
     use std::os::unix::net::UnixListener;
     let sb = Sandbox::new();
@@ -2284,61 +2335,4 @@ fn old_host_prepare_is_aborted_without_showing_the_approval_prompt() {
             assert!(!text.contains("Approve and activate?"), "{text}");
         });
     }
-}
-
-#[test]
-fn ut07_fixed_plugin_admin_home_is_bound_before_mutation() {
-    let intended = Sandbox::start();
-    let other = Sandbox::start();
-    let id = |sb: &Sandbox| {
-        serde_json::from_slice::<Value>(&fs::read(sb.root.join("state/server.json")).unwrap())
-            .unwrap()["server_id"].as_str().unwrap().to_owned()
-    };
-    let pin = id(&intended);
-    let other_id = id(&other);
-    assert_ne!(pin, other_id);
-
-    let source = other.root.join("linked");
-    fs::create_dir(&source).unwrap();
-    fs::write(source.join("demo.py"), include_str!("../../ddg-agents-host/examples/demo_plugin.py")).unwrap();
-    fs::write(source.join("plugin.json"), json!({"name":"demo","version":"0.1.0","protocol_version":2,
-        "command":["python3","./demo.py"], "methods":["ext.demo.echo","ext.demo.room_count","ext.demo.try_forbidden_write","ext.demo.crash"]}).to_string()).unwrap();
-    let (text, linked) = plugin_tty(&other, &["plugin", "link", source.to_str().unwrap()], "Approve and activate?", "y\n", || {});
-    assert!(linked.status.success(), "{text}");
-
-    let xdg = other.root.join("xdg");
-    fs::create_dir(&xdg).unwrap();
-    std::os::unix::fs::symlink(other.root.join("run"), xdg.join("ddg")).unwrap();
-    let helper = |operation: &str, host_pin: &str| {
-        let mut child = other.command(sibling("ddg-host"))
-            .args(["plugin-admin", operation, "--expected-host-id", host_pin])
-            .env_remove("DDG_RUN_DIR").env("XDG_RUNTIME_DIR", &xdg)
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
-            .spawn().unwrap();
-        let _ = child.stdin.take().unwrap().write_all(b"{\"name\":\"demo\"}\n");
-        finish(Process(child))
-    };
-
-    let control = helper("inspect-readonly", &other_id);
-    assert!(control.status.success(), "{:?}", control.stderr);
-    let before: Value = serde_json::from_slice(&control.stdout).unwrap();
-    assert_eq!(before["plugin"]["status"], "running");
-    let journal = other.root.join("state/plugins/trust.json");
-    let prior = fs::read(&journal).unwrap();
-    for (operation, host_pin, code) in [
-        ("revoke", pin.as_str(), "host_id_mismatch"),
-        ("uninstall", pin.as_str(), "host_id_mismatch"),
-        ("link-prepare", other_id.as_str(), "invalid_params"),
-        ("link-commit", other_id.as_str(), "invalid_params"),
-        ("unlink", other_id.as_str(), "invalid_params"),
-    ] {
-        let denied = helper(operation, host_pin);
-        assert!(!denied.status.success());
-        assert!(String::from_utf8_lossy(&denied.stderr).contains(code));
-    }
-    assert_eq!(fs::read(journal).unwrap(), prior);
-    let after = helper("inspect-readonly", &other_id);
-    assert!(after.status.success());
-    assert_eq!(serde_json::from_slice::<Value>(&after.stdout).unwrap(), before);
-    assert!(source.join("demo.py").exists());
 }

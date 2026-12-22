@@ -22,12 +22,24 @@ fn method<P: JsonSchema, R: JsonSchema>(name: &str, summary: &str) -> Value {
 }
 
 pub fn terminal_server_openrpc() -> Value {
+    let mut write_input = method::<terminal::SessionWriteInputParams, terminal::SessionWriteInputResult>(
+        "session.write_input",
+        "Write input without taking control; check the generation if supplied and publish an event with metadata only. The optional guarded_agent field is private to framed Host connections with session_write_guarded_v1.",
+    );
+    // Core consumes this wire-only guard before decoding the shared plain input type.
+    let u32_field = json!({"type": "integer", "format": "uint32", "minimum": 0, "maximum": u32::MAX});
+    write_input["params"][0]["schema"]["properties"]["guarded_agent"] = json!({
+        "type": "object",
+        "properties": {"pty_id": u32_field, "foreground_pid": u32_field},
+        "required": ["pty_id", "foreground_pid"],
+        "additionalProperties": false,
+    });
     json!({
         "openrpc": "1.3.2",
         "info": {
             "title": "ddg-terminal-server",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "Single-host terminal server: PTY lifecycle, VT snapshots, single-controller leases, session inboxes and I/O, and credit-based framed multiplexing."
+            "description": "Single-host terminal server: PTY lifecycle, VT snapshots, single-controller leases, session I/O, and credit-based framed multiplexing."
         },
         "methods": [
             method::<terminal::HelloParams, terminal::HelloResult>("hello", "Negotiate protocol version and optionally upgrade to 9-byte binary framed mode."),
@@ -42,18 +54,14 @@ pub fn terminal_server_openrpc() -> Value {
             method::<terminal::PtyLeaseFenceAcquireParams, terminal::PtyLeaseFenceAcquireResult>("pty.lease_fence_acquire", "Acquire a 500 ms fence for the live PTY and exact controller connection and epoch. Requires lease_fence_v1."),
             method::<terminal::PtyLeaseFenceCommitAndReleaseParams, terminal::PtyLeaseFenceCommitAndReleaseResult>("pty.lease_fence_commit_and_release", "Commit and release in the same terminal state lock as lease handoffs. Expired or unauthorized fences fail with permission_denied; only committed=true authorizes publication."),
             method::<terminal::PtyKillParams, terminal::PtyKillResult>("pty.kill", "Terminate a PTY and wait for child reaping."),
-            method::<terminal::SessionSendParams, terminal::SessionSendResult>("session.send", "Enqueue a message or a protected session-exit notification for a session."),
-            method::<terminal::SessionRecvParams, terminal::SessionRecvResult>("session.recv", "Receive up to max_messages from a session inbox; optionally wait wait_ms, then return an empty list if none arrived."),
-            method::<terminal::SessionInboxSubscribeParams, terminal::SessionInboxSubscribeResult>("session.inbox_subscribe", "Subscribe to a session inbox over a 9-byte framed Credit stream."),
             method::<terminal::SessionReadScreenParams, terminal::SessionReadScreenResult>("session.read_screen", "Read plain UTF-8 screen text, truncating only at character boundaries."),
-            method::<terminal::SessionWriteInputParams, terminal::SessionWriteInputResult>("session.write_input", "Write input without taking control; check the generation if supplied and publish an event with metadata only."),
+            write_input,
         ],
         "components": {
             "schemas": {
                 "CloseReason": schema_for!(terminal::CloseReason),
                 "PtyEvent": schema_for!(terminal::PtyEvent),
                 "RpcError": schema_for!(rpc::RpcError),
-                "SessionMessage": schema_for!(terminal::SessionMessage),
             }
         }
     })
@@ -65,7 +73,7 @@ pub fn agents_host_openrpc() -> Value {
         "info": {
             "title": "ddg-host",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "DDG Agents entry point: room/tab catalog v2, terminal streams, authenticated session messaging and I/O, optional cross-host relay, and ext.<plugin>.* plugins."
+            "description": "DDG Agents entry point: room/tab catalog v2, terminal streams, authenticated session I/O, optional cross-host relay, and ext.<plugin>.* plugins."
         },
         "methods": [
             method::<terminal::HelloParams, host::HostHelloResult>("hello", "Negotiate protocol version and optionally upgrade to 9-byte binary framed mode."),
@@ -77,6 +85,10 @@ pub fn agents_host_openrpc() -> Value {
             method::<host::RoomUpdateParams, host::RoomUpdateResult>("host.room_update", "Atomically update a visible room's name and icon as the framed operator. Omitted patches keep existing values."),
             method::<host::RoomDeleteParams, host::RoomDeleteResult>("host.room_delete", "Operator-only: close the confirmed room membership and eligible hidden descendants, then remove the visible room without deleting files. Requires room_delete_v1."),
             method::<host::RoomIconGetParams, host::RoomIconGetResult>("host.room_icon_get", "Fetch the canonical PNG of a visible room's current icon by SHA-256 as the framed operator."),
+            method::<host::browser_tabs::BrowserTabsListParams, host::browser_tabs::BrowserTabsState>(host::browser_tabs::BROWSER_TABS_LIST, "List the saved browser tabs of a visible room as the framed operator."),
+            method::<host::browser_tabs::BrowserTabsSaveParams, host::browser_tabs::BrowserTabsState>(host::browser_tabs::BROWSER_TABS_SAVE, "As the framed operator, replace a visible room's browser tabs only if the current revision matches; an empty list closes the tabs."),
+            method::<host::browser_live::BrowserLiveParams, host::browser_live::BrowserLiveReply>(host::browser_live::BROWSER_LIVE, "Control a saved browser tab on a live framed operator connection. RTC is explicit and Mesh-only."),
+            method::<host::browser_live::BrowserLiveAgentParams, host::browser_live::BrowserLiveAgentReply>(host::browser_live::BROWSER_LIVE_AGENT, "Use restricted browser actions as the explicitly granted local session and run generation."),
             method::<host::AttachmentStageBeginParams, host::AttachmentStageBeginResult>("host.attachment_stage_begin", "As the operator, begin private staging of 1–8 static images (20 MiB each, 64 MiB total). Requires session_attachments_v1, advertised only with terminal lease_fence_v1 support. No final batch ID or item path is exposed."),
             method::<host::AttachmentStageChunkParams, host::AttachmentStageChunkResult>("host.attachment_stage_chunk", "Append up to 262144 decoded bytes at the exact next offset on the authorized upload; return the next offset."),
             method::<host::AttachmentStageCommitParams, host::AttachmentStageCommitResult>("host.attachment_stage_commit", "Verify and publish the batch only after terminal lease fence commit approval. Missing or uncertain authorization fails with permission_denied and does not publish."),
@@ -91,8 +103,7 @@ pub fn agents_host_openrpc() -> Value {
             method::<host::TabScreenParams, host::SessionScreenResult>("host.tab_screen", "Read bounded UTF-8 screen text from a local tab as the operator."),
             method::<host::TabMarkSeenParams, host::TabMarkSeenResult>("host.tab_mark_seen", "Mark tab activity as seen for the given run generation as the operator."),
             method::<host::TabWriteParams, host::SessionWriteResult>("host.tab_write", "Write to a local tab as the operator without taking control; check the generation if supplied."),
-            method::<host::TabMsgSendParams, host::MsgSendResult>("host.tab_msg_send", "Send a message to a local session's inbox as the operator."),
-            method::<host::TabMoveParams, host::SessionMoveResult>("host.tab_move", "Promote a local background tab into an existing or newly created visible room as the operator."),
+            method::<host::TabMoveParams, host::SessionMoveResult>("host.tab_move", "Move a live split child to the background or promote a background tab into a parent split, existing room or new room as the operator."),
             method::<host::TabAttachParams, host::TabAttachResult>("host.tab_attach", "Attach to a tab's terminal stream (zero-parse passthrough to ddg-terminal-server)."),
             method::<host::TabClaimControlParams, terminal::PtyClaimControlResult>("host.tab_claim_control", "Claim exclusive input/resize control over a tab's running PTY."),
             method::<host::TabReleaseControlParams, terminal::PtyReleaseControlResult>("host.tab_release_control", "Release exclusive input/resize control over a tab's running PTY."),
@@ -120,10 +131,7 @@ pub fn agents_host_openrpc() -> Value {
             method::<host::SessionCloseParams, host::SessionCloseResult>("host.session_close", "Close a session by its stable ID."),
             method::<host::SessionRestartParams, host::SessionRestartResult>("host.session_restart", "Restart a session, preserving its ID and increasing its run generation."),
             method::<host::SessionScreenParams, host::SessionScreenResult>("host.session_screen", "Read bounded UTF-8 screen text from a session."),
-            method::<host::SessionWriteParams, host::SessionWriteResult>("host.session_write", "Write input without taking the terminal's control lease; check the generation if supplied."),
-            method::<host::MsgSendParams, host::MsgSendResult>("host.msg_send", "Send a message to a local or relayed session."),
-            method::<host::MsgRecvParams, host::MsgRecvResult>("host.msg_recv", "Receive messages from the authenticated caller's inbox."),
-            method::<host::MsgSubscribeParams, host::MsgSubscribeResult>("host.msg_subscribe", "Subscribe to the authenticated caller's inbox over a 9-byte framed Credit stream."),
+            method::<host::SessionWriteParams, host::SessionWriteResult>("host.session_write", "Write authenticated agent input using session_write_guarded_v1 without taking the terminal's control lease; check the generation if supplied."),
             method::<host::ListHostsParams, host::ListHostsResult>("host.list_hosts", "List hosts with only identity, label, and status."),
             method::<host::RelayAttachParams, host::RelayAttachResult>("host.relay_attach", "Attach one bidirectional relay channel; requests and responses use the same Credit stream."),
             method::<host::PluginListParams, host::PluginListResult>("host.plugin_list", "List plugin installations and runtime status."),
@@ -145,7 +153,6 @@ pub fn agents_host_openrpc() -> Value {
                 "RelayEnvelope": schema_for!(host::RelayEnvelope),
                 "RelayFrame": schema_for!(host::RelayFrame),
                 "RpcError": schema_for!(rpc::RpcError),
-                "SessionMessage": schema_for!(terminal::SessionMessage),
             }
         }
     })
@@ -322,13 +329,6 @@ mod tests {
         assert!(json!(hello).get("reset_notice").is_none());
 
         assert!(methods.iter().all(|m| m["name"] != "host.relay_exec"));
-        assert!(
-            terminal_server_openrpc()["methods"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|m| m["name"] != "session.purge_mailbox")
-        );
     }
 
     #[test]
@@ -514,9 +514,6 @@ mod tests {
             (
                 terminal_server_openrpc(),
                 &[
-                    "session.send",
-                    "session.recv",
-                    "session.inbox_subscribe",
                     "session.read_screen",
                     "session.write_input",
                 ][..],
@@ -531,9 +528,6 @@ mod tests {
                     "host.session_restart",
                     "host.session_screen",
                     "host.session_write",
-                    "host.msg_send",
-                    "host.msg_recv",
-                    "host.msg_subscribe",
                     "host.list_hosts",
                     "host.relay_attach",
                 ][..],
@@ -547,6 +541,49 @@ mod tests {
                     "{name}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn guarded_agent_is_optional_and_only_in_the_terminal_write_wire_schema() {
+        let params = |doc: Value, name: &str| {
+            doc["methods"].as_array().unwrap().iter()
+                .find(|method| method["name"] == name).unwrap()["params"][0]["schema"].clone()
+        };
+        let terminal = params(terminal_server_openrpc(), "session.write_input");
+        assert!(!terminal["required"].as_array().unwrap().contains(&json!("guarded_agent")));
+        let guard = &terminal["properties"]["guarded_agent"];
+        assert_eq!(guard["type"], "object");
+        assert_eq!(guard["required"], json!(["pty_id", "foreground_pid"]));
+        assert_eq!(guard["additionalProperties"], false);
+        for name in ["pty_id", "foreground_pid"] {
+            let field = &guard["properties"][name];
+            assert_eq!(field["type"], "integer");
+            assert_eq!(field["format"], "uint32");
+            assert_eq!(field["minimum"], 0);
+            assert_eq!(field["maximum"], u32::MAX);
+        }
+        let host = params(agents_host_openrpc(), "host.session_write");
+        assert!(host["properties"].get("guarded_agent").is_none());
+    }
+
+    #[test]
+    fn retired_inbox_methods_and_schemas_are_not_advertised() {
+        for (doc, retired) in [
+            (terminal_server_openrpc(), &[
+                "session.send", "session.send_guarded", "session.recv",
+                "session.inbox_subscribe", "session.purge_mailbox",
+            ][..]),
+            (agents_host_wire_openrpc(), &[
+                "host.tab_msg_send", "host.msg_send", "host.msg_recv",
+                "host.msg_subscribe", "host.browser_annotation_send",
+            ][..]),
+        ] {
+            let methods = doc["methods"].as_array().unwrap();
+            for name in retired {
+                assert!(methods.iter().all(|method| method["name"] != *name), "{name}");
+            }
+            assert!(doc["components"]["schemas"].get("SessionMessage").is_none());
         }
     }
 

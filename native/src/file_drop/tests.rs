@@ -27,6 +27,10 @@ pub(crate) mod integration {
         };
         d.layout.viewport_measured = true;
         let tabs = &mut d.room_mut().unwrap().tabs;
+        for tab in tabs.iter_mut() {
+            tab.control.conn_id = Some(1);
+            tab.control.epoch = 1;
+        }
         tabs[1].mode = ControlMode::Control;
         (tabs[0].id.clone(), tabs[1].id.clone(), tabs[2].id.clone())
     }
@@ -54,7 +58,7 @@ pub(crate) mod integration {
         cx.deactivate_window();
         #[cfg(target_os = "macos")]
         let batch = platform_file_drop::test_batch();
-        let (sent, left) = cx.update(|window, app| {
+        cx.update(|window, app| {
             view.update(app, |d, cx| {
                 let (_, left, right) = setup(d);
                 d.focus_ctl.window_active = false;
@@ -62,13 +66,7 @@ pub(crate) mod integration {
                 let sent = observe_input(d);
                 for drop_id in 1..=17 {
                     d.on_platform_file_drop(
-                        PlatformDropEvent::Started {
-                            drop_id,
-                            x: 110.,
-                            y: 60.,
-                        },
-                        window,
-                        cx,
+                        PlatformDropEvent::Started { drop_id, x: 110., y: 60. }, window, cx,
                     );
                 }
                 assert_eq!(d.file_drop.pending_platform_drops.len(), 16);
@@ -81,29 +79,14 @@ pub(crate) mod integration {
                 let staged_dir = StagedDropDir::new(None);
                 d.on_platform_file_drop(
                     PlatformDropEvent::Completed {
-                        drop_id: 17,
-                        paths: vec!["/tmp/Screen Shot (1).png".into()],
-                        staged_dir,
-                    },
-                    window,
-                    cx,
+                        drop_id: 17, paths: vec!["/tmp/Screen Shot (1).png".into()], staged_dir,
+                    }, window, cx,
                 );
-                assert!(sent.borrow().is_empty());
+                assert_ne!(left, right);
                 assert_eq!(d.room().unwrap().focused_tab_id(), Some(right.as_str()));
-                assert!(!d.file_drop.pending_platform_drops.contains_key(&17));
-                (sent, left)
-            })
-        });
-        activate(cx);
-        cx.update(|window, app| {
-            view.update(app, |d, cx| {
-                assert_eq!(d.room().unwrap().focused_tab_id(), Some(left.as_str()));
-                assert!(d.focus.is_focused(window));
+                assert!(!window.is_window_active());
                 assert!(!d.try_deliver_pending_file_drop(window, cx));
-                assert_eq!(
-                    sent.borrow().as_slice(),
-                    &[b"/tmp/Screen\\ Shot\\ \\(1\\).png".to_vec()]
-                );
+                assert_eq!(sent.borrow().as_slice(), &[br"/tmp/Screen\ Shot\ \(1\).png".to_vec()]);
                 #[cfg(target_os = "macos")]
                 assert!(batch.path().is_dir());
             })
@@ -111,7 +94,7 @@ pub(crate) mod integration {
     }
 
     #[gpui::test]
-    fn finder_file_drop_rejects_unsafe_paths_before_focusing(cx: &mut TestAppContext) {
+    fn finder_file_drop_rejects_unsafe_paths(cx: &mut TestAppContext) {
         let (view, cx) = desktop(cx);
         cx.update(|window, app| {
             view.update(app, |d, cx| {
@@ -187,6 +170,10 @@ pub(crate) mod integration {
                 d.focus_ctl.window_active = false;
                 d.room_mut().unwrap().select_tab_by_id(&right);
                 let sent = observe_input(d);
+                let left = d.room().unwrap().tabs[1].id.clone();
+                let tab = d.find_tab_mut("local", &left).unwrap();
+                tab.mode = ControlMode::Readonly;
+                tab.begin_control_claim(42, 1);
                 (stage_drop(d, window, cx), sent, right)
             })
         });
@@ -202,7 +189,7 @@ pub(crate) mod integration {
             assert_eq!(d.room().unwrap().focused_tab_id(), Some(right.as_str()));
             assert_eq!(
                 d.notice.as_deref(),
-                Some("Dropped file was not inserted because the window did not become active.")
+                Some("Dropped file was not inserted because the terminal did not gain control.")
             );
         });
         assert!(!batch.path().exists());
@@ -234,7 +221,7 @@ pub(crate) mod integration {
     fn readonly_file_drop_waits_for_claim_and_cancels_on_failure_or_timeout(
         cx: &mut TestAppContext,
     ) {
-        use crate::{BridgeEvent, host_bridge::TestTerminalRequest};
+        use crate::BridgeEvent;
         let timer = cx.executor();
         let (view, cx) = desktop(cx);
         cx.deactivate_window();
@@ -256,20 +243,10 @@ pub(crate) mod integration {
                     tab.mode = ControlMode::Readonly;
                     tab.control.conn_id = Some(1);
                     d.room_mut().unwrap().select_tab_by_id(&right);
-                    d.bridge.test_terminal_requests = Some(Default::default());
+                    let request = 42;
+                    d.find_tab_mut("local", &left).unwrap().begin_control_claim(request, 1);
                     let sent = observe_input(d);
                     let batch = stage_drop(d, window, cx);
-                    let tab = d.find_tab_mut("local", &left).unwrap();
-                    assert_eq!(tab.mode, ControlMode::Readonly);
-                    let request = tab.control.pending.unwrap().request;
-                    assert_eq!(
-                        d.bridge.test_terminal_requests.as_ref().unwrap().take(),
-                        [TestTerminalRequest::Claim(
-                            "local".into(),
-                            left.clone(),
-                            true
-                        ),]
-                    );
                     assert!(sent.borrow().is_empty());
                     (batch, sent, left, request)
                 })
@@ -308,62 +285,32 @@ pub(crate) mod integration {
 
     #[cfg(target_os = "macos")]
     #[gpui::test]
-    fn inactive_file_drop_starts_attach_on_activation(cx: &mut TestAppContext) {
-        use crate::{BridgeEvent, TabStreamHandle, host_bridge::TestTerminalRequest};
+    fn inactive_file_drop_does_not_start_attach_or_claim(cx: &mut TestAppContext) {
         let (view, cx) = desktop(cx);
         cx.deactivate_window();
-        let (left, sent) = cx.update(|window, app| {
-            view.update(app, |d, cx| {
-                let (_, left, right) = setup(d);
-                d.focus_ctl.window_active = false;
-                assert!(!window.is_window_active());
-                assert!(d.room_mut().unwrap().select_tab_by_id(&right));
-                let tab = d.find_tab_mut("local", &left).unwrap();
-                tab.channel = None;
-                tab.reset_attach();
-                d.bridge.test_attach_requests = Some(Default::default());
-                let sent = observe_input(d);
-                let seq = d.focus_ctl.focus_seq;
-                assert!(!d.handle_file_drop(&left, &["/tmp/Drop fixture.png".into()], window, cx));
-                assert!(d.file_drop.pending_file_drop_delivery.is_some());
-                assert_eq!(d.focus_ctl.focus_seq, seq);
-                assert_eq!(d.room().unwrap().focused_tab_id(), Some(right.as_str()));
-                assert!(
-                    d.find_tab_mut("local", &left)
-                        .unwrap()
-                        .attach_request
-                        .is_none()
-                );
-                assert!(
-                    d.bridge
-                        .test_attach_requests
-                        .as_ref()
-                        .unwrap()
-                        .borrow()
-                        .is_empty()
-                );
-                assert!(sent.borrow().is_empty());
-                (left, sent)
-            })
-        });
-        activate(cx);
         cx.update(|window, app| view.update(app, |d, cx| {
-            assert_eq!(d.room().unwrap().focused_tab_id(), Some(left.as_str()));
-            assert!(d.focus.is_focused(window));
-            assert!(matches!(d.bridge.test_attach_requests.as_ref().unwrap().take().as_slice(),
-                [TestTerminalRequest::Attach(host, tab, _, true, false)] if host == "local" && tab == &left));
-            assert!(sent.borrow().is_empty());
+            let (_, left, right) = setup(d);
+            d.focus_ctl.window_active = false;
+            assert!(!window.is_window_active());
+            assert!(d.room_mut().unwrap().select_tab_by_id(&right));
             let tab = d.find_tab_mut("local", &left).unwrap();
-            let request = tab.attach_request.unwrap();
-            let run_generation = tab.run_generation;
-            host_event(d, BridgeEvent::TabAttached {
-                request,
-                handle: TabStreamHandle { tab_id: left, channel: 11, mode: ControlMode::Control,
-                    control_epoch: 1, cols: 80, rows: 24, run_generation },
-            }, window, cx);
-            assert!(!d.try_deliver_pending_file_drop(window, cx));
-            assert_eq!(sent.borrow().as_slice(), &[b"/tmp/Drop\\ fixture.png".to_vec()]);
-            assert!(d.file_drop.file_drop_delivery_timeout.is_none());
+            tab.channel = None;
+            tab.reset_attach();
+            d.bridge.test_attach_requests = Some(Default::default());
+            d.bridge.test_terminal_requests = Some(Default::default());
+            let sent = observe_input(d);
+            assert!(!d.handle_file_drop(&left, &["/tmp/Drop fixture.png".into()], window, cx));
+            let tab = d.find_tab_mut("local", &left).unwrap();
+            tab.channel = Some(11);
+            tab.mode = ControlMode::Readonly;
+            tab.control.conn_id = Some(1);
+            assert!(!d.handle_file_drop(&left, &["/tmp/Drop fixture.png".into()], window, cx));
+            assert!(d.file_drop.pending_file_drop_delivery.is_none());
+            assert_eq!(d.room().unwrap().focused_tab_id(), Some(right.as_str()));
+            assert!(!window.is_window_active());
+            assert!(d.bridge.test_attach_requests.as_ref().unwrap().borrow().is_empty());
+            assert!(d.bridge.test_terminal_requests.as_ref().unwrap().borrow().is_empty());
+            assert!(sent.borrow().is_empty());
         }));
     }
 
@@ -433,8 +380,8 @@ pub(crate) mod integration {
             "exit",
             "attach failure",
             "replacement",
-            "focus",
-            "blur",
+            "channel",
+            "claim replacement",
         ] {
             let (view, cx) = desktop(cx);
             cx.deactivate_window();
@@ -449,6 +396,8 @@ pub(crate) mod integration {
                         tab.channel = None;
                         tab.attaching = true;
                         tab.attach_request = Some(42);
+                    } else {
+                        tab.begin_control_claim(42, 1);
                     }
                     d.bridge.test_terminal_requests = Some(Default::default());
                     let sent = observe_input(d);
@@ -518,20 +467,18 @@ pub(crate) mod integration {
                             assert!(!d.handle_file_drop(&left, &["/tmp/new".into()], window, cx));
                             let newer = d.file_drop.pending_file_drop_delivery.as_ref().unwrap().id;
                             assert_ne!(newer, id);
-                            super::super::controller::expire_file_drop(d, id, true, cx);
+                            super::super::controller::expire_file_drop(d, id, cx);
                             assert_eq!(
                                 d.file_drop.pending_file_drop_delivery.as_ref().unwrap().id,
                                 newer
                             );
                         }
-                        "focus" => {
-                            assert!(d.focus_pane(&right, window));
-                        }
-                        "blur" => {}
+                        "channel" => d.find_tab_mut("local", &left).unwrap().channel = Some(99),
+                        "claim replacement" => d.find_tab_mut("local", &left).unwrap().begin_control_claim(99, 1),
                         _ => unreachable!(),
                     }
                     d.sync_terminal_interaction(Some(window), cx);
-                    if blocker != "replacement" && blocker != "blur" {
+                    if blocker != "replacement" {
                         assert!(
                             d.file_drop.pending_file_drop_delivery.is_none(),
                             "{blocker}"
@@ -544,9 +491,6 @@ pub(crate) mod integration {
                     (batch, sent)
                 })
             });
-            if blocker == "blur" {
-                cx.deactivate_window();
-            }
             assert!(sent.borrow().is_empty(), "{blocker}");
             assert!(!batch.path().exists(), "{blocker}");
         }
@@ -585,6 +529,7 @@ pub(crate) mod integration {
                     "hide",
                     "zoom",
                     "generation",
+                    "epoch",
                     "connection",
                     "cancelled",
                     "LF",
@@ -597,6 +542,8 @@ pub(crate) mod integration {
                 .into_iter()
                 .enumerate()
                 {
+                    let crate::ConnectionState::Connected { conn_id, .. } = &mut d.machines[0].conn_state else { unreachable!() };
+                    *conn_id = 1;
                     let drop_id = i as u64 + 1;
                     let batch = platform_file_drop::test_batch();
                     let valid = batch.path().join("valid.png");
@@ -631,6 +578,7 @@ pub(crate) mod integration {
                         "hide" => assert!(d.room_mut().unwrap().select_tab_by_id(&single)),
                         "zoom" => d.room_mut().unwrap().zoomed_tab_id = Some(right.clone()),
                         "generation" => d.room_mut().unwrap().tabs[1].run_generation += 1,
+                        "epoch" => d.room_mut().unwrap().tabs[1].control.epoch += 1,
                         "cancelled" => d.on_platform_file_drop(
                             PlatformDropEvent::Cancelled { drop_id },
                             window,
@@ -678,52 +626,66 @@ pub(crate) mod integration {
     }
 
     #[gpui::test]
-    fn file_drop_waits_for_activation_without_changing_selection(cx: &mut TestAppContext) {
-        use crate::{ControlMode, PathBuf};
-
+    fn finder_drop_delivers_to_unselected_pane_without_focus(cx: &mut TestAppContext) {
         let (view, cx) = desktop(cx);
         cx.deactivate_window();
-        let (sent, left) = cx.update(|window, app| {
-            view.update(app, |d, cx| {
-                connected_terminals(d);
-                let tabs = &mut d.room_mut().unwrap().tabs;
-                tabs[1].mode = ControlMode::Control;
-                let left = tabs[1].id.clone();
-                let right = tabs[2].id.clone();
-                assert!(d.room_mut().unwrap().select_tab_by_id(&right));
-                let sent = observe_input(d);
+        cx.update(|window, app| view.update(app, |d, cx| {
+            let (_, left, right) = setup(d);
+            d.focus_ctl.window_active = false;
+            assert!(d.room_mut().unwrap().select_tab_by_id(&right));
+            let other_focus = cx.focus_handle();
+            other_focus.focus(window);
+            let sent = observe_input(d);
+            let paths = ["/tmp/Screen Shot (1).png".into(), "/tmp/it's $here.png".into()];
+            assert!(d.handle_file_drop(&left, &paths, window, cx));
+            assert_eq!(d.room().unwrap().focused_tab_id(), Some(right.as_str()));
+            assert!(other_focus.is_focused(window));
+            assert!(!window.is_window_active());
+            assert!(d.control_target().is_none() && d.input_target(window).is_none());
+            assert_eq!(sent.borrow().as_slice(), &[br"/tmp/Screen\ Shot\ \(1\).png /tmp/it\'s\ \$here.png".to_vec()]);
+        }));
+    }
 
-                d.handle_file_drop(
-                    &left,
-                    &[
-                        PathBuf::from("/tmp/Screen Shot (1).png"),
-                        PathBuf::from("/tmp/it's $here.png"),
-                    ],
-                    window,
-                    cx,
-                );
+    #[gpui::test]
+    fn local_drop_does_not_interrupt_pending_paste_on_submit_or_retry(cx: &mut TestAppContext) {
+        use crate::terminal_interaction::{Paste, prepare_paste};
 
-                assert_eq!(d.room().unwrap().focused_tab_id(), Some(right.as_str()));
-                assert!(sent.borrow().is_empty());
-                assert!(!d.focus_ctl.window_active);
-                assert!(d.focus.is_focused(window));
-                assert!(d.control_target().is_none());
-                assert!(d.input_target(window).is_none());
-                (sent, left)
-            })
-        });
-        activate(cx);
-        cx.update(|window, app| {
-            view.update(app, |d, cx| {
-                assert!(d.focus.is_focused(window));
-                assert_eq!(d.room().unwrap().focused_tab_id(), Some(left.as_str()));
-                assert!(!d.try_deliver_pending_file_drop(window, cx));
-                assert_eq!(
-                    sent.borrow().as_slice(),
-                    &[b"/tmp/Screen\\ Shot\\ \\(1\\).png /tmp/it\\'s\\ \\$here.png".to_vec(),]
-                );
-            })
-        });
+        let (view, cx) = desktop(cx);
+        cx.update(|window, app| view.update(app, |d, cx| {
+            let (_, left, _) = setup(d);
+            let sent = observe_input(d);
+            let input = d.drop_target(&left).unwrap();
+            let paste = || {
+                let Some(Paste::Confirm(paste)) = prepare_paste(
+                    &input, &crate::Vt::new(80, 24).unwrap(), "a\nb",
+                ).unwrap() else { panic!("expected confirmation") };
+                paste
+            };
+            let paths = ["/tmp/drop.png".into()];
+            d.pending_paste = Some(paste());
+            assert!(!d.handle_file_drop(&left, &paths, window, cx));
+            assert!(d.pending_paste.take().is_some());
+            assert!(d.file_drop.pending_file_drop_delivery.is_none());
+
+            let tab = d.find_tab_mut("local", &left).unwrap();
+            tab.mode = ControlMode::Readonly;
+            tab.begin_control_claim(42, 1);
+            assert!(!d.handle_file_drop(&left, &paths, window, cx));
+            assert!(d.file_drop.pending_file_drop_delivery.is_some());
+            d.pending_paste = Some(paste());
+            let tab = d.find_tab_mut("local", &left).unwrap();
+            tab.finish_control_claim(42, 1, Ok(2));
+            let pty = tab.pty_id().unwrap();
+            super::super::advance_file_drop_authority(
+                d, "local", &left, super::super::DropAuthority::Claiming {
+                    request: 42, channel: 11, pty,
+                },
+            );
+            assert!(!d.try_deliver_pending_file_drop(window, cx));
+            assert!(d.file_drop.pending_file_drop_delivery.is_none());
+            assert!(d.pending_paste.is_some());
+            assert!(sent.borrow().is_empty());
+        }));
     }
 
     #[gpui::test]
@@ -823,6 +785,8 @@ pub(crate) mod integration {
                         connected.clone()
                     };
                     let tab = d.find_tab_mut("local", &id).unwrap();
+                    tab.control.epoch = 1;
+                    tab.control.conn_id = Some(1);
                     tab.runtime = if blocker == "stopped" {
                         TabRuntimeState::StoppedAfterReboot
                     } else {
@@ -1256,119 +1220,47 @@ mod macos_tests {
 
 mod delivery {
     use super::super::{
-        DropTargetStatus, FileDropHost, FileDropState, PendingDropTarget, StagedDropDir,
+        DropAuthority, FileDropHost, FileDropState, PendingDropTarget, StagedDropDir,
         controller::cancel_stale_file_drop,
-        model::{DeliveryStep, PendingFileDropDelivery},
+        model::PendingFileDropDelivery,
     };
-    use crate::terminal_interaction::InputTarget;
-    use gpui::{Context, Window};
-    use std::time::{Duration, Instant};
-
-    fn pending(now: Instant) -> PendingFileDropDelivery {
-        PendingFileDropDelivery {
-            id: 1,
-            target: PendingDropTarget {
-                host_id: "local".into(),
-                room_id: "room".into(),
-                tab_id: "tab".into(),
-                run_generation: 4,
-                conn_id: Some(3),
-            },
-            paths: vec!["/tmp/a b".into()],
-            staged_dir: StagedDropDir::new(None),
-            activated: false,
-            deadline: now + Duration::from_secs(2),
-        }
-    }
-
-    #[test]
-    fn delivery_waits_before_activation_but_cancels_after_blur() {
-        let now = Instant::now();
-        let mut delivery = pending(now);
-        assert_eq!(
-            delivery.next_step(now, false, false),
-            DeliveryStep::WaitForActivation
-        );
-        assert_eq!(delivery.next_step(now, true, true), DeliveryStep::Focus);
-        delivery.activated = true;
-        assert_eq!(delivery.next_step(now, true, true), DeliveryStep::Deliver);
-        assert_eq!(delivery.next_step(now, false, true), DeliveryStep::Cancel);
-        assert_eq!(
-            delivery.next_step(delivery.deadline, false, true),
-            DeliveryStep::Expire
-        );
-    }
+    use std::time::Instant;
 
     struct MockFileDropHost {
         state: FileDropState,
-        conn: u64,
+        target: PendingDropTarget,
     }
+
     impl FileDropHost for MockFileDropHost {
-        fn file_drop_state(&self) -> &FileDropState {
-            &self.state
-        }
-        fn file_drop_state_mut(&mut self) -> &mut FileDropState {
-            &mut self.state
-        }
-        fn window_active(&self) -> bool {
-            false
-        }
-        fn is_file_drop_blocked(&self) -> bool {
-            false
-        }
-        fn pane_target_at_point(&self, _: f32, _: f32) -> Option<String> {
-            unreachable!()
-        }
-        fn capture_drop_target(&self, _: &str) -> Option<PendingDropTarget> {
-            unreachable!()
-        }
-        fn connection_id(&self, _: &str) -> Option<u64> {
-            Some(self.conn)
-        }
-        fn validate_drop_target(&self, _: &PendingDropTarget) -> Option<DropTargetStatus> {
-            Some(DropTargetStatus {
-                running: true,
-                closing: false,
-                visible: true,
-                run_generation: 4,
-                attached_or_attaching: true,
-                attachment_conn_id: Some(self.conn),
-                waiting_for_control: false,
-            })
-        }
-        fn is_drop_target_focused(&self, _: &PendingDropTarget) -> bool {
-            false
-        }
-        fn focus_drop_target(&mut self, _: &PendingDropTarget, _: &mut Window) -> bool {
-            panic!("stale drop must not focus")
-        }
-        fn drop_target(&self, _: &str) -> Option<InputTarget> {
-            unreachable!()
-        }
-        fn deliver_terminal_text(
-            &mut self,
-            _: &InputTarget,
-            _: &str,
-            _: &mut Context<Self>,
-        ) -> bool {
-            panic!("stale drop must not deliver")
-        }
-        fn set_drop_notice(&mut self, _: String) {
-            panic!("stale drop cancels silently")
-        }
+        fn file_drop_state(&self) -> &FileDropState { &self.state }
+        fn file_drop_state_mut(&mut self) -> &mut FileDropState { &mut self.state }
+        fn pane_target_at_point(&self, _: f32, _: f32) -> Option<String> { unreachable!() }
+        fn capture_drop_target(&self, _: &str) -> Option<PendingDropTarget> { Some(self.target.clone()) }
+        fn set_drop_notice(&mut self, _: String) { panic!("stale drop cancels silently") }
     }
 
     #[test]
-    fn controller_discards_pending_drop_when_connection_is_replaced() {
-        let mut host = MockFileDropHost {
-            state: FileDropState::default(),
-            conn: 3,
+    fn controller_discards_delivery_and_promises_when_connection_is_replaced() {
+        let target = PendingDropTarget {
+            host_id: "local".into(),
+            room_id: "room".into(),
+            tab_id: "tab".into(),
+            run_generation: 4,
+            conn_id: 3,
+            authority: DropAuthority::Controlled { channel: 11, pty: 4, epoch: 1 },
         };
-        host.state.pending_file_drop_delivery = Some(pending(Instant::now()));
+        let mut host = MockFileDropHost { state: FileDropState::default(), target: target.clone() };
+        host.state.pending_platform_drops.insert(1, target.clone());
+        host.state.pending_file_drop_delivery = Some(PendingFileDropDelivery {
+            id: 1, target, paths: vec!["/tmp/a b".into()],
+            staged_dir: StagedDropDir::new(None), deadline: Instant::now(),
+        });
         cancel_stale_file_drop(&mut host);
         assert!(host.state.pending_file_drop_delivery.is_some());
-        host.conn = 4;
+        assert_eq!(host.state.pending_platform_drops.len(), 1);
+        host.target.conn_id = 4;
         cancel_stale_file_drop(&mut host);
         assert!(host.state.pending_file_drop_delivery.is_none());
+        assert!(host.state.pending_platform_drops.is_empty());
     }
 }

@@ -5,6 +5,7 @@ use gpui::Keystroke;
 pub enum LaunchTarget {
     Tab(String),
     Split(String),
+    ChildSplit(String, ddg_agents_proto::host::SplitAxis),
     Room,
     Background,
 }

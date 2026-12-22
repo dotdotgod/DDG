@@ -5,11 +5,15 @@ use super::{
         open_update_modal, request_rollback, run_change,
     },
     model::{
-        Banner, Change, Confirmation, ErrorCard, UpdateModal, UpdatePhase, card,
-        container_update_command, display_error, open_url, phase_text,
+        ApplyPolicy, Banner, Change, Confirmation, ErrorCard, UpdateModal, UpdatePhase, card,
+        display_error, open_url, phase_text,
     },
 };
 use crate::MachineView;
+use ddg_agents_proto::host::{
+    browser_live::FEATURE_BROWSER_LIVE_V1,
+    browser_tabs::FEATURE_BROWSER_TABS_V1,
+};
 use ddg_agents_transport::{ConnectionState, HostTransport};
 use ddg_agents_update::{
     UpdateErrorCode as Code,
@@ -24,33 +28,50 @@ pub const UPDATE_BANNER_HEIGHT: f32 = 27.;
 const AMBER: u32 = 0xe5c07b;
 const BLUE: u32 = 0x8db7ff;
 
-struct UpdateBannerState<'a> {
-    slot: Banner,
-    remote: Option<&'a MachineView>,
-    skew: Option<String>,
-    remote_rolled_back: bool,
-    progress: bool,
-}
+pub(crate) fn local_connection_warning(machine: &MachineView, desktop: &str) -> Option<String> {
+    let ConnectionState::Connected { features, .. } = &machine.conn_state else {
+        return None;
+    };
+    if !matches!(machine.profile.transport, HostTransport::Local { .. }) {
+        return None;
+    }
 
-fn remote_skew(machine: &MachineView, local: &str) -> Option<String> {
-    let remote = ReleaseTag::parse(machine.remote_update.version.app_version.as_deref()?).ok()?;
-    let local = ReleaseTag::parse(local).ok()?;
-    (machine.is_connected()
-        && !matches!(machine.profile.transport, HostTransport::Local { .. })
-        && remote.version() != local.version())
-    .then(|| remote.version().to_string())
+    let version = &machine.version;
+    let desktop = ReleaseTag::parse(desktop).ok()?;
+    let host = version.app_version.as_deref().and_then(|v| ReleaseTag::parse(v).ok());
+    let core = version.terminal_server_version.as_deref().and_then(|v| ReleaseTag::parse(v).ok());
+    if [&host, &core].into_iter().flatten().any(|v| v.version() != desktop.version()) {
+        let host = host.as_ref().map_or("unknown", ReleaseTag::as_str);
+        let core = core.as_ref().map_or("unknown", ReleaseTag::as_str);
+        return Some(format!(
+            "[{}] Running versions differ (Native {}, Host {host}, Core {core}). Use matching DDG builds; save sessions before restarting Host and Core.",
+            display_error(&machine.profile.label),
+            desktop.as_str(),
+        ));
+    }
+
+    // Public Host features are advertised independently of local peer authorization.
+    if host.is_some()
+        && !features.iter().any(|f| f == FEATURE_BROWSER_TABS_V1 || f == FEATURE_BROWSER_LIVE_V1)
+    {
+        return Some(format!(
+            "[{}] The running Host did not advertise browser tabs or live browser support. If rebuilt with the same version, save sessions and restart Host and Core from the matching build.",
+            display_error(&machine.profile.label),
+        ));
+    }
+
+    None
 }
 
 pub(crate) fn update_badge_status<H: UpdateHost>(host: &H) -> Option<(&'static str, u32)> {
-    let remote = host.active_machine().map(|m| &m.remote_update.phase);
     let rolled_back = |phase: &UpdatePhase| {
         matches!(phase, UpdatePhase::AutoRolledBack(_))
             || matches!(phase, UpdatePhase::Error(error) if error.code == Code::DaemonSwapFailedRolledBack)
     };
     let applying = |phase: &UpdatePhase| matches!(phase, UpdatePhase::Applying(_));
-    if rolled_back(&host.update_state().controller.phase) || remote.is_some_and(rolled_back) {
+    if rolled_back(&host.update_state().controller.phase) {
         Some(("Rolled back", AMBER))
-    } else if applying(&host.update_state().controller.phase) || remote.is_some_and(applying) {
+    } else if applying(&host.update_state().controller.phase) {
         Some(("Applying", AMBER))
     } else {
         let available = |phase: &UpdatePhase| {
@@ -59,95 +80,27 @@ pub(crate) fn update_badge_status<H: UpdateHost>(host: &H) -> Option<(&'static s
                 UpdatePhase::UpdateAvailable(_) | UpdatePhase::PendingHolderRestart(_)
             )
         };
-        (available(&host.update_state().controller.phase) || remote.is_some_and(available))
+        (available(&host.update_state().controller.phase))
             .then_some(("Update", BLUE))
     }
 }
 
-fn update_banner_state<H: UpdateHost>(host: &H) -> Option<UpdateBannerState<'_>> {
-    let remote = host
-        .active_machine()
-        .filter(|m| !matches!(m.profile.transport, HostTransport::Local { .. }));
-    let skew = remote
-        .and_then(|m| remote_skew(m, &host.update_state().controller.current_version))
-        .filter(|v| remote.is_some_and(|m| m.remote_update.dismissed_skew.as_ref() != Some(v)));
-    let remote_rolled_back = remote.is_some_and(|m| {
-        matches!(
-            &m.remote_update.phase,
-            UpdatePhase::AutoRolledBack(_)
-                | UpdatePhase::Error(ErrorCard {
-                    code: Code::DaemonSwapFailedRolledBack,
-                    ..
-                })
-        )
-    });
-    let progress = remote.is_some_and(|m| m.remote_update.req_id.is_some()) || remote_rolled_back;
-    let blocked = host
-        .active_machine()
-        .is_some_and(|m| matches!(m.conn_state, ConnectionState::ProtocolIncompatible { .. }));
-    let slot = host
-        .update_state()
-        .controller
-        .banner(progress || skew.is_some(), blocked)?;
-    Some(UpdateBannerState {
-        slot,
-        remote,
-        skew,
-        remote_rolled_back,
-        progress,
-    })
-}
-
 pub(crate) fn show_update_banner<H: UpdateHost>(host: &H) -> bool {
-    update_banner_state(host).is_some()
+    host.update_state().controller.banner().is_some()
 }
 
 pub(crate) fn update_banner_view<H: UpdateHost>(host: &H, cx: &mut Context<H>) -> Option<Div> {
-    let UpdateBannerState {
-        slot,
-        remote,
-        skew,
-        remote_rolled_back,
-        progress,
-    } = update_banner_state(host)?;
-    let text = if slot == Banner::Remote {
-        let machine = remote?;
-        let status = match &machine.remote_update.phase {
-            UpdatePhase::Error(error) if remote_rolled_back => {
-                format!("{} · {}", error.title, error.message)
-            }
-            phase if progress => phase_text(phase),
-            _ => format!(
-                "Version mismatch (remote v{} / local v{})",
-                skew.as_deref().unwrap_or_default(),
-                host.update_state().controller.current_version
-            ),
-        };
-        format!("[{}] {status}", display_error(&machine.profile.label))
-    } else if matches!(
+    let slot = host.update_state().controller.banner()?;
+    let text = if matches!(
         host.update_state().controller.phase,
         UpdatePhase::Applying(_)
     ) {
         format!(
-            "{} The app will restart automatically when the update finishes.",
+            "{} The app will close when the update is ready.",
             phase_text(&host.update_state().controller.phase)
         )
     } else {
         phase_text(&host.update_state().controller.phase)
-    };
-    let guide = slot == Banner::Remote
-        && remote.is_some_and(|m| {
-            matches!(
-                m.profile.transport,
-                HostTransport::DockerExec { .. } | HostTransport::ContainerSsh { .. }
-            )
-        });
-    let action = if guide {
-        "View Guide"
-    } else if slot == Banner::Remote && !progress {
-        "Update Remote Host"
-    } else {
-        "Details"
     };
     Some(
         div()
@@ -159,7 +112,7 @@ pub(crate) fn update_banner_view<H: UpdateHost>(host: &H, cx: &mut Context<H>) -
             .overflow_hidden()
             .px_1p5()
             .text_xs()
-            .bg(rgb(if slot == Banner::Local || remote_rolled_back {
+            .bg(rgb(if slot == Banner::Local {
                 0x352a1b
             } else {
                 0x222b3a
@@ -169,27 +122,20 @@ pub(crate) fn update_banner_view<H: UpdateHost>(host: &H, cx: &mut Context<H>) -
             .child(crate::widgets::action_button(
                 cx,
                 "update-banner-details",
-                action,
+                "Details",
                 move |this, window, cx| {
-                    open_update_modal(this, guide, window, cx);
+                    open_update_modal(this, window, cx);
                 },
             ))
             .when(
-                slot == Banner::Available || (slot == Banner::Remote && !progress),
+                slot == Banner::Available,
                 |el| {
                     el.child(crate::widgets::action_button(
                         cx,
                         "update-dismiss",
                         "×",
                         move |this, _, _| {
-                            if slot == Banner::Available {
                                 this.update_state_mut().controller.dismiss_available();
-                            } else if let Some(machine) = {
-                                let id = this.active_host_id().to_owned();
-                                this.machine_mut(&id)
-                            } {
-                                machine.remote_update.dismissed_skew = skew.clone();
-                            }
                         },
                     ))
                 },
@@ -214,7 +160,6 @@ pub(crate) fn update_banner_view<H: UpdateHost>(host: &H, cx: &mut Context<H>) -
 
 pub(crate) fn render_update_error<H: UpdateHost>(
     error: &ErrorCard,
-    target: Option<String>,
     retry: Option<Change>,
     cx: &mut Context<H>,
 ) -> Div {
@@ -254,9 +199,13 @@ pub(crate) fn render_update_error<H: UpdateHost>(
                 move |this, _, _| {
                     if let Some(change) = &retry {
                         if matches!(change, Change::Rollback) {
-                            request_rollback(this, target.clone());
+                            request_rollback(this);
                         } else {
-                            run_change(this, target.clone(), change.clone(), false, false);
+                            run_change(
+                                this,
+                                change.clone(),
+                                ApplyPolicy::INTERACTIVE,
+                            );
                         }
                     } else {
                         check_updates(this, false);
@@ -266,22 +215,112 @@ pub(crate) fn render_update_error<H: UpdateHost>(
         })
 }
 
+fn connection_status(state: &ConnectionState) -> &'static str {
+    match state {
+        ConnectionState::Connecting => "Connecting",
+        ConnectionState::Connected { .. } => "Connected",
+        ConnectionState::Reconnecting { .. } => "Reconnecting",
+        ConnectionState::HostKeyMismatch(_) => "Host key mismatch",
+        ConnectionState::AuthRequired(_) => "Authentication required",
+        ConnectionState::HostNotInstalled(_) => "Host not installed",
+        ConnectionState::ProtocolIncompatible { .. } => "Protocol incompatible",
+        ConnectionState::Disconnected(_) => "Disconnected",
+    }
+}
+
+fn machine_skew(machine: &MachineView, desktop_version: &str) -> Option<bool> {
+    // An incompatible host can still report its version in the handshake.
+    if !matches!(
+        machine.conn_state,
+        ConnectionState::Connected { .. } | ConnectionState::ProtocolIncompatible { .. }
+    ) {
+        return None;
+    }
+    let installed =
+        ReleaseTag::parse(machine.version.app_version.as_deref()?).ok()?;
+    let desktop = ReleaseTag::parse(desktop_version).ok()?;
+    Some(installed.version() != desktop.version())
+}
+
+fn machine_status_row(
+    machine: &MachineView,
+    desktop_version: &str,
+    phase: &UpdatePhase,
+    active: bool,
+) -> Div {
+    let version = &machine.version;
+    let skew = machine_skew(machine, desktop_version);
+    let phase = match phase {
+        UpdatePhase::Idle => "Idle".into(),
+        phase => phase_text(phase),
+    };
+    div()
+        .flex()
+        .flex_none()
+        .flex_col()
+        .gap_0p5()
+        .px_2()
+        .py_1p5()
+        .border_b_1()
+        .border_color(rgb(0x323740))
+        .bg(rgb(0x1b1e23))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(display_error(&machine.profile.label)),
+                )
+                .when(active, |el| {
+                    el.child(div().text_xs().text_color(rgb(BLUE)).child("Active"))
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .text_xs()
+                .text_color(rgb(0xc9cdd4))
+                .child(connection_status(&machine.conn_state))
+                .child(format!(
+                    "Host: {}",
+                    display_error(version.app_version.as_deref().unwrap_or("Unknown"))
+                ))
+                .when_some(version.terminal_server_version.as_deref(), |el, version| {
+                    el.child(format!("Terminal server: {}", display_error(version)))
+                })
+                .child(display_error(&phase))
+                .child(
+                    div()
+                        .when(skew == Some(true), |el| el.text_color(rgb(AMBER)))
+                        .child(match skew {
+                            Some(true) => "Version differs from desktop",
+                            Some(false) => "Matches desktop version",
+                            None => "Version comparison unavailable",
+                        }),
+                ),
+        )
+}
+
 pub(crate) fn version_info_body<H: UpdateHost>(
     host: &H,
     modal: &UpdateModal,
     cx: &mut Context<H>,
 ) -> (Stateful<Div>, Option<Div>) {
-    let busy = host.update_state().controller.active_req_id.is_some();
-    let config = &host.update_state().controller.config;
-    let section = || {
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .border_t_1()
-            .border_color(rgb(0x424851))
-            .pt_1p5()
-    };
+    let state = host.update_state();
+    let controller = &state.controller;
+    let busy = controller.active_req_id.is_some();
+    let can_check_now =
+        controller.can_check(false) && !state.schedule.on_quit;
+    let config = &controller.config;
+    let section = || div().flex().flex_none().flex_col().gap_1();
+    let heading = |label| div().font_weight(FontWeight::SEMIBOLD).child(label);
+    let detail = |label: String| div().text_xs().text_color(rgb(0xb6bbc1)).child(label);
     let row = || div().flex().flex_wrap().items_center().gap_2();
     let release =
         if let UpdatePhase::UpdateAvailable(release) = &host.update_state().controller.phase {
@@ -292,54 +331,69 @@ pub(crate) fn version_info_body<H: UpdateHost>(
     let mut body = div()
         .id("update-modal-scroll")
         .debug_selector(|| "settings-version-body".into())
+        .flex_1()
         .min_h_0()
+        .min_w_0()
         .overflow_y_scroll()
         .flex()
         .flex_col()
         .gap_3();
-    match config.effective_repo() {
-        Ok((repo, origin @ (SourceOrigin::Config | SourceOrigin::Env))) => {
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p_1()
-                    .rounded_sm()
-                    .bg(rgb(0x352a1b))
-                    .text_color(rgb(0xf1d6a8))
-                    .child(format!(
-                        "[Custom Source] {} · Source: {}",
-                        repo.as_str(),
-                        if origin == SourceOrigin::Config {
-                            "Settings"
-                        } else {
-                            "Environment variable"
-                        }
-                    ))
+    let local = section()
+        .debug_selector(|| "settings-version-local".into())
+        .child(
+            row()
+                .child(heading("Local App"))
+                .child(detail(format!("v{}", controller.current_version))),
+        )
+        .child(match config.effective_repo() {
+            Ok((repo, origin)) => {
+                let source = match origin {
+                    SourceOrigin::Default => "Default",
+                    SourceOrigin::Config => "Custom · Settings",
+                    SourceOrigin::Env => "Custom · Environment variable",
+                };
+                version_settings_row()
+                    .debug_selector(|| "settings-update-source".into())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(heading("Update Source"))
+                            .child(detail(format!("{} · {source}", repo.as_str()))),
+                    )
                     .when(origin == SourceOrigin::Config && !busy, |e| {
-                        e.child(crate::widgets::action_button(
+                        e.child(version_action(
                             cx,
                             "update-reset-source",
                             "Restore Default Source",
+                            true,
                             |this, _, _| configure_update(this, |c| c.repo = None, true),
                         ))
-                    }),
-            );
-        }
-        Err(error) => body = body.child(render_update_error(&card(&error), None, None, cx)),
-        Ok(_) => {}
-    }
-    let local = section().child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
-        "Local app · v{} · {}",
-        host.update_state().controller.current_version,
-        phase_text(&host.update_state().controller.phase)
-    )));
+                    })
+            }
+            Err(error) => render_update_error(&card(&error), None, cx),
+        });
+    body = body.child(local);
+    let local = section()
+        .debug_selector(|| "settings-update-local-status".into())
+        .child(heading("App Updates"))
+        .when(!matches!(&controller.phase, UpdatePhase::Error(_)), |el| {
+            el.child(detail(if busy && release.is_some() {
+                if state.schedule.prepared.is_some() {
+                    "Checking for updates…".into()
+                } else {
+                    "Downloading and verifying…".into()
+                }
+            } else {
+                phase_text(&controller.phase)
+            }))
+        });
     let local =
-        match &host.update_state().controller.phase {
+        match &controller.phase {
             UpdatePhase::Error(error) => local.child(render_update_error(
                 error,
-                None,
                 host.update_state().last_local_change.clone(),
                 cx,
             )),
@@ -360,15 +414,15 @@ pub(crate) fn version_info_body<H: UpdateHost>(
                         tag: tag.clone(),
                         repo: None,
                     });
-                local.child(crate::widgets::action_button(
+                local.child(row().child(version_action(
                     cx,
                     "update-holder",
-                    "Confirm Session Restart",
+                    "Review Session Restart…",
+                    !busy,
                     move |this, _, _| {
                         confirm_change(
                             this,
                             Confirmation {
-                                target: None,
                                 change: change.clone(),
                                 restart: true,
                                 downgrade: false,
@@ -376,11 +430,11 @@ pub(crate) fn version_info_body<H: UpdateHost>(
                             },
                         );
                     },
-                ))
+                )))
             }
             _ => local,
         };
-    body = body.child(local.when_some(release, |el, release| {
+    let local = local.when_some(release, |el, release| {
         let url = RepoSlug::parse(&release.repo)
             .and_then(|repo| {
                 ReleaseTag::parse(&release.tag).map(|tag| build_release_web_url(&repo, &tag))
@@ -390,29 +444,22 @@ pub(crate) fn version_info_body<H: UpdateHost>(
             tag: release.tag.clone(),
             repo: Some(release.repo.clone()),
         };
-        el.child(
-            div()
-                .text_xs()
-                .text_color(rgb(0xc9cdd4))
-                .child(config_channel(config.channel)),
-        )
-        .children(
+        el.children(
             redact_sensitive_text(&sanitize_release_notes(&release.notes))
                 .lines()
                 .map(|line| div().text_sm().child(line.to_owned())),
         )
-        .child(
-            div()
-                .text_sm()
-                .child("The app restarts automatically after download and verification."),
-        )
+        .child(detail(
+            "DDG restarts to finish installing. Stopping sessions requires separate confirmation."
+                .into(),
+        ))
         .child(
             row()
                 .when_some(url, |el, url| {
                     el.child(crate::widgets::action_button(
                         cx,
                         "update-notes",
-                        "Open Release Notes ↗",
+                        "Open Release Notes",
                         move |_, _, cx| {
                             if open_url(&url).is_ok() {
                                 cx.open_url(&url);
@@ -420,241 +467,114 @@ pub(crate) fn version_info_body<H: UpdateHost>(
                         },
                     ))
                 })
-                .child(crate::widgets::action_button(
+                .child(version_action(
                     cx,
                     "update-apply",
-                    "Apply Update",
-                    move |this, _, _| run_change(this, None, change.clone(), false, false),
+                    if state.schedule.prepared.is_some() {
+                        "Install & Restart"
+                    } else {
+                        "Apply Update"
+                    },
+                    !busy,
+                    move |this, _, _| {
+                        run_change(this, change.clone(), ApplyPolicy::INTERACTIVE)
+                    },
                 )),
         )
+    });
+    body = body.child(local.when(!busy || release.is_none(), |el| {
+        el.child(super::schedule::controls(host, cx))
     }));
     body = body.child(
         section()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Settings"))
-            .when(!busy, |el| {
-                el.child(
-                    row()
-                        .child("Auto-check")
-                        .child(crate::widgets::action_button(
-                            cx,
-                            "update-auto",
-                            if host.update_state().controller.auto_check() {
-                                "● On"
-                            } else {
-                                "Off"
-                            },
-                            |this, _, _| {
-                                configure_update(
-                                    this,
-                                    |c| {
-                                        c.auto_check = if c.auto_check == AutoCheckPolicy::On {
-                                            AutoCheckPolicy::Off
-                                        } else {
-                                            AutoCheckPolicy::On
-                                        }
-                                    },
-                                    true,
-                                );
-                            },
-                        ))
-                        .child("Channel")
-                        .children([UpdateChannel::Stable, UpdateChannel::Prerelease].map(
-                            |channel| {
-                                let label = config_channel(channel);
-                                crate::widgets::action_button(
-                                    cx,
-                                    label,
-                                    if channel == config.channel {
-                                        format!("● {label}")
+            .child(heading("Update Preferences"))
+            .child(
+                version_settings_row()
+                    .child(div().flex_1().min_w_0().child("Auto-check"))
+                    .child(version_action(
+                        cx,
+                        "update-auto",
+                        if controller.auto_check() { "On" } else { "Off" },
+                        !busy,
+                        |this, _, _| {
+                            configure_update(
+                                this,
+                                |c| {
+                                    c.auto_check = if c.auto_check == AutoCheckPolicy::On {
+                                        AutoCheckPolicy::Off
                                     } else {
-                                        label.into()
-                                    },
-                                    move |this, _, _| {
-                                        if this.update_state_mut().controller.config.channel
-                                            != channel
-                                        {
-                                            configure_update(this, |c| c.channel = channel, true);
-                                        }
-                                    },
-                                )
-                            },
-                        ))
-                        .when(host.update_state().controller.can_check(false), |el| {
-                            el.child(crate::widgets::action_button(
+                                        AutoCheckPolicy::On
+                                    };
+                                },
+                                true,
+                            )
+                        },
+                    )),
+            )
+            .child(
+                version_settings_row()
+                    .child(div().flex_1().min_w_0().child("Channel"))
+                    .children(
+                        [UpdateChannel::Stable, UpdateChannel::Prerelease].map(|channel| {
+                            let label = config_channel(channel);
+                            let selected = channel == config.channel;
+                            crate::widgets::action_button_with_style(
                                 cx,
-                                "update-check-now",
-                                "Check Now",
-                                |this, _, _| check_updates(this, false),
-                            ))
+                                label,
+                                label,
+                                !busy && !selected,
+                                |b| {
+                                    version_button_style(b, !busy && !selected)
+                                        .when(selected, |b| {
+                                            b.bg(rgb(0x30456b)).text_color(rgb(0xdef0ff))
+                                        })
+                                },
+                                move |this, _, _| {
+                                    if this.update_state().controller.config.channel != channel {
+                                        configure_update(this, |c| c.channel = channel, true);
+                                    }
+                                },
+                            )
                         }),
-                )
-                .when_some(
-                    host.update_state().controller.rollback_version.as_ref(),
-                    |el, version| {
-                        el.child(crate::widgets::action_button_with_style(
+                    ),
+            )
+            .child(
+                row()
+                    .child(
+                        version_action(
+                            cx,
+                            "update-check-now",
+                            "Check Now",
+                            can_check_now,
+                            |this, _, _| check_updates(this, false),
+                        )
+                        .when(!can_check_now, |b| {
+                            b.debug_selector(|| "update-check-now-disabled".into())
+                        }),
+                    )
+                    .children(controller.rollback_version.as_ref().map(|version| {
+                        crate::widgets::action_button_with_style(
                             cx,
                             "update-rollback",
                             format!("Roll Back to v{}", display_error(version)),
-                            true,
+                            !busy,
                             |b| {
-                                b.debug_selector(|| "settings-update-rollback".into())
-                                    .hover(|s| s.bg(rgb(0x394354)))
+                                version_button_style(b, !busy)
+                                    .debug_selector(|| "settings-update-rollback".into())
                             },
-                            |this, _, _| request_rollback(this, None),
-                        ))
-                    },
-                )
-            })
+                            |this, _, _| request_rollback(this),
+                        )
+                    })),
+            )
             .when(busy, |el| {
-                el.child("Update settings cannot be changed while an update is in progress.")
+                el.child(detail(
+                    "Preferences are unavailable while an update is in progress.".into(),
+                ))
             }),
     );
-    if let Some(machine) = host.active_machine() {
-        let remote = &machine.remote_update;
-        let id = &machine.profile.id;
-        match &machine.profile.transport {
-            HostTransport::CloudMesh { .. } => {}
-            HostTransport::Ssh { .. } => {
-                let apply_id = id.clone();
-                let rollback_id = id.clone();
-                let version = remote.version.app_version.as_deref().unwrap_or("Unknown");
-                let mut part =
-                    section().child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
-                        "Remote Host · {} · {}",
-                        display_error(&machine.profile.label),
-                        display_error(version)
-                    )));
-                if let Some(runtime) = remote
-                    .version
-                    .platform
-                    .as_ref()
-                    .or(remote.version.terminal_server_version.as_ref())
-                {
-                    part = part.child(div().text_xs().child(display_error(runtime)));
-                }
-                if let Some(rollback) = &remote.version.rollback_version {
-                    part = part.child(
-                        div()
-                            .text_xs()
-                            .child(format!("Previous backup: v{}", display_error(rollback))),
-                    );
-                }
-                body = body.child(
-                    part.when(
-                        machine.install_req_id.is_none() && remote.req_id.is_none(),
-                        |el| {
-                            el.child(
-                                row()
-                                    .child(crate::widgets::action_button(
-                                        cx,
-                                        "update-remote",
-                                        "Update Remote Host",
-                                        move |this, _, _| {
-                                            run_change(
-                                                this,
-                                                Some(apply_id.clone()),
-                                                Change::ApplyRemote,
-                                                false,
-                                                false,
-                                            )
-                                        },
-                                    ))
-                                    .child(crate::widgets::action_button(
-                                        cx,
-                                        "rollback-remote",
-                                        "Roll Back Remote Host",
-                                        move |this, _, _| {
-                                            request_rollback(this, Some(rollback_id.clone()))
-                                        },
-                                    )),
-                            )
-                        },
-                    )
-                    .when_some(
-                        match &remote.phase {
-                            UpdatePhase::Idle | UpdatePhase::Error(_) => None,
-                            phase => Some(phase_text(phase)),
-                        },
-                        |el, text| el.child(text),
-                    )
-                    .when_some(
-                        if let UpdatePhase::Error(error) = &remote.phase {
-                            Some(error)
-                        } else {
-                            None
-                        },
-                        |el, error| {
-                            el.child(render_update_error(
-                                error,
-                                Some(id.clone()),
-                                remote.last_change.clone(),
-                                cx,
-                            ))
-                        },
-                    ),
-                );
-            }
-            HostTransport::DockerExec { .. } | HostTransport::ContainerSsh { .. } => {
-                let command = container_update_command(
-                    "<image>",
-                    release.map_or("<tag>", |r| r.tag.as_str()),
-                );
-                body = body.child(
-                    section()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
-                            "Container · {} · {}",
-                            display_error(&machine.profile.label),
-                            display_error(
-                                remote.version.app_version.as_deref().unwrap_or("Unknown")
-                            )
-                        )))
-                        .child("Update the container image, then recreate the container.")
-                        .child(crate::widgets::action_button(
-                            cx,
-                            "update-container-guide",
-                            if modal.container_guide_expanded {
-                                "▴ Hide Guide"
-                            } else {
-                                "▾ View Guide"
-                            },
-                            |this, _, _| {
-                                if let Some(modal) = this.active_update_modal_mut() {
-                                    modal.container_guide_expanded =
-                                        !modal.container_guide_expanded;
-                                }
-                            },
-                        ))
-                        .when(modal.container_guide_expanded, |el| {
-                            el.child(
-                                div()
-                                    .id("container-update-command")
-                                    .overflow_x_scroll()
-                                    .whitespace_nowrap()
-                                    .text_sm()
-                                    .p_1()
-                                    .bg(rgb(0x15181c))
-                                    .child(command.clone()),
-                            )
-                            .child(crate::widgets::action_button(
-                                cx,
-                                "update-container-copy",
-                                "Copy",
-                                move |this, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        command.clone(),
-                                    ));
-                                    if let Some(modal) = this.active_update_modal_mut() {
-                                        modal.copied_hint = true;
-                                    }
-                                },
-                            ))
-                        }),
-                );
-            }
-            HostTransport::Local { .. } => {}
-        }
-    }
     let confirmation = modal.inline_confirm.clone().map(|confirm| {
+        let target_label = "Local App";
+        let can_apply = !busy;
         div()
             .debug_selector(|| "settings-update-confirmation".into())
             .flex()
@@ -665,7 +585,18 @@ pub(crate) fn version_info_body<H: UpdateHost>(
             .rounded_sm()
             .bg(rgb(0x352a1b))
             .text_color(rgb(0xf1d6a8))
-            .child("⚠ Confirmation required · Enter will not run this. Click the button.")
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(if confirm.restart {
+                "Running sessions will stop"
+            } else {
+                "Confirm version change"
+            }))
+            .child(div().debug_selector(|| format!("update-confirm-target:{target_label}")).text_xs().child(format!("Target: {target_label}")))
+            .child(div().text_xs().child(if confirm.restart {
+                "Save any work in running sessions before applying. Enter won’t confirm this action."
+            } else {
+                "Enter won’t confirm this action. Click the button to continue."
+            }))
+            .when(!can_apply, |el| el.child(div().text_xs().child("The update target is busy or no longer available.")))
             .child(
                 row()
                     .child(crate::widgets::action_button(
@@ -678,10 +609,11 @@ pub(crate) fn version_info_body<H: UpdateHost>(
                             }
                         },
                     ))
-                    .child(crate::widgets::action_button(
+                    .child(version_action(
                         cx,
                         "update-confirm",
                         confirm.label,
+                        can_apply,
                         move |this, _, _| {
                             if this
                                 .active_update_modal()
@@ -689,10 +621,12 @@ pub(crate) fn version_info_body<H: UpdateHost>(
                             {
                                 run_change(
                                     this,
-                                    confirm.target.clone(),
                                     confirm.change.clone(),
-                                    confirm.restart,
-                                    confirm.downgrade,
+                                    ApplyPolicy {
+                                        restart: confirm.restart,
+                                        downgrade: confirm.downgrade,
+                                        ..ApplyPolicy::INTERACTIVE
+                                    },
                                 );
                             }
                         },
@@ -702,11 +636,170 @@ pub(crate) fn version_info_body<H: UpdateHost>(
     if modal.copied_hint {
         body = body.child(div().text_xs().child("Copied to clipboard."));
     }
+    body = body.child(
+        section()
+            .debug_selector(|| "settings-machine-status".into())
+            .child(heading("Machine Status"))
+            .child(detail(
+                "Compare installed host versions with the desktop app.".into(),
+            ))
+            .when(host.machines().is_empty(), |el| {
+                el.child("No machine profiles.")
+            })
+            .children(host.machines().iter().map(|machine| {
+                let phase = if machine.profile.id == "local"
+                    && matches!(
+                        machine.profile.transport,
+                        HostTransport::Local { sock_path: None }
+                    ) {
+                    &controller.phase
+                } else {
+                    &UpdatePhase::Idle
+                };
+                machine_status_row(
+                    machine,
+                    &controller.current_version,
+                    phase,
+                    machine.profile.id == host.active_host_id(),
+                )
+            })),
+    );
     (body, confirmation)
 }
+fn version_settings_row() -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .flex_wrap()
+        .gap_2()
+        .px_2()
+        .py_1p5()
+        .bg(rgb(0x1b1e23))
+        .border_b_1()
+        .border_color(rgb(0x323740))
+}
+
+fn version_button_style(button: Stateful<Div>, enabled: bool) -> Stateful<Div> {
+    button
+        .flex_none()
+        .px_2()
+        .py_1()
+        .bg(rgb(0x252a31))
+        .when(enabled, |b| b.hover(|s| s.bg(rgb(0x394354))))
+        .when(!enabled, |b| b.text_color(rgb(0x9298a0)))
+}
+
+fn version_action<H: UpdateHost>(
+    cx: &mut Context<H>,
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    action: impl Fn(&mut H, &mut Window, &mut Context<H>) + 'static,
+) -> Stateful<Div> {
+    crate::widgets::action_button_with_style(
+        cx,
+        id,
+        label,
+        enabled,
+        |b| version_button_style(b, enabled).debug_selector(|| id.into()),
+        action,
+    )
+}
+
 fn config_channel(channel: UpdateChannel) -> &'static str {
     match channel {
         UpdateChannel::Stable => "stable",
         UpdateChannel::Prerelease => "prerelease",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        FEATURE_BROWSER_LIVE_V1, FEATURE_BROWSER_TABS_V1, connection_status,
+        local_connection_warning, machine_skew,
+    };
+    use crate::{HostProfile, MachineView};
+    use ddg_agents_transport::{ConnectionState, HostTransport};
+
+    #[test]
+    fn local_connection_checks_both_running_versions_but_not_remote() {
+        let mut machine = MachineView::new(HostProfile::local_default());
+        machine.conn_state = ConnectionState::Connected {
+            host_id: "test-host".into(),
+            conn_id: 1,
+            features: vec![],
+        };
+        let warning = |m: &MachineView| local_connection_warning(m, "1.2.3");
+        assert_eq!(warning(&machine), None);
+
+        machine.version.app_version = Some("1.2.2".into());
+        assert!(warning(&machine).unwrap().contains("Host 1.2.2"));
+        machine.version.app_version = Some("v1.2.3".into());
+        machine.version.terminal_server_version = Some("1.2.4".into());
+        assert!(warning(&machine).unwrap().contains("Core 1.2.4"));
+
+        machine.profile.transport = HostTransport::CloudMesh { cloud_origin: "https://cloud.example.com".into(), organization_id: "org".into(), machine_id: "fixture".into() };
+        assert_eq!(warning(&machine), None);
+    }
+
+    #[test]
+    fn same_version_rollback_host_without_public_browser_features_warns_without_view_control() {
+        let mut machine = MachineView::new(HostProfile::local_default());
+        machine.version.app_version = Some("1.2.3".into());
+        machine.version.terminal_server_version = Some("1.2.3".into());
+
+        let connected = |features| ConnectionState::Connected {
+            host_id: "test-host".into(),
+            conn_id: 1,
+            features,
+        };
+        machine.conn_state = connected(vec!["credit_v1".into()]);
+        let warning = local_connection_warning(&machine, "1.2.3").unwrap();
+        assert!(warning.contains("did not advertise browser tabs or live browser support"));
+        assert!(warning.contains("rebuilt with the same version"));
+
+        // Either public feature rules out this diagnosis, even with no view-control grant.
+        for public in [FEATURE_BROWSER_TABS_V1, FEATURE_BROWSER_LIVE_V1] {
+            machine.conn_state = connected(vec![public.into()]);
+            assert_eq!(local_connection_warning(&machine, "1.2.3"), None);
+        }
+    }
+
+    #[test]
+    fn machine_skew_compares_live_host_versions_to_the_desktop() {
+        let mut machine = MachineView::new(HostProfile::local_default());
+        machine.conn_state = ConnectionState::Connected {
+            host_id: "test-host".into(),
+            conn_id: 1,
+            features: vec![],
+        };
+        assert_eq!(machine_skew(&machine, "1.2.3"), None);
+        machine.version.app_version = Some("v1.2.3".into());
+        assert_eq!(machine_skew(&machine, "1.2.3"), Some(false));
+        assert_eq!(machine_skew(&machine, "1.2.4"), Some(true));
+        machine.version.app_version = Some("not-semver".into());
+        assert_eq!(machine_skew(&machine, "1.2.3"), None);
+    }
+
+    #[test]
+    fn machine_skew_ignores_offline_versions_but_can_compare_rejected_handshakes() {
+        let mut machine = MachineView::new(HostProfile::local_default());
+        machine.version.app_version = Some("1.0.0".into());
+        machine.conn_state = ConnectionState::Disconnected("lost connection".into());
+        assert_eq!(machine_skew(&machine, "2.0.0"), None);
+        assert_eq!(connection_status(&machine.conn_state), "Disconnected");
+        machine.conn_state = ConnectionState::ProtocolIncompatible {
+            local_protocol: 2,
+            remote_protocol: 1,
+            remote_version: Some("1.0.0".into()),
+            message: String::new(),
+        };
+        assert_eq!(machine_skew(&machine, "2.0.0"), Some(true));
+        assert_eq!(
+            connection_status(&machine.conn_state),
+            "Protocol incompatible"
+        );
     }
 }

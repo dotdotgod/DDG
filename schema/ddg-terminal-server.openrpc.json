@@ -780,93 +780,11 @@
         ],
         "title": "RpcError",
         "type": "object"
-      },
-      "SessionMessage": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "oneOf": [
-          {
-            "properties": {
-              "data_b64": {
-                "description": "Canonical RFC 4648 base64; at most 65536 decoded bytes.",
-                "type": "string"
-              },
-              "kind": {
-                "const": "message",
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "data_b64"
-            ],
-            "type": "object"
-          },
-          {
-            "properties": {
-              "exit_code": {
-                "format": "int32",
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
-              "kind": {
-                "const": "session_exited",
-                "type": "string"
-              },
-              "room_id": {
-                "type": "string"
-              },
-              "run_generation": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "session_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "session_id",
-              "room_id",
-              "run_generation"
-            ],
-            "type": "object"
-          }
-        ],
-        "properties": {
-          "from_host_id": {
-            "type": "string"
-          },
-          "from_session_id": {
-            "type": "string"
-          },
-          "is_remote": {
-            "type": "boolean"
-          },
-          "message_id": {
-            "type": "string"
-          },
-          "to_session_id": {
-            "description": "Destination session.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "message_id",
-          "to_session_id",
-          "from_session_id",
-          "from_host_id",
-          "is_remote"
-        ],
-        "title": "SessionMessage",
-        "type": "object"
       }
     }
   },
   "info": {
-    "description": "Single-host terminal server: PTY lifecycle, VT snapshots, single-controller leases, session inboxes and I/O, and credit-based framed multiplexing.",
+    "description": "Single-host terminal server: PTY lifecycle, VT snapshots, single-controller leases, session I/O, and credit-based framed multiplexing.",
     "title": "ddg-terminal-server",
     "version": "0.1.0"
   },
@@ -2200,291 +2118,6 @@
       "summary": "Terminate a PTY and wait for child reaping."
     },
     {
-      "name": "session.send",
-      "paramStructure": "by-name",
-      "params": [
-        {
-          "name": "params",
-          "required": true,
-          "schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "oneOf": [
-              {
-                "properties": {
-                  "data_b64": {
-                    "description": "Canonical RFC 4648 base64; at most 65536 decoded bytes.",
-                    "type": "string"
-                  },
-                  "kind": {
-                    "const": "message",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "data_b64"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "exit_code": {
-                    "format": "int32",
-                    "type": [
-                      "integer",
-                      "null"
-                    ]
-                  },
-                  "kind": {
-                    "const": "session_exited",
-                    "type": "string"
-                  },
-                  "room_id": {
-                    "type": "string"
-                  },
-                  "run_generation": {
-                    "format": "uint64",
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "session_id": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "session_id",
-                  "room_id",
-                  "run_generation"
-                ],
-                "type": "object"
-              }
-            ],
-            "properties": {
-              "from_host_id": {
-                "type": "string"
-              },
-              "from_session_id": {
-                "type": "string"
-              },
-              "is_remote": {
-                "type": "boolean"
-              },
-              "to_session_id": {
-                "description": "Destination mailbox, distinct from the exited session in a system notification.",
-                "type": "string"
-              }
-            },
-            "required": [
-              "to_session_id",
-              "from_session_id",
-              "from_host_id",
-              "is_remote"
-            ],
-            "title": "SessionSendParams",
-            "type": "object"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "$schema": "https://json-schema.org/draft/2020-12/schema",
-          "properties": {
-            "message_id": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "message_id"
-          ],
-          "title": "SessionSendResult",
-          "type": "object"
-        }
-      },
-      "summary": "Enqueue a message or a protected session-exit notification for a session."
-    },
-    {
-      "name": "session.recv",
-      "paramStructure": "by-name",
-      "params": [
-        {
-          "name": "params",
-          "required": true,
-          "schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "properties": {
-              "max_messages": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "session_id": {
-                "type": "string"
-              },
-              "wait_ms": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "session_id",
-              "max_messages",
-              "wait_ms"
-            ],
-            "title": "SessionRecvParams",
-            "type": "object"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "$defs": {
-            "SessionMessage": {
-              "oneOf": [
-                {
-                  "properties": {
-                    "data_b64": {
-                      "description": "Canonical RFC 4648 base64; at most 65536 decoded bytes.",
-                      "type": "string"
-                    },
-                    "kind": {
-                      "const": "message",
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "kind",
-                    "data_b64"
-                  ],
-                  "type": "object"
-                },
-                {
-                  "properties": {
-                    "exit_code": {
-                      "format": "int32",
-                      "type": [
-                        "integer",
-                        "null"
-                      ]
-                    },
-                    "kind": {
-                      "const": "session_exited",
-                      "type": "string"
-                    },
-                    "room_id": {
-                      "type": "string"
-                    },
-                    "run_generation": {
-                      "format": "uint64",
-                      "minimum": 0,
-                      "type": "integer"
-                    },
-                    "session_id": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "kind",
-                    "session_id",
-                    "room_id",
-                    "run_generation"
-                  ],
-                  "type": "object"
-                }
-              ],
-              "properties": {
-                "from_host_id": {
-                  "type": "string"
-                },
-                "from_session_id": {
-                  "type": "string"
-                },
-                "is_remote": {
-                  "type": "boolean"
-                },
-                "message_id": {
-                  "type": "string"
-                },
-                "to_session_id": {
-                  "description": "Destination session.",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "message_id",
-                "to_session_id",
-                "from_session_id",
-                "from_host_id",
-                "is_remote"
-              ],
-              "type": "object"
-            }
-          },
-          "$schema": "https://json-schema.org/draft/2020-12/schema",
-          "properties": {
-            "messages": {
-              "items": {
-                "$ref": "#/$defs/SessionMessage"
-              },
-              "type": "array"
-            }
-          },
-          "required": [
-            "messages"
-          ],
-          "title": "SessionRecvResult",
-          "type": "object"
-        }
-      },
-      "summary": "Receive up to max_messages from a session inbox; optionally wait wait_ms, then return an empty list if none arrived."
-    },
-    {
-      "name": "session.inbox_subscribe",
-      "paramStructure": "by-name",
-      "params": [
-        {
-          "name": "params",
-          "required": true,
-          "schema": {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "properties": {
-              "session_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "session_id"
-            ],
-            "title": "SessionInboxSubscribeParams",
-            "type": "object"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "$schema": "https://json-schema.org/draft/2020-12/schema",
-          "properties": {
-            "channel": {
-              "description": "Nonzero 9-byte framed channel carrying credit-controlled NDJSON SessionMessage records.",
-              "format": "uint32",
-              "minimum": 1,
-              "type": "integer"
-            }
-          },
-          "required": [
-            "channel"
-          ],
-          "title": "SessionInboxSubscribeResult",
-          "type": "object"
-        }
-      },
-      "summary": "Subscribe to a session inbox over a 9-byte framed Credit stream."
-    },
-    {
       "name": "session.read_screen",
       "paramStructure": "by-name",
       "params": [
@@ -2576,6 +2209,28 @@
               "from_session_id": {
                 "type": "string"
               },
+              "guarded_agent": {
+                "additionalProperties": false,
+                "properties": {
+                  "foreground_pid": {
+                    "format": "uint32",
+                    "maximum": 4294967295,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "pty_id": {
+                    "format": "uint32",
+                    "maximum": 4294967295,
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "pty_id",
+                  "foreground_pid"
+                ],
+                "type": "object"
+              },
               "is_remote": {
                 "type": "boolean"
               },
@@ -2619,7 +2274,7 @@
           "type": "object"
         }
       },
-      "summary": "Write input without taking control; check the generation if supplied and publish an event with metadata only."
+      "summary": "Write input without taking control; check the generation if supplied and publish an event with metadata only. The optional guarded_agent field is private to framed Host connections with session_write_guarded_v1."
     }
   ],
   "openrpc": "1.3.2"

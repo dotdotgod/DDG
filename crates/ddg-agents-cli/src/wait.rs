@@ -1,17 +1,17 @@
 use crate::{
     args::Args,
-    connect, msg,
+    connect,
     output::{Error, Output, Result, cell, tab_error},
     selected,
 };
 use ddg_agents_proto::{
-    host::{Catalog, MsgRecvParams, SessionScreenResult, TabRecord, TabRuntimeState},
+    host::{Catalog, SessionScreenResult, TabRecord, TabRuntimeState},
     rpc::ErrorKind,
-    terminal::{CloseReason, SessionMessage},
+    terminal::CloseReason,
 };
 use ddg_agents_transport::{ConnectionState, HostClient, HostEvent, HostsConfig};
 use serde::Serialize;
-use std::{future::pending, time::Duration};
+use std::time::Duration;
 use tokio::{sync::mpsc, time::Instant};
 
 const WINDOW_BYTES: usize = 65_536;
@@ -29,8 +29,6 @@ struct WaitResult<'a> {
     exit_status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     matched: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    message: Option<SessionMessage>,
 }
 
 impl WaitResult<'_> {
@@ -64,14 +62,6 @@ impl WaitResult<'_> {
             "closed" => format!("closed {id} (gen {generation})\n"),
             "output" => format!("matched {id} (gen {generation})\n"),
             "timeout" => format!("timeout {id} (after {timeout}s)\n"),
-            "message" => {
-                let message = self.message.as_ref().expect("message result");
-                format!(
-                    "message {} from {}\n",
-                    cell(&message.message_id),
-                    cell(&message.from_session_id)
-                )
-            }
             _ => unreachable!(),
         }
     }
@@ -130,14 +120,6 @@ pub async fn run(args: &Args<'_>, config: &HostsConfig, out: Output) -> Result {
     if pattern.is_some_and(|text| text.len() > WINDOW_BYTES) {
         return Err(Error::usage("--output must not exceed 65536 bytes"));
     }
-    let context = if args.has("or-message") {
-        Some(
-            msg::in_session_context()
-                .ok_or_else(|| msg::missing_env("ddg session wait --or-message"))?,
-        )
-    } else {
-        None
-    };
     let host = selected(args, config)?;
     let id = args.pos[0];
     let (client, events) = connect(host).await?;
@@ -154,7 +136,6 @@ pub async fn run(args: &Args<'_>, config: &HostsConfig, out: Output) -> Result {
             exit_status: None,
             exit_code: None,
             matched: pattern.map(|_| false),
-            message: None,
         };
         status.update(tab);
         wait(
@@ -163,7 +144,6 @@ pub async fn run(args: &Args<'_>, config: &HostsConfig, out: Output) -> Result {
             &mut status,
             pattern,
             Duration::from_secs(timeout),
-            context,
         )
         .await?;
         out.show(&status, || status.plain(timeout))
@@ -179,7 +159,6 @@ async fn wait(
     status: &mut WaitResult<'_>,
     pattern: Option<&str>,
     timeout: Duration,
-    context: Option<(String, String)>,
 ) -> Result {
     let deadline = Instant::now()
         .checked_add(timeout)
@@ -225,41 +204,7 @@ async fn wait(
         None
     };
 
-    let result = async {
-        let inbox = match context {
-            Some((sock, token)) => Some((connect(&msg::inbox_profile(sock)).await?.0, token)),
-            None => None,
-        };
-        let receive = async {
-            let Some((client, token)) = &inbox else {
-                return pending().await;
-            };
-            // A Credit stream can dequeue multiple messages before the first is read.
-            let wait_ms = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis();
-            if wait_ms == 0 {
-                return pending().await;
-            }
-            let received = client
-                .msg_recv(MsgRecvParams {
-                    session_token: token.clone(),
-                    max_messages: 1,
-                    wait_ms: wait_ms.try_into().unwrap_or(u64::MAX),
-                })
-                .await?;
-            match received.messages.into_iter().next() {
-                Some(message) => Ok(message),
-                None => pending().await,
-            }
-        };
-        let result = observe(client, events, status, stream, deadline, receive).await;
-        if let Some((client, _)) = inbox {
-            client.close();
-        }
-        result
-    }
-    .await;
+    let result = observe(client, events, status, stream, deadline).await;
     if let Some((channel, _)) = stream {
         client.detach_channel(channel);
     }
@@ -272,19 +217,13 @@ async fn observe(
     status: &mut WaitResult<'_>,
     stream: Option<(u32, &str)>,
     deadline: Instant,
-    receive: impl Future<Output = Result<SessionMessage>>,
 ) -> Result {
     let timeout = tokio::time::sleep_until(deadline);
-    tokio::pin!(receive, timeout);
+    tokio::pin!(timeout);
     let mut output = OutputWindow::default();
     loop {
         tokio::select! {
             biased;
-            message = &mut receive => {
-                status.message = Some(message?);
-                status.reason = "message";
-                return Ok(());
-            }
             _ = &mut timeout => {
                 if let Some((_, pattern)) = stream {
                     // The initial repaint can split a match across the attach boundary.

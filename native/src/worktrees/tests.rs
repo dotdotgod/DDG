@@ -1129,8 +1129,9 @@ fn scoped_layout_edits_keep_inactive_trees_and_closing_a_scope_keeps_the_room(
         d.select_sidebar_scope(&key, None, window, cx);
         d.room_mut().unwrap().select_tab_by_id(&record.tabs[2].id);
         d.split_focused(SplitAxis::Vertical);
+        d.finish_split(crate::split_picker::Choice::Terminal, window, cx);
         let (request_ticket, command) = request(d);
-        assert!(matches!(command, WorktreeCommand::Split(params) if params.anchor_tab_id == record.tabs[2].id));
+        assert!(matches!(command, WorktreeCommand::Split(params) if params.as_child && params.anchor_tab_id == record.tabs[2].id));
         d.unsplit_focused();
         let saved = d.bridge.test_worktrees.as_ref().unwrap().layouts.borrow()[1].3.clone();
         assert_eq!(saved.groups[0], PaneNode::leaf(extra.id.clone()));

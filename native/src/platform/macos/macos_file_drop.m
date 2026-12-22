@@ -416,17 +416,6 @@ static void draggingExited(NSWindow *window, SEL cmd, id<NSDraggingInfo> info) {
     }
 }
 
-static void activateDropWindow(NSWindow *window) {
-    if (@available(macOS 14.0, *)) {
-        [NSApp activate];
-    }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    [NSApp activateIgnoringOtherApps:YES];
-#pragma clang diagnostic pop
-    [window makeKeyAndOrderFront:nil];
-}
-
 static BOOL performDrag(NSWindow *window, SEL cmd, id<NSDraggingInfo> info) {
     @autoreleasepool {
         uint64_t dropID = 0;
@@ -434,7 +423,6 @@ static BOOL performDrag(NSWindow *window, SEL cmd, id<NSDraggingInfo> info) {
         @try {
             DdgDragState *drag = state(window);
             if (drag.kind == Finder) {
-                activateDropWindow(window);
                 return ((BOOL (*)(id, SEL, id))windowHooks(window)->original[Perform])(window, cmd, info);
             }
             if (!drag.customDragActive) return NO;
@@ -443,7 +431,6 @@ static BOOL performDrag(NSWindow *window, SEL cmd, id<NSDraggingInfo> info) {
             NSPoint point = position(window, info);
             dropID = ++nextDropID;
             emit(Started, dropID, point.x, point.y, NULL, 0, NULL);
-            activateDropWindow(window);
             NSPasteboard *board = info.draggingPasteboard;
             DdgDropKind kind = classify(board);
             NSArray<NSString *> *paths = nil;

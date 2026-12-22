@@ -105,8 +105,7 @@ mod tests {
 
     #[test]
     fn replace_twice_while_first_tombstone_is_locked() -> io::Result<()> {
-        let dir = std::env::temp_dir()
-            .join(ddg_agents_proto::id::generate_message_id().map_err(io::Error::other)?);
+        let dir = crate::fs::test_temp_path()?;
         crate::fs::ensure_private_dir(&dir)?;
         let result = (|| {
             let bin = dir.join("ddg.exe");
@@ -178,8 +177,7 @@ mod tests {
             }
         }
 
-        let dir = std::env::temp_dir()
-            .join(ddg_agents_proto::id::generate_message_id().map_err(io::Error::other)?);
+        let dir = crate::fs::test_temp_path()?;
         crate::fs::ensure_private_dir(&dir)?;
         let result = (|| {
             let bin = dir.join("test.exe");
@@ -228,8 +226,7 @@ mod tests {
     fn replace_gc_retries_windows_sharing_violation() -> io::Result<()> {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
-        let dir = std::env::temp_dir()
-            .join(ddg_agents_proto::id::generate_message_id().map_err(io::Error::other)?);
+        let dir = crate::fs::test_temp_path()?;
         crate::fs::ensure_private_dir(&dir)?;
         let path = dir.join("ddg.exe.old.00000000000000000000000000000001");
         fs::write(&path, b"v1")?;

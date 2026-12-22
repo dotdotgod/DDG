@@ -12,8 +12,8 @@ use ddg_agents_proto::terminal::{
     FEATURE_DEFAULT_SIZE_FIT_V1, FEATURE_LEASE_FENCE_V1, FEATURE_NO_SESSION_BRIDGE_V1, HelloParams,
     HelloResult, PROTOCOL_VERSION, PingResult, PtyAttachParams, PtyClaimControlParams,
     PtyKillParams, PtyLeaseFenceAcquireParams, PtyLeaseFenceCommitAndReleaseParams, PtyListResult,
-    PtyProbeBinsParams, PtyReleaseControlParams, PtySpawnParams, SessionInboxSubscribeParams,
-    SessionReadScreenParams, SessionRecvParams, SessionSendParams, SessionWriteInputParams,
+    PtyProbeBinsParams, PtyReleaseControlParams, PtySpawnParams, SessionReadScreenParams,
+    SessionWriteInputParams,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -231,7 +231,6 @@ async fn handle_connection(core: Arc<Core>, stream: AsyncStream) -> io::Result<(
 
     // Phase 2: 9-byte binary framed multiplexing.
     let writer_conn = conn.clone();
-    let writer_core = core.clone();
     let mut writer_task = tokio::spawn(async move {
         loop {
             if let Some(frame) = writer_conn.next_frame() {
@@ -239,7 +238,6 @@ async fn handle_connection(core: Arc<Core>, stream: AsyncStream) -> io::Result<(
                     return;
                 }
             } else {
-                writer_core.refill_inbox(&writer_conn);
                 writer_conn.wake.notified().await;
             }
         }
@@ -370,6 +368,9 @@ async fn dispatch_json(
                 if core.supports_no_session_bridge() {
                     features.push(FEATURE_NO_SESSION_BRIDGE_V1.into());
                 }
+                if core.supports_guarded_input() {
+                    features.push(crate::guarded_input::FEATURE.into());
+                }
                 Ok(json!(HelloResult {
                     protocol_version: PROTOCOL_VERSION,
                     server_id: core.identity.server_id.clone(),
@@ -462,42 +463,22 @@ async fn dispatch_json(
             Ok(p) => core.kill_pty(p).await.map(|r| json!(r)),
             Err(e) => Err(e),
         },
-        "session.send" => parse_params::<SessionSendParams>(req.params)
-            .and_then(|p| core.session_send(p))
-            .map(|r| json!(r)),
-        "session.recv" => match parse_params::<SessionRecvParams>(req.params) {
-            Ok(p) => {
-                let disconnected = conn.disconnected.notified();
-                if conn.gone.load(Ordering::SeqCst) {
-                    Err(RpcError::new(
-                        ErrorKind::Unavailable,
-                        "connection closed",
-                        None,
-                    ))
-                } else {
-                    tokio::select! {
-                        result = core.session_recv(p) => result.map(|r| json!(r)),
-                        _ = disconnected => Err(RpcError::new(ErrorKind::Unavailable, "connection closed", None)),
-                    }
-                }
-            }
-            Err(e) => Err(e),
-        },
-        "session.inbox_subscribe" if !is_framed => Err(RpcError::invalid_params(
-            "session.inbox_subscribe requires framed mode (call hello with framed=true first)",
-        )),
-        "session.inbox_subscribe" => parse_params::<SessionInboxSubscribeParams>(req.params)
-            .and_then(|p| core.inbox_subscribe(conn, p))
-            .map(|r| {
-                resume_ch = Some(r.channel);
-                json!(r)
-            }),
         "session.read_screen" => parse_params::<SessionReadScreenParams>(req.params)
             .and_then(|p| core.read_screen(p))
             .map(|r| json!(r)),
-        "session.write_input" => parse_params::<SessionWriteInputParams>(req.params)
-            .and_then(|p| core.write_input(p))
-            .map(|r| json!(r)),
+        "session.write_input" => {
+            let mut params = req.params;
+            let guard = params.as_object_mut().and_then(|fields| fields.remove("guarded_agent"));
+            match (parse_params::<SessionWriteInputParams>(params), guard) {
+                (Err(err), _) => Err(err),
+                (Ok(p), None) => core.write_input(p).map(|r| json!(r)),
+                (Ok(p), Some(guard)) if is_framed => match parse_params(guard) {
+                    Ok(guard) => core.write_guarded_input(p, guard).await.map(|r| json!(r)),
+                    Err(err) => Err(err),
+                },
+                _ => Err(RpcError::permission_denied("guarded input requires a framed Host connection")),
+            }
+        }
         other => Err(RpcError::new(
             ErrorKind::NotFound,
             format!("unknown method {other:?}"),

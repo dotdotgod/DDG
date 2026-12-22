@@ -17,16 +17,16 @@ use ddg_agents_proto::host::{
     TabCreateResult, TabRecord, TabRuntimeState, TabSplitParams, TabSplitResult,
 };
 use ddg_agents_proto::id::{background_room_id, encode_base64};
-use ddg_agents_proto::terminal::{ControlMode, SessionMessagePayload, SessionRecvResult};
+use ddg_agents_proto::terminal::ControlMode;
 use ddg_agents_transport::{HostClient, HostProfile, HostTransport};
 use serde_json::{Value, json};
 use std::time::Duration;
 
 #[tokio::test]
-async fn operator_can_message_attach_restart_and_close_hidden_tabs() {
+async fn operator_can_attach_restart_and_close_hidden_tabs() {
     let mut sb = HostSandbox::new("op-background");
     sb.start_host();
-    let mut inbox = sb.connect();
+    let mut observer = sb.connect();
     let (operator, _events) = HostClient::connect_once(
         HostProfile {
             transport: HostTransport::Local {
@@ -51,9 +51,9 @@ async fn operator_can_message_attach_restart_and_close_hidden_tabs() {
         .await
         .unwrap()
         .tab;
-    let (token, room_id) = sb.get_token(&tab.id);
+    let (_, room_id) = sb.get_token(&tab.id);
     assert!(room_id.starts_with("rm_bg_"));
-    let rename = inbox
+    let rename = observer
         .call::<Value>(
             "host.room_rename",
             json!({"room_id": room_id, "name": "No"}),
@@ -61,49 +61,6 @@ async fn operator_can_message_attach_restart_and_close_hidden_tabs() {
         .unwrap_err();
     assert_eq!(code(rename), "permission_denied");
 
-    for invalid in [
-        String::new(),
-        "not-base64".into(),
-        encode_base64(&vec![b'x'; 65537]),
-    ] {
-        let err = operator
-            .tab_msg_send(tab.id.clone(), invalid)
-            .await
-            .unwrap_err();
-        assert_eq!(code(err), "invalid_params");
-    }
-    let data_b64 = encode_base64(b"hello-from-op");
-    let sent = operator
-        .tab_msg_send(tab.id.clone(), data_b64.clone())
-        .await
-        .unwrap();
-    let received: SessionRecvResult = inbox
-        .call(
-            "host.msg_recv",
-            json!({"session_token": token, "max_messages": 8, "wait_ms": 0}),
-        )
-        .unwrap();
-    assert_eq!(received.messages.len(), 1);
-    let message = &received.messages[0];
-    assert_eq!(message.message_id, sent.message_id);
-    assert_eq!(message.to_session_id, tab.id);
-    assert_eq!(message.from_session_id, "operator");
-    assert_eq!(message.from_host_id, operator.hello().unwrap().host_id);
-    assert!(!message.is_remote);
-    assert_eq!(
-        message.payload,
-        SessionMessagePayload::Message {
-            data_b64: data_b64.clone()
-        }
-    );
-    let log = std::fs::read_to_string(sb.state.join("host.log")).unwrap();
-    assert_eq!(
-        log.lines()
-            .filter(|line| line.ends_with(" tab_msg_send operator"))
-            .count(),
-        1
-    );
-    assert!(!log.contains("hello-from-op") && !log.contains(&data_b64));
 
     let attached = operator
         .tab_attach(tab.id.clone(), false, 80, 24, 0)
@@ -133,7 +90,7 @@ async fn operator_can_message_attach_restart_and_close_hidden_tabs() {
     assert_eq!(sb.get_token(&tab.id).1, room_id);
     let closed = operator.tab_close(tab.id.clone(), None).await.unwrap();
     assert!(!closed.removed_room);
-    let catalog = inbox.catalog().catalog;
+    let catalog = observer.catalog().catalog;
     let room = catalog
         .rooms
         .iter()
@@ -502,6 +459,7 @@ async fn operator_splits_and_persists_room_layout() {
         agent_profile: None,
         request_id: Some("split-once".into()),
         anchor_tab_id: anchor.clone(),
+        as_child: true,
         axis: SplitAxis::Horizontal,
         ratio_bp: None,
         space_cwd: None,
@@ -514,6 +472,7 @@ async fn operator_splits_and_persists_room_layout() {
     assert_eq!(operator.tab_split(params.clone()).await.unwrap(), first);
     assert_eq!(first.tab.title, "right");
     assert_eq!(first.tab.name, None);
+    assert_eq!(first.tab.parent_session_id.as_ref(), Some(anchor));
     assert_eq!(first.tab.space_cwd.as_deref(), Some(cwd.as_str()));
     let physical_cwd = sb.space.canonicalize().unwrap();
     common::eventually(|| {
@@ -550,6 +509,7 @@ async fn operator_splits_and_persists_room_layout() {
         .await
         .unwrap();
     assert_eq!(nested.tab.space_cwd.as_deref(), Some(root.as_str()));
+    assert_eq!(nested.tab.parent_session_id.as_ref(), Some(&first.tab.id));
     let vertical = PaneNode::Split {
         axis: SplitAxis::Vertical,
         ratio_bp: 6500,
@@ -582,12 +542,17 @@ async fn operator_splits_and_persists_room_layout() {
         "invalid_params"
     );
     let on_disk = std::fs::read(sb.state.join("catalog.json")).unwrap();
-    assert_eq!(
-        Catalog::from_json_bytes(&on_disk).unwrap().rooms[0]
-            .layout
-            .as_ref(),
-        Some(&updated)
-    );
+    let persisted = Catalog::from_json_bytes(&on_disk).unwrap();
+    let persisted_room = &persisted.rooms[0];
+    assert_eq!(persisted_room.layout.as_ref(), Some(&updated));
+    for (child, parent) in [(&first.tab.id, anchor), (&nested.tab.id, &first.tab.id)] {
+        let tab = persisted_room
+            .tabs
+            .iter()
+            .find(|tab| &tab.id == child)
+            .unwrap();
+        assert_eq!(tab.parent_session_id.as_ref(), Some(parent));
+    }
     assert_eq!(
         ui.catalog().catalog.rooms[0].layout.as_ref(),
         Some(&updated)
@@ -679,14 +644,16 @@ async fn operator_splits_and_persists_room_layout() {
             .layout
             .is_none()
     );
-    ui.call::<TabSplitResult>(
-        "host.tab_split",
-        json!({
-            "anchor_tab_id": anchor, "axis": "horizontal", "executor": executor("exec cat"),
-            "cols": 80, "rows": 24,
-        }),
-    )
-    .unwrap();
+    let legacy: TabSplitResult = ui
+        .call(
+            "host.tab_split",
+            json!({
+                "anchor_tab_id": anchor, "axis": "horizontal", "executor": executor("exec cat"),
+                "cols": 80, "rows": 24,
+            }),
+        )
+        .unwrap();
+    assert_eq!(legacy.tab.parent_session_id, None);
     assert!(
         operator
             .room_set_layout(id.clone(), None)

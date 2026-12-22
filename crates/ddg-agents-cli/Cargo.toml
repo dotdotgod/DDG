@@ -10,7 +10,6 @@ path = "src/main.rs"
 
 [dependencies]
 ddg-agents-cloud = { path = "../ddg-agents-cloud" }
-url = "2"
 ddg-room-image = { path = "../ddg-room-image" }
 ddg-agents-os = { path = "../ddg-agents-os" }
 ddg-agents-update = { path = "../ddg-agents-update" }

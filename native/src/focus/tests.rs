@@ -182,6 +182,7 @@ mod readonly_viewport {
                 let mut tab = d.room().unwrap().focused_tab().unwrap().metadata_copy();
                 tab.id = "ses_00000000000000000000000042".into();
                 let entry = AgentEntry {
+                    browser: None,
                     key: tab.id.clone(),
                     host: "local".into(),
                     room: "background".into(),
@@ -292,7 +293,7 @@ mod readonly_viewport {
             "no VT reply, live resize, or input"
         );
 
-        let resized_grid = cx.update(|_, app| {
+        let resized_grid = cx.update(|window, app| {
             view.update(app, |d, _| {
                 d.machines[0].catalog_seq = Some(1);
                 assert!(d.handle_tab_frame(
@@ -301,11 +302,14 @@ mod readonly_viewport {
                     CH,
                     TabFrame::Close(String::new()),
                 ));
+                assert_eq!(d.peek.as_ref().unwrap().tab.stream_phase(), crate::StreamPhase::Failed);
                 d.ensure_selected_attached();
+                assert!(d.bridge.test_attach_requests.as_ref().unwrap().borrow().is_empty());
+                d.select_agent(&entry, window);
                 d.layout.viewport_grid
             })
         });
-        assert_attach(cx, resized_grid, false);
+        assert_attach(cx, resized_grid, active);
 
         cx.simulate_resize(size(px(200.), px(1.)));
         cx.run_until_parked();
@@ -678,6 +682,252 @@ mod readonly_viewport {
                 assert!(d.terminal_tab("local", &id).is_some());
             })
         });
+    }
+
+    #[gpui::test]
+    fn background_peek_retries_only_on_selection_and_rejects_old_connections(cx: &mut TestAppContext) {
+        use crate::{
+            AgentEntry, AgentState, BridgeMessage, Catalog, ConnectionState, QueuedMessage,
+            RoomVisibility, StreamPhase,
+            tests::{room_rec, split_room_rec, tab_rec},
+        };
+        use std::time::{Duration, Instant};
+
+        let (view, cx, _) = fixture(cx);
+        let child = tab_rec(42, true);
+        let mut background = room_rec(42, vec![child.clone()]);
+        background.id = "rm_bg_local".into();
+        background.visibility = RoomVisibility::Hidden;
+        let mut catalog = Catalog::empty("local");
+        catalog.rooms = vec![split_room_rec(), background];
+        let entry = AgentEntry {
+            key: child.id.clone(),
+            host: "local".into(),
+            room: "rm_bg_local".into(),
+            tab: child.id.clone(),
+            background: true,
+            state: AgentState::Idle,
+            title: "Child".into(),
+            browser: None,
+            parent: None,
+            name: None,
+            room_label: "Background".into(),
+            location: "Background".into(),
+            message: None,
+            status_ms: None,
+            unread: false,
+            icon_key: String::new(),
+        };
+        let stream = |channel, frame| BridgeEvent::TabStream {
+            tab_id: child.id.clone(),
+            channel,
+            frame,
+        };
+        let message = |event| BridgeMessage::Host("local".into(), None, event);
+        let attached = |request, channel| BridgeEvent::TabAttached {
+            request,
+            handle: TabStreamHandle {
+                tab_id: child.id.clone(),
+                run_generation: child.run_generation,
+                channel,
+                mode: ControlMode::Readonly,
+                control_epoch: 1,
+                cols: 80,
+                rows: 24,
+            },
+        };
+        let mut bridge = HostBridge::new(&[]);
+        let mut inbox = bridge.take_inbox();
+
+        cx.update(|window, app| view.update(app, |d, cx| {
+            let peek = |d: &Desktop| {
+                let tab = &d.peek.as_ref().unwrap().tab;
+                (tab.stream_phase(), tab.attach_request, tab.channel)
+            };
+            d.bridge.test_attach_requests = Some(Default::default());
+            d.apply_catalog("local", 1, 1, catalog.clone(), cx);
+            d.bridge.test_attach_requests.as_ref().unwrap().take();
+            d.select_agent(&entry, window);
+            let first = peek(d).1.unwrap();
+            assert_eq!(peek(d).0, StreamPhase::Attaching);
+            d.select_agent(&entry, window);
+            assert_eq!(peek(d).1, Some(first));
+            assert_eq!(d.bridge.test_attach_requests.as_ref().unwrap().take().len(), 1);
+
+            let fail = BridgeEvent::TabAttachFailed {
+                request: first,
+                tab_id: child.id.clone(),
+                run_generation: child.run_generation,
+                message: "Attach failed".into(),
+            };
+            d.handle_host_event("local", None, fail, &mut inbox, cx);
+            d.ensure_selected_attached();
+            assert_eq!(peek(d), (StreamPhase::Failed, None, None));
+            assert!(d.bridge.test_attach_requests.as_ref().unwrap().borrow().is_empty());
+
+            d.select_agent(&entry, window);
+            let retry = peek(d).1.unwrap();
+            assert_ne!(retry, first);
+            d.handle_host_event("local", None, attached(first, 20), &mut inbox, cx);
+            assert_eq!(peek(d).1, Some(retry));
+            assert_eq!(d.test_tab_requests.last(), Some(&crate::TestTabRequest::Detach("local".into(), 20)));
+            d.handle_host_event("local", None, attached(retry, 21), &mut inbox, cx);
+            assert!(matches!(peek(d).0, StreamPhase::AwaitingFirstFrame(_)));
+            assert!(d.handle_tab_frame("local", &child.id, 21, TabFrame::Resize(85, 26)));
+            assert!(matches!(peek(d).0, StreamPhase::AwaitingFirstFrame(_)));
+            d.select_agent(&entry, window);
+            assert_eq!(peek(d).2, Some(21));
+
+            d.peek.as_mut().unwrap().tab.stream_phase =
+                StreamPhase::AwaitingFirstFrame(Instant::now() - Duration::from_secs(3));
+            d.ensure_selected_attached();
+            assert_eq!(peek(d).2, Some(21), "no automatic retry of a silent PTY");
+            d.select_agent(&entry, window);
+            let after_stall = peek(d).1.unwrap();
+            assert_eq!(d.bridge.test_attach_requests.as_ref().unwrap().take().len(), 2);
+
+            // DATA can precede the attach reply; both replayed and subsequently queued
+            // bytes must reach the replacement VT in order, not the retired channel.
+            for (channel, bytes) in [(21, b"discard".as_slice()), (22, b"early ")] {
+                d.drain(QueuedMessage { message: message(stream(channel, data(bytes))), queued_at: None },
+                    &mut inbox, window, cx);
+            }
+            d.handle_host_event("local", None, attached(after_stall, 22), &mut inbox, cx);
+            bridge.enqueue_test(message(stream(22, data(b"tail"))));
+            while let Some(item) = inbox.try_recv() {
+                d.drain(item, &mut inbox, window, cx);
+            }
+            assert_eq!(peek(d), (StreamPhase::Ready, None, Some(22)));
+            let text = d.peek.as_ref().unwrap().tab.vt.as_ref().unwrap().plain_text();
+            assert!(text.contains("early tail") && !text.contains("discard"), "{text}");
+
+            for active in [false, true] {
+                d.focus_ctl.window_active = active;
+                d.record_focus_control();
+                d.ensure_selected_attached();
+                d.select_agent(&entry, window);
+                assert_eq!(peek(d), (StreamPhase::Ready, None, Some(22)));
+            }
+            assert!(d.bridge.test_attach_requests.as_ref().unwrap().borrow().is_empty());
+
+            let unsettled = std::sync::Arc::new(crate::host_bridge::PeekClaim::default());
+            let peek_view = d.peek.as_mut().unwrap();
+            peek_view.tab.begin_control_claim(777, 1);
+            peek_view.claim = Some(unsettled.clone());
+            assert!(!d.handle_tab_frame("local", &child.id, 21, TabFrame::Close(String::new())));
+            assert!(d.handle_tab_frame("local", &child.id, 22, TabFrame::Close(String::new())));
+            assert_eq!(peek(d), (StreamPhase::Failed, None, None));
+            assert!(d.peek.as_ref().unwrap().tab.is_running());
+            d.select_agent(&entry, window);
+            let before_reconnect = peek(d).1.unwrap();
+            assert_eq!(unsettled.test_closed(), Some((None, true)));
+            assert_eq!(d.focus_ctl.peek_releasing.get(&("local".into(), child.id.clone())), Some(&777));
+
+            for state in [
+                ConnectionState::Reconnecting { attempt: 1, reason: "test".into() },
+                ConnectionState::Connected { host_id: "local".into(), conn_id: 2, features: vec![] },
+            ] {
+                d.handle_host_event("local", None, BridgeEvent::StateChanged(state), &mut inbox, cx);
+                assert_eq!(peek(d), (StreamPhase::Detached, None, None));
+                d.ensure_selected_attached();
+                assert_eq!(peek(d), (StreamPhase::Detached, None, None));
+            }
+            d.apply_catalog("local", 2, 2, catalog, cx);
+            let reconnected = peek(d).1.unwrap();
+            assert!(reconnected > before_reconnect);
+            assert_eq!(d.focus_ctl.focus_control.as_ref().unwrap().conn_id, Some(2));
+            // A channel number can be reused on the new connection.
+            let request_count = d.test_tab_requests.len();
+            d.handle_host_event("local", None, attached(before_reconnect, 21), &mut inbox, cx);
+            assert_eq!(peek(d).1, Some(reconnected));
+            assert_eq!(d.test_tab_requests.len(), request_count, "no detach on the new connection");
+            d.handle_host_event("local", None, attached(reconnected, 21), &mut inbox, cx);
+            assert!(d.handle_tab_frame("local", &child.id, 21, data(b"reconnected")));
+            assert_eq!(peek(d), (StreamPhase::Ready, None, Some(21)));
+            assert_eq!(d.peek.as_ref().unwrap().tab.control.conn_id, Some(2));
+            assert_eq!(d.bridge.test_attach_requests.as_ref().unwrap().take().len(), 2);
+        }));
+    }
+
+    #[gpui::test]
+    fn backdrop_paints_behind_peek_and_child_modal_terminals(cx: &mut TestAppContext) {
+        use crate::{TabView, terminal_layer::PaintTrace, tests::tab_rec};
+
+        let (view, cx, normal) = fixture(cx);
+        let a = tab_rec(41, true).id;
+        let b = tab_rec(42, true).id;
+        let child = tab_rec(43, true).id;
+        cx.update(|_, app| {
+            app.set_global(PaintTrace::default());
+            view.update(app, |d, cx| {
+                d.bridge.test_attach_requests = Some(Default::default());
+                for n in [41, 42] {
+                    let mut record = tab_rec(n, true);
+                    record.parent_session_id = Some(normal.clone());
+                    d.machines[0].background.push(("rm_bg_local".into(), TabView::from_record(&record, (80, 24))));
+                }
+                let mut record = tab_rec(43, true);
+                record.parent_session_id = Some(normal.clone());
+                let mut tab = TabView::from_record(&record, (80, 24));
+                tab.parked = true;
+                let room = d.room_mut().unwrap();
+                room.layout.append_tab(child.clone());
+                room.tabs.push(tab);
+                assert!(d.handle_tab_frame("local", &normal, CH, data(b"normal")));
+                cx.notify();
+            });
+        });
+
+        let check = |cx: &mut VisualTestContext, id: &str, marker: &str, modal: bool| {
+            cx.run_until_parked();
+            let bounds = modal.then(|| cx.debug_bounds("child-modal-backdrop").unwrap());
+            let (_, _, rows) = snapshot(cx, &view, id);
+            assert!(rows.iter().any(|(_, text)| text.contains(marker)), "{rows:?}");
+            cx.update(|_, app| {
+                let trace = &app.global::<PaintTrace>().0;
+                assert_eq!(trace.last(), Some(&"chrome"));
+                let terminal = trace.iter().position(|pass| *pass == "terminal").unwrap();
+                assert_eq!(view.read(app).terminal_backdrop.get(), bounds);
+                if modal {
+                    assert_eq!(terminal, 1, "{trace:?}");
+                    assert_eq!(trace[0], "backdrop");
+                } else {
+                    assert_eq!(terminal, 0, "{trace:?}");
+                }
+            });
+        };
+        check(cx, &normal, "normal", false);
+        for (id, marker) in [(&a, "preview A"), (&b, "preview B"), (&a, "preview A again")] {
+            cx.update(|window, app| view.update(app, |d, cx| {
+                assert!(d.open_background_peek("local", "rm_bg_local", id, window));
+                attach(d, id);
+                assert!(d.handle_tab_frame("local", id, CH, data(marker.as_bytes())));
+                cx.notify();
+            }));
+            check(cx, id, marker, true);
+        }
+        cx.deactivate_window();
+        check(cx, &a, "preview A again", true);
+        cx.update(|window, _| window.activate_window());
+        check(cx, &a, "preview A again", true);
+        let dismiss = |cx: &mut VisualTestContext| {
+            let backdrop = cx.debug_bounds("child-modal-backdrop").unwrap();
+            cx.simulate_click(point(backdrop.left() + px(2.), backdrop.center().y), Modifiers::none());
+            cx.run_until_parked();
+        };
+        dismiss(cx);
+        check(cx, &normal, "normal", false);
+
+        cx.update(|_, app| view.update(app, |d, cx| {
+            assert!(d.room_mut().unwrap().select_tab_by_id(&child));
+            assert!(d.child_modal_open());
+            attach(d, &child);
+            assert!(d.handle_tab_frame("local", &child, CH, data(b"child modal")));
+            cx.notify();
+        }));
+        check(cx, &child, "child modal", true);
+        dismiss(cx);
+        check(cx, &normal, "normal", false);
     }
 
     #[test]

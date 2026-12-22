@@ -1,8 +1,8 @@
 mod connect;
 mod control;
 mod core;
+mod guarded_input;
 mod holder;
-mod mailbox;
 mod outbox;
 mod paths;
 mod proc_info;

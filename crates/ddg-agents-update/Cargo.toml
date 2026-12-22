@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 default = ["network"]
 archive = ["dep:flate2", "dep:tar", "dep:zip", "dep:unicode-normalization", "dep:unicase", "dep:windows-sys"]
-network = ["archive", "dep:reqwest", "dep:ed25519-dalek", "dep:percent-encoding", "dep:base64", "dep:tempfile"]
+network = ["archive", "dep:reqwest", "dep:ed25519-dalek", "dep:percent-encoding", "dep:base64"]
 
 [dependencies]
 ddg-agents-proto = { path = "../ddg-agents-proto" }
@@ -28,7 +28,6 @@ percent-encoding = { version = "2.3.2", optional = true }
 base64 = { version = "0.22.1", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-tempfile = { version = "3.27.0", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

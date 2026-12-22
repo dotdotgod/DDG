@@ -401,24 +401,24 @@ fn prepared_abort_timeout_and_failed_execute_keep_fixture_pty() {
     let pid = pty();
     let command = |method, params| plain_rpc(&admin, method, params);
     prep(&sb);
-    assert!(command("mesh.routes_list", json!({})).error.is_some());
+    assert!(command("mesh.status", json!({})).error.is_some());
     assert!(command("abort_reload", json!({})).error.is_none());
-    assert!(command("mesh.routes_list", json!({})).error.is_none());
+    assert!(command("mesh.status", json!({})).error.is_none());
     assert_eq!(pty(), pid);
     prep(&sb);
     assert!(command("execute_reload", json!({"bin_path":sb.root.join("missing")})).error.is_some());
-    assert!(command("mesh.routes_list", json!({})).error.is_none());
+    assert!(command("mesh.status", json!({})).error.is_none());
     assert_eq!(pty(), pid);
     prep(&sb);
     let deadline = std::time::Instant::now() + Duration::from_secs(35);
-    while command("mesh.routes_list", json!({})).error.is_some() {
+    while command("mesh.status", json!({})).error.is_some() {
         assert!(std::time::Instant::now() < deadline, "watchdog did not release mesh controls");
         std::thread::sleep(Duration::from_millis(250));
     }
     assert_eq!(pty(), pid);
     prep(&sb);
     assert!(command("execute_reload", json!({"bin_path":Path::new(HOST).canonicalize().unwrap()})).error.is_none());
-    assert!(command("mesh.routes_list", json!({})).error.is_none());
+    assert!(command("mesh.status", json!({})).error.is_none());
     assert_eq!(pty(), pid);
 }
 

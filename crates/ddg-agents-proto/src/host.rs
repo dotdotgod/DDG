@@ -13,12 +13,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
+pub mod browser_live;
+pub mod browser_tabs;
+mod runtime_agent;
+pub use runtime_agent::runtime_agent;
 mod resume;
 pub use resume::*;
 
 pub const FEATURE_AGENT_PRESETS_V1: &str = "agent_presets_v1";
 pub const FEATURE_AGENT_RESUME_V1: &str = "agent_resume_v1";
 pub const FEATURE_TAB_CREATE_NAME_V1: &str = "tab_create_name_v1";
+pub const FEATURE_CHILD_PLACEMENT_V1: &str = "child_placement_v1";
+pub const FEATURE_TAB_SPLIT_AS_CHILD_V1: &str = "tab_split_as_child_v1";
 pub const FEATURE_ROOM_DELETE_V1: &str = "room_delete_v1";
 pub const FEATURE_ROOM_ICONS_V1: &str = "room_icons_v1";
 pub const MAX_ROOM_ICON_BYTES: usize = 128 * 1024;
@@ -1207,6 +1213,11 @@ pub struct TabSplitParams {
     pub agent_profile: Option<String>,
     pub request_id: Option<String>,
     pub anchor_tab_id: TabId,
+    // Send only to hosts advertising `tab_split_as_child_v1`.
+    /// Record the anchor as the new session’s parent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(!skip_serializing_if)]
+    pub as_child: bool,
     pub axis: SplitAxis,
     /// Defaults to 5000 (an even split) when omitted.
     #[schemars(range(min = MIN_SPLIT_RATIO_BP, max = MAX_SPLIT_RATIO_BP))]
@@ -1269,17 +1280,12 @@ fn default_screen_max_bytes() -> u32 {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TabWriteParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_agent_pid: Option<u32>,
     pub tab_id: TabId,
     pub data_b64: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect_run_generation: Option<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct TabMsgSendParams {
-    pub to_session_id: TabId,
-    pub data_b64: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1534,6 +1540,17 @@ pub struct HostQueryError {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SessionMoveTarget {
+    /// Operator-only: park a live split child without restarting its process.
+    BackgroundChild {
+        parent_id: TabId,
+        expected_run_generation: u64,
+    },
+    /// Operator-only: promote a running background child into its local parent's split.
+    ParentSplit {
+        parent_id: TabId,
+        expected_run_generation: u64,
+        axis: SplitAxis,
+    },
     ExistingRoom {
         room_id: RoomId,
     },
@@ -1607,32 +1624,182 @@ pub struct SessionWriteParams {
 
 pub type SessionWriteResult = terminal::SessionWriteInputResult;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct MsgSendParams {
+pub mod view_control;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserPointerAction {
+    pub click: bool,
+    pub x: f32,
+    pub y: f32,
+}
+
+impl BrowserPointerAction {
+    pub fn is_normalized(self) -> bool {
+        (0.0..1.0).contains(&self.x) && (0.0..1.0).contains(&self.y)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserPointerSendParams {
     pub session_token: String,
-    pub to_session_id: TabId,
-    pub data_b64: String,
+    pub action: BrowserPointerAction,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct BrowserPointerPollParams {
+    pub host_id: String,
+    pub parent_id: TabId,
+    pub generation: std::num::NonZeroU64,
+    pub grant: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_id: Option<String>,
+    pub mode: Option<BrowserAgentMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed: Option<BrowserAgentCompletion>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop: bool,
 }
 
-pub type MsgSendResult = terminal::SessionSendResult;
+#[derive(Default, Serialize, Deserialize)]
+pub struct BrowserPointerPollResult {
+    pub action: Option<BrowserPointerAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<BrowserAgentWork>,
+}
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct MsgRecvParams {
+pub const BROWSER_AGENT_MAX_RESULT: usize = 524_288;
+pub const BROWSER_AGENT_MAX_SEQUENCE: u64 = (1 << 53) - 1;
+pub const BROWSER_AGENT_FAILED: &str = "Browser request failed.";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BrowserAgentMode {
+    Observe,
+    Control,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, tag = "kind", rename_all = "lowercase")]
+pub enum BrowserAgentRequest {
+    Screenshot {},
+    Dom {
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "browser_dom_selector")]
+        selector: Option<String>,
+    },
+    Css { selector: String },
+    Console {},
+    Network {},
+    Text { text: String },
+    Key { key: String },
+    Scroll { dx: i32, dy: i32 },
+}
+
+fn browser_dom_selector<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
+}
+
+impl BrowserAgentRequest {
+    pub fn allowed(&self, mode: Option<BrowserAgentMode>) -> bool {
+        match self {
+            Self::Text { .. } | Self::Key { .. } | Self::Scroll { .. } => {
+                mode == Some(BrowserAgentMode::Control)
+            }
+            _ => mode.is_some(),
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::Dom { selector } => selector.as_ref().is_none_or(|s| s.len() <= 256),
+            Self::Css { selector } => selector.len() <= 256,
+            Self::Text { text } => text.len() <= 1024,
+            Self::Key { key } => matches!(key.as_str(), "Enter" | "Tab" | "Escape" | "Backspace" | "Delete"
+                | "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "Home" | "End" | "PageUp" | "PageDown"),
+            Self::Scroll { dx, dy } => (-4096..=4096).contains(dx) && (-4096..=4096).contains(dy),
+            _ => true,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserAgentSendParams {
     pub session_token: String,
-    pub max_messages: u32,
-    pub wait_ms: u64,
+    pub request: BrowserAgentRequest,
 }
 
-pub type MsgRecvResult = terminal::SessionRecvResult;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct MsgSubscribeParams {
-    pub session_token: String,
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserAgentWork {
+    pub id: u64,
+    pub request: BrowserAgentRequest,
 }
 
-pub type MsgSubscribeResult = terminal::SessionInboxSubscribeResult;
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserAgentCompletion {
+    pub id: u64,
+    pub result: BrowserAgentResult,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BrowserAgentResult {
+    Screenshot(BrowserAgentScreenshot),
+    Data(BrowserAgentData),
+    Error(BrowserAgentError),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserAgentScreenshot {
+    pub jpeg: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserAgentData {
+    pub data: serde_json::Value,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserAgentError {
+    pub error: String,
+}
+
+impl BrowserAgentResult {
+    pub fn failure() -> Self {
+        Self::Error(BrowserAgentError { error: BROWSER_AGENT_FAILED.into() })
+    }
+
+    // Never copy engine error text across the session boundary.
+    pub fn checked(self, screenshot: bool) -> Self {
+        let shape_matches = match &self {
+            Self::Screenshot(image) => screenshot && image.width > 0 && image.height > 0
+                && image.width <= 2560 && image.height <= 2560 && image.width * image.height <= 1920 * 1080
+                && image.jpeg.starts_with("/9j/") && image.jpeg.len().is_multiple_of(4)
+                && image.jpeg.trim_end_matches('=').bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+                && image.jpeg.len() - image.jpeg.trim_end_matches('=').len() <= 2,
+            Self::Data(_) => !screenshot,
+            Self::Error(_) => false,
+        };
+        if shape_matches && serde_json::to_vec(&self).is_ok_and(|bytes| bytes.len() <= BROWSER_AGENT_MAX_RESULT) {
+            self
+        } else {
+            Self::failure()
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct BrowserPointerSendResult {
+    pub queued: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ListHostsParams {
@@ -1870,6 +2037,25 @@ mod tests {
         check::<TabRestartParams>(json!({
             "tab_id": "ses_00000000000000000000000001", "cols": 80, "rows": 24,
         }));
+    }
+
+    #[test]
+    fn tab_split_as_child_defaults_to_false_and_only_serializes_true() {
+        let mut params = json!({
+            "anchor_tab_id": "ses_00000000000000000000000001", "axis": "horizontal",
+            "cols": 80, "rows": 24,
+        });
+        for flag in [None, Some(false), Some(true)] {
+            if let Some(flag) = flag {
+                params["as_child"] = json!(flag);
+            }
+            let decoded: TabSplitParams = serde_json::from_value(params.clone()).unwrap();
+            assert_eq!(decoded.as_child, flag.unwrap_or_default());
+            assert_eq!(
+                json!(decoded).get("as_child"),
+                (flag == Some(true)).then_some(json!(true)).as_ref()
+            );
+        }
     }
 
     // UT-PROTO-01

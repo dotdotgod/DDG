@@ -1,8 +1,11 @@
 use super::model::*;
 use crate::{
-    PeekState, ResetNotice,
+    BridgeEvent, ConnectionState, HostBridge, PeekState, ResetNotice,
     tests::headless::{LEFT, LEFT_BODY, desktop},
     ui_scale::ZoomAction,
+};
+use ddg_agents_proto::host::{
+    browser_live::FEATURE_BROWSER_LIVE_V1, browser_tabs::FEATURE_BROWSER_TABS_V1,
 };
 use ddg_agents_update::{
     ApplyOutcome, UpdateError, UpdateErrorCode as Code,
@@ -49,6 +52,53 @@ fn update_controller_cards() {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn skipped_background_check_keeps_download() {
+    let mut state = super::UpdateState::default();
+    state.controller.phase = UpdatePhase::UpdateAvailable(ReleaseSummary {
+        version: "2.0.0".into(),
+        tag: "v2.0.0".into(),
+        repo: "ddg/ddg".into(),
+        check_channel: UpdateChannel::Stable,
+        notes: String::new(),
+        web_url: String::new(),
+    });
+    state.schedule.prepared = Some(super::apply::Prepared::fixture());
+    assert!(!state.finish_check(Ok(None)));
+    assert!(state.finish_check(Err(UpdateError::new(Code::LockBusy, "busy"))));
+    assert!(matches!(
+        state.controller.phase,
+        UpdatePhase::UpdateAvailable(_)
+    ));
+    assert!(state.schedule.prepared.is_some());
+    state.finish_check(Err(UpdateError::new(Code::SignatureInvalid, "invalid")));
+    assert!(state.schedule.prepared.is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn install_retry_keeps_only_reusable_downloads() {
+    for (code, keep) in [
+        (Code::LockBusy, true),
+        (Code::HolderRestartRequired, true),
+        (Code::NetworkError, true),
+        (Code::ChecksumMismatch, false),
+        (Code::SignatureInvalid, false),
+        (Code::InvalidRepo, false),
+    ] {
+        let result = UpdateResult::applied(
+            Err(UpdateError::new(code, "test")),
+            Some(super::apply::Prepared::fixture()),
+        );
+        assert_eq!(
+            matches!(result, UpdateResult::Apply(_, Some(_))),
+            keep,
+            "{code:?}"
+        );
+    }
+}
+
 #[test]
 fn update_controller_banner_and_handoff() {
     let mut local = UpdateController {
@@ -62,16 +112,15 @@ fn update_controller_banner_and_handoff() {
         }),
         ..Default::default()
     };
-    assert_eq!(local.banner(true, false), Some(Banner::Remote));
-    assert_eq!(local.banner(true, true), Some(Banner::Available));
+    assert_eq!(local.banner(), Some(Banner::Available));
     local.dismiss_available();
-    assert_eq!(local.banner(true, true), None);
+    assert_eq!(local.banner(), None);
     assert_eq!(
         UpdateController::default().dismissed_available_version,
         None
     );
     local.phase = UpdatePhase::Applying("2.0.0".into());
-    assert_eq!(local.banner(true, false), Some(Banner::Local));
+    assert_eq!(local.banner(), Some(Banner::Local));
     assert!(local.finish_apply(ApplyOutcome::HandedOffToHelper {
         helper_pid: 42,
         to_version: "2.0.0".into()
@@ -94,7 +143,7 @@ fn update_controller_quiet_states_and_opt_out() {
         UpdatePhase::Error(error_card(Code::NetworkError, "offline", None)),
     ] {
         controller.phase = phase;
-        assert_eq!(controller.banner(false, false), None);
+        assert_eq!(controller.banner(), None);
     }
     for phase in [
         UpdatePhase::PendingHolderRestart("v2.0.0".into()),
@@ -105,7 +154,7 @@ fn update_controller_quiet_states_and_opt_out() {
         }),
     ] {
         controller.phase = phase;
-        assert_eq!(controller.banner(true, false), Some(Banner::Local));
+        assert_eq!(controller.banner(), Some(Banner::Local));
     }
 }
 
@@ -144,53 +193,91 @@ fn key_routing_quit_and_error_secrets() {
 }
 
 #[test]
-fn container_template_is_copy_only_and_single_line() {
-    assert_eq!(
-        container_update_command("image\n\r\u{202e}\u{2028}\u{2029}'x", "v1\t"),
-        "docker pull -- 'image'\\''x:v1'"
-    );
-}
-
-#[test]
 fn key_routing_update_modal_priority_and_enter_trap() {
     use crate::{Desktop, KeyRoute};
     let zoom = Some(ZoomAction::Reset);
     assert_eq!(
-        Desktop::route_key(zoom, Some(true), true, false, true, true, "escape"),
+        Desktop::route_key(zoom, Some(true), false, true, true, "escape"),
         KeyRoute::Zoom(ZoomAction::Reset)
     );
     assert_eq!(
-        Desktop::route_key(None, Some(true), true, false, true, true, "enter"),
+        Desktop::route_key(None, Some(true), false, true, true, "enter"),
         KeyRoute::UpdateTrap
     );
     assert_eq!(
-        Desktop::route_key(None, Some(true), true, false, true, true, "escape"),
+        Desktop::route_key(None, Some(true), false, true, true, "escape"),
         KeyRoute::UpdateCancel
     );
     assert_eq!(
-        Desktop::route_key(None, Some(false), true, false, true, true, "escape"),
+        Desktop::route_key(None, Some(false), false, true, true, "escape"),
         KeyRoute::UpdateClose
     );
     assert_eq!(
-        Desktop::route_key(None, None, true, false, true, true, "escape"),
-        KeyRoute::Machine
-    );
-    assert_eq!(
-        Desktop::route_key(None, None, false, false, true, true, "escape"),
+        Desktop::route_key(None, None, false, true, true, "escape"),
         KeyRoute::Rename
     );
     assert_eq!(
-        Desktop::route_key(None, None, false, false, false, true, "escape"),
+        Desktop::route_key(None, None, false, false, true, "escape"),
         KeyRoute::ResetNotice
     );
     assert_eq!(
-        Desktop::route_key(None, None, false, true, false, false, "enter"),
+        Desktop::route_key(None, None, true, false, false, "enter"),
         KeyRoute::Settings
     );
     assert_eq!(
-        Desktop::route_key(None, None, false, false, false, false, "escape"),
+        Desktop::route_key(None, None, false, false, false, "escape"),
         KeyRoute::Terminal
     );
+}
+
+#[gpui::test]
+fn local_connection_warning_clears_on_healthy_reconnect_without_clearing_other_notice(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = desktop(cx);
+    let mut inbox = HostBridge::new(&[]).take_inbox();
+    let connected = |conn_id| BridgeEvent::StateChanged(ConnectionState::Connected {
+        host_id: "local-host".into(),
+        conn_id,
+        features: vec![FEATURE_BROWSER_TABS_V1.into(), FEATURE_BROWSER_LIVE_V1.into()],
+    });
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            d.notice = Some("Unrelated notice".into());
+            d.handle_host_event("local", None, connected(1), &mut inbox, cx);
+            let unequal = if d.update.controller.current_version == "1.2.2" {
+                "1.2.3"
+            } else {
+                "1.2.2"
+            };
+            let version = VersionInfo {
+                terminal_server_version: Some(unequal.into()),
+                ..VersionInfo::default()
+            };
+            d.handle_host_event("local", None, BridgeEvent::VersionInfo(version), &mut inbox, cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("local-connection-warning").is_some());
+    assert!(cx.debug_bounds("sidebar-notice").is_some());
+
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            d.handle_host_event("local", None, connected(2), &mut inbox, cx);
+            let version = VersionInfo {
+                app_version: Some(d.update.controller.current_version.clone()),
+                terminal_server_version: Some(d.update.controller.current_version.clone()),
+                ..VersionInfo::default()
+            };
+            d.handle_host_event("local", None, BridgeEvent::VersionInfo(version), &mut inbox, cx);
+            assert_eq!(d.notice.as_deref(), Some("Unrelated notice"));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("local-connection-warning").is_none());
+    assert!(cx.debug_bounds("sidebar-notice").is_some());
 }
 
 #[gpui::test]
@@ -233,9 +320,11 @@ fn update_banner_and_reset_notice_both_offset_the_canvas(cx: &mut TestAppContext
         })
     });
     cx.run_until_parked();
-    // Only the update and Peek banners contribute when normal tabs are hidden.
-    assert_eq!(cx.update(|_, app| view.read(app).layout.canvas.y), 84.);
-    assert_eq!(cx.debug_bounds("terminal").unwrap().top(), px(84.));
+    // The background preview has the same inset in layout and rendering.
+    let inset = cx.update(|_, app| view.read(app).scale.current.px(20.));
+    let preview_top = cx.debug_bounds("child-peek-header").unwrap().bottom() + px(inset);
+    assert_eq!(cx.update(|_, app| view.read(app).layout.canvas.y), f32::from(preview_top));
+    assert_eq!(cx.debug_bounds("terminal").unwrap().top(), preview_top);
     cx.update(|_, app| {
         view.update(app, |d, cx| {
             d.update.controller.phase = UpdatePhase::Idle;
@@ -244,20 +333,96 @@ fn update_banner_and_reset_notice_both_offset_the_canvas(cx: &mut TestAppContext
     });
     cx.run_until_parked();
     let terminal = cx.debug_bounds("terminal").unwrap();
-    assert_eq!(terminal.top(), px(54.));
-    assert_eq!(cx.update(|_, app| view.read(app).layout.canvas.y), 54.);
+    assert_eq!(terminal.top(), preview_top - px(30.));
+    assert_eq!(cx.update(|_, app| view.read(app).layout.canvas.y), f32::from(terminal.top()));
     assert_eq!(cx.debug_bounds(LEFT_BODY).unwrap().top(), terminal.top());
 }
 
+#[gpui::test]
+fn version_settings_progress_and_stop_sessions_confirmation_are_separate(cx: &mut TestAppContext) {
+    use crate::tests::headless::click_settings_control;
+
+    let (view, cx) = desktop(cx);
+    cx.update(|window, app| {
+        view.update(app, |d, cx| {
+            d.update.controller.phase = UpdatePhase::PendingHolderRestart("v2.0.0".into());
+            assert!(d.open_update_modal(window, cx));
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-version-local").is_some());
+    assert!(cx.debug_bounds("settings-update-local-status").is_some());
+    assert!(cx.debug_bounds("settings-machine-status").is_some());
+    assert!(cx.debug_bounds("settings-update-confirmation").is_none());
+
+    click_settings_control(cx, "update-holder");
+    assert!(cx.debug_bounds("settings-update-confirmation").is_some());
+    cx.simulate_keystrokes("enter");
+    cx.update(|_, app| {
+        let d = view.read(app);
+        let confirm = d
+            .active_update_modal()
+            .unwrap()
+            .inline_confirm
+            .as_ref()
+            .unwrap();
+        assert!(confirm.restart);
+        assert_eq!(confirm.label, "Stop Sessions & Apply");
+        assert!(d.update.controller.active_req_id.is_none());
+    });
+
+    // A request may already be in flight when a confirmation is rendered.
+    cx.update(|_, app| {
+        view.update(app, |d, cx| {
+            d.update.controller.active_req_id = Some(42);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    click_settings_control(cx, "update-confirm");
+    cx.update(|_, app| {
+        let d = view.read(app);
+        assert_eq!(d.update.controller.active_req_id, Some(42));
+        assert!(d.active_update_modal().unwrap().has_confirmation());
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|_, app| assert!(!view.read(app).active_update_modal().unwrap().has_confirmation()));
+}
+
+#[gpui::test]
+fn version_settings_names_rollback_target_and_disables_scheduled_check(cx: &mut TestAppContext) {
+    use crate::{tests::headless::click_settings_control};
+
+    let (view, cx) = desktop(cx);
+    cx.update(|window, app| {
+        view.update(app, |d, cx| {
+            d.update.controller.rollback_version = Some("0.0.1".into());
+            d.update.schedule.on_quit = true;
+            assert!(d.open_update_modal(window, cx));
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("update-check-now-disabled").is_some());
+    assert!(cx.debug_bounds("update-check-now").is_none());
+    click_settings_control(cx, "update-check-now-disabled");
+    cx.update(|_, app| assert!(view.read(app).update.controller.active_req_id.is_none()));
+
+    click_settings_control(cx, "settings-update-rollback");
+    assert!(cx.debug_bounds("update-confirm-target:Local App").is_some());
+    cx.simulate_keystrokes("escape");
+
+    cx.update(|_, app| assert!(!view.read(app).active_update_modal().unwrap().has_confirmation()));
+}
+
 #[test]
-fn check_command_respects_installation_and_opt_out_before_touching_paths() {
+fn check_command_respects_opt_out_before_touching_paths() {
     let mut state = super::UpdateState::default();
     state.controller.paths = Err(UpdateError::new(Code::InstallDirNotWritable, "offline"));
     state.controller.config.auto_check = AutoCheckPolicy::Off;
-    assert!(state.begin_check(false, true).is_none());
-    assert!(state.begin_check(true, false).is_none());
+    assert!(state.begin_check(true).is_none());
     assert!(matches!(state.controller.phase, UpdatePhase::Idle));
-    assert!(state.begin_check(false, false).is_none());
+    assert!(state.begin_check(false).is_none());
     assert!(
         matches!(state.controller.phase, UpdatePhase::Error(ref error) if error.code == Code::InstallDirNotWritable)
     );
@@ -285,9 +450,6 @@ impl super::UpdateHost for MockUpdateHost {
     fn machine(&self, _: &str) -> Option<&crate::MachineView> {
         None
     }
-    fn machine_mut(&mut self, _: &str) -> Option<&mut crate::MachineView> {
-        None
-    }
     fn active_update_modal(&self) -> Option<&UpdateModal> {
         None
     }
@@ -296,9 +458,6 @@ impl super::UpdateHost for MockUpdateHost {
     }
     fn any_update_modal_mut(&mut self) -> Option<&mut UpdateModal> {
         None
-    }
-    fn machine_installing(&self) -> bool {
-        false
     }
     fn open_update_settings(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> bool {
         panic!("unrelated to quit")
@@ -311,13 +470,9 @@ impl super::UpdateHost for MockUpdateHost {
     }
     fn run_update<F: std::future::Future<Output = UpdateResult>>(
         &self,
-        _: Option<String>,
         _: impl FnOnce() -> F + Send + 'static,
     ) -> u64 {
         panic!("quit must not start an update")
-    }
-    fn reconnect_updated_machine(&mut self, _: crate::HostProfile) {
-        panic!("quit must not reconnect")
     }
 }
 
@@ -355,13 +510,17 @@ fn update_apply_windows_msi_reports_package_manager_error() {
 fn update_controller_helper_contract() {
     use super::apply::macos::helper_command;
     use std::path::Path;
-    for restart in [false, true] {
+    for (restart, relaunch) in [(false, false), (false, true), (true, true)] {
         let command = helper_command(
             "/app/ddg".into(),
             Path::new("/state/job file"),
             Path::new("/state"),
             42,
-            restart,
+            ApplyPolicy {
+                restart,
+                relaunch,
+                ..ApplyPolicy::INTERACTIVE
+            },
         );
         let mut args = vec![
             "__update-apply-helper",
@@ -371,10 +530,12 @@ fn update_controller_helper_contract() {
             "/state",
             "--parent-pid",
             "42",
-            "--relaunch",
         ];
         if restart {
             args.push("--restart-sessions");
+        }
+        if relaunch {
+            args.push("--relaunch");
         }
         assert!(command.get_args().eq(args));
         assert!(

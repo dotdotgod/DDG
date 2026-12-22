@@ -1,11 +1,10 @@
 //! Multi-host transport dialer:
 //! 1. Local Unix socket (auto-starts local `ddg-host serve` when default)
-//! 2. Remote OpenSSH (`ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes ...`)
-//! 3. `docker exec -i <ctr> ddg-host connect` (never `-t`, optional SSH jump)
-//! 4. Container internal SSHD (`ssh -T -p <port> ... <user>@<host>`, same remote lookup)
+//! 2. Authenticated Cloud terminal stream.
 
 use crate::profile::{HostProfile, HostTransport};
 use ddg_agents_os::ipc::{AsyncStream, connect_async, split};
+use ddg_agents_proto::frame::{CONTROL_CHANNEL, FrameKind, encode_frame};
 use ddg_agents_proto::host::HostHelloResult;
 use ddg_agents_proto::id::sanitize_display_text;
 use ddg_agents_proto::rpc::{ErrorKind, Request, Response, RpcError, error_code};
@@ -15,26 +14,14 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+
+pub(crate) const CATALOG_SUBSCRIBE: &str = "host.catalog_subscribe";
+pub(crate) const INITIAL_CATALOG_ID: u64 = 2;
 
 const MAX_BANNER_LINES: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
-macro_rules! remote_host_lookup {
-    () => {
-        r#"PATH="$HOME/.local/bin:$PATH"; p=$(command -v ddg-host 2>/dev/null) || p="$HOME/.local/bin/ddg-host";"#
-    };
-}
-pub(crate) use remote_host_lookup;
-
-const REMOTE_CONNECT_COMMAND: &str = concat!(
-    "sh -c '",
-    remote_host_lookup!(),
-    r#" [ -x "$p" ] || { echo "DDG_HOST_NOT_INSTALLED" >&2; exit 127; }; exec "$p" connect'"#,
-);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialPolicy {
     Standard,
@@ -56,6 +43,7 @@ pub enum DialErrorKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DialError {
     pub kind: DialErrorKind,
+    pub(crate) retry_floor: Duration,
     pub message: String,
     pub remote_protocol: Option<u32>,
     pub remote_version: Option<String>,
@@ -65,6 +53,7 @@ impl DialError {
     pub fn new(kind: DialErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
+            retry_floor: Duration::ZERO,
             message: message.into(),
             remote_protocol: None,
             remote_version: None,
@@ -160,61 +149,10 @@ pub fn sanitize_dial_error(err: &str) -> String {
         .collect()
 }
 
-/// Identifies SSH failures that need user action instead of automatic retries.
-pub fn classify_ssh_stderr(stderr: &str) -> Option<DialErrorKind> {
-    let lower = stderr.to_ascii_lowercase();
-    if stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
-        || lower.contains("host key verification failed")
-        || lower.contains("possible dns spoofing detected")
-        || (lower.contains("offending") && lower.contains("key in"))
-    {
-        return Some(DialErrorKind::HostKeyMismatch);
-    }
-    if lower.contains("permission denied")
-        || lower.contains("too many authentication failures")
-        || lower.contains("no more authentication methods")
-        || lower.contains("authentication failed")
-        || lower.contains("enter passphrase")
-    {
-        return Some(DialErrorKind::AuthRequired);
-    }
-    if stderr.contains("DDG_HOST_NOT_INSTALLED")
-        || (lower.contains("ddg-host")
-            && (lower.contains("not found") || lower.contains("no such file or directory")))
-    {
-        return Some(DialErrorKind::HostNotInstalled);
-    }
-    None
-}
-
-#[derive(Default)]
-pub struct TransportGuard {
-    child: Option<Child>,
-    stderr: Arc<Mutex<String>>,
-}
-
-impl TransportGuard {
-    pub fn stderr_snapshot(&self) -> String {
-        self.stderr
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-    }
-}
-
-impl Drop for TransportGuard {
-    fn drop(&mut self) {
-        if let Some(child) = &mut self.child {
-            let _ = child.start_kill();
-        }
-    }
-}
-
 pub struct FramedTransport {
     pub hello: HostHelloResult,
     pub reader: BufReader<Box<dyn AsyncRead + Unpin + Send>>,
     pub writer: Box<dyn AsyncWrite + Unpin + Send>,
-    pub guard: TransportGuard,
 }
 
 pub fn default_local_host_sock() -> io::Result<PathBuf> {
@@ -297,134 +235,6 @@ async fn ensure_local_host_running(sock_path: &Path) -> Result<AsyncStream, Dial
     ))
 }
 
-pub(crate) fn build_pinned_ssh_command(
-    port: Option<u16>,
-    known_hosts_file: &Option<String>,
-    identity_file: &Option<String>,
-    target: &str,
-    remote_cmd: &str,
-) -> Command {
-    ssh_command(
-        port,
-        known_hosts_file,
-        identity_file,
-        target,
-        remote_cmd,
-        true,
-    )
-}
-
-pub(crate) fn build_ssh_command(
-    port: Option<u16>,
-    known_hosts_file: &Option<String>,
-    identity_file: &Option<String>,
-    target: &str,
-    remote_cmd: &str,
-) -> Command {
-    ssh_command(
-        port,
-        known_hosts_file,
-        identity_file,
-        target,
-        remote_cmd,
-        false,
-    )
-}
-
-fn ssh_command(
-    port: Option<u16>,
-    known_hosts_file: &Option<String>,
-    identity_file: &Option<String>,
-    target: &str,
-    remote_cmd: &str,
-    pinned: bool,
-) -> Command {
-    let mut cmd = Command::new(if cfg!(windows) { "ssh.exe" } else { "ssh" });
-    cmd.env_remove("GITHUB_TOKEN")
-        .env_remove("GH_TOKEN")
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .arg("-T")
-        .args(["-o", "BatchMode=yes"])
-        .args(["-o", "StrictHostKeyChecking=yes"])
-        .args(["-o", "ConnectTimeout=10"])
-        .args(["-o", "ServerAliveInterval=15"])
-        .args(["-o", "ServerAliveCountMax=4"]);
-    if pinned {
-        // Revalidate the host key instead of reusing a pre-existing SSH session.
-        cmd.args(["-o", "ControlPath=none"]);
-    }
-    if let Some(p) = port {
-        cmd.arg("-p").arg(p.to_string());
-    }
-    if let Some(kh) = known_hosts_file {
-        #[cfg(unix)]
-        cmd.arg("-o").arg(format!("UserKnownHostsFile={kh}"));
-        #[cfg(windows)]
-        cmd.arg("-o")
-            .arg(format!(r#"UserKnownHostsFile="{}""#, kh.replace('\\', "/")));
-    }
-    if let Some(id) = identity_file {
-        cmd.arg("-i").arg(id).args(["-o", "IdentitiesOnly=yes"]);
-    }
-    cmd.arg("--").arg(target).arg(remote_cmd);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    cmd
-}
-
-async fn spawn_stdio_command(
-    mut cmd: Command,
-) -> Result<
-    (
-        Box<dyn AsyncRead + Unpin + Send>,
-        Box<dyn AsyncWrite + Unpin + Send>,
-        TransportGuard,
-    ),
-    DialError,
-> {
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| DialError::new(DialErrorKind::Unavailable, format!("spawn failed: {e}")))?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| DialError::new(DialErrorKind::Unavailable, "missing child stdin"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| DialError::new(DialErrorKind::Unavailable, "missing child stdout"))?;
-    let stderr = child.stderr.take();
-    let stderr_buf = Arc::new(Mutex::new(String::new()));
-    if let Some(err_pipe) = stderr {
-        let buf = stderr_buf.clone();
-        tokio::spawn(async move {
-            let mut r = BufReader::new(err_pipe);
-            let mut line = String::new();
-            while let Ok(n) = r.read_line(&mut line).await {
-                if n == 0 {
-                    break;
-                }
-                let mut g = buf.lock().unwrap_or_else(|p| p.into_inner());
-                if g.len() < 16 * 1024 {
-                    g.push_str(&line);
-                }
-                line.clear();
-            }
-        });
-    }
-    Ok((
-        Box::new(stdout),
-        Box::new(stdin),
-        TransportGuard {
-            child: Some(child),
-            stderr: stderr_buf,
-        },
-    ))
-}
-
 /// Opens the configured transport, runs the plain NDJSON `hello { framed: true }`
 /// handshake (skipping non-JSON login banners), verifies `expected_host_id`, and
 /// returns the upgraded 9-byte binary framed stream.
@@ -449,6 +259,18 @@ pub async fn dial_scoped(
     policy: DialPolicy,
     operator: Option<&crate::mesh::OperatorDial>,
 ) -> Result<FramedTransport, DialError> {
+    dial_scoped_inner(profile, client_id, policy, operator, false)
+        .await
+        .map(|(transport, _)| transport)
+}
+
+pub(crate) async fn dial_scoped_inner(
+    profile: &HostProfile,
+    client_id: &str,
+    policy: DialPolicy,
+    operator: Option<&crate::mesh::OperatorDial>,
+    managed: bool,
+) -> Result<(FramedTransport, bool), DialError> {
     let expected = profile.expected_host_id.as_deref();
     let cloud = matches!(profile.transport, HostTransport::CloudMesh { .. });
     if (cloud || policy == DialPolicy::RequirePinnedHostId) && expected.is_none_or(|id| id.trim().is_empty()) {
@@ -461,25 +283,31 @@ pub async fn dial_scoped(
         .validate()
         .map_err(|e| DialError::new(DialErrorKind::InvalidProfile, e))?;
 
-    let (read_half, write_half, guard): (
+    let (initial, catalog_sent) = if cloud {
+        terminal_initial_bytes(client_id, managed)
+    } else {
+        (Vec::new(), false)
+    };
+    let (read_half, write_half): (
         Box<dyn AsyncRead + Unpin + Send>,
         Box<dyn AsyncWrite + Unpin + Send>,
-        TransportGuard,
     ) = match &profile.transport {
-        HostTransport::CloudMesh { cloud_origin, organization_id, machine_id, headscale_node_id, node_public_key, mesh_ip } => {
+        HostTransport::CloudMesh { cloud_origin, organization_id, machine_id } => {
             let operator = operator.filter(|op| &op.scope.cloud_origin == cloud_origin && &op.scope.organization_id == organization_id)
                 .ok_or_else(|| DialError::new(DialErrorKind::SecurityBlocked, "a matching mesh operator session is required"))?;
-            let mut params = json!(&operator.scope);
-            params["target"] = json!({"machineId":machine_id,"meshNodeId":operator.target_mesh_node_id,
-                "headscaleNodeId":headscale_node_id,"nodePublicKey":node_public_key,"meshIp":mesh_ip});
-            let (accepted, stream) = crate::mesh::open::<bool>(&operator.socket, "dial_host", params, Duration::from_secs(4)).await
-                .map_err(|e| DialError::new(match e {
-                    crate::mesh::Error::Denied | crate::mesh::Error::Stale | crate::mesh::Error::Invalid => DialErrorKind::SecurityBlocked,
-                    _ => DialErrorKind::Unavailable,
-                }, e.to_string()))?;
-            if !accepted { return Err(DialError::new(DialErrorKind::SecurityBlocked, "mesh dial rejected")); }
+            if operator.machine.to_string() != *machine_id {
+                return Err(DialError::new(DialErrorKind::SecurityBlocked, "mesh target scope mismatch"));
+            }
+            // Managed mesh dials use Standard; one-shot mesh dials require a pin explicitly.
+            let stream = dial_quic_inner(
+                operator,
+                expected.expect("Cloud pin validated"),
+                policy == DialPolicy::Standard,
+                &initial,
+            )
+            .await?;
             let (r, w) = tokio::io::split(stream);
-            (Box::new(r), Box::new(w), TransportGuard::default())
+            (Box::new(r), Box::new(w))
         }
         HostTransport::Local { sock_path } => {
             let stream = match sock_path {
@@ -496,70 +324,13 @@ pub async fn dial_scoped(
                 }
             };
             let (r, w) = split(stream);
-            (Box::new(r), Box::new(w), TransportGuard::default())
-        }
-        HostTransport::Ssh {
-            target,
-            port,
-            known_hosts_file,
-            identity_file,
-        } => {
-            let cmd = ssh_command(
-                *port,
-                known_hosts_file,
-                identity_file,
-                target,
-                REMOTE_CONNECT_COMMAND,
-                policy == DialPolicy::RequirePinnedHostId,
-            );
-            spawn_stdio_command(cmd).await?
-        }
-        HostTransport::DockerExec {
-            container,
-            ssh_host,
-            known_hosts_file,
-            identity_file,
-        } => {
-            let cmd = match ssh_host {
-                None => {
-                    let mut c = crate::docker_bin::tokio_docker_command();
-                    // Strictly `-i` only, NEVER `-t`!
-                    c.args(["exec", "-i", container, "ddg-host", "connect"])
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .kill_on_drop(true);
-                    c
-                }
-                Some(host) => build_ssh_command(
-                    None,
-                    known_hosts_file,
-                    identity_file,
-                    host,
-                    &format!("exec docker exec -i {container} ddg-host connect"),
-                ),
-            };
-            spawn_stdio_command(cmd).await?
-        }
-        HostTransport::ContainerSsh {
-            host,
-            port,
-            user,
-            known_hosts_file,
-            identity_file,
-        } => {
-            let target = format!("{user}@{host}");
-            let cmd = build_ssh_command(
-                Some(*port),
-                known_hosts_file,
-                identity_file,
-                &target,
-                REMOTE_CONNECT_COMMAND,
-            );
-            spawn_stdio_command(cmd).await?
+            (Box::new(r), Box::new(w))
         }
     };
-    let result = handshake(read_half, write_half, guard, client_id, expected).await;
+    let hello_to_send = initial.is_empty().then_some(client_id);
+    let result = handshake(read_half, write_half, hello_to_send, expected)
+        .await
+        .map(|transport| (transport, catalog_sent));
     if cloud {
         result.map_err(|error| DialError::new(error.kind, match error.kind {
             DialErrorKind::HostIdMismatch => "mesh host identity does not match its pin",
@@ -571,13 +342,90 @@ pub async fn dial_scoped(
     }
 }
 
-async fn handshake(
-    read_half: Box<dyn AsyncRead + Unpin + Send>,
-    mut write_half: Box<dyn AsyncWrite + Unpin + Send>,
-    guard: TransportGuard,
-    client_id: &str,
-    expected: Option<&str>,
-) -> Result<FramedTransport, DialError> {
+pub(crate) async fn dial_quic(dial: &crate::mesh::OperatorDial, expected: &str) -> Result<ddg_agents_mesh::Stream, DialError> {
+    dial_quic_inner(dial, expected, false, &[]).await
+}
+
+async fn dial_quic_inner(
+    dial: &crate::mesh::OperatorDial,
+    expected: &str,
+    use_hint: bool,
+    initial: &[u8],
+) -> Result<ddg_agents_mesh::Stream, DialError> {
+    let hint = use_hint.then_some(&dial.reconnect_hint);
+    let slot = dial.relay_slot.as_ref().filter(|_| use_hint);
+    if let Some(slot) = slot
+        && let Some(endpoint) = slot.available(&dial.scope)
+    {
+        let id = endpoint.endpoint_id();
+        let grant = pinned_grant(dial, expected, &id).await?;
+        // Recheck after the await: logout, expiry or a scope change can retire the slot.
+        if endpoint.relay_matches(&grant.relay_url).map_err(mesh_dial_error)?
+            && slot.available(&dial.scope).is_some_and(|ep| ep.endpoint_id() == id)
+        {
+            return endpoint.connect(&grant.host_endpoint_id, &grant.relay_url, grant.grant_id, hint, initial)
+                .await.map_err(mesh_dial_error);
+        }
+        // A discarded grant for the warm key cannot be used by the cold endpoint.
+    }
+    let operator = ddg_agents_mesh::Operator::default();
+    let grant = pinned_grant(dial, expected, &operator.endpoint_id()).await?;
+    operator.connect_with_hint(
+        &grant.host_endpoint_id, &grant.relay_url, grant.grant_id, hint, initial,
+    ).await.map_err(mesh_dial_error)
+}
+
+fn grant_error(error: ddg_agents_cloud::Error) -> DialError {
+    use ddg_agents_cloud::Error as Cloud;
+    use DialErrorKind::*;
+    let (kind, delay) = match error {
+        Cloud::SignedOut | Cloud::ReauthRequired | Cloud::Api { status: 401, .. } => (AuthRequired, 0),
+        Cloud::Denied | Cloud::Api { status: 403, .. } => (SecurityBlocked, 0),
+        Cloud::Input | Cloud::Api { status: 400 | 404, .. } => (InvalidProfile, 0),
+        Cloud::Api { status: 429, .. } => (Unavailable, 30),
+        Cloud::Api { status: 409, .. } => (Unavailable, 5),
+        _ => (Unavailable, 0),
+    };
+    let mut err = DialError::new(kind, format!("Connection grant: {error}"));
+    err.retry_floor = Duration::from_secs(delay);
+    err
+}
+
+async fn pinned_grant(
+    dial: &crate::mesh::OperatorDial, expected: &str, endpoint: &str,
+) -> Result<ddg_agents_cloud::quic::Grant, DialError> {
+    let grant = dial.operator.quic_connect(dial.machine, dial.session, endpoint).await
+        .map_err(grant_error)?;
+    if grant.host_id != expected {
+        return Err(DialError::new(DialErrorKind::HostIdMismatch, "Cloud grant host identity does not match its pin"));
+    }
+    Ok(grant)
+}
+
+fn mesh_dial_error(err: ddg_agents_mesh::Error) -> DialError {
+    use ddg_agents_mesh::Error as Mesh;
+    DialError::new(match err {
+        Mesh::Denied | Mesh::Revoked | Mesh::InvalidEndpointId | Mesh::InvalidRelayUrl | Mesh::InvalidGrantId => DialErrorKind::SecurityBlocked,
+        _ => DialErrorKind::Unavailable,
+    }, err.to_string())
+}
+
+fn terminal_initial_bytes(client_id: &str, managed: bool) -> (Vec<u8>, bool) {
+    // Caller IDs stay post-ack; only these fixed, non-secret requests go early.
+    if !matches!(client_id, "ddg-native" | "ddg-cli") {
+        return (Vec::new(), false);
+    }
+    let mut initial = hello_line(client_id).into_bytes();
+    let catalog_sent = managed && client_id == "ddg-native";
+    if catalog_sent {
+        let req = Request::new(INITIAL_CATALOG_ID, CATALOG_SUBSCRIBE, json!({}));
+        let payload = serde_json::to_vec(&req).expect("serializable");
+        initial.extend(encode_frame(CONTROL_CHANNEL, FrameKind::Data, &payload).expect("fixed frame"));
+    }
+    (initial, catalog_sent)
+}
+
+fn hello_line(client_id: &str) -> String {
     let req = Request::new(
         1,
         "hello",
@@ -587,31 +435,26 @@ async fn handshake(
             client_id: Some(client_id.into()),
         }),
     );
-    let line = format!("{}\n", serde_json::to_string(&req).expect("serializable"));
-    if let Err(e) = write_half.write_all(line.as_bytes()).await {
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        return Err(enrich_error_from_stderr(
-            &guard,
-            format!("write hello failed: {e}"),
-        ));
+    format!("{}\n", serde_json::to_string(&req).expect("serializable"))
+}
+
+async fn handshake(
+    read_half: Box<dyn AsyncRead + Unpin + Send>,
+    mut write_half: Box<dyn AsyncWrite + Unpin + Send>,
+    hello_to_send: Option<&str>,
+    expected: Option<&str>,
+) -> Result<FramedTransport, DialError> {
+    if let Some(client_id) = hello_to_send {
+        let line = hello_line(client_id);
+        if let Err(e) = write_half.write_all(line.as_bytes()).await {
+            return Err(DialError::new(DialErrorKind::Unavailable, format!("write hello failed: {e}")));
+        }
+        let _ = write_half.flush().await;
     }
-    let _ = write_half.flush().await;
 
     let mut reader = BufReader::new(read_half);
-    let hello = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_hello_reply(&mut reader)).await {
-        Ok(Ok(h)) => h,
-        Ok(Err(err)) if err.kind == DialErrorKind::ProtocolIncompatible => return Err(err),
-        Ok(Err(err)) => {
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            return Err(enrich_error_from_stderr(&guard, err.message));
-        }
-        Err(_) => {
-            return Err(enrich_error_from_stderr(
-                &guard,
-                "handshake timed out waiting for hello reply".into(),
-            ));
-        }
-    };
+    let hello = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_hello_reply(&mut reader)).await
+        .map_err(|_| DialError::new(DialErrorKind::Unavailable, "handshake timed out waiting for hello reply"))??;
 
     if let Some(expected) = expected
         && expected != hello.host_id
@@ -640,7 +483,6 @@ async fn handshake(
         hello,
         reader,
         writer: write_half,
-        guard,
     })
 }
 
@@ -699,23 +541,30 @@ async fn read_hello_reply<R: AsyncRead + Unpin>(
     )))
 }
 
-fn enrich_error_from_stderr(guard: &TransportGuard, fallback: String) -> DialError {
-    let stderr = guard.stderr_snapshot();
-    if let Some(kind) = classify_ssh_stderr(&stderr) {
-        return DialError::new(kind, stderr.trim().to_owned());
-    }
-    if !stderr.trim().is_empty() {
-        return DialError::new(
-            DialErrorKind::Unavailable,
-            format!("{fallback} ({})", stderr.trim()),
-        );
-    }
-    DialError::new(DialErrorKind::Unavailable, fallback)
-}
-
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncReadExt;
+
     use super::*;
+
+    #[test]
+    fn grant_errors_preserve_status_and_control_retries() {
+        use ddg_agents_cloud::{ApiCode, Error};
+        use DialErrorKind::*;
+        for (status, code, kind, delay) in [
+            (400, ApiCode::InvalidRequest, InvalidProfile, 0),
+            (401, ApiCode::Unknown, AuthRequired, 0),
+            (403, ApiCode::Unknown, SecurityBlocked, 0),
+            (404, ApiCode::MachineNotFound, InvalidProfile, 0),
+            (409, ApiCode::HostEndpointUnavailable, Unavailable, 5),
+            (429, ApiCode::MeshGrantLimit, Unavailable, 30),
+            (503, ApiCode::Unknown, Unavailable, 0),
+        ] {
+            let err = grant_error(Error::Api { status, code });
+            assert_eq!((err.kind, err.retry_floor), (kind, Duration::from_secs(delay)));
+            assert!(err.message.contains(&format!("HTTP {status}: {code}")));
+        }
+    }
 
     #[tokio::test]
     async fn pinned_policy_rejects_missing_ids_before_opening_transport() {
@@ -737,52 +586,6 @@ mod tests {
                 Some("host_security_blocked")
             );
         }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn mesh_pin_and_ipc_ack_gate_host_frames() {
-        use tokio::io::AsyncReadExt;
-        let dir = std::env::temp_dir().join(format!("mesh-pin-{}", std::process::id()));
-        ddg_agents_os::fs::ensure_private_dir(&dir).unwrap();
-        let path = dir.join("mesh-operator.sock");
-        let listener = ddg_agents_os::ipc::LocalListener::bind(&path).unwrap().into_tokio().unwrap();
-        let scope = crate::mesh::Scope { daemon_boot_id: "boot".into(), epoch: 9, cloud_origin: "https://fixture.invalid".into(), account_id: "account".into(), organization_id: "org".into(), operator_session_id: "session".into() };
-        let operator = crate::mesh::OperatorDial { socket: path, scope, target_mesh_node_id: "host-node".into() };
-        let mut profile = HostProfile { transport: HostTransport::CloudMesh { cloud_origin: "https://fixture.invalid".into(), organization_id: "org".into(), machine_id: "machine".into(), headscale_node_id: "42".into(), node_public_key: "fixture-key".into(), mesh_ip: "100.64.0.4".parse().unwrap() }, ..HostProfile::local_default() };
-        for pin in [None, Some(" \t".into())] {
-            profile.expected_host_id = pin;
-            assert!(profile.validate().is_err());
-            assert_eq!(dial_scoped(&profile, "fixture", DialPolicy::Standard, Some(&operator)).await.err().unwrap().kind, DialErrorKind::SecurityBlocked);
-        }
-        profile.expected_host_id = Some("expected-fixture".into());
-        for denied in [true, false] {
-            let server = async {
-                let (conn, _) = listener.accept().await.unwrap();
-                let mut conn = BufReader::new(conn);
-                let req = crate::mesh::event::<Value>(&mut conn).await.unwrap().unwrap();
-                assert_eq!(req["method"], "dial_host");
-                assert_eq!(req["params"]["target"]["headscaleNodeId"], "42");
-                assert_eq!(req["params"]["target"]["meshNodeId"], "host-node");
-                assert_eq!(req["params"]["epoch"], 9);
-                if denied {
-                    conn.write_all(b"{\"error\":\"access_denied\"}\n").await.unwrap();
-                } else {
-                    conn.write_all(b"{\"result\":true}\n").await.unwrap();
-                    let hello = crate::mesh::event::<Request>(&mut conn).await.unwrap().unwrap();
-                    assert_eq!(hello.method, "hello");
-                    let result = json!({"protocol_version":PROTOCOL_VERSION,"host_id":"wrong-fixture","boot_generation":1,"conn_id":2,"features":[]});
-                    conn.write_all(format!("{}\n", json!(Response::ok(json!(1), result))).as_bytes()).await.unwrap();
-                }
-                assert_eq!(conn.read(&mut [0]).await.unwrap(), 0);
-            };
-            let (_, result) = tokio::join!(server, dial_scoped(&profile, "fixture", DialPolicy::Standard, Some(&operator)));
-            let err = result.err().unwrap();
-            assert_eq!(err.kind, if denied { DialErrorKind::SecurityBlocked } else { DialErrorKind::HostIdMismatch });
-            assert!(!err.to_string().contains("fixture"));
-        }
-        drop(listener);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -821,8 +624,7 @@ mod tests {
             let result = handshake(
                 Box::new(read),
                 Box::new(write),
-                TransportGuard::default(),
-                "test",
+                Some("test"),
                 Some(expected),
             )
             .await;
@@ -840,13 +642,85 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ssh_diagnostics_have_a_fixed_locale_and_remote_messages_are_redacted() {
-        let cmd = build_ssh_command(None, &None, &None, "peer", "connect");
-        let env: std::collections::HashMap<_, _> = cmd.as_std().get_envs().collect();
-        for key in ["LC_ALL", "LANG"] {
-            assert_eq!(env[std::ffi::OsStr::new(key)].unwrap(), "C");
+    #[tokio::test]
+    async fn pipelined_catalog_is_fixed_and_hello_is_validated_before_returning_buffer() {
+        use ddg_agents_proto::frame::read_frame;
+
+        for managed in [false, true] {
+            for client_id in [&"\n".repeat(4096), "custom", "ddg-native", "ddg-cli"] {
+                let (initial, sent) = terminal_initial_bytes(client_id, managed);
+                assert_eq!(sent, managed && client_id == "ddg-native");
+                if !matches!(client_id, "ddg-native" | "ddg-cli") {
+                    assert!(initial.is_empty());
+                    continue;
+                }
+                let line = hello_line(client_id);
+                let mut tail = initial.strip_prefix(line.as_bytes()).unwrap();
+                if sent {
+                    let frame = read_frame(&mut tail).unwrap().unwrap();
+                    assert_eq!((frame.channel, frame.kind), (CONTROL_CHANNEL, FrameKind::Data));
+                    let req: Request = serde_json::from_slice(&frame.payload).unwrap();
+                    assert_eq!((req.id, req.method.as_str(), req.params), (json!(2), "host.catalog_subscribe", json!({})));
+                }
+                assert!(tail.is_empty());
+            }
         }
+        for (host_id, protocol_version, error) in [
+            ("pinned", PROTOCOL_VERSION, None),
+            ("other", PROTOCOL_VERSION, Some(DialErrorKind::HostIdMismatch)),
+            ("pinned", PROTOCOL_VERSION + 1, Some(DialErrorKind::ProtocolIncompatible)),
+        ] {
+            let (mut client, mut peer) = tokio::io::duplex(4096);
+            let (initial, sent) = terminal_initial_bytes("ddg-native", true);
+            assert!(sent);
+            client.write_all(&initial).await.unwrap();
+            let mut first_write = vec![0; initial.len()];
+            peer.read_exact(&mut first_write).await.unwrap();
+            assert_eq!(first_write, initial);
+            let reply = Response::ok(json!(1), json!(HostHelloResult {
+                protocol_version,
+                host_id: host_id.into(),
+                boot_generation: 1,
+                conn_id: 2,
+                features: vec![],
+                app_version: None,
+                platform: None,
+                terminal_server_version: None,
+                holder_protocol_version: None,
+                active_pty_count: None,
+                rollback_version: None,
+            }));
+            let catalog = Response::ok(json!(2), json!({"seq": 1}));
+            let frame = encode_frame(CONTROL_CHANNEL, FrameKind::Data, &serde_json::to_vec(&catalog).unwrap()).unwrap();
+            let mut replies = format!("{}\n", json!(reply)).into_bytes();
+            replies.extend_from_slice(&frame);
+            peer.write_all(&replies).await.unwrap();
+            let (read, write) = tokio::io::split(client);
+            let result = handshake(
+                Box::new(read),
+                Box::new(write),
+                None,
+                Some("pinned"),
+            )
+            .await;
+            match result {
+                Ok(mut transport) => {
+                    assert!(error.is_none());
+                    assert_eq!(transport.reader.buffer(), frame);
+                    let mut reply = vec![0; frame.len()];
+                    transport.reader.read_exact(&mut reply).await.unwrap();
+                    assert_eq!(reply, frame);
+                }
+                Err(err) => assert_eq!(Some(err.kind), error),
+            }
+            let mut extra = Vec::new();
+            peer.read_to_end(&mut extra).await.unwrap();
+            assert!(extra.is_empty(), "duplicate hello");
+        }
+    }
+
+    #[test]
+    fn sensitive_diagnostics_are_redacted() {
         for (message, sensitive) in [
             (
                 "offending key in /Users/alice/keys and work/known_hosts:1",
@@ -870,53 +744,6 @@ mod tests {
         let clean = sanitize_dial_error("connection \u{2028}refused\r\n\x1b\u{202e}");
         assert_eq!(clean, "connection refused");
         assert!(sanitize_dial_error(&"🦀".repeat(2048)).chars().count() <= 512);
-    }
-
-    #[test]
-    fn classifies_ssh_host_key_mismatch_and_auth_required() {
-        let mismatch = "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
-            @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n\
-            @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
-            Host key verification failed.\n";
-        assert_eq!(
-            classify_ssh_stderr(mismatch),
-            Some(DialErrorKind::HostKeyMismatch)
-        );
-
-        let auth = "ddg@127.0.0.1: Permission denied (publickey).";
-        assert_eq!(classify_ssh_stderr(auth), Some(DialErrorKind::AuthRequired));
-
-        let net = "ssh: connect to host 10.0.0.1 port 22: Connection refused";
-        assert_eq!(classify_ssh_stderr(net), None);
-    }
-
-    #[test]
-    fn detects_missing_host_after_security_diagnostics() {
-        for stderr in [
-            "DDG_HOST_NOT_INSTALLED",
-            "sh: ddg-host: not found",
-            "ddg-host: No such file or directory",
-        ] {
-            assert_eq!(
-                classify_ssh_stderr(stderr),
-                Some(DialErrorKind::HostNotInstalled)
-            );
-            assert_eq!(
-                classify_ssh_stderr(&format!("{stderr}\nHost key verification failed.")),
-                Some(DialErrorKind::HostKeyMismatch)
-            );
-            assert_eq!(
-                classify_ssh_stderr(&format!("{stderr}\nPermission denied (publickey).")),
-                Some(DialErrorKind::AuthRequired)
-            );
-        }
-        assert_eq!(classify_ssh_stderr("sh: docker: not found"), None);
-    }
-
-    #[test]
-    fn remote_connect_searches_the_install_dir_and_reports_missing_host() {
-        assert!(REMOTE_CONNECT_COMMAND.contains(r#"PATH="$HOME/.local/bin:$PATH""#));
-        assert!(REMOTE_CONNECT_COMMAND.contains("DDG_HOST_NOT_INSTALLED"));
     }
 
     #[tokio::test]

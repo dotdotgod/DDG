@@ -1,15 +1,15 @@
 mod agent;
 mod args;
 mod attach;
+mod browser;
 mod cloud;
 mod mesh;
-mod machine;
-mod msg;
 mod output;
 mod plugin;
 mod room;
 mod run;
 mod session;
+mod skill;
 mod update;
 mod wait;
 mod worktree;
@@ -25,8 +25,7 @@ use output::{Error, Output, Result, cell, table};
 use serde::Serialize;
 use serde_json::json;
 use std::{
-    fs::{self, OpenOptions},
-    io::{self, IsTerminal, Write},
+    io::{self, IsTerminal},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
@@ -35,7 +34,6 @@ use std::{
 use tokio::{sync::mpsc, task::JoinSet};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-const SKILL: &str = include_str!("SKILL.md");
 
 fn main() -> ExitCode {
     let raw = std::env::args_os().skip(1).collect::<Vec<_>>();
@@ -97,10 +95,13 @@ async fn run(raw: &[String]) -> Result {
 
 async fn dispatch(args: Args<'_>, tty: bool, confirm_tty: bool) -> Result {
     let interactive = tty && !args.json && args.value("agent").is_some();
-    agent::CREATE_HOOK
+    mesh::SELECTED_CLOUD_DIAL
         .scope(
-            std::cell::Cell::new((interactive, None)),
-            dispatch_command(args, tty, confirm_tty),
+            std::cell::RefCell::new(None),
+            agent::CREATE_HOOK.scope(
+                std::cell::Cell::new((interactive, None)),
+                dispatch_command(args, tty, confirm_tty),
+            ),
         )
         .await
 }
@@ -113,37 +114,26 @@ async fn dispatch_command(args: Args<'_>, tty: bool, confirm_tty: bool) -> Resul
             let version = env!("CARGO_PKG_VERSION");
             return out.show(&json!({"version": version}), || format!("ddg {version}\n"));
         }
-        Action::Skill => {
-            return out.show(
-                &json!({"skill": SKILL, "version": env!("CARGO_PKG_VERSION")}),
-                || SKILL.into(),
-            );
+        Action::Skill | Action::SkillInstall | Action::SkillStatus | Action::SkillUpdate => {
+            return skill::run(&args, out);
         }
-        Action::SkillInstall => {
-            let dir = match args.value("dir") {
-                Some(dir) => PathBuf::from(dir),
-                None => PathBuf::from(
-                    std::env::var_os("HOME")
-                        .filter(|home| !home.is_empty())
-                        .ok_or_else(|| Error::usage("set HOME or pass --dir"))?,
-                )
-                .join(".agents/skills/ddg"),
-            };
-            let path = install_skill(&dir)?;
-            let path = path.display();
-            return out.show(
-                &json!({"path": path.to_string(), "bytes": SKILL.len(), "version": env!("CARGO_PKG_VERSION")}),
-                || format!("installed {path}\n"),
-            );
+        Action::SessionSend => {
+            if let Some(()) = session::send_in_session(&args, out).await? {
+                return Ok(());
+            }
         }
-        Action::MsgSend | Action::MsgRecv | Action::MsgSubscribe => {
-            return msg::run(&args, out).await;
+        Action::BrowserMove | Action::BrowserClick | Action::BrowserRequest | Action::BrowserLive => return browser::run(&args, out).await,
+        Action::BrowserCreate | Action::BrowserOpen | Action::BrowserLs | Action::SessionFocus
+        | Action::SessionLayout | Action::SessionBackground => return browser::run_control(&args, out).await,
+        Action::SessionClose if args.pos[0].starts_with(ddg_agents_proto::id::BROWSER_PREFIX) => {
+            return browser::run_control(&args, out).await;
         }
         Action::CloudLogin | Action::CloudStatus | Action::CloudLogout | Action::CloudOrgLs
         | Action::CloudEnroll | Action::CloudMachineStatus | Action::CloudMachineLs | Action::CloudUnenroll => {
             return cloud::run(&args, out).await;
         }
-        Action::CloudOrgUse | Action::MeshEnable | Action::MeshDisable | Action::MeshStatus | Action::PreviewExpose | Action::PreviewUnexpose | Action::PreviewLs | Action::Forward => return mesh::run(&args, out).await,
+        Action::MeshEnable | Action::MeshDisable | Action::MeshStatus => return mesh::run(&args, out).await,
+        Action::ServiceLs | Action::ServiceBrowser => return mesh::service::run(&args, out, confirm_tty).await,
         Action::AgentPresets => return agent::run_presets(&args, out).await,
         Action::ResumeHooksStatus | Action::ResumeHooksInstall | Action::ResumeHooksUninstall => {
             return agent::run_resume_hooks(&args, out, confirm_tty).await;
@@ -174,8 +164,16 @@ async fn dispatch_command(args: Args<'_>, tty: bool, confirm_tty: bool) -> Resul
     use Action::*;
     match args.action {
         Overview => overview(&args, &config, out).await,
-        MachineLs | MachineAdd | MachineRm | MachineDefault | MachineTest | MachineInstall
-        | MachineDiscover => machine::run(&args, config, &path, out).await,
+        MachineTest => {
+            let local = profile(&config, "local")?;
+            let start = std::time::Instant::now();
+            let host_id = tokio::time::timeout(CONNECT_TIMEOUT, ddg_agents_transport::dial(local, "ddg-cli-test"))
+                .await.map_err(|_| Error::new("unavailable", "connection timed out"))??.hello.host_id;
+            let latency = start.elapsed().as_millis();
+            out.show(&json!({"id":local.id,"host_id":host_id,"latency_ms":latency}), || {
+                format!("local: {} ({latency} ms)\n", cell(&host_id))
+            })
+        }
         RoomLs | RoomCreate | RoomEdit | RoomRename | RoomClose => room::run(args, &config, out).await,
                 WorktreeLs | WorktreeAdd | WorktreeRm => {
             worktree::run(&args, &config, out).await
@@ -185,11 +183,14 @@ async fn dispatch_command(args: Args<'_>, tty: bool, confirm_tty: bool) -> Resul
             session::run(args, &config, out).await
         }
         SessionWait => wait::run(&args, &config, out).await,
-        Help | Version | Skill | SkillInstall | MsgSend | MsgRecv | MsgSubscribe | Run
+        Help | Version | Skill | SkillInstall | SkillStatus | SkillUpdate | Run
+        | BrowserMove | BrowserClick | BrowserRequest | BrowserLive | BrowserCreate | BrowserOpen | BrowserLs
+        | SessionFocus | SessionLayout | SessionBackground
         | AgentLs | AgentShow | AgentPresets | AgentAdd | AgentSet | AgentDefault | AgentRm
         | ResumeHooksStatus | ResumeHooksInstall | ResumeHooksUninstall
         | CloudLogin | CloudStatus | CloudLogout | CloudOrgLs | CloudEnroll | CloudMachineStatus | CloudMachineLs | CloudUnenroll
-        | CloudOrgUse | MeshEnable | MeshDisable | MeshStatus | PreviewExpose | PreviewUnexpose | PreviewLs | Forward
+        | MeshEnable | MeshDisable | MeshStatus
+        | ServiceLs | ServiceBrowser
         | UpdateStatus | UpdateCheck | UpdateApply | UpdateRollback | UpdateConfig
         | UpdateApplyHelper | PluginLs | PluginInspect | PluginCall | PluginReload
         | PluginLink | PluginUnlink | PluginTrust | PluginRevoke | PluginInstall | PluginUninstall => {
@@ -207,6 +208,7 @@ mod resume_hook_dispatch_tests {
         rpc::{Request, Response, RpcError},
     };
     use ddg_agents_transport::HostTransport;
+    use std::fs;
     use tokio::{
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::UnixListener,
@@ -494,42 +496,6 @@ mod resume_hook_dispatch_tests {
     }
 }
 
-fn install_skill(dir: &Path) -> io::Result<PathBuf> {
-    fs::create_dir_all(dir)?;
-    let path = dir.join("SKILL.md");
-    let mut options = OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    for n in 0.. {
-        let tmp = dir.join(format!(".SKILL.md.tmp.{}.{n}", std::process::id()));
-        let mut file = match options.open(&tmp) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        };
-        let result = (|| {
-            file.write_all(SKILL.as_bytes())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(fs::Permissions::from_mode(0o644))?;
-            }
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp, &path)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        return result.map(|()| path);
-    }
-    unreachable!()
-}
-
 fn config_path(args: &Args<'_>) -> Result<PathBuf> {
     Ok(match &args.config {
         Some(path) if path.is_relative() => std::env::current_dir()?.join(path),
@@ -539,37 +505,52 @@ fn config_path(args: &Args<'_>) -> Result<PathBuf> {
 }
 
 fn load_config(path: &Path) -> Result<HostsConfig> {
+    load_config_for_selector(path, None)
+}
+
+fn load_config_for_selector(path: &Path, selector: Option<&str>) -> Result<HostsConfig> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HostsConfig::default()),
         Err(e) => return Err(e.into()),
     };
-    let config: HostsConfig = serde_json::from_slice(&bytes)
-        .map_err(|_| Error::new("invalid_config", "could not parse hosts.json"))?;
-    config.validate().map_err(|_| {
-        Error::new(
-            "invalid_config",
-            "hosts.json contains invalid or duplicate profiles",
-        )
-    })?;
-    if config.find(&config.default_host_id).is_none() {
-        return Err(Error::new(
-            "invalid_config",
-            "hosts.json default_host_id must name an existing profile",
-        ));
+    let (config, retired) = HostsConfig::from_bytes_with_retired(&bytes)
+        .map_err(|_| Error::new("invalid_config", "invalid hosts.json or duplicate profiles"))?;
+    if let Some(id) = selector
+        && ddg_agents_transport::mesh_operator::is_machine_id(id)
+        && (config.find(id).is_some() || retired.contains(&id.to_ascii_lowercase()))
+    {
+        return Err(Error::usage("ambiguous device ID; use cloud:<machine-id>"));
     }
     Ok(config)
 }
 
 async fn load_selected_config(args: &Args<'_>, path: &Path) -> Result<HostsConfig> {
-    let mut config = load_config(path)?;
-    if let Some(id) = args.host.and_then(|h| h.strip_prefix("cloud:")) {
-        config.hosts.push(mesh::discover_profile(id).await?);
+    let mut config = load_config_for_selector(path, args.host)?;
+    if let Some(id) = args.host.and_then(cloud_id) {
+        let (profile, dial) = mesh::discover_profile(id).await?;
+        config.hosts.push(profile.clone());
+        let _ = mesh::SELECTED_CLOUD_DIAL.try_with(|selected| {
+            selected.replace(Some((profile, dial)));
+        });
     }
     Ok(config)
 }
 
+fn cloud_id(selector: &str) -> Option<&str> {
+    selector.strip_prefix("cloud:").or_else(|| {
+        ddg_agents_transport::mesh_operator::is_machine_id(selector).then_some(selector)
+    })
+}
+
 fn profile<'a>(config: &'a HostsConfig, id: &str) -> Result<&'a HostProfile> {
+    let cloud;
+    let id = if let Some(machine) = cloud_id(id) {
+        cloud = format!("cloud:{machine}");
+        &cloud
+    } else {
+        id
+    };
     config.find(id).ok_or_else(|| {
         Error::new(
             "host_not_found",
@@ -807,78 +788,115 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bare_uuid_collisions_are_rejected_before_cloud_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.json");
+        let id = "dada5c00-cc4a-495a-8330-a263a410ba11";
+        for kind in ["local", "ssh", "container_ssh", "docker_exec"] {
+            let bytes = serde_json::to_vec(&json!({
+                "schema_version": 1, "default_host_id": "local", "hosts": [
+                    HostProfile::local_default(),
+                    {"id":id.to_ascii_uppercase(), "label":"Saved", "transport":{"kind":kind}}
+                ]
+            })).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(load_config_for_selector(&path, Some(id)).unwrap_err().code, "invalid_params");
+            load_config_for_selector(&path, Some(&format!("cloud:{id}"))).unwrap();
+            load_config_for_selector(&path, Some("dada5c00-cc4a-495a-8330-a263a410ba12")).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn selectors_never_redirect_old_or_cloud_targets_to_local() {
+        let mut config = HostsConfig::default();
+        let id = "dada5c00-cc4a-495a-8330-a263a410ba11";
+        for target in ["old", id, "cloud:unknown"] {
+            assert_eq!(profile(&config, target).unwrap_err().code, "host_not_found");
+        }
+        config.hosts.push(HostProfile {
+            id: format!("cloud:{id}"),
+            label: "Cloud".into(),
+            expected_host_id: Some("pinned".into()),
+            transport: ddg_agents_transport::HostTransport::CloudMesh {
+                machine_id: id.into(), organization_id: "org".into(), cloud_origin: "origin".into(),
+            },
+        });
+        assert_eq!(profile(&config, id).unwrap(), &config.hosts[1]);
+        assert_eq!(profile(&config, &format!("cloud:{id}")).unwrap(), &config.hosts[1]);
+        assert_eq!(profile(&config, "local").unwrap(), &config.hosts[0]);
+    }
+
+    #[test]
     fn skill_frontmatter_and_operator_commands() {
-        let skill = SKILL.replace("\r\n", "\n");
+        let skill = include_str!("SKILL.md").replace("\r\n", "\n");
         let (meta, body) = skill
             .strip_prefix("---\n")
             .unwrap()
             .split_once("\n---\n")
             .unwrap();
-        assert_eq!(
-            meta,
-            "name: ddg\ndescription: Manage local and remote DDG machines, rooms, persistent terminal sessions, and inter-session messaging via the ddg operator CLI and in-session ddg-host bridge CLI."
-        );
-        for command in [
-            "ls",
-            "status",
-            "run",
-            "agent ls",
-            "agent show",
-            "agent add",
-            "agent set",
-            "agent default",
-            "agent rm",
-            "machine ls",
-            "machine add",
-            "machine install",
-            "machine test",
-            "machine default",
-            "machine rm",
-            "machine discover",
-            "room ls",
-            "room create",
-            "room rename",
-            "room close",
-            "session ls",
-            "session create",
-            "session split",
-            "session read",
-            "session send",
-            "session move",
-            "session restart",
-            "session resume",
-            "session close",
-            "session attach",
-            "session wait",
-            "msg send",
-            "msg recv",
-            "msg subscribe",
-            "update status",
-            "update check",
-            "update apply",
-            "update rollback",
-            "update config",
-        ] {
-            assert!(
-                body.contains(&format!("`ddg {command}")),
-                "missing {command}"
-            );
+        let description = meta.strip_prefix("name: ddg\ndescription: ").unwrap().to_lowercase();
+        for term in ["ddg", "device", "room", "terminal", "agent", "browser", "annotation", "cloud", "service"] {
+            assert!(description.contains(term), "missing from description: {term}");
         }
-        let examples = body
-            .split_once("```sh\n")
-            .unwrap()
-            .1
-            .split_once("```")
-            .unwrap()
-            .0;
-        for line in examples.lines() {
-            let args = line
-                .strip_prefix("ddg ")
+        for body in [body, include_str!("references/orchestration.md")] {
+            let examples = body
+                .split_once("```sh\n")
                 .unwrap()
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            args::parse(&args).unwrap_or_else(|err| panic!("{line}: {}", err.message));
+                .1
+                .split_once("```")
+                .unwrap()
+                .0;
+            for line in examples.lines() {
+                let command = line.split_once(" | ").map_or(line, |(_, command)| command);
+                let args = command
+                    .strip_prefix("ddg ")
+                    .unwrap()
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                args::parse(&args).unwrap_or_else(|err| panic!("{line}: {}", err.message));
+            }
+        }
+    }
+
+    #[test]
+    fn skill_covers_help_commands() {
+        let manual = skill::manual(Some("all")).unwrap();
+        let commands = args::HELP.split_once("Commands:\n").unwrap().1.split("\n\n").next().unwrap();
+        for line in commands.lines().filter_map(|line| line.strip_prefix("  ")) {
+            if !line.starts_with(|c: char| c.is_ascii_lowercase()) {
+                continue;
+            }
+            // Expand grouped usage such as cloud machine status [--sync] | ls | unenroll.
+            let line = line.replace("(a)", "").replace("(r)", "").replace("(s)", "").replace("(m)", "");
+            let mut prefix = String::new();
+            for (i, branch) in line.split('|').enumerate() {
+                let words = branch.split_whitespace()
+                    .take_while(|word| word.starts_with(|c: char| c.is_ascii_lowercase())
+                        && word.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'))
+                    .collect::<Vec<_>>();
+                if words.is_empty() {
+                    break;
+                }
+                let command = words.join(" ");
+                let command = if i == 0 || prefix.is_empty() || command.starts_with(&prefix) {
+                    command
+                } else {
+                    format!("{prefix}{command}")
+                };
+                let needle = format!("ddg {command}");
+                assert!(manual.match_indices(&needle).any(|(start, _)| {
+                    manual[start + needle.len()..].starts_with([' ', '\x60', '\n'])
+                }), "missing from skill: {command}");
+                // Verbs after browser live's positional IDs are arguments, not subcommands.
+                if command == "browser live" {
+                    break;
+                }
+                if i == 0 && words.len() > 1 {
+                    prefix = format!("{} ", words[..words.len() - 1].join(" "));
+                }
+            }
         }
     }
 }

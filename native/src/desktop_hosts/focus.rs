@@ -101,7 +101,7 @@ impl FocusHost for Desktop {
         self.mark_active_seen();
     }
     fn cancel_attachment(&mut self) {
-        self.cancel_attachment();
+        self.cancel_attachment_on_focus_change();
     }
     fn cancel_stale_file_drop(&mut self) {
         self.cancel_stale_file_drop();

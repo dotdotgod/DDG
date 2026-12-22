@@ -8,6 +8,7 @@ members = [
     "crates/ddg-terminal-server",
     "crates/ddg-agents-host",
     "crates/ddg-agents-transport",
+    "crates/ddg-agents-mesh",
     "crates/ddg-agents-cli",
     "crates/ddg-agents-cloud",
     "crates/ddg-room-image",
@@ -21,6 +22,10 @@ exclude = ["crates/vendor/block", "crates/vendor/gpui", "crates/vendor/proc-macr
 block = { path = "crates/vendor/block" }
 gpui = { path = "crates/vendor/gpui" }
 proc-macro-error2 = { path = "crates/vendor/proc-macro-error2" }
+
+# Keep frame layout and scene replay optimized while debugging the native app.
+[profile.dev.package.gpui]
+opt-level = 2
 
 [workspace.package]
 version = "0.1.0"

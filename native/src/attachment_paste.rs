@@ -25,8 +25,13 @@ pub(super) struct PasteDestination {
 #[derive(Clone, PartialEq, Eq)]
 struct Target {
     destination: PasteDestination,
-    runner: Runner,
-    foreground: ForegroundHint,
+    route: AttachmentRoute,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum AttachmentRoute {
+    Runner(Runner, ForegroundHint),
+    RemoteDrop(HostTransport, file_drop::PendingDropTarget),
 }
 
 pub(super) struct PendingAttachment {
@@ -141,25 +146,14 @@ fn stage_notice(error: AttachmentStageError) -> &'static str {
 }
 
 impl Desktop {
-    fn attachment_destination(&self, window: &Window) -> Option<PasteDestination> {
-        // The headless GPUI platform never reports activation; fixtures drive window_active.
-        if !(window.is_window_active() || cfg!(test))
-            || self.plugins.overlay.is_some()
-            || self.active_overlay.is_some()
-        {
-            return None;
-        }
-        let input = self.paste_target(window)?;
-        let tab = self.terminal_tab(&input.0, &input.1)?;
+    fn attachment_destination(&self, input: InputTarget, window: &Window) -> Option<PasteDestination> {
+        let tab = self.room()?.focused_tab()?;
         let ConnectionState::Connected {
             host_id, conn_id, ..
-        } = &self.machine(&input.0)?.conn_state
+        } = &self.machine(&input.host)?.conn_state
         else {
             return None;
         };
-        if tab.control.conn_id != Some(*conn_id) || tab.control.epoch == 0 || tab.vt.is_none() {
-            return None;
-        }
         Some(PasteDestination {
             pty_id: tab.pty_id()?,
             epoch: tab.control.epoch,
@@ -175,12 +169,12 @@ impl Desktop {
 
     fn attachment_target(&self, destination: PasteDestination) -> Result<Target, &'static str> {
         let tab = self
-            .terminal_tab(&destination.input.0, &destination.input.1)
+            .terminal_tab(&destination.input.host, &destination.input.tab_id)
             .ok_or("Destination changed")?;
         let foreground = tab
             .activity
             .as_ref()
-            .filter(|act| act.run_generation == destination.input.2)
+            .filter(|act| act.run_generation == destination.input.run_generation)
             .and_then(|act| act.foreground.as_ref());
         let runner = route(
             runner(tab.agent_profile.as_deref(), foreground),
@@ -188,8 +182,10 @@ impl Desktop {
         )?;
         Ok(Target {
             destination,
-            runner,
-            foreground: foreground.expect("matched runner has foreground").clone(),
+            route: AttachmentRoute::Runner(
+                runner,
+                foreground.expect("matched runner has foreground").clone(),
+            ),
         })
     }
 
@@ -202,20 +198,21 @@ impl Desktop {
         if self.pending_attachment.is_some() {
             return;
         }
-        let Some(destination) = self.attachment_destination(window) else {
+        let Some((input, vt)) = self.paste_target(window) else {
             return;
         };
         match read() {
-            ClipboardRead::Text(text) => self.request_terminal_paste(window, cx, |_| Some(text)),
+            ClipboardRead::Text(text) => {
+                let paste = terminal_interaction::prepare_paste(&input, vt, &text);
+                self.apply_terminal_paste(&input, paste, cx);
+            }
             ClipboardRead::Empty => {}
             ClipboardRead::Attachments(Err(error)) => self.attachment_validation_error(error, cx),
             ClipboardRead::Attachments(Ok(captured)) => {
-                if !self.machine(&destination.input.0).is_some_and(|machine| {
-                    matches!(&machine.conn_state, ConnectionState::Connected { features, .. }
-                        if features.iter().any(|f| f == ddg_agents_proto::host::FEATURE_SESSION_ATTACHMENTS_V1))
-                }) {
-                    self.notice = Some(stage_notice(AttachmentStageError::Unsupported).into());
-                    cx.notify();
+                let Some(destination) = self.attachment_destination(input, window) else {
+                    return;
+                };
+                if !self.attachment_supported(&destination, cx) {
                     return;
                 }
                 let target = match self.attachment_target(destination) {
@@ -228,55 +225,147 @@ impl Desktop {
                         return;
                     }
                 };
-                let stager = match self.bridge.attachment_stager(&target.destination) {
-                    Ok(stager) => Arc::new(stager),
-                    Err(error) => {
-                        self.notice = Some(stage_notice(error).into());
-                        cx.notify();
-                        return;
-                    }
-                };
-                let id = self.bridge.next_req_id("attachment");
-                self.pending_paste = None;
-                self.terminal_input = None;
-                self.pending_attachment = Some(PendingAttachment {
-                    id: id.clone(),
-                    target,
-                    stager,
-                    phase: Phase::Validating,
-                });
-                let task = cx
-                    .background_executor()
-                    .spawn(async move { captured.finish() });
-                cx.spawn_in(window, async move |desktop, cx| {
-                    let result = task.await;
-                    let _ = cx.update(|window, app| {
-                        desktop.update(app, |this, cx| {
-                            if this.sync_attachment(window) {
-                                cx.notify();
-                            }
-                            if !this.attachment_current(&id, window) {
-                                return;
-                            }
-                            match result {
-                                Ok(items) if !items.is_empty() => {
-                                    this.pending_attachment.as_mut().unwrap().phase =
-                                        Phase::Confirm(items)
-                                }
-                                Ok(_) => this.pending_attachment = None,
-                                Err(error) => {
-                                    this.pending_attachment = None;
-                                    this.attachment_validation_error(error, cx);
-                                }
-                            }
-                            cx.notify();
-                        })
-                    });
-                })
-                .detach();
-                cx.notify();
+                self.validate_attachment(target, window, cx, move || captured.finish());
             }
         }
+    }
+
+    pub(super) fn stage_remote_drop(
+        &mut self,
+        transport: HostTransport,
+        drop: file_drop::PendingFileDropDelivery,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(destination) = self.remote_drop_destination(&drop.target, window) else {
+            self.notice = Some("Dropped file was not inserted: destination changed.".into());
+            cx.notify();
+            return false;
+        };
+        if self.pending_attachment.is_some() || self.pending_paste.is_some() {
+            self.notice = Some("Dropped file was not inserted: another paste or attachment is pending.".into());
+            cx.notify();
+            return false;
+        }
+        if !self.attachment_supported(&destination, cx) {
+            return false;
+        }
+        let target = Target {
+            destination,
+            route: AttachmentRoute::RemoteDrop(transport, drop.target),
+        };
+        self.validate_attachment(target, window, cx, move || {
+            let result = ddg_attachment_validate::snapshot_files(&drop.paths);
+            // File promises own a temp directory; retain it until the snapshot has finished.
+            std::mem::drop(drop.staged_dir);
+            result
+        })
+    }
+
+    fn remote_drop_destination(&self, target: &file_drop::PendingDropTarget, window: &Window) -> Option<PasteDestination> {
+        use file_drop::{DropAuthority, FileDropHost};
+        if !self.drop_target_is_current(target) {
+            return None;
+        }
+        let DropAuthority::Controlled { pty, epoch, .. } = target.authority else { return None };
+        let ConnectionState::Connected { host_id, .. } = &self.machine(&target.host_id)?.conn_state else { return None };
+        let tab = self.terminal_tab(&target.host_id, &target.tab_id)?;
+        Some(PasteDestination {
+            input: target.input()?,
+            host_id: host_id.clone(),
+            conn_id: target.conn_id,
+            pty_id: pty,
+            epoch,
+            room: target.room_id.clone(),
+            focus_seq: 0,
+            window_id: window.window_handle().window_id().as_u64(),
+            pane_id: tab.surface.id,
+        })
+    }
+
+    pub(super) fn cancel_attachment_on_focus_change(&mut self) {
+        use file_drop::FileDropHost;
+        if self.pending_attachment.as_ref().is_some_and(|pending| match &pending.target.route {
+            AttachmentRoute::Runner(..) => true,
+            AttachmentRoute::RemoteDrop(_, target) => !self.drop_target_is_current(target),
+        }) {
+            self.cancel_attachment();
+        }
+    }
+
+    pub(super) fn cancel_remote_drop_attachment(&mut self) {
+        if self.pending_attachment.as_ref().is_some_and(|pending| {
+            matches!(pending.target.route, AttachmentRoute::RemoteDrop(..))
+        }) {
+            self.cancel_attachment();
+        }
+    }
+
+    fn attachment_supported(&mut self, destination: &PasteDestination, cx: &mut Context<Self>) -> bool {
+        if self.machine(&destination.input.host).is_some_and(|machine| {
+            matches!(&machine.conn_state, ConnectionState::Connected { features, .. }
+                if features.iter().any(|f| f == ddg_agents_proto::host::FEATURE_SESSION_ATTACHMENTS_V1))
+        }) {
+            return true;
+        }
+        self.notice = Some(stage_notice(AttachmentStageError::Unsupported).into());
+        cx.notify();
+        false
+    }
+
+    fn validate_attachment(
+        &mut self,
+        target: Target,
+        window: &Window,
+        cx: &mut Context<Self>,
+        snapshot: impl FnOnce() -> Result<Vec<Snapshot>, Error> + Send + 'static,
+    ) -> bool {
+        let stager = match self.bridge.attachment_stager(&target.destination) {
+            Ok(stager) => Arc::new(stager),
+            Err(error) => {
+                self.notice = Some(stage_notice(error).into());
+                cx.notify();
+                return false;
+            }
+        };
+        let id = self.bridge.next_req_id("attachment");
+        self.pending_paste = None;
+        self.terminal_input = None;
+        self.pending_attachment = Some(PendingAttachment {
+            id: id.clone(),
+            target,
+            stager,
+            phase: Phase::Validating,
+        });
+        let task = cx.background_executor().spawn(async move { snapshot() });
+        cx.spawn_in(window, async move |desktop, cx| {
+            let result = task.await;
+            let _ = cx.update(|window, app| {
+                desktop.update(app, |this, cx| {
+                    if this.sync_attachment(window) {
+                        cx.notify();
+                    }
+                    if !this.attachment_current(&id, window) {
+                        return;
+                    }
+                    match result {
+                        Ok(items) if !items.is_empty() => {
+                            this.pending_attachment.as_mut().unwrap().phase =
+                                Phase::Confirm(items)
+                        }
+                        Ok(_) => this.pending_attachment = None,
+                        Err(error) => {
+                            this.pending_attachment = None;
+                            this.attachment_validation_error(error, cx);
+                        }
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+        cx.notify();
+        true
     }
 
     fn attachment_validation_error(&mut self, error: Error, cx: &mut Context<Self>) {
@@ -286,16 +375,26 @@ impl Desktop {
         cx.notify();
     }
 
-    fn attachment_observation(&self, window: &Window) -> Option<Target> {
-        self.attachment_target(self.attachment_destination(window)?)
-            .ok()
+    fn attachment_observation(&self, window: &Window, route: &AttachmentRoute) -> Option<Target> {
+        match route {
+            AttachmentRoute::Runner(..) => {
+                let (input, _) = self.paste_target(window)?;
+                let destination = self.attachment_destination(input, window)?;
+                self.attachment_target(destination).ok()
+            }
+            AttachmentRoute::RemoteDrop(expected, drop) => {
+                let destination = self.remote_drop_destination(drop, window)?;
+                let transport = &self.machine(&destination.input.host)?.profile.transport;
+                (*transport == *expected).then(|| Target { destination, route: route.clone() })
+            }
+        }
     }
 
     fn attachment_current(&self, id: &str, window: &Window) -> bool {
         self.pending_attachment.as_ref().is_some_and(|pending| {
             pending.id == id
                 && pending.stager.is_current()
-                && self.attachment_observation(window).as_ref() == Some(&pending.target)
+                && self.attachment_observation(window, &pending.target.route).as_ref() == Some(&pending.target)
         })
     }
 
@@ -373,7 +472,7 @@ impl Desktop {
         let id = pending.id.clone();
         let target = pending.target.clone();
         let stager = Arc::clone(&pending.stager);
-        let approved = target.manifest(id.clone(), &items);
+        let approved = target.destination.manifest(id.clone(), &items);
         let task = self
             .bridge
             .stage_attachment(Arc::clone(&stager), approved.clone(), items, rx);
@@ -383,7 +482,12 @@ impl Desktop {
                 let current = this.attachment_current(&id, window);
                 let Some(pending) = this.pending_attachment.as_mut().filter(|pending| pending.id == id) else { return false; };
                 match &result {
-                    Ok(_) if current && matches!(pending.phase, Phase::Staging(_)) => {
+                    Ok(batch) if current && matches!(pending.phase, Phase::Staging(_)) => {
+                        if matches!(target.route, AttachmentRoute::RemoteDrop(..)) {
+                            this.pending_attachment = None;
+                            this.deliver_remote_drop(&stager, &target.destination, batch, cx);
+                            return false;
+                        }
                         pending.phase = Phase::Delivering { attempted: false };
                         cx.notify();
                         return true;
@@ -409,6 +513,37 @@ impl Desktop {
         cx.notify();
     }
 
+    fn deliver_remote_drop(
+        &mut self,
+        stager: &AttachmentStager,
+        destination: &PasteDestination,
+        batch: &ddg_agents_transport::client::StagedAttachmentBatch,
+        cx: &mut Context<Self>,
+    ) {
+        // AttachmentStager already validated the commit and its exact managed host paths.
+        // POSIX shell quoting is not valid for Windows shells.
+        let delivered = batch.commit.managed_root_os == ddg_agents_proto::host::ManagedRootOs::Unix
+            && {
+                let text = batch.commit.items.iter()
+                    .map(|item| format!("'{}'", item.host_path.replace('\'', "'\\''")))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let text = if self.paste_is_bracketed(Some(&destination.input)) {
+                    format!("\x1b[200~{text}\x1b[201~")
+                } else {
+                    text
+                };
+                // No await between the fresh destination check above and enqueue.
+                self.bridge.attachment_input(stager, destination, destination, text.as_bytes())
+            };
+        self.notice = Some(if delivered {
+            "Dropped image paths sent to the terminal. Nothing submitted."
+        } else {
+            "Dropped image delivery blocked. Managed copies were staged; nothing sent to the terminal."
+        }.into());
+        cx.notify();
+    }
+
     pub(super) fn render_pending_attachment(&self, cx: &mut Context<Self>) -> Option<Div> {
         let pending = self.pending_attachment.as_ref()?;
         let banner = div()
@@ -421,7 +556,7 @@ impl Desktop {
             .py_0p5()
             .bg(rgb(0x2d2415));
         let status = match &pending.phase {
-            Phase::Validating => "Validating clipboard images…",
+            Phase::Validating => "Validating images…",
             Phase::Staging(_) => "Staging managed copies on the approved host…",
             Phase::Cancelling => return Some(banner.child("Cancelling attachment staging…")),
             Phase::Delivering { .. } => {
@@ -429,24 +564,12 @@ impl Desktop {
             }
             Phase::Confirm(items) => {
                 let target = &pending.target.destination;
-                let machine = self.machine(&target.input.0)?;
+                let machine = self.machine(&target.input.host)?;
                 let (location, copy) = match &machine.profile.transport {
-                    HostTransport::CloudMesh { .. } => ("Cloud Mesh".into(), "The remote host receives managed copies."),
+                    HostTransport::CloudMesh { .. } => ("Cloud", "The remote host receives managed copies."),
                     HostTransport::Local { .. } => {
-                        ("Local".into(), "DDG keeps managed copies on this host.")
+                        ("Local", "DDG keeps managed copies on this host.")
                     }
-                    HostTransport::Ssh { target, .. } => (
-                        format!("SSH: {target}"),
-                        "The remote host receives managed copies.",
-                    ),
-                    HostTransport::DockerExec { container, .. } => (
-                        format!("Docker: {container}"),
-                        "The container receives managed copies.",
-                    ),
-                    HostTransport::ContainerSsh { host, port, .. } => (
-                        format!("Container SSH: {host}:{port}"),
-                        "The container receives managed copies.",
-                    ),
                 };
                 let bytes: usize = items.iter().map(|i| i.metadata().byte_len).sum();
                 let types = items
@@ -454,8 +577,12 @@ impl Desktop {
                     .map(|i| i.metadata().format.extension())
                     .collect::<Vec<_>>()
                     .join(", ");
+                let recipient = match pending.target.route {
+                    AttachmentRoute::Runner(runner, _) => runner_name(runner),
+                    AttachmentRoute::RemoteDrop(..) => "Terminal",
+                };
                 return Some(banner
-                    .child(format!("{location} · Host {} · Session {} · {}", target.host_id, target.input.1, runner_name(pending.target.runner)))
+                    .child(format!("{location} · Host {} · Session {} · {recipient}", target.host_id, target.input.tab_id))
                     .child(div().child(format!("Attach {} images? {types} · {bytes} bytes. {copy} This does not submit your message.", items.len())))
                     .child(div().flex().gap_2()
                         .child(Self::action_button(cx, "attach-confirm", "Attach (Enter)", Self::confirm_attachment))
@@ -476,28 +603,33 @@ impl Desktop {
 
 impl Target {
     fn draft(&self) -> Draft {
+        let AttachmentRoute::Runner(runner, _) = self.route else {
+            unreachable!("only runner attachments have drafts");
+        };
         let d = &self.destination;
         Draft {
             connection_id: d.conn_id,
             host_id: d.host_id.clone(),
-            session_id: d.input.1.clone(),
-            run_generation: d.input.2,
+            session_id: d.input.tab_id.clone(),
+            run_generation: d.input.run_generation,
             pty_id: d.pty_id,
             control_epoch: d.epoch,
             window_id: d.window_id,
             pane_id: d.pane_id,
             draft_id: None,
-            runner: self.runner,
+            runner,
             runner_version: None,
         }
     }
+}
 
+impl PasteDestination {
     fn manifest(&self, id: String, items: &[Snapshot]) -> AttachmentStageBeginParams {
-        let d = &self.destination;
+        let d = self;
         AttachmentStageBeginParams {
             client_request_id: id,
-            session_id: d.input.1.clone(),
-            run_generation: d.input.2,
+            session_id: d.input.tab_id.clone(),
+            run_generation: d.input.run_generation,
             pty_id: d.pty_id,
             control_epoch: d.epoch,
             items: items
@@ -567,7 +699,7 @@ impl DeliveryEndpoint for TerminalEndpoint {
                 cx.notify();
                 return None;
             }
-            this.attachment_observation(window)
+            this.attachment_observation(window, &self.target.route)
                 .map(|target| target.draft())
         })
         .flatten()
@@ -587,7 +719,7 @@ impl DeliveryEndpoint for TerminalEndpoint {
                 cx.notify();
                 return false;
             }
-            let Some(observed) = this.attachment_observation(window) else {
+            let Some(observed) = this.attachment_observation(window, &self.target.route) else {
                 return false;
             };
             if &observed.draft() != expected {
@@ -910,6 +1042,10 @@ mod tests {
             ));
             assert!(d.pending_paste.is_none());
         });
+        cx.update(|window, app| view.update(app, |d, cx| {
+            assert!(!d.handle_file_drop(&session, &["/tmp/other.png".into()], window, cx));
+            assert!(matches!(d.pending_attachment.as_ref().unwrap().phase, super::Phase::Confirm(_)));
+        }));
         quiet(&mut peer);
         // Move off the tab, then immediately return before any async handler can run.
         cx.update(|window, app| {
@@ -960,10 +1096,17 @@ mod tests {
             cx.update(|_, app| view.read(app).pending_attachment.is_none())
         });
         quiet(&mut peer);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let dropped = temp.path().canonicalize().unwrap().join("local image.png");
+        std::fs::write(&dropped, &data).unwrap();
         for (runner, count, outcome) in [
             ("claude", 1, "delivered"),
             ("codex", 2, "lose foreground between frames"),
             ("codex", 1, "cancel at commit"),
+            ("bash", 1, "delivered"),
+            ("bash", 1, "invalid commit"),
+            ("bash", 1, "cancel at commit"),
         ] {
             cx.update(|window, app| {
                 view.update(app, |d, cx| {
@@ -983,22 +1126,51 @@ mod tests {
                         .as_mut()
                         .unwrap()
                         .comm = runner.into();
-                    d.paste_clipboard(window, cx, || {
-                        ClipboardRead::Attachments(Ok(if count == 2 {
-                            CapturedAttachments::file_fixture(&temp, &data)
-                        } else {
-                            CapturedAttachments::fixture(data.clone())
-                        }))
-                    });
+                    if runner == "bash" {
+                        tab.agent_profile = None;
+                        tab.vt.as_mut().unwrap().write(b"\x1b[?2004l");
+                        // The mock socket stands in for an already connected remote host.
+                        d.machines[0].profile.transport = HostTransport::CloudMesh {
+                            cloud_origin: "https://fixture.invalid".into(),
+                            organization_id: "fixture-org".into(),
+                            machine_id: "fixture-machine".into(),
+                        };
+                        d.paste_clipboard(window, cx, || {
+                            ClipboardRead::Attachments(Ok(CapturedAttachments::fixture(data.clone())))
+                        });
+                        assert!(d.pending_attachment.is_none());
+                        assert!(d.notice.as_deref().unwrap().contains("No eligible foreground runner"));
+                        assert!(d.handle_file_drop(&session, std::slice::from_ref(&dropped), window, cx));
+                    } else {
+                        d.paste_clipboard(window, cx, || {
+                            ClipboardRead::Attachments(Ok(if count == 2 {
+                                CapturedAttachments::file_fixture(&temp, &data)
+                            } else {
+                                CapturedAttachments::fixture(data.clone())
+                            }))
+                        });
+                    }
                 })
             });
             cx.run_until_parked();
+            assert!(cx.update(|_, app| matches!(
+                view.read(app).pending_attachment.as_ref().map(|p| &p.phase),
+                Some(super::Phase::Confirm(_))
+            )));
+            quiet(&mut peer);
             cx.simulate_keystrokes("enter");
             let begin = req(&mut peer, "host.attachment_stage_begin");
             let approved: ddg_agents_proto::host::AttachmentStageBeginParams =
                 serde_json::from_value(begin.params.clone()).unwrap();
             assert_eq!(approved.items.len(), count);
-            reply(&mut peer, begin, accepted.clone());
+            let prefix = if runner == "bash" {
+                format!("/tmp/has 'quotes' and spaces/live/{session}/g1/")
+            } else {
+                prefix.clone()
+            };
+            let mut begin_result = accepted.clone();
+            begin_result["managed_live_prefix"] = json!(prefix);
+            reply(&mut peer, begin, begin_result);
             for i in 0..count {
                 let chunk = req(&mut peer, "host.attachment_stage_chunk");
                 assert_eq!(chunk.params["item_index"], i);
@@ -1007,7 +1179,7 @@ mod tests {
             let commit = req(&mut peer, "host.attachment_stage_commit");
             let batch = format!("bat_{}", "1".repeat(32));
             let path = |i| format!("{prefix}{batch}/{:02}.png", i + 1);
-            let committed = json!({ "client_request_id": approved.client_request_id, "staged_batch_id": batch,
+            let mut committed = json!({ "client_request_id": approved.client_request_id, "staged_batch_id": batch,
                 "session_id": session, "run_generation": approved.run_generation, "pty_id": 9, "control_epoch": 4,
                 "managed_root_os": "unix", "items": (0..count).map(|i| json!({"index": i, "kind": "png",
                     "byte_len": data.len(), "sha256": approved.items[i].sha256, "host_path": path(i)})).collect::<Vec<_>>()});
@@ -1025,6 +1197,14 @@ mod tests {
                         .unwrap()
                         .contains("may have saved")
                 }));
+            } else if outcome == "invalid commit" {
+                committed["items"][0]["host_path"] = json!(dropped);
+                reply(&mut peer, commit, committed);
+                until(|| {
+                    cx.run_until_parked();
+                    cx.update(|_, app| view.read(app).pending_attachment.is_none())
+                });
+                assert!(cx.update(|_, app| view.read(app).notice.as_deref().unwrap().contains("may have saved")));
             } else {
                 reply(&mut peer, commit, committed);
                 until(|| {
@@ -1036,14 +1216,19 @@ mod tests {
                             .is_some_and(|p| matches!(p.phase, super::Phase::Staging(_)))
                     })
                 });
-                assert_eq!(
-                    packet(&mut peer),
-                    (
-                        11,
-                        FrameKind::Data,
-                        format!("\x1b[200~{}\x1b[201~", path(0)).into_bytes()
-                    )
-                );
+                let expected = if runner == "bash" {
+                    format!("'/tmp/has '\\''quotes'\\'' and spaces/live/{session}/g1/{batch}/01.png'")
+                } else {
+                    format!("\x1b[200~{}\x1b[201~", path(0))
+                };
+                // Drop focus may enqueue a harmless resize before the single data frame.
+                loop {
+                    let frame = packet(&mut peer);
+                    if frame.1 != FrameKind::Resize {
+                        assert_eq!(frame, (11, FrameKind::Data, expected.into_bytes()));
+                        break;
+                    }
+                }
                 if count == 2 {
                     cx.update(|window, app| {
                         view.update(app, |d, cx| {
@@ -1078,11 +1263,22 @@ mod tests {
                         .notice
                         .as_deref()
                         .unwrap()
-                        .contains("[Image #N]")
+                        .contains(if runner == "bash" { "Nothing submitted" } else { "[Image #N]" })
                 }));
             }
             quiet(&mut peer);
         }
+        let unsupported = dropped.with_extension("txt");
+        std::fs::write(&unsupported, &data).unwrap();
+        cx.update(|window, app| view.update(app, |d, cx| {
+            assert!(d.handle_file_drop(&session, &[unsupported], window, cx));
+        }));
+        cx.run_until_parked();
+        assert!(cx.update(|_, app| {
+            let d = view.read(app);
+            d.pending_attachment.is_none() && d.notice.as_deref().unwrap().contains("failed validation")
+        }));
+        quiet(&mut peer);
     }
 
     #[test]
